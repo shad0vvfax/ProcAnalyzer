@@ -1,0 +1,5148 @@
+Imports System.Globalization
+Imports System.IO
+Imports System.Linq
+Imports System.Threading.Tasks
+Imports System.ComponentModel
+
+Public Class DisplayForm
+    <Browsable(False)>
+    <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
+    Public Property CurrentProcessId As Integer
+
+    <Browsable(False)>
+    <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
+    Public Property CurrentViewMode As String = "" 'Handle, Module, Function, PEInfo, MemRegion, Thread, Network, Token, HookScan, Heap, ModuleIntegrity, SystemPipes, Windows, Veh, SehTable, SehChain
+
+    <Browsable(False)>
+    <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
+    Public Property CurrentModulePath As String
+
+    ' Non-zero while the Function view is showing exports of a manual-mapped
+    ' DLL — the module has no on-disk path, so BuildASnippet can't hand the
+    ' snippet pipeline a DllName and let the loader link the target by name.
+    ' Set by ViewManualMappedExportedFunctions to the DLL's remote image base,
+    ' cleared by any other view.  BuildASnippet adds the row's export RVA to
+    ' this and passes the sum as SnippetCallForm.TargetRemoteAddress, which
+    ' routes the pipeline through the RunTargetPtr(void*, void*) path.
+    Private _manualMapBase As ULong = 0UL
+    ' Display name (e.g. "foo.dll") of the manual-mapped module whose exports
+    ' are on screen — paired with _manualMapBase because CurrentModulePath is
+    ' empty in this mode.  Used only for SnippetCallForm.DllName cosmetics.
+    Private _manualMapName As String = ""
+
+    Private _peInfoPath As String = ""   ' path of the PE currently shown in PEInfo view
+
+    ' Cached module snapshot for the SEH Function Tables view.  Populated once
+    ' when the SEH grid loads so the JIT-heap classifier can resolve a row's
+    ' Callback address to an owning module without re-snapshotting the target
+    ' (which involves a full CreateToolhelp32Snapshot on every filter toggle).
+    Private _sehModulesSnapshot As List(Of ModuleRange) = Nothing
+    Private memPrevSize As Integer = 128
+    Private memPrevDataType As String = "ASCII" 'or "Hex" or "Hex+ASCII"
+
+    Private _disasmForm As DisassemblerForm = Nothing
+
+    ' Cached parsed PE — reused by both DisassembleDotText and DisassembleFunction
+    ' so we don't re-parse the same file twice in quick succession.
+    Private _cachedPe As PeInspector.PeFileInfo = Nothing
+    Private _cachedPePath As String = ""
+
+    Private ReadOnly _log As Action(Of String) = Sub(msg) AppUtils.Log(msg)
+
+    ' Attached to each export row via DataGridViewRow.Tag so the reverser
+    ' can recover the still-mangled name (cell 0 gets replaced with either
+    ' the demangled display string or a resolved signature) and the export's
+    ' RVA (cell 1 is the "0xNNNN" display).  Set for both the manual-mapped
+    ' and disk-based Function views so the same handler shape works either
+    ' way — the reverser just picks its byte source based on _manualMapBase.
+    Private Class ExportedFunctionRow
+        Public Property RawName As String
+        Public Property Rva As UInteger
+    End Class
+
+    ' Cache of fully-resolved ResolvedFunction objects keyed by function name.
+    ' Populated whenever SymbolResolver runs (single-resolve or resolve-all).
+    ' Lets BuildASnippet pass pre-computed out-buf sizes to Form3 without
+    ' re-running DbgHelp or re-parsing the signature string.
+    Private ReadOnly _resolvedFuncCache As New Dictionary(Of String, SymbolResolver.ResolvedFunction)(StringComparer.OrdinalIgnoreCase)
+
+    ' Cached result list from the last ViewModuleIntegrity run — lets context menu
+    ' handlers look up ModulePath (not stored in the grid) by module name.
+    Private _integrityResults As List(Of HandleEnumerator.ModuleIntegrityResult) = Nothing
+
+    Private dgvContextMenu As New ContextMenuStrip()
+
+    ' Returns the cached PeFileInfo for path, parsing it only when the path differs
+    ' from the last call. Must be called from a background thread (Task.Run).
+    Private Function GetOrParsePe(path As String) As PeInspector.PeFileInfo
+        If _cachedPePath.Equals(path, StringComparison.OrdinalIgnoreCase) AndAlso
+           _cachedPe IsNot Nothing AndAlso _cachedPe.IsValidPe Then
+            Return _cachedPe
+        End If
+        Dim pe = PeInspector.ParsePe(path)
+        _cachedPe = pe
+        _cachedPePath = If(pe IsNot Nothing AndAlso pe.IsValidPe, path, "")
+        Return pe
+    End Function
+
+    Public Sub New()
+        InitializeComponent()
+        Dgv2.ContextMenuStrip = dgvContextMenu
+        AddHandler dgvContextMenu.Opening, AddressOf DgvContextMenu_Opening
+        AddHandler Dgv2.MouseDown, AddressOf Dgv2_MouseDown
+        AddHandler Dgv2.CellDoubleClick, AddressOf Dgv2_CellDoubleClick
+    End Sub
+
+    Private Sub Form2_Load(sender As Object, e As EventArgs) Handles MyBase.Load
+        AppUtils.EnableDoubleBuffering(Dgv2)
+        BuildProcessDropdown()
+    End Sub
+
+    Private Sub BuildProcessDropdown()
+        Dim tsdd As New ToolStripDropDownButton("More...") With {
+            .DisplayStyle = ToolStripItemDisplayStyle.Text,
+            .ShowDropDownArrow = True,
+            .ToolTipText = "More actions... (current process)"
+        }
+
+        tsdd.DropDownItems.Add("View Token Info", Nothing, AddressOf ProcMenu_ViewToken)
+        tsdd.DropDownItems.Add("View Windows", Nothing, AddressOf ProcMenu_ViewWindows)
+        tsdd.DropDownItems.Add("View Heap Blocks", Nothing, AddressOf ProcMenu_ViewHeap)
+        tsdd.DropDownItems.Add("View All Named Pipes (system)", Nothing, AddressOf ProcMenu_ViewSystemNamedPipes)
+        tsdd.DropDownItems.Add("Vectored Exception Handlers", Nothing, AddressOf ProcMenu_VehViewer)
+        tsdd.DropDownItems.Add("SEH Function Tables", Nothing, AddressOf ProcMenu_SehTables)
+        tsdd.DropDownItems.Add("Scan for Hooks (IAT / Inline)", Nothing, AddressOf ProcMenu_ScanHooks)
+        tsdd.DropDownItems.Add("View Syscalls (SSN Table)", Nothing, AddressOf ProcMenu_ViewSyscalls)
+        tsdd.DropDownItems.Add("Module Integrity Check", Nothing, AddressOf ProcMenu_ModuleIntegrity)
+        tsdd.DropDownItems.Add("View Process Mitigations", Nothing, AddressOf ProcMenu_ViewMitigations)
+        tsdd.DropDownItems.Add("Scan For Malware Indicators", Nothing, AddressOf ProcMenu_ScanMalware)
+        tsdd.DropDownItems.Add("Build Call Snippet", Nothing, AddressOf ProcMenu_RunSnippet)
+        tsdd.DropDownItems.Add(New ToolStripSeparator())
+        tsdd.DropDownItems.Add("Capture Debug Strings (OutputDebugString)", Nothing, AddressOf ProcMenu_DebugStrings)
+        tsdd.DropDownItems.Add("Live Network Trace (ETW)", Nothing, AddressOf ProcMenu_LivePacketCapture)
+        tsdd.DropDownItems.Add("Live API Tracer", Nothing, AddressOf ProcMenu_LiveApiTracer)
+        tsdd.DropDownItems.Add("Attach Debugger", Nothing, AddressOf ProcMenu_AttachDebugger)
+        tsdd.DropDownItems.Add(New ToolStripSeparator())
+        Dim injectSubMenu As New ToolStripMenuItem("Inject...")
+        injectSubMenu.DropDownItems.Add("Inject DLL", Nothing, AddressOf ProcMenu_InjectDll)
+        injectSubMenu.DropDownItems.Add("Inject DLL (Manual Map)", Nothing, AddressOf ProcMenu_InjectDllManualMap)
+        injectSubMenu.DropDownItems.Add("Inject EXE (Spawn via target)", Nothing, AddressOf ProcMenu_InjectExe)
+        injectSubMenu.DropDownItems.Add("Inject EXE (Parent spoof)", Nothing, AddressOf ProcMenu_InjectExeParentSpoof)
+        injectSubMenu.DropDownItems.Add("Inject EXE (Thread hijack)", Nothing, AddressOf ProcMenu_InjectExeThreadHijack)
+        injectSubMenu.DropDownItems.Add("Inject Shellcode", Nothing, AddressOf ProcMenu_InjectShellcode)
+        injectSubMenu.DropDownItems.Add("Process Hollowing", Nothing, AddressOf ProcMenu_HollowProcess)
+        tsdd.DropDownItems.Add(injectSubMenu)
+        tsdd.DropDownItems.Add(New ToolStripSeparator())
+        tsdd.DropDownItems.Add("Stolen Handles", Nothing, AddressOf ProcMenu_StolenHandles)
+
+        Dim sepIdx As Integer = ToolStrip1.Items.IndexOf(ToolStripSeparator3)
+        ToolStrip1.Items.Insert(sepIdx, tsdd)
+    End Sub
+
+    Private Sub Dgv2_MouseDown(sender As Object, e As MouseEventArgs)
+        If e.Button = MouseButtons.Right Then
+            Dim hit = Dgv2.HitTest(e.X, e.Y)
+            If hit.RowIndex >= 0 Then
+                Try
+                    Dgv2.CurrentCell = Dgv2.Rows(hit.RowIndex).Cells(hit.ColumnIndex)
+                Catch ex As Exception
+                    ' Grid not ready yet — ignore and let the context menu open anyway
+                End Try
+            End If
+        End If
+    End Sub
+
+    ' PEInfo's Field/Value grid routinely holds values far wider than the
+    ' column — deeply nested field paths, joined relocation/resource lists,
+    ' full file paths, etc. Double-clicking either cell of a row pops up the
+    ' full text in a resizable, read-only box. Only wired for PEInfo, since
+    ' that's the only view mode with "colField"/"colValue" columns — other
+    ' view modes use a different column set and aren't affected.
+    Private Sub Dgv2_CellDoubleClick(sender As Object, e As DataGridViewCellEventArgs)
+        If CurrentViewMode <> "PEInfo" Then Return
+        If e.RowIndex < 0 OrElse e.RowIndex >= Dgv2.Rows.Count Then Return
+        If Not Dgv2.Columns.Contains("colField") OrElse Not Dgv2.Columns.Contains("colValue") Then Return
+
+        Dim row = Dgv2.Rows(e.RowIndex)
+        Dim fieldText As String = If(row.Cells("colField").Value?.ToString(), "")
+        Dim valueText As String = If(row.Cells("colValue").Value?.ToString(), "")
+
+        ShowValuePreviewPopup(fieldText, valueText)
+    End Sub
+
+    ' Builds and shows the read-only "full value" popup. Same hand-built
+    ' Form/TableLayoutPanel approach as ViewStrings' dialog above, for
+    ' consistency — no separate designer-backed form needed for something
+    ' this small.
+    Private Sub ShowValuePreviewPopup(fieldName As String, value As String)
+        Dim dpiScale As Single = Me.DeviceDpi / 96.0!
+        Dim dlgW As Integer = CInt(Math.Round(700 * dpiScale))
+        Dim dlgH As Integer = CInt(Math.Round(420 * dpiScale))
+
+        Dim dlg As New Form() With {
+            .Text = If(String.IsNullOrEmpty(fieldName), "Value", fieldName),
+            .Size = New Drawing.Size(dlgW, dlgH),
+            .MinimumSize = New Drawing.Size(CInt(Math.Round(350 * dpiScale)), CInt(Math.Round(200 * dpiScale))),
+            .StartPosition = FormStartPosition.CenterParent,
+            .FormBorderStyle = FormBorderStyle.Sizable,
+            .MaximizeBox = True,
+            .MinimizeBox = False,
+            .AutoScaleMode = AutoScaleMode.Dpi,
+            .AutoScaleDimensions = New Drawing.SizeF(96.0!, 96.0!)
+        }
+
+        Dim tbl As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 1,
+            .RowCount = 2,
+            .Padding = New Padding(8)
+        }
+        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))    ' textbox
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))           ' button bar
+        dlg.Controls.Add(tbl)
+
+        ' Multiline + WordWrap means the user never has to scroll sideways
+        ' to read a single long joined/decoded value — it just wraps.
+        Dim txtValue As New TextBox() With {
+            .Dock = DockStyle.Fill,
+            .Multiline = True,
+            .ReadOnly = True,
+            .WordWrap = True,
+            .ScrollBars = ScrollBars.Vertical,
+            .Font = New Drawing.Font("Consolas", 9.0!),
+            .Text = value,
+            .Margin = New Padding(0, 0, 0, 6)
+        }
+        tbl.Controls.Add(txtValue, 0, 0)
+
+        Dim bottomPanel As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 3,
+            .RowCount = 1,
+            .AutoSize = True,
+            .Margin = New Padding(0)
+        }
+        bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        bottomPanel.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+
+        Dim btnW As Integer = CInt(Math.Round(88 * dpiScale))
+        Dim btnH As Integer = CInt(Math.Round(30 * dpiScale))
+
+        Dim btnCopy As New Button() With {
+            .Text = "Copy",
+            .Size = New Drawing.Size(btnW, btnH),
+            .Margin = New Padding(0, 0, 6, 0)
+        }
+        bottomPanel.Controls.Add(btnCopy, 1, 0)
+
+        Dim btnClose As New Button() With {
+            .Text = "Close",
+            .Size = New Drawing.Size(btnW, btnH),
+            .Margin = New Padding(0, 0, 0, 0),
+            .DialogResult = DialogResult.Cancel
+        }
+        bottomPanel.Controls.Add(btnClose, 2, 0)
+        tbl.Controls.Add(bottomPanel, 0, 1)
+
+        dlg.CancelButton = btnClose
+        dlg.AcceptButton = btnClose
+
+        AddHandler btnCopy.Click, Sub(cs As Object, ce As EventArgs)
+                                      If Not String.IsNullOrEmpty(txtValue.Text) Then
+                                          Clipboard.SetText(txtValue.Text)
+                                      End If
+                                  End Sub
+
+        dlg.ShowDialog(Me)
+    End Sub
+
+    Private Sub DgvContextMenu_Opening(sender As Object, e As System.ComponentModel.CancelEventArgs)
+
+        Dim menu As ContextMenuStrip = CType(sender, ContextMenuStrip)
+
+        menu.Items.Clear()
+
+        Select Case CurrentViewMode
+
+            Case "Module"
+                menu.Items.Add("View Exported Functions", Nothing, AddressOf ViewExportedFunctionsFromDgv)
+                menu.Items.Add("View PE Info", Nothing, AddressOf ViewPeInfoFromDgv)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf DisassembleDotTextFromDgv)
+                menu.Items.Add("Open in Hex Editor", Nothing, AddressOf ViewAsHex)
+                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromModule)
+                menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ResolveApiHashForModuleFromDgv)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Eject DLL", Nothing, AddressOf EjectDllFromDgv)
+
+            Case "Function"
+                If _manualMapBase <> 0UL Then
+                    ' Manual-mapped exports can't be resolved via PDB or phnt
+                    ' (no on-disk anchor, no import lib), so the classic
+                    ' "Resolve This Function" is a dead end here.  Offer the
+                    ' local reverser instead: demangle if the name allows it,
+                    ' otherwise walk the target's own prologue bytes.
+                    menu.Items.Add("Reverse Params (Manual Mapped)", Nothing, AddressOf OnReverseParamsManualMappedClick)
+                    menu.Items.Add(New ToolStripSeparator())
+                Else
+                    menu.Items.Add("Resolve Params (PDB/phnt/SDK)", Nothing, AddressOf OnResolveOneClick)
+                    menu.Items.Add("Resolve All Params (PDB/phnt/SDK)", Nothing, AddressOf OnResolveAllClick)
+                    ' Fallback for DLLs without PDB/phnt coverage — no
+                    ' network dependency, no symbol server hit, just the
+                    ' name and the function's own bytes.  Same reverser
+                    ' shape as the manual-mapped path, but reads the
+                    ' prologue from disk instead of remote memory.
+                    menu.Items.Add("Reverse Params (Best Effort)", Nothing, AddressOf OnReverseParamsDiskClick)
+                    menu.Items.Add(New ToolStripSeparator())
+                End If
+                menu.Items.Add("Disassemble Function", Nothing, AddressOf DisassembleFunction)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Build Call Snippet", Nothing, AddressOf BuildASnippet)
+
+            Case "PEInfo"
+                menu.Items.Add("View Strings", Nothing, AddressOf ViewStrings)
+                menu.Items.Add("View Entropy / Sections Chart", Nothing, AddressOf ViewPeChartsFromPe)
+                menu.Items.Add("View File Access Info", Nothing, AddressOf ViewFileAccessInfo)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Extract Resources", Nothing, AddressOf ExResourcesFromPe)
+                menu.Items.Add("Extract Overlay", Nothing, AddressOf ExtractOverlayFromPe)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf DisassembleDotTextFromPE)
+                menu.Items.Add("Open In Hex Editor", Nothing, AddressOf ViewPeAsHex)
+                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromPe)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Open a PE File", Nothing, AddressOf OpenPeFileFromMenu)
+
+            Case "Handle"
+                menu.Items.Add("Decode Access Flags", Nothing, AddressOf DecodeAccessFlagsFromDgv)
+                Dim hRow = Dgv2.CurrentRow
+                If hRow IsNot Nothing Then
+                    Dim hType = If(hRow.Cells(1)?.Value?.ToString(), "")
+                    Dim hName = If(hRow.Cells(3)?.Value?.ToString(), "")
+                    If hType = "File" AndAlso Not String.IsNullOrWhiteSpace(hName) Then
+                        menu.Items.Add(New ToolStripSeparator())
+                        menu.Items.Add("Open In Explorer", Nothing, AddressOf HandleMenu_OpenInExplorer)
+                        Dim ext = IO.Path.GetExtension(hName).ToLowerInvariant()
+                        If ext = ".exe" OrElse ext = ".dll" OrElse ext = ".sys" OrElse ext = ".ocx" OrElse ext = ".drv" Then
+                            menu.Items.Add("View PE Info", Nothing, AddressOf HandleMenu_ViewPeInfo)
+                        End If
+                    End If
+                End If
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Duplicate Handle (source keeps handle)", Nothing, AddressOf DuplicateHandleFromDgv)
+                menu.Items.Add("Steal Handle (close in source)", Nothing, AddressOf StealHandleFromDgv)
+                menu.Items.Add("Close Handle", Nothing, AddressOf CloseAHandle)
+
+            Case "MemRegion"
+                menu.Items.Add("Highlight Anomalous RX Regions", Nothing, AddressOf MemRegMenu_HighlightAnomalousRx)
+                menu.Items.Add("Open Region In Hex Editor", Nothing, AddressOf ViewMemRegionAsHex)
+                menu.Items.Add("Dump Region To File", Nothing, AddressOf MemRegMenu_DumpToFile)
+                Dim memRow = Dgv2.CurrentRow
+                If memRow IsNot Nothing Then
+                    Dim prot = If(memRow.Cells("colProt").Value?.ToString(), "")
+                    If prot.Contains("EXECUTE") Then
+                        menu.Items.Add("Disassemble Region", Nothing, AddressOf MemRegMenu_Disassemble)
+                    End If
+                End If
+                menu.Items.Add(New ToolStripSeparator())
+                Dim changeProt As New ToolStripMenuItem("Change Protection")
+                For Each preset In New(String, UInteger)() {
+                        ("No Access (PAGE_NOACCESS)", &H1UI),
+                        ("Read Only (PAGE_READONLY)", &H2UI),
+                        ("Read/Write (PAGE_READWRITE)", &H4UI),
+                        ("Execute (PAGE_EXECUTE)", &H10UI),
+                        ("Execute/Read (PAGE_EXECUTE_READ)", &H20UI),
+                        ("Execute/Read/Write (PAGE_EXECUTE_READWRITE)", &H40UI)}
+                    Dim pName = preset.Item1
+                    Dim pFlag = preset.Item2
+                    Dim sub_ As New ToolStripMenuItem(pName)
+                    AddHandler sub_.Click, Sub(s As Object, ea As EventArgs) MemRegMenu_SetProtection(pFlag)
+                    changeProt.DropDownItems.Add(sub_)
+                Next
+                menu.Items.Add(changeProt)
+
+            Case "Heap"
+                menu.Items.Add("Open Block In Hex Editor", Nothing, AddressOf ViewHeapBlockAsHex)
+
+            Case "Thread"
+                menu.Items.Add("View Registers", Nothing, AddressOf ViewThreadRegistersFromDgv)
+                menu.Items.Add("Resolve Start Address", Nothing, AddressOf ThreadMenu_ResolveStartAddr)
+                menu.Items.Add("Show Wait Chain", Nothing, AddressOf ThreadMenu_ShowWaitChain)
+                menu.Items.Add("Show SEH Chain", Nothing, AddressOf ThreadMenu_ShowSehChain)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Suspend Thread", Nothing, AddressOf ThreadMenu_Suspend)
+                menu.Items.Add("Resume Thread", Nothing, AddressOf ThreadMenu_Resume)
+                menu.Items.Add("Terminate Thread", Nothing, AddressOf ThreadMenu_Terminate)
+
+            Case "Network"
+                Dim netRow = Dgv2.CurrentRow
+                If netRow IsNot Nothing Then
+                    Dim remoteIp = If(netRow.Cells("colRemoteAddr").Value?.ToString(), "")
+                    If Not String.IsNullOrWhiteSpace(remoteIp) AndAlso remoteIp <> "—" Then
+                        menu.Items.Add("Copy Remote IP", Nothing, AddressOf NetworkMenu_CopyRemoteIp)
+                        menu.Items.Add("Block With Windows Firewall", Nothing, AddressOf NetworkMenu_BlockFirewall)
+                        menu.Items.Add(New ToolStripSeparator())
+                    End If
+                End If
+                menu.Items.Add("Resolve Remote Host", Nothing, AddressOf ResolveRemoteHostFromDgv)
+                menu.Items.Add("Lookup ISP / Location (ip-api.com)", Nothing, AddressOf LookupIpInfoFromDgv)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Close Connection", Nothing, AddressOf CloseAConnection)
+
+            Case "SystemPipes"
+                ' Two-way toggle scoped to CurrentProcessId: the operator
+                ' opens the "all system pipes" view but usually only wants
+                ' to see the ones belonging to the process they right-clicked
+                ' on to get here.  Only offer the item when a PID is set
+                ' (CurrentProcessId can legitimately be 0 in some launch
+                ' paths) — otherwise the "filter to PID 0" text would be
+                ' misleading.
+                If CurrentProcessId > 0 Then
+                    Dim anyPipeHidden As Boolean = False
+                    For Each rr As DataGridViewRow In Dgv2.Rows
+                        If Not rr.Visible Then anyPipeHidden = True : Exit For
+                    Next
+                    menu.Items.Add(
+                        If(anyPipeHidden,
+                           "Show All Pipes",
+                           $"Show Only Pipes Owned By PID {CurrentProcessId}"),
+                        Nothing, AddressOf SystemPipesMenu_ToggleFilterToCurrentPid)
+                End If
+
+            Case "Windows"
+                Dim winRow = Dgv2.CurrentRow
+                If winRow IsNot Nothing Then
+                    Dim isVisible = If(winRow.Cells("colVisible").Value?.ToString(), "") = "Yes"
+                    menu.Items.Add(If(isVisible, "Hide Window", "Show Window"), Nothing, AddressOf WindowsMenu_ToggleVisible)
+                    menu.Items.Add("Bring To Front", Nothing, AddressOf WindowsMenu_BringToFront)
+                    menu.Items.Add("Send WM_CLOSE", Nothing, AddressOf WindowsMenu_SendClose)
+                    menu.Items.Add("Screenshot Window", Nothing, AddressOf WindowsMenu_Screenshot)
+                    menu.Items.Add(New ToolStripSeparator())
+                End If
+                menu.Items.Add("Decode Style Flags", Nothing, AddressOf WindowsMenu_DecodeStyle)
+
+            Case "HookScan"
+                menu.Items.Add("Disassemble at VA", Nothing, AddressOf HookScanMenu_Disassemble)
+
+            Case "Veh"
+                menu.Items.Add("Disassemble at Decoded Handler", Nothing, AddressOf VehMenu_Disassemble)
+                menu.Items.Add("Open Region In Hex Editor", Nothing, AddressOf VehMenu_HexEditor)
+
+            Case "SehChain"
+                ' Only offer disassemble/hex when the row actually has a
+                ' resolved handler address — placeholder rows for frames
+                ' with no SEH handler have colHandler="—" and there is
+                ' nothing to inspect.
+                Dim chainRow = Dgv2.CurrentRow
+                If chainRow IsNot Nothing Then
+                    Dim handlerCell = If(chainRow.Cells("colHandler").Value?.ToString(), "")
+                    If handlerCell <> "" AndAlso handlerCell <> "—" Then
+                        menu.Items.Add("Disassemble at Handler", Nothing, AddressOf SehChainMenu_DisassembleHandler)
+                        menu.Items.Add("Open Handler In Hex Editor", Nothing, AddressOf SehChainMenu_HexHandler)
+                    End If
+                End If
+
+            Case "SehTable"
+                menu.Items.Add("Disassemble at MinAddress", Nothing, AddressOf SehMenu_Disassemble)
+                ' Only RF_CALLBACK rows have a real Callback pointer.  For
+                ' any other type the field is either absent (RF_SORTED /
+                ' RF_UNSORTED) or a garbage union slot (RF_KERNEL_DYNAMIC),
+                ' so we only surface the "disassemble at callback" action
+                ' when the row can actually deliver.
+                Dim sehRow = Dgv2.CurrentRow
+                If sehRow IsNot Nothing Then
+                    Dim tCode = If(sehRow.Cells("colType").Value?.ToString(), "")
+                    If tCode = "RF_CALLBACK" Then
+                        menu.Items.Add("Disassemble at Callback", Nothing, AddressOf SehMenu_DisassembleCallback)
+                    End If
+                End If
+                menu.Items.Add("Open Region In Hex Editor", Nothing, AddressOf SehMenu_HexEditor)
+                menu.Items.Add(New ToolStripSeparator())
+                Dim anyJitStubHidden As Boolean = False
+                Dim anyJitHeapHidden As Boolean = False
+                For Each rr As DataGridViewRow In Dgv2.Rows
+                    If Not rr.Visible Then
+                        If IsCoreClrJitRow(rr) Then anyJitStubHidden = True
+                        If IsCoreClrJitHeapRow(rr) Then anyJitHeapHidden = True
+                        If anyJitStubHidden AndAlso anyJitHeapHidden Then Exit For
+                    End If
+                Next
+                menu.Items.Add(
+                    If(anyJitStubHidden, "Show CoreCLR JIT Stubs", "Hide CoreCLR JIT Stubs"),
+                    Nothing, AddressOf SehMenu_ToggleJitStubs)
+                menu.Items.Add(
+                    If(anyJitHeapHidden, "Show CoreCLR JIT Code Heaps", "Hide CoreCLR JIT Code Heaps"),
+                    Nothing, AddressOf SehMenu_ToggleJitCodeHeaps)
+
+            Case "ModuleIntegrity"
+                menu.Items.Add("View PE Info", Nothing, AddressOf ModuleIntMenu_ViewPeInfo)
+                Dim intRow = Dgv2.CurrentRow
+                If intRow IsNot Nothing Then
+                    Dim intStatus = If(intRow.Cells("colStatus").Value?.ToString(), "")
+                    If intStatus = "TAMPERED" Then
+                        menu.Items.Add("Show Tampered Bytes", Nothing, AddressOf ModuleIntMenu_ShowTamperedBytes)
+                    End If
+                End If
+
+            Case "Token"
+                Dim tokenRow = Dgv2.CurrentRow
+                If tokenRow IsNot Nothing Then
+                    Dim tokenField = If(tokenRow.Cells("colField").Value?.ToString(), "")
+                    Dim tokenValue = If(tokenRow.Cells("colValue").Value?.ToString(), "")
+                    If tokenField.StartsWith("  ") AndAlso tokenField.Trim().Length > 0 Then
+                        If tokenValue = "Disabled" OrElse tokenValue = "Default-Enabled" Then
+                            menu.Items.Add("Enable Privilege", Nothing, AddressOf TokenMenu_EnablePrivilege)
+                        End If
+                        If tokenValue = "Enabled" OrElse tokenValue = "Default-Enabled" Then
+                            menu.Items.Add("Disable Privilege", Nothing, AddressOf TokenMenu_DisablePrivilege)
+                        End If
+                    End If
+                End If
+
+        End Select
+
+        If menu.Items.Count = 0 Then
+            e.Cancel = True
+        End If
+
+    End Sub
+
+    Private Sub ViewFileAccessInfo(sender As Object, e As EventArgs)
+
+        If _peInfoPath Is Nothing OrElse Not File.Exists(_peInfoPath) Then
+            AppUtils.Log("No valid PE file currently loaded.")
+            Return
+        End If
+        Dim fileInfo = HandleEnumerator.GetFileAccessInfo(_peInfoPath)
+
+        If fileInfo.Success Then
+            Dim faResults As String = ""
+            faResults &= $"File: {fileInfo.FilePath}" & vbCrLf
+            faResults &= $"Owner: {fileInfo.OwnerAccountName}" & vbCrLf
+            For Each rule In fileInfo.Rules
+                faResults &= $"{rule.AceType,-6} {rule.AccountName,-30} {rule.FriendlySummary} ({rule.AccessMaskHex})" & vbCrLf
+            Next
+            AppUtils.Log("[GetFileAccessInfo results]" & vbCrLf & faResults)
+            ShowValuePreviewPopup($"File Access Info — {fileInfo.FilePath}", faResults)
+        Else
+            AppUtils.Log($"[-] GetFileAccessInfo failed: {fileInfo.ErrorMessage}")
+        End If
+    End Sub
+
+    Private Sub OpenPeFileFromMenu(sender As Object, e As EventArgs)
+        ' Force the file picker regardless of which process is currently loaded.
+        OpenOrViewPEInfo(-1)
+    End Sub
+
+    Private Sub ViewStrings(sender As Object, e As EventArgs)
+        Dim result = PeInspector.ExtractStrings(pe:=_cachedPe, minLength:=4, debugAction:=AddressOf AppUtils.Log)
+
+        If Not result.Success Then
+            AppUtils.Log("Failed to extract strings: " & result.ErrorMessage)
+            Return
+        End If
+
+        If result.Truncated Then
+            AppUtils.Log($"ViewStrings: stopped at {result.Strings.Count} string(s) — the file contains more than that; results are partial.")
+        End If
+
+        Dim dpiScale As Single = Me.DeviceDpi / 96.0!
+        Dim dlgW As Integer = CInt(Math.Round(600 * dpiScale))
+        Dim dlgH As Integer = CInt(Math.Round(620 * dpiScale))
+
+        Dim dlg As New Form() With {
+        .Text = $"Strings — {System.IO.Path.GetFileName(result.FilePath)} ({result.Strings.Count}{If(result.Truncated, "+", "")} found)",
+        .Size = New Drawing.Size(dlgW, dlgH),
+        .MinimumSize = New Drawing.Size(dlgW, dlgH),
+        .StartPosition = FormStartPosition.CenterParent,
+        .FormBorderStyle = FormBorderStyle.Sizable,
+        .MaximizeBox = True,
+        .MinimizeBox = False,
+        .AutoScaleMode = AutoScaleMode.Dpi,
+        .AutoScaleDimensions = New Drawing.SizeF(96.0!, 96.0!)
+    }
+
+        ' ── Outer layout: search bar, grid, status/close ────────────────────────
+        '   Row 0: filter TextBox   (AutoSize)
+        '   Row 1: DataGridView     (*)
+        '   Row 2: status label + Close button (AutoSize)
+        Dim tbl As New TableLayoutPanel() With {
+        .Dock = DockStyle.Fill,
+        .ColumnCount = 1,
+        .RowCount = 3,
+        .Padding = New Padding(8)
+    }
+        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))          ' filter
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))   ' grid
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))          ' bottom bar
+        dlg.Controls.Add(tbl)
+
+        ' ── Filter row: TextBox + Search button ─────────────────────────────────
+        Dim filterRow As New TableLayoutPanel() With {
+        .Dock = DockStyle.Fill,
+        .ColumnCount = 2,
+        .RowCount = 1,
+        .AutoSize = True,
+        .Margin = New Padding(0, 0, 0, 6)
+    }
+        filterRow.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        filterRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        filterRow.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+
+        Dim txtFilter As New TextBox() With {
+        .Dock = DockStyle.Fill,
+        .PlaceholderText = "Filter strings…"
+    }
+        Dim btnSearch As New Button() With {
+        .Text = "Search",
+        .Size = New Drawing.Size(CInt(Math.Round(75 * dpiScale)), CInt(Math.Round(24 * dpiScale))),
+        .Margin = New Padding(6, 0, 0, 0)
+    }
+        filterRow.Controls.Add(txtFilter, 0, 0)
+        filterRow.Controls.Add(btnSearch, 1, 0)
+        tbl.Controls.Add(filterRow, 0, 0)
+
+        ' ── DataGridView ────────────────────────────────────────────────────────
+        ' DisableResizing avoids re-measuring header text on every layout pass.
+        ' The headers are fixed strings so AutoSize is pure waste here.
+        Dim dgv As New DataGridView() With {
+        .Dock = DockStyle.Fill,
+        .ReadOnly = True,
+        .VirtualMode = True,
+        .AllowUserToAddRows = False,
+        .AllowUserToDeleteRows = False,
+        .AllowUserToResizeRows = False,
+        .MultiSelect = False,
+        .SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+        .RowHeadersVisible = False,
+        .AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
+        .ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
+        .ColumnHeadersHeight = CInt(Math.Round(24 * dpiScale)),
+        .Font = New Drawing.Font("Courier New", 9.0!),
+        .Margin = New Padding(0, 0, 0, 6),
+        .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText
+    }
+
+        ' Enable double-buffering to eliminate flicker on large result sets,
+        ' consistent with every other DGV in the project.
+        AppUtils.EnableDoubleBuffering(dgv)
+
+        dgv.Columns.Add(New DataGridViewTextBoxColumn() With {
+        .Name = "colOffset",
+        .HeaderText = "Offset",
+        .Width = CInt(Math.Round(90 * dpiScale)),
+        .SortMode = DataGridViewColumnSortMode.Programmatic,
+        .DefaultCellStyle = New DataGridViewCellStyle() With {.Alignment = DataGridViewContentAlignment.MiddleRight}
+    })
+        dgv.Columns.Add(New DataGridViewTextBoxColumn() With {
+        .Name = "colEncoding",
+        .HeaderText = "Enc",
+        .Width = CInt(Math.Round(58 * dpiScale)),
+        .SortMode = DataGridViewColumnSortMode.Programmatic
+    })
+        dgv.Columns.Add(New DataGridViewTextBoxColumn() With {
+        .Name = "colSection",
+        .HeaderText = "Section",
+        .Width = CInt(Math.Round(80 * dpiScale)),
+        .SortMode = DataGridViewColumnSortMode.Programmatic
+    })
+        dgv.Columns.Add(New DataGridViewTextBoxColumn() With {
+        .Name = "colValue",
+        .HeaderText = "String",
+        .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+        .SortMode = DataGridViewColumnSortMode.Programmatic
+    })
+        tbl.Controls.Add(dgv, 0, 1)
+
+        ' ── Virtual mode data source ────────────────────────────────────────────
+        ' currentRows always points at whichever list (full or filtered) is
+        ' currently being displayed. The grid never materializes a
+        ' DataGridViewRow per entry — it asks for cell values only for the
+        ' rows actually scrolled into view, so the row count here can be in
+        ' the hundreds of thousands without the UI thread stalling.
+        Dim currentRows As List(Of PeInspector.StringEntry) = result.Strings
+
+        AddHandler dgv.CellValueNeeded, Sub(vs As Object, ve As DataGridViewCellValueEventArgs)
+                                            If ve.RowIndex < 0 OrElse ve.RowIndex >= currentRows.Count Then Return
+                                            Dim entry = currentRows(ve.RowIndex)
+                                            Select Case ve.ColumnIndex
+                                                Case 0 : ve.Value = $"0x{entry.Offset:X8}"
+                                                Case 1 : ve.Value = entry.Encoding
+                                                Case 2 : ve.Value = entry.Section
+                                                Case 3 : ve.Value = entry.Value
+                                            End Select
+                                        End Sub
+
+        ' ── Bottom bar: status label + Export/Close buttons ──────────────────────
+        Dim bottomPanel As New TableLayoutPanel() With {
+        .Dock = DockStyle.Fill,
+        .ColumnCount = 3,
+        .RowCount = 1,
+        .AutoSize = True,
+        .Margin = New Padding(0)
+    }
+        bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        bottomPanel.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+
+        Dim lblStatus As New Label() With {
+        .Dock = DockStyle.Fill,
+        .TextAlign = Drawing.ContentAlignment.MiddleLeft,
+        .Text = $"{result.Strings.Count} String(s)",
+        .AutoSize = False
+    }
+        bottomPanel.Controls.Add(lblStatus, 0, 0)
+
+        Dim btnW As Integer = CInt(Math.Round(88 * dpiScale))
+        Dim btnH As Integer = CInt(Math.Round(30 * dpiScale))
+
+        Dim btnExport As New Button() With {
+        .Text = "Export…",
+        .Size = New Drawing.Size(btnW, btnH),
+        .Margin = New Padding(0, 0, 6, 0)
+    }
+        bottomPanel.Controls.Add(btnExport, 1, 0)
+
+        Dim btnClose As New Button() With {
+        .Text = "Close",
+        .Size = New Drawing.Size(btnW, btnH),
+        .Margin = New Padding(0, 0, 0, 0),
+        .DialogResult = DialogResult.Cancel
+    }
+        bottomPanel.Controls.Add(btnClose, 2, 0)
+        tbl.Controls.Add(bottomPanel, 0, 2)
+
+        dlg.CancelButton = btnClose
+
+        ' Exports whatever is currently in the grid (i.e. the active filter,
+        ' if any) — clear the filter first to export everything. Reuses the
+        ' same JSON exporter used elsewhere in the app; it walks dgv.Rows and
+        ' reads FormattedValue per cell, which works fine against a
+        ' virtual-mode grid since that still raises CellValueNeeded per cell.
+        AddHandler btnExport.Click, Sub(xs As Object, xe As EventArgs)
+                                        Dim filepicker As New SaveFileDialog() With {
+                                            .Title = "Export Strings to JSON File",
+                                            .Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*",
+                                            .DefaultExt = "json",
+                                            .FileName = "strings.json",
+                                            .OverwritePrompt = True,
+                                            .AddExtension = True
+                                        }
+                                        If filepicker.ShowDialog(dlg) = DialogResult.OK Then
+                                            dlg.Cursor = Cursors.WaitCursor
+                                            Dim bRet = AppUtils.ExportDgvToJsonFile(filepicker.FileName, dgv, Me.Text)
+                                            dlg.Cursor = Cursors.Default
+                                            If bRet Then
+                                                AppUtils.Log($"Exported {dgv.RowCount} string(s) to {filepicker.FileName}")
+                                            Else
+                                                AppUtils.Log($"Failed to export strings to {filepicker.FileName}")
+                                                MessageBox.Show(dlg, "Failed to export strings — see the log for details.",
+                                                                 "Export Failed", MessageBoxButtons.OK, MessageBoxIcon.Error)
+                                            End If
+                                        End If
+                                    End Sub
+
+        ' ── Populate helpers ────────────────────────────────────────────────────
+        Dim allStrings = result.Strings
+
+        Dim PopulateGrid As Action(Of String) =
+        Sub(filter As String)
+            currentRows = If(String.IsNullOrWhiteSpace(filter),
+                             allStrings,
+                             allStrings.Where(Function(s) s.Value.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0).ToList())
+
+            ' In virtual mode, changing RowCount is all that's needed — the
+            ' grid re-queries CellValueNeeded for whatever rows are visible,
+            ' so there's no per-row work to do here regardless of how many
+            ' entries currentRows holds.
+            dgv.RowCount = 0
+            dgv.RowCount = currentRows.Count
+
+            lblStatus.Text = If(String.IsNullOrWhiteSpace(filter),
+                                $"{currentRows.Count} string(s)" & If(result.Truncated, " — capped, more exist in the file", ""),
+                                $"{currentRows.Count} of {allStrings.Count} string(s)")
+        End Sub
+
+        ' Initial fill (no filter)
+        PopulateGrid(String.Empty)
+
+        ' Search fires on button click or Enter in the textbox — never automatically.
+        AddHandler btnSearch.Click, Sub(bs As Object, be As EventArgs)
+                                        PopulateGrid(txtFilter.Text)
+                                    End Sub
+        AddHandler txtFilter.KeyDown, Sub(ks As Object, ke As KeyEventArgs)
+                                          If ke.KeyCode = Keys.Enter Then
+                                              ke.SuppressKeyPress = True
+                                              PopulateGrid(txtFilter.Text)
+                                          End If
+                                      End Sub
+
+        dlg.AcceptButton = btnSearch
+        dlg.ShowDialog(Me)
+    End Sub
+
+    Private Async Sub ScanForMalwareFromPe(sender As Object, e As EventArgs)
+        If String.IsNullOrEmpty(_peInfoPath) Then
+            AppUtils.Log("Invalid PE file.")
+            Return
+        End If
+        Await ProcessActions.ScanMalwareAtPath(_peInfoPath, Me, _log)
+    End Sub
+
+    Private Async Sub ScanForMalwareFromModule(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
+        If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
+            AppUtils.Log("No valid module path in selected row.")
+            Return
+        End If
+        Await ProcessActions.ScanMalwareAtPath(modulePath, Me, _log)
+    End Sub
+
+    ' Opens the API hash resolver with this DLL preselected as the scope.
+    ' The user pastes the hash they saw in disassembly / shellcode; the
+    ' resolver walks this module's exports through the variant matrix.
+    Private Sub ResolveApiHashForModuleFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
+        If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
+            AppUtils.Log("No valid module path in selected row.")
+            Return
+        End If
+        ProcessActions.ShowApiHashResolver(Me, modulePath, "", CurrentProcessId)
+    End Sub
+
+    ' Invoked from the "PEInfo" context menu's "View Entropy / Sections Chart..."
+    ' item. Reuses the cached PeFileInfo (same one ViewPeInfo populated the grid
+    ' from) so opening the chart window doesn't re-parse the file.
+    Private Async Sub ViewPeChartsFromPe(sender As Object, e As EventArgs)
+        If String.IsNullOrEmpty(_peInfoPath) Then
+            AppUtils.Log("Invalid PE file.")
+            Return
+        End If
+
+        Dim path As String = _peInfoPath
+        Me.Cursor = Cursors.WaitCursor
+        Dim pe As PeInspector.PeFileInfo = Nothing
+
+        Try
+            Await Task.Run(Sub() pe = GetOrParsePe(path))
+        Catch ex As Exception
+            AppUtils.Log($"Failed to parse PE for charting: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If pe Is Nothing OrElse Not pe.IsValidPe Then
+            AppUtils.Log("Could not parse PE file for charting.")
+            Return
+        End If
+
+        Try
+            Dim chartsForm As New PeChartsForm(pe) With {
+                .StartPosition = FormStartPosition.Manual,
+                .Location = New Point(Me.Left + 60, Me.Top - 100)
+            }
+            chartsForm.Show()
+        Catch ex As Exception
+            AppUtils.Log($"Failed to open the charts window: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub EjectDllFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
+
+        If Not VerifyIsDll(modulePath) Then Return
+
+        Dim msgresult = MessageBox.Show(Me, $"Are you sure you want to eject {modulePath} from PID {CurrentProcessId}?",
+                                    "Confirm DLL Ejection", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+        Select Case msgresult
+            Case DialogResult.Yes
+                Dim result = XExeAndXDll.EjectDll(CurrentProcessId, modulePath, debugAction:=_log)
+
+                If result.Succeeded Then
+                    AppUtils.Log($"Successfully ejected {modulePath} from PID {CurrentProcessId}.")
+                    Dgv2.Rows.Remove(Dgv2.CurrentRow)
+                Else
+                    AppUtils.Log($"Failed to eject {modulePath} from PID {CurrentProcessId}. {result.Message}")
+                End If
+
+            Case DialogResult.No
+                AppUtils.Log("DLL ejection cancelled by user.")
+                Return
+
+        End Select
+    End Sub
+
+    Public Sub ViewAsHex(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
+
+        Dim f As New HexEditorForm With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadFile(modulePath)
+    End Sub
+
+    Public Sub ViewPeAsHex(sender As Object, e As EventArgs)
+        If String.IsNullOrEmpty(_peInfoPath) Then
+            AppUtils.Log("No PE file currently loaded.")
+            Return
+        End If
+        Dim f As New HexEditorForm With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadFile(_peInfoPath)
+    End Sub
+
+    ' Writes pe.FileBytes[Overlay.OverlayOffset .. end] to a user-picked file.
+    ' The context menu only shows this item when _cachedPe has an overlay,
+    ' but re-check here in case the cache was invalidated between menu build
+    ' and click.
+    Private Sub ExtractOverlayFromPe(sender As Object, e As EventArgs)
+        If _cachedPe Is Nothing OrElse _cachedPe.Overlay Is Nothing OrElse
+           Not _cachedPe.Overlay.HasOverlay Then
+            AppUtils.Log("Extract Overlay: currently loaded PE has no overlay.")
+            Return
+        End If
+
+        Dim srcName As String = If(String.IsNullOrEmpty(_peInfoPath),
+                                    "overlay",
+                                    IO.Path.GetFileNameWithoutExtension(_peInfoPath))
+        Using sfd As New SaveFileDialog() With {
+            .Title = "Extract Overlay",
+            .Filter = "Binary (*.bin)|*.bin|All Files (*.*)|*.*",
+            .DefaultExt = "bin",
+            .FileName = $"{srcName}.overlay.bin",
+            .OverwritePrompt = True,
+            .AddExtension = True
+        }
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            Me.Cursor = Cursors.WaitCursor
+            Dim res = PeInspector.ExtractOverlayToFile(_cachedPe, sfd.FileName, AddressOf AppUtils.Log)
+            Me.Cursor = Cursors.Default
+            If res.Success Then
+                AppUtils.Log($"Extracted {res.BytesWritten} overlay byte(s) from {_peInfoPath} → {sfd.FileName}")
+            Else
+                AppUtils.Log($"Overlay extraction failed for {sfd.FileName} — see prior log entry for cause.")
+            End If
+        End Using
+    End Sub
+
+    ' Context-menu handler for MemRegion view.
+    ' Reads the full selected memory region live from the target process,
+    ' then hands the raw bytes to Form4's LoadBytes entry-point.
+    Private Async Sub ViewMemRegionAsHex(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        ' Col 0 = "0x<hex address>", Col 1 = "0x<size> (N KB)" or "0x<size> (N B)"
+        Dim baseStr As String = If(Dgv2.CurrentRow.Cells(0).Value?.ToString(), "").Trim()
+        Dim sizeStr As String = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "").Trim()
+
+        ' ── Parse base address ────────────────────────────────────────────────
+        If baseStr.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then
+            baseStr = baseStr.Substring(2)
+        End If
+
+        Dim baseAddr As Long
+        If Not Long.TryParse(baseStr, NumberStyles.HexNumber,
+                             CultureInfo.InvariantCulture, baseAddr) Then
+            AppUtils.Log($"[-] Could not parse base address: {Dgv2.CurrentRow.Cells(0).Value}")
+            Return
+        End If
+
+        ' ── Parse region size: take the hex token before the first space ─────
+        Dim sizeHex As String = sizeStr
+        Dim spaceIdx As Integer = sizeStr.IndexOf(" "c)
+        If spaceIdx > 0 Then sizeHex = sizeStr.Substring(0, spaceIdx).Trim()
+        If sizeHex.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then
+            sizeHex = sizeHex.Substring(2)
+        End If
+
+        Dim regionSize As Long
+        If Not Long.TryParse(sizeHex, NumberStyles.HexNumber,
+                             CultureInfo.InvariantCulture, regionSize) OrElse
+           regionSize <= 0 Then
+            AppUtils.Log($"[-] Could not parse region size: {Dgv2.CurrentRow.Cells(1).Value}")
+            Return
+        End If
+
+        ' ── Safety cap: refuse to read more than 256 MB at once ──────────────
+        Const MaxReadBytes As Long = 256 * 1024 * 1024L
+        Dim readLen As Long = Math.Min(regionSize, MaxReadBytes)
+        If regionSize > MaxReadBytes Then
+            AppUtils.Log($"[!] Region is {regionSize \ (1024 * 1024)} MB — capping read to 256 MB.")
+        End If
+
+        AppUtils.Log($"[*] Reading {readLen} bytes from 0x{baseAddr:X16} in PID {CurrentProcessId}…")
+        Me.Cursor = Cursors.WaitCursor
+
+        Dim bytes As Byte() = Nothing
+        Try
+            bytes = Await Task.Run(Function()
+                                       Return XExeAndXDll.ReadProcessBytes(
+                                           CurrentProcessId, New IntPtr(baseAddr), CInt(readLen))
+                                   End Function)
+        Catch ex As Exception
+            AppUtils.Log($"[-] Failed to read memory region: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If bytes Is Nothing OrElse bytes.Length = 0 Then
+            AppUtils.Log("[-] No bytes returned — region may no longer be readable.")
+            Return
+        End If
+
+        AppUtils.Log($"[+] Read {bytes.Length} bytes. Opening hex editor…")
+
+        ' ── Open (or reuse) Form4, load raw bytes ────────────────────────────
+        Dim title As String = $"PID {CurrentProcessId}  @  0x{baseAddr:X16}"
+        Dim f As New HexEditorForm With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadBytes(bytes, title, baseAddr, CurrentProcessId)
+    End Sub
+
+    ' Context-menu handler for Heap view.
+    ' Col 1 = "0x<hex address>", Col 2 = decimal block size.
+    Private Async Sub ViewHeapBlockAsHex(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Dim addrStr As String = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "").Trim()
+        Dim sizeStr As String = If(Dgv2.CurrentRow.Cells(2).Value?.ToString(), "").Trim()
+
+        If addrStr.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then
+            addrStr = addrStr.Substring(2)
+        End If
+
+        Dim blockAddr As Long
+        If Not Long.TryParse(addrStr, NumberStyles.HexNumber,
+                             CultureInfo.InvariantCulture, blockAddr) Then
+            AppUtils.Log($"[-] Could not parse heap block address: {Dgv2.CurrentRow.Cells(1).Value}")
+            Return
+        End If
+
+        Dim blockSize As Long
+        If Not Long.TryParse(sizeStr, NumberStyles.None,
+                             CultureInfo.InvariantCulture, blockSize) OrElse blockSize <= 0 Then
+            AppUtils.Log($"[-] Could not parse heap block size: {Dgv2.CurrentRow.Cells(2).Value}")
+            Return
+        End If
+
+        Const MaxReadBytes As Long = 256 * 1024 * 1024L
+        Dim readLen As Long = Math.Min(blockSize, MaxReadBytes)
+        If blockSize > MaxReadBytes Then
+            AppUtils.Log($"[!] Block is {blockSize \ (1024 * 1024)} MB — capping read to 256 MB.")
+        End If
+
+        AppUtils.Log($"[*] Reading {readLen} bytes from heap block 0x{blockAddr:X16} in PID {CurrentProcessId}…")
+        Me.Cursor = Cursors.WaitCursor
+
+        Dim bytes As Byte() = Nothing
+        Try
+            bytes = Await Task.Run(Function()
+                                       Return XExeAndXDll.ReadProcessBytes(
+                                           CurrentProcessId, New IntPtr(blockAddr), CInt(readLen))
+                                   End Function)
+        Catch ex As Exception
+            AppUtils.Log($"[-] Failed to read heap block: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If bytes Is Nothing OrElse bytes.Length = 0 Then
+            AppUtils.Log("[-] No bytes returned — block may have been freed.")
+            Return
+        End If
+
+        AppUtils.Log($"[+] Read {bytes.Length} bytes. Opening hex editor…")
+
+        Dim title As String = $"PID {CurrentProcessId}  heap  @  0x{blockAddr:X16}"
+        Dim f As New HexEditorForm With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadBytes(bytes, title, blockAddr, CurrentProcessId)
+    End Sub
+
+    Public Async Function ShowProcModules(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Modules For PID: {pid}"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Module"
+
+        Me.Cursor = Cursors.WaitCursor
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Me.Dgv2.Columns.AddRange(New DataGridViewColumn() {
+            New DataGridViewTextBoxColumn With {.HeaderText = "Name", .ReadOnly = True, .MinimumWidth = 8, .Width = 250},
+            New DataGridViewTextBoxColumn With {.HeaderText = "Filename", .ReadOnly = True, .MinimumWidth = 8, .Width = 450},
+            New DataGridViewTextBoxColumn With {.HeaderText = "BaseAddress", .ReadOnly = True, .MinimumWidth = 8, .Width = 175},
+            New DataGridViewTextBoxColumn With {.HeaderText = "ModuleMemorySize(bytes)", .ReadOnly = True, .MinimumWidth = 8, .Width = 175}
+        })
+
+        Try
+            ' Enumerate modules off the UI thread — CreateToolhelp32Snapshot can block briefly.
+            Dim modules = Await Task.Run(Function()
+                                             Return HandleEnumerator.EnumerateModules(pid, _log)
+                                         End Function)
+
+            Dim rowList As New List(Of DataGridViewRow)(modules.Count)
+            For Each m In modules
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Me.Dgv2, m.Name, m.FileName, m.BaseAddress, m.Size)
+                row.Tag = m
+                If m.IsManualMapped Then
+                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    row.DefaultCellStyle.SelectionForeColor = Drawing.Color.Firebrick
+                End If
+                rowList.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Me.Cursor = Cursors.Default
+            AppUtils.Log($"Found {modules.Count} modules for PID {pid}")
+
+        Catch ex As ArgumentException
+            Me.Cursor = Cursors.Default
+            AppUtils.Log($"Process {pid} no longer exists.")
+
+        Catch ex As Exception
+            Me.Cursor = Cursors.Default
+            AppUtils.Log($"ERROR in ShowProcModules for PID {pid}: {ex.GetType.Name}: {ex.Message}")
+
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    Public Async Function ShowProcHandles(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then
+            Return
+        End If
+
+        Dim bShowAll As Boolean
+        Dim msgRet As DialogResult = MessageBox.Show(Me, "Include handles with no name?", "ShowProcHandles", MessageBoxButtons.YesNoCancel)
+        Select Case msgRet
+            Case DialogResult.Yes
+                bShowAll = True
+            Case DialogResult.No
+                bShowAll = False
+            Case DialogResult.Cancel
+                Return
+        End Select
+
+        Me.Text = "Handles for PID: " & pid.ToString
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Handle"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Dim colHandle As New DataGridViewTextBoxColumn With {.HeaderText = "Handle", .ReadOnly = True, .Width = 125}
+        Dim colType As New DataGridViewTextBoxColumn With {.HeaderText = "Type", .ReadOnly = True, .Width = 175}
+        Dim colAccess As New DataGridViewTextBoxColumn With {.HeaderText = "Access", .ReadOnly = True, .Width = 100}
+        Dim colName As New DataGridViewTextBoxColumn With {.HeaderText = "Name", .ReadOnly = True, .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill}
+
+        Me.Dgv2.Columns.AddRange(New DataGridViewColumn() {colHandle, colType, colAccess, colName})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            'EnumerateHandles can take seconds (parallel name-query threads) — run off UI thread.
+            Dim handleList As List(Of HandleInfo) = Await Task.Run(Function()
+                                                                       Return HandleEnumerator.EnumerateHandles(pid, _log)
+                                                                   End Function)
+
+            If handleList.Count = 0 Then
+                AppUtils.Log($"No handles found for PID {pid}. Try running as Administrator.")
+            Else
+                Dim rowList As New List(Of DataGridViewRow)
+
+                For Each h As HandleInfo In handleList
+                    ' Use IsNullOrEmpty — vbNullString only catches Nothing, not ""
+                    If bShowAll OrElse Not String.IsNullOrEmpty(h.Name) Then
+
+                        Dim row As New DataGridViewRow()
+                        row.CreateCells(Me.Dgv2,
+                                        h.HandleValue,
+                                        h.ObjectType,
+                                        h.AccessMaskHex,
+                                        h.Name)
+
+                        rowList.Add(row)
+                    End If
+                Next
+
+                If rowList.Count > 0 Then
+                    Me.Dgv2.SuspendLayout()
+                    Try
+                        Me.Dgv2.Rows.AddRange(rowList.ToArray())
+                    Finally
+                        Me.Dgv2.ResumeLayout()
+                    End Try
+                End If
+
+                AppUtils.Log($"Found {handleList.Count} handles for PID {pid}")
+            End If
+
+        Catch ex As Exception
+            AppUtils.Log($"Error enumerating handles for PID {pid}: {ex.GetType.Name}: {ex.Message}")
+
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+    End Function
+
+    Private Async Sub DisassembleDotTextFromPE(sender As Object, e As EventArgs)
+        Await DisassembleDotText(_peInfoPath)
+    End Sub
+
+    Private Async Sub DisassembleDotTextFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim modulePath As String = Dgv2.CurrentRow.Cells(1).Value?.ToString()
+
+        If String.IsNullOrWhiteSpace(modulePath) Then
+            AppUtils.Log("No module path in selected row.")
+            Return
+        End If
+
+        Await DisassembleDotText(modulePath)
+    End Sub
+
+    Private Async Function DisassembleDotText(modulePath As String) As Task
+
+        If Not IO.File.Exists(modulePath) Then
+            AppUtils.Log($"File not found: {modulePath}")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+
+        Dim pe As PeInspector.PeFileInfo = Nothing
+        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
+        Dim graph As PeInspector.ModuleCallGraph = Nothing
+        Dim packer As PeInspector.PackerDetectionResult = Nothing
+
+        Try
+            Await Task.Run(Sub()
+
+                               ' Parse PE (cached — fast on repeat calls for the same file)
+                               pe = GetOrParsePe(modulePath)
+
+                               If pe Is Nothing OrElse Not pe.IsValidPe Then
+                                   Throw New Exception("Could not parse PE.")
+                               End If
+
+                               ' A managed (.NET) assembly's .text is mostly CLR metadata
+                               ' tables and IL bytecode, not native machine code — only a
+                               ' tiny bootstrap stub near the entry point is real x86/x64.
+                               ' Disassembling the rest as native code is expected to look
+                               ' like garbage; that's not a bug in the disassembler.
+                               If pe.IsDotNet Then
+                                   _log($"Note: {IO.Path.GetFileName(modulePath)} is a .NET managed assembly — most of .text is IL/metadata, not native code. Garbled disassembly outside the small native entry stub is expected, not a decode bug.")
+                               End If
+
+                               ' Reuses the same entropy/heuristic engine as the PE Info view.
+                               ' Surfacing it here too means a packed .text section gets flagged
+                               ' right where the garbled disassembly would otherwise be confusing,
+                               ' instead of only showing up in a separate PE Info dump.
+                               Try
+                                   packer = PeInspector.DetectPacker(pe)
+                                   If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
+                                       _log($"Warning: {IO.Path.GetFileName(modulePath)} looks packed/protected ({packer.PackerName}, confidence {packer.Confidence}%) — disassembly of .text may be unreliable.")
+                                       For Each reason In packer.Reasons
+                                           _log($"  - {reason}")
+                                       Next
+                                   End If
+                               Catch
+                                   ' Best-effort only — a failure here should never block disassembly.
+                                   packer = Nothing
+                               End Try
+
+                               ' Unlimited (-1) — safe now that rawInstrs uses a ring buffer
+                               ' and the DGV is in virtual mode (only visible rows are rendered).
+                               instrs = PeInspector.DisassembleSection(
+                                                        pe,
+                                                        ".text",
+                                                        -1,
+                                                        _log
+                                                    )
+
+                               If instrs Is Nothing OrElse instrs.Count = 0 Then
+                                   Throw New Exception("No instructions disassembled — section may be empty or packed.")
+                               End If
+
+                               graph = PeInspector.BuildModuleCallGraph(
+                                                    pe,
+                                                    _log,
+                                                    startRva:=Nothing,
+                                                    maxPerFunctionInstructions:=1000, maxNodes:=20000,
+                                                    scanTextForSeeds:=False,
+                                                    cachedInstrs:=instrs)
+
+                           End Sub)
+
+        Catch ex As Exception
+            _log(ex.Message)
+            Return
+
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        ' Back on UI thread here (safe)
+        Dim rootName As String = IO.Path.GetFileName(modulePath)
+        Dim title As String = rootName & " — .text"
+        If pe IsNot Nothing AndAlso pe.IsDotNet Then
+            title &= " (.NET — mostly IL/metadata, not native code)"
+        End If
+        If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
+            title &= $" ⚠ possibly packed ({packer.PackerName})"
+        End If
+
+        ShowDisassemblyForm(instrs, title, graph)
+    End Function
+
+    Private Async Sub DisassembleFunction(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then
+            AppUtils.Log("No function row is selected.")
+            Return
+        End If
+
+        Dim cellText As String = If(Dgv2.CurrentRow.Cells(0).Value?.ToString(), "")
+        Dim rvaStr As String = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
+
+        Dim colonPos As Integer = cellText.IndexOf(":"c)
+        Dim functionName As String = If(colonPos > 0,
+                                   cellText.Substring(0, colonPos).Trim(),
+                                   cellText.Trim())
+
+        Dim modulePath As String = CurrentModulePath
+        If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
+            AppUtils.Log("No valid module path set.")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+
+        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
+        Dim graph As PeInspector.ModuleCallGraph = Nothing
+        Dim funcRva As ULong = 0UL
+
+        Try
+            ' Parse rvaStr on the UI thread before going async (cheap string op)
+            Dim rvaClean = If(rvaStr.StartsWith("0x", StringComparison.OrdinalIgnoreCase),
+                              rvaStr.Substring(2), rvaStr)
+            If Not ULong.TryParse(rvaClean,
+                                  Globalization.NumberStyles.HexNumber,
+                                  Globalization.CultureInfo.InvariantCulture,
+                                  funcRva) Then
+                AppUtils.Log($"Could not parse RVA: {rvaStr}")
+                Return
+            End If
+
+            Await Task.Run(Sub()
+                               ' Reuse cached PE — avoids re-parsing on every function click
+                               Dim pe = GetOrParsePe(modulePath)
+                               If pe Is Nothing OrElse Not pe.IsValidPe Then
+                                   Throw New Exception("Could not parse PE.")
+                               End If
+
+                               ' Unlimited instructions — boundary detection stops at ret/int3
+                               instrs = PeInspector.DisassembleFunctionAtRva(
+                                   pe, funcRva, -1, _log, True)
+
+                               If instrs Is Nothing OrElse instrs.Count = 0 Then
+                                   Throw New Exception("No instructions disassembled.")
+                               End If
+
+                               graph = PeInspector.BuildModuleCallGraph(
+                                   pe,
+                                   _log,
+                                   startRva:=funcRva,
+                                   maxPerFunctionInstructions:=-1, maxNodes:=-1,
+                                   scanTextForSeeds:=False)
+                           End Sub)
+
+        Catch ex As Exception
+            AppUtils.Log($"DisassembleFunction: {ex.Message}")
+            Return
+
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim title As String = $"{functionName} @ {rvaStr}"
+        ShowDisassemblyForm(instrs, title, graph)
+    End Sub
+
+    Private Sub ShowDisassemblyForm(instrs As List(Of PeInspector.DisassembledInstruction),
+                                title As String,
+                                graph As PeInspector.ModuleCallGraph)
+
+        If _disasmForm Is Nothing OrElse _disasmForm.IsDisposed Then
+            _disasmForm = New DisassemblerForm With {
+                .StartPosition = FormStartPosition.Manual,
+                .Location = New Point(Me.Left + 60, Me.Top - 100)
+            }
+
+            ' Without this, _disasmForm keeps pointing at the closed form
+            ' until the NEXT disassemble call overwrites it — which means
+            ' the multi-gigabyte instruction list, jump map, and call graph
+            ' that form was holding stay reachable (and therefore
+            ' un-collectible) for as long as the app keeps running, not just
+            ' until the window closes. DisassemblerForm clears its own big
+            ' fields in OnFormClosed; this is what lets the form itself, and
+            ' through it those now-emptied fields, actually become garbage
+            ' right when the user closes the window.
+            AddHandler _disasmForm.FormClosed, Sub(s, args) _disasmForm = Nothing
+        End If
+
+        _disasmForm.LoadData(instrs, title, graph)
+
+        If Not _disasmForm.Visible Then
+            _disasmForm.Show()
+        Else
+            If _disasmForm.WindowState = FormWindowState.Minimized Then
+                _disasmForm.WindowState = FormWindowState.Normal
+            End If
+            _disasmForm.BringToFront()
+        End If
+    End Sub
+
+    Private Async Sub ExResourcesFromPe(sender As Object, e As EventArgs)
+        If String.IsNullOrEmpty(_peInfoPath) Then
+            AppUtils.Log("Invalid PE file.")
+            Return
+        End If
+
+        Using fbd As New FolderBrowserDialog()
+            fbd.Description = "Select a folder To export resources To"
+            fbd.ShowNewFolderButton = True
+
+            If fbd.ShowDialog(Me) <> DialogResult.OK Then Return
+
+            Dim selectedPath As String = fbd.SelectedPath
+            Me.Cursor = Cursors.WaitCursor
+
+            Dim fileCount As Integer = 0
+
+            Try
+                Await Task.Run(Sub()
+                                   Dim pe = GetOrParsePe(_peInfoPath)
+                                   If pe Is Nothing OrElse Not pe.IsValidPe Then Return
+                                   fileCount = PeInspector.ExtractResourcesAdvanced(pe, selectedPath, _log)
+                               End Sub)
+            Catch ex As Exception
+                AppUtils.Log($"Resource extraction failed: {ex.Message}")
+                Return
+            Finally
+                Me.Cursor = Cursors.Default
+            End Try
+
+            If fileCount = 0 Then
+                AppUtils.Log("No resources found to extract.")
+            Else
+                AppUtils.Log($"Exported {fileCount} file(s) to {selectedPath}")
+            End If
+        End Using
+    End Sub
+
+    Private Async Sub ViewPeInfoFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Dim filePath As String = Dgv2.CurrentRow.Cells(1).Value?.ToString()
+
+        If String.IsNullOrWhiteSpace(filePath) Then
+            AppUtils.Log("No file path in selected row.")
+            Return
+        End If
+
+        Await ViewPeInfo(filePath)
+    End Sub
+
+    Public Async Function ViewPeInfo(filePath As String, Optional procId As Integer = 0) As Task
+
+        If Not File.Exists(filePath) Then
+            AppUtils.Log($"File not found: {filePath}")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+
+        If procId > 0 Then
+            Me.Text = $"PE Info - {Path.GetFileName(filePath)} (PID {procId})"
+        Else
+            Me.Text = $"PE Info - {Path.GetFileName(filePath)}"
+        End If
+
+        Me.CurrentViewMode = "PEInfo"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colField",
+            .HeaderText = "Field",
+            .Width = 400,
+            .ReadOnly = True
+        })
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colValue",
+            .HeaderText = "Value",
+            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+            .ReadOnly = True
+        })
+
+        Dim pe As PeInspector.PeFileInfo = Nothing
+        Dim rows As List(Of Object()) = Nothing
+
+        Try
+            Await Task.Run(Sub()
+                               ' ParsePe + compiler/packer detection are CPU-heavy — run off UI thread
+                               pe = GetOrParsePe(filePath)
+                               If pe Is Nothing Then Return
+
+                               Dim compiler = PeInspector.DetectCompiler(pe)
+                               Dim packer = PeInspector.DetectPacker(pe)
+
+                               rows = New List(Of Object())()
+                               compiler.AppendRows(rows, "CompilerDetectionResult")
+                               packer.AppendRows(rows, "PackerDetectionResult")
+                               pe.AppendRows(rows, "PE")
+                           End Sub)
+        Catch ex As Exception
+            AppUtils.Log($"Error occurred while viewing PE info: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If pe Is Nothing Then
+            Me.Dgv2.Rows.Add("Parse failed", "ParsePe returned Nothing")
+            Return
+        End If
+
+        If Not pe.IsValidPe Then
+            Me.Dgv2.Rows.Add("Parse error", If(Not String.IsNullOrWhiteSpace(pe.ParseError), pe.ParseError, "Not a valid PE file."))
+            ' Do not set CurrentViewMode or _peInfoPath — the file isn't usable
+            Return
+        End If
+
+        If rows IsNot Nothing AndAlso rows.Count > 0 Then
+            Me.Dgv2.Rows.AddRange(BuildRows(rows))
+        End If
+
+        _peInfoPath = filePath
+
+    End Function
+
+    Private Function VerifyProcExists(pid As Integer) As Boolean
+        If pid <= 0 Then
+            AppUtils.Log("No process selected.")
+            Return False
+        End If
+        Try
+            Using testProc As Process = Process.GetProcessById(pid)
+                Return True
+            End Using
+        Catch
+            AppUtils.Log($"Process {pid} no longer exists")
+            Return False
+        End Try
+    End Function
+
+    Public Async Function MemRegionsToDgv3(procId As Integer) As Task
+        If Not VerifyProcExists(procId) Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+
+        Me.Text = $"Mem Regions for PID: {procId}"
+        Me.CurrentProcessId = procId
+        Me.CurrentViewMode = "MemRegion"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colBase",
+            .HeaderText = "Base Address",
+            .Width = 175,
+            .ReadOnly = True
+        })
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colSize",
+            .HeaderText = "Region Size",
+            .Width = 130,
+            .ReadOnly = True
+        })
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colType",
+            .HeaderText = "Type",
+            .Width = 65,
+            .ReadOnly = True
+        })
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colProt",
+            .HeaderText = "Protection",
+            .Width = 100,
+            .ReadOnly = True
+        })
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colRead",
+            .HeaderText = "Read",
+            .Width = 65,
+            .ReadOnly = True
+        })
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colData",
+            .HeaderText = $"Data ({memPrevDataType})",
+            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+            .ReadOnly = True
+        })
+
+        ' ── Read regions on background thread ─────────────────────────────────
+        Dim regions As List(Of XExeAndXDll.MemoryRegionResult) = Nothing
+
+        Try
+            Await Task.Run(Sub()
+                               regions = XExeAndXDll.GetReadableMemoryRegions(
+                                   procId,
+                                   _log,
+                                   maxBytesPerRegion:=Math.Max(memPrevSize, 64))
+                           End Sub)
+        Catch ex As Exception
+            AppUtils.Log($"Error reading memory regions for PID {procId}: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If regions Is Nothing OrElse regions.Count = 0 Then
+            AppUtils.Log($"No readable memory regions found for PID {procId}.")
+            Return
+        End If
+
+        ' ── Build rows on UI thread ───────────────────────────────────────────
+        ' Snapshot display settings so they can't change mid-loop
+        Dim snapSize As Integer = memPrevSize
+        Dim snapType As String = memPrevDataType
+
+        Dim rowList As New List(Of DataGridViewRow)(regions.Count)
+
+        For Each item In regions
+            Dim mbi = item.Region
+            Dim data = item.Data        ' already capped to maxBytesPerRegion
+
+            ' Slice preview without an extra array allocation
+            Dim previewLen As Integer = Math.Min(snapSize, If(data IsNot Nothing, data.Length, 0))
+
+            Dim previewText As String = ""
+            If previewLen > 0 Then
+                Dim preview As Byte() = data
+                If previewLen < data.Length Then
+                    preview = New Byte(previewLen - 1) {}
+                    Buffer.BlockCopy(data, 0, preview, 0, previewLen)
+                End If
+
+                Select Case snapType
+                    Case "Hex"
+                        previewText = AppUtils.BytesToHex(preview)
+                    Case "Hex+ASCII"
+                        previewText = $"{AppUtils.BytesToHex(preview)}    {AppUtils.BytesToAscii(preview)}"
+                    Case Else
+                        previewText = AppUtils.BytesToAscii(preview)
+                End Select
+            End If
+
+            Dim regionSizeBytes As Long = mbi.RegionSize.ToInt64()
+            Dim sizeStr As String = If(regionSizeBytes >= 1024,
+                                       $"0x{regionSizeBytes:X} ({regionSizeBytes \ 1024} KB)",
+                                       $"0x{regionSizeBytes:X} ({regionSizeBytes} B)")
+
+            Dim row As New DataGridViewRow()
+            row.CreateCells(Me.Dgv2,
+                $"0x{mbi.BaseAddress.ToInt64():X16}",
+                sizeStr,
+                XExeAndXDll.DecodeMemType(mbi.Type),
+                XExeAndXDll.DecodeProtection(mbi.Protect),
+                If(data IsNot Nothing, data.Length.ToString(), "0"),
+                previewText)
+
+            rowList.Add(row)
+        Next
+
+        Me.Dgv2.SuspendLayout()
+        Try
+            If rowList.Count > 0 Then
+                Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            End If
+        Finally
+            Me.Dgv2.ResumeLayout()
+        End Try
+
+        AppUtils.Log($"Loaded {rowList.Count} readable memory regions for PID {procId}.")
+    End Function
+
+    Private Sub SummarizeResourceNode(node As Object,
+                                 nodeName As String,
+                                 rows As List(Of Object()),
+                                 depth As Integer,
+                                 maxItems As Integer)
+
+        Const MAX_RESOURCE_DEPTH As Integer = 6
+
+        If node Is Nothing Then
+            rows.Add(New Object() {nodeName, "Nothing"})
+            Return
+        End If
+
+        If depth > MAX_RESOURCE_DEPTH Then
+            rows.Add(New Object() {nodeName, "<max depth reached>"})
+            Return
+        End If
+
+        Dim t = node.GetType()
+
+        Dim name = GetProp(node, "Name")
+        Dim idStr = GetProp(node, "Id")
+
+        ' ===== Resolve Type =====
+        Dim typeText As String = ""
+        Dim idValue As UInteger
+
+        If UInteger.TryParse(idStr, idValue) Then
+
+            Select Case depth
+                Case 0
+                    ' Level 1 → TYPE
+                    Dim known = PeInspector.GetResourceTypeName(idValue)
+                    If Not String.IsNullOrEmpty(known) Then
+                        typeText = $"{known} ({idValue})"
+                    Else
+                        typeText = $"UNKNOWN TYPE ({idValue})"
+                    End If
+
+                Case 1
+                    ' Level 2 → RESOURCE ID
+                    typeText = $"ID {idValue}"
+
+                Case 2
+                    ' Level 3 → LANGUAGE
+                    typeText = $"Lang {PeInspector.GetLangName(idValue)} ({idValue})"
+
+                Case Else
+                    typeText = idValue.ToString()
+            End Select
+
+        ElseIf Not String.IsNullOrWhiteSpace(name) Then
+            typeText = name
+        End If
+
+        ' Optional fields (only meaningful in some nodes)
+        Dim dataRva = GetHexProp(node, "DataRva")
+        Dim dataSize = GetProp(node, "DataSize")
+        Dim codePage = GetProp(node, "CodePage")
+
+        ' Count children
+        Dim childrenProp = t.GetProperty("Children")
+        Dim childCount As Integer = 0
+        Dim childrenObj As Object = Nothing
+
+        If childrenProp IsNot Nothing Then
+            childrenObj = childrenProp.GetValue(node)
+
+            If TypeOf childrenObj Is ICollection Then
+                childCount = DirectCast(childrenObj, ICollection).Count
+            ElseIf TypeOf childrenObj Is IEnumerable Then
+                For Each dummy In DirectCast(childrenObj, IEnumerable)
+                    childCount += 1
+                Next
+            End If
+        End If
+
+        Dim parts As New List(Of String)
+
+        ' Always show Type (clean + unified)
+        If Not String.IsNullOrWhiteSpace(typeText) Then
+            parts.Add($"Type={typeText}")
+        End If
+
+        ' Only show data for leaf nodes
+        If childCount = 0 Then
+            If Not String.IsNullOrWhiteSpace(dataRva) Then
+                parts.Add($"Data={dataRva}")
+            End If
+
+            If Not String.IsNullOrWhiteSpace(dataSize) Then
+                parts.Add($"Size={dataSize}")
+            End If
+
+            If Not String.IsNullOrWhiteSpace(codePage) Then
+                parts.Add($"CodePage={codePage}")
+            End If
+        End If
+
+        parts.Add($"Children={childCount}")
+
+        rows.Add(New Object() {
+        nodeName,
+        String.Join(", ", parts)
+    })
+
+        ' Recurse into children (controlled)
+        If childrenObj IsNot Nothing AndAlso TypeOf childrenObj Is IEnumerable Then
+            Dim i As Integer = 0
+
+            For Each child In DirectCast(childrenObj, IEnumerable)
+                If i >= maxItems Then
+                    rows.Add(New Object() {
+                    $"{nodeName}.Children",
+                    $"<truncated, showing {maxItems} children>"
+                })
+                    Exit For
+                End If
+
+                SummarizeResourceNode(child, $"{nodeName}.Children[{i}]", rows, depth + 1, maxItems)
+                i += 1
+            Next
+        End If
+    End Sub
+
+    Private Function GetProp(obj As Object, name As String) As String
+        Dim p = obj.GetType().GetProperty(name)
+        If p Is Nothing Then Return ""
+        Dim v = p.GetValue(obj)
+        If v Is Nothing Then Return ""
+        Return v.ToString()
+    End Function
+
+    Private Function GetHexProp(obj As Object, name As String) As String
+        Dim p = obj.GetType().GetProperty(name)
+        If p Is Nothing Then Return ""
+        Dim v = p.GetValue(obj)
+        If v Is Nothing Then Return ""
+        Return $"0x{Convert.ToUInt32(v):X8}"
+    End Function
+
+    Private Function BuildRows(rows As List(Of Object())) As DataGridViewRow()
+        Dim result As New List(Of DataGridViewRow)()
+
+        For Each r In rows
+            Dim row As New DataGridViewRow()
+            row.CreateCells(Dgv2, r(0), r(1))
+            result.Add(row)
+        Next
+
+        Return result.ToArray()
+    End Function
+
+    ' "Duplicate Handle" — DuplicateHandle from the source into our analyzer
+    ' process, then park the resulting local handle in
+    ' HandleEnumerator._stolenHandles for the rest of the session.  Nothing
+    ' is written to any other target process by this action — planting is
+    ' the separate "Stolen Handles..." dialog.  Non-destructive: source
+    ' keeps its own handle.  Parses the same Handle-column value CloseAHandle
+    ' does; delegates the actual DuplicateHandle to DuplicateHandleFromProc.
+    Private Sub DuplicateHandleFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Try
+            Dim s = Dgv2.CurrentRow?.Cells(0)?.Value?.ToString()
+            If String.IsNullOrWhiteSpace(s) Then
+                AppUtils.Log("[-] No handle value selected.")
+                Return
+            End If
+
+            s = s.Trim()
+            If s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then s = s.Substring(2)
+
+            Dim hVal As Long
+            If Not Long.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, hVal) Then
+                AppUtils.Log($"[-] Not valid hex: {s}")
+                Return
+            End If
+
+            Dim typeName As String = If(Dgv2.CurrentRow?.Cells(1)?.Value?.ToString(), "Unknown")
+            Dim handleName As String = If(Dgv2.CurrentRow?.Cells(3)?.Value?.ToString(), "")
+
+            Dim r = HandleEnumerator.DuplicateHandleFromProc(CUInt(CurrentProcessId), hVal,
+                                                              typeName, handleName, _log)
+            If r.Succeeded Then
+                Dim nameSuffix As String = If(String.IsNullOrEmpty(handleName), "", $" [{handleName}]")
+                AppUtils.Log(
+                    $"[+] Duplicated PID {CurrentProcessId} handle 0x{hVal:X} " &
+                    $"(Type={typeName}{nameSuffix}) → local handle 0x{r.LocalHandle.ToInt64():X}. " &
+                    "Held for this session (HandleEnumerator._stolenHandles).")
+            Else
+                AppUtils.Log($"[-] Handle duplicate failed: {r.Message}")
+            End If
+
+        Catch ex As Exception
+            _log($"[!] Unexpected error in DuplicateHandleFromDgv: {ex.Message}")
+        End Try
+    End Sub
+
+    ' "Steal Handle" — destructive counterpart to DuplicateHandleFromDgv.
+    ' Uses DuplicateHandle with DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
+    ' so the source's handle is closed atomically as part of the same call.
+    ' We keep the resulting local duplicate in the stolen-handles registry
+    ' exactly like Duplicate does.  Confirmation dialog first — this is
+    ' destructive to the source process's handle table.
+    Private Sub StealHandleFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Try
+            Dim s = Dgv2.CurrentRow?.Cells(0)?.Value?.ToString()
+            If String.IsNullOrWhiteSpace(s) Then
+                AppUtils.Log("[-] No handle value selected.")
+                Return
+            End If
+
+            s = s.Trim()
+            If s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then s = s.Substring(2)
+
+            Dim hVal As Long
+            If Not Long.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, hVal) Then
+                AppUtils.Log($"[-] Not valid hex: {s}")
+                Return
+            End If
+
+            If hVal = 0 OrElse hVal = -1 Then
+                AppUtils.Log($"[-] Refusing to steal pseudo/invalid handle: 0x{hVal:X}")
+                Return
+            End If
+
+            Dim typeName As String = If(Dgv2.CurrentRow?.Cells(1)?.Value?.ToString(), "Unknown")
+            Dim handleName As String = If(Dgv2.CurrentRow?.Cells(3)?.Value?.ToString(), "")
+
+            Dim confirmMsg As String =
+                $"Steal handle 0x{hVal:X} from PID {CurrentProcessId}?" & vbCrLf & vbCrLf &
+                $"Type: {typeName}"
+            If Not String.IsNullOrEmpty(handleName) Then
+                confirmMsg &= vbCrLf & $"Name: {handleName}"
+            End If
+            confirmMsg &= vbCrLf & vbCrLf &
+                "The source process will LOSE this handle — any code there still using it " &
+                "will see STATUS_INVALID_HANDLE on next use.  We keep a duplicate for " &
+                "the session.  This cannot be undone."
+
+            Dim confirm As DialogResult = MessageBox.Show(Me, confirmMsg, "Confirm Steal Handle",
+                                                          MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+            If confirm <> DialogResult.Yes Then Return
+
+            Dim r = HandleEnumerator.StealHandleFromProc(CUInt(CurrentProcessId), hVal,
+                                                          typeName, handleName, _log)
+            If r.Succeeded Then
+                Dim nameSuffix As String = If(String.IsNullOrEmpty(handleName), "", $" [{handleName}]")
+                AppUtils.Log(
+                    $"[+] Stole PID {CurrentProcessId} handle 0x{hVal:X} " &
+                    $"(Type={typeName}{nameSuffix}) → local handle 0x{r.LocalHandle.ToInt64():X}. " &
+                    "Source no longer holds this handle.")
+                ' Drop the row from the grid — the source no longer has it,
+                ' so leaving it here would misrepresent live state.
+                If Dgv2.CurrentRow IsNot Nothing Then Dgv2.Rows.Remove(Dgv2.CurrentRow)
+            Else
+                AppUtils.Log($"[-] Steal failed: {r.Message}")
+            End If
+
+        Catch ex As Exception
+            _log($"[!] Unexpected error in StealHandleFromDgv: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub CloseAHandle(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Try
+            Dim s = Dgv2.CurrentRow?.Cells(0)?.Value?.ToString()
+
+            If String.IsNullOrWhiteSpace(s) Then
+                AppUtils.Log("[-] No handle value selected.")
+                Return
+            End If
+
+            s = s.Trim()
+            If s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then s = s.Substring(2)
+
+            Dim hVal As Long
+            If Not Long.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, hVal) Then
+                AppUtils.Log($"[-] Not valid hex: {s}")
+                Return
+            End If
+
+            ' 0 is always invalid; -1 (0xFFFFFFFFFFFFFFFF) matches Windows pseudo-handle
+            ' INVALID_HANDLE_VALUE as a signed 64-bit value, so reject it too.
+            If hVal = 0 OrElse hVal = -1 Then
+                AppUtils.Log($"[-] Refusing to close pseudo/invalid handle: 0x{hVal:X}")
+                Return
+            End If
+
+            ' Destructive action — confirm before closing the handle in the remote process.
+            ' Column order for the Handle view is Handle(0), Type(1), Access(2), Name(3) — see
+            ' ShowProcHandles. Cells(1)=Type is unaffected by the Access column's insertion,
+            ' but Name shifted from 2 to 3.
+            Dim typeName As String = If(Dgv2.CurrentRow?.Cells(1)?.Value?.ToString(), "Unknown")
+            Dim handleName As String = If(Dgv2.CurrentRow?.Cells(3)?.Value?.ToString(), "")
+            Dim confirmMsg As String = $"Close handle 0x{hVal:X} in PID {CurrentProcessId}?" &
+                                       $"{vbCrLf}{vbCrLf}Type: {typeName}"
+            If Not String.IsNullOrEmpty(handleName) Then
+                confirmMsg &= $"{vbCrLf}Name: {handleName}"
+            End If
+            confirmMsg &= $"{vbCrLf}{vbCrLf}This cannot be undone."
+
+            Dim confirm As DialogResult = MessageBox.Show(Me, confirmMsg, "Confirm Close Handle",
+                                                          MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+            If confirm <> DialogResult.Yes Then Return
+
+            Dim bResult As Boolean = HandleEnumerator.CloseProcHandle(CUInt(CurrentProcessId), hVal, _log)
+            If bResult AndAlso Dgv2.CurrentRow IsNot Nothing Then
+                Dgv2.Rows.Remove(Dgv2.CurrentRow)
+            End If
+
+        Catch ex As Exception
+            _log($"[!] Unexpected error in CloseAHandle: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub DecodeAccessFlagsFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Try
+            ' Column order for the Handle view: Handle(0), Type(1), Access(2), Name(3) — see ShowProcHandles.
+            Dim handleText As String = If(Dgv2.CurrentRow?.Cells(0)?.Value?.ToString(), "")
+            Dim typeName As String = If(Dgv2.CurrentRow?.Cells(1)?.Value?.ToString(), "Unknown")
+            Dim accessText As String = If(Dgv2.CurrentRow?.Cells(2)?.Value?.ToString(), "")
+            Dim handleName As String = If(Dgv2.CurrentRow?.Cells(3)?.Value?.ToString(), "")
+
+            Dim hexDigits As String = accessText.Trim()
+            If hexDigits.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then hexDigits = hexDigits.Substring(2)
+
+            Dim mask As UInteger
+            If Not UInteger.TryParse(hexDigits, NumberStyles.HexNumber, CultureInfo.InvariantCulture, mask) Then
+                AppUtils.Log($"[-] Could not parse access mask: '{accessText}'")
+                Return
+            End If
+
+            Dim rights As List(Of String) = HandleEnumerator.DecodeAccessMaskDetailed(mask, typeName)
+
+            Dim sb As New Text.StringBuilder()
+            sb.AppendLine($"Handle : {handleText}")
+            sb.AppendLine($"Type   : {typeName}")
+            If Not String.IsNullOrEmpty(handleName) Then sb.AppendLine($"Name   : {handleName}")
+            sb.AppendLine($"Access : 0x{mask:X8}  ({mask})")
+            sb.AppendLine()
+            sb.AppendLine("Decoded rights:")
+            If rights.Count = 0 Then
+                sb.AppendLine("  (none — empty access mask)")
+            Else
+                For Each r In rights
+                    sb.AppendLine($"  {r}")
+                Next
+            End If
+
+            If Not HandleEnumerator.IsAccessMaskFullyDecodable(typeName) Then
+                sb.AppendLine()
+                sb.AppendLine($"Note: only the standard/generic rights (the ones shared by every kernel")
+                sb.AppendLine($"object type) are named above for type '{typeName}'. Any line marked")
+                sb.AppendLine($"'object-type-specific bits — not decoded' is still a real, set bit —")
+                sb.AppendLine($"just one this tool doesn't have a per-type name table for yet.")
+            End If
+
+            ShowValuePreviewPopup($"Access Flags — {handleText}", sb.ToString())
+
+        Catch ex As Exception
+            _log($"[!] Unexpected error in DecodeAccessFlagsFromDgv: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub CloseAConnection(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Try
+            ' Columns: 0=Protocol, 1=Local Address, 2=Local Port, 3=Remote Address, 4=Remote Port, 5=State, 6=PID
+            Dim protocol As String = If(Dgv2.CurrentRow?.Cells(0)?.Value?.ToString(), "")
+            Dim localAddr As String = If(Dgv2.CurrentRow?.Cells(1)?.Value?.ToString(), "")
+            Dim localPortText As String = If(Dgv2.CurrentRow?.Cells(2)?.Value?.ToString(), "")
+            Dim remoteAddr As String = If(Dgv2.CurrentRow?.Cells(3)?.Value?.ToString(), "")
+            Dim remotePortText As String = If(Dgv2.CurrentRow?.Cells(4)?.Value?.ToString(), "")
+
+            If Not protocol.Equals("TCP", StringComparison.OrdinalIgnoreCase) Then
+                AppUtils.Log("[-] Only TCP connections can be closed (UDP is connectionless).")
+                Return
+            End If
+
+            Dim localPort, remotePort As Integer
+            If Not Integer.TryParse(localPortText, localPort) OrElse Not Integer.TryParse(remotePortText, remotePort) Then
+                AppUtils.Log($"[-] Could not parse port numbers for this row (local='{localPortText}', remote='{remotePortText}').")
+                Return
+            End If
+
+            ' Destructive action — confirm before forcing the connection closed.
+            Dim confirmMsg As String = $"Close TCP connection in PID {CurrentProcessId}?" &
+                                       $"{vbCrLf}{vbCrLf}{localAddr}:{localPort} -> {remoteAddr}:{remotePort}" &
+                                       $"{vbCrLf}{vbCrLf}This cannot be undone."
+
+            Dim confirm As DialogResult = MessageBox.Show(Me, confirmMsg, "Confirm Close Connection",
+                                                          MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+            If confirm <> DialogResult.Yes Then Return
+
+            Dim bResult As Boolean = HandleEnumerator.CloseTcpConnection(localAddr, localPort, remoteAddr, remotePort, _log)
+            If bResult AndAlso Dgv2.CurrentRow IsNot Nothing Then
+                Dgv2.Rows.Remove(Dgv2.CurrentRow)
+            End If
+
+        Catch ex As Exception
+            _log($"[!] Unexpected error in CloseAConnection: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Async Sub ResolveRemoteHostFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Try
+            ' Columns: 0=Protocol, 1=Local Address, 2=Local Port, 3=Remote Address, 4=Remote Port, 5=State, 6=PID
+            Dim remoteAddr As String = If(Dgv2.CurrentRow?.Cells(3)?.Value?.ToString(), "").Trim()
+
+            If String.IsNullOrEmpty(remoteAddr) OrElse remoteAddr = "*" OrElse
+               remoteAddr = "0.0.0.0" OrElse remoteAddr = "::" Then
+                AppUtils.Log("[-] No remote address to resolve for this row.")
+                Return
+            End If
+
+            AppUtils.Log($"Resolving {remoteAddr}...")
+
+            Dim hostName As String = Await Task.Run(Function()
+                                                        Return HandleEnumerator.ResolveRemoteHost(remoteAddr, _log)
+                                                    End Function)
+
+            If String.IsNullOrEmpty(hostName) Then
+                MessageBox.Show(Me, $"Could not resolve a hostname for {remoteAddr}.", "Resolve Remote Host",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Else
+                MessageBox.Show(Me, $"{remoteAddr}  ->  {hostName}", "Resolve Remote Host",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information)
+            End If
+
+        Catch ex As Exception
+            _log($"[!] Unexpected error in ResolveRemoteHostFromDgv: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Async Sub LookupIpInfoFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Try
+            ' Columns: 0=Protocol, 1=Local Address, 2=Local Port, 3=Remote Address, 4=Remote Port, 5=State, 6=PID
+            Dim remoteAddr As String = If(Dgv2.CurrentRow?.Cells(3)?.Value?.ToString(), "").Trim()
+
+            If String.IsNullOrEmpty(remoteAddr) OrElse remoteAddr = "*" OrElse
+               remoteAddr = "0.0.0.0" OrElse remoteAddr = "::" Then
+                AppUtils.Log("[-] No remote address to look up for this row.")
+                Return
+            End If
+
+            AppUtils.Log($"Looking up {remoteAddr} via ip-api.com...")
+
+            Dim info = Await HandleEnumerator.LookupIpInfoAsync(remoteAddr, _log)
+
+            If Not info.Success Then
+                MessageBox.Show(Me, $"Lookup failed for {remoteAddr}:{vbCrLf}{info.ErrorMessage}", "IP Lookup",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information)
+                Return
+            End If
+
+            Dim msg As String =
+                $"IP: {remoteAddr}{vbCrLf}" &
+                $"City: {If(String.IsNullOrEmpty(info.City), "(unknown)", info.City)}{vbCrLf}" &
+                $"Region: {If(String.IsNullOrEmpty(info.RegionName), "(unknown)", info.RegionName)}{vbCrLf}" &
+                $"Country: {If(String.IsNullOrEmpty(info.Country), "(unknown)", info.Country)}{vbCrLf}" &
+                $"ISP: {If(String.IsNullOrEmpty(info.Isp), "(unknown)", info.Isp)}{vbCrLf}" &
+                $"Org: {If(String.IsNullOrEmpty(info.Org), "(unknown)", info.Org)}{vbCrLf}" &
+                $"ASN: {If(String.IsNullOrEmpty(info.Asn), "(unknown)", info.Asn)}"
+
+            MessageBox.Show(Me, msg, "IP Lookup (ip-api.com)", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+        Catch ex As Exception
+            _log($"[!] Unexpected error in LookupIpInfoFromDgv: {ex.Message}")
+        End Try
+    End Sub
+
+    Public Async Function ViewThreads(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Threads for PID: {pid}"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Thread"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colTID", .HeaderText = "TID", .Width = 75})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colPID", .HeaderText = "PID", .Width = 75})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colStart", .HeaderText = "Start", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colPriority", .HeaderText = "Priority", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colBasePriority", .HeaderText = "Base Priority", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colPriorityName", .HeaderText = "Priority Name", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colCS", .HeaderText = "CS", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colState", .HeaderText = "State", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colWait", .HeaderText = "Wait", .Width = 150})
+
+        Me.Cursor = Cursors.WaitCursor
+
+        Try
+
+            Dim debugAction As Action(Of String) = _log
+
+            ' Run native enumeration off the UI thread
+            Dim threads = Await Task.Run(Function()
+                                             Return HandleEnumerator.EnumerateThreadsNative(pid, debugAction)
+                                         End Function)
+
+            Dim rowList As New List(Of DataGridViewRow)
+
+            For Each t In threads
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                t.ThreadId.ToString(),
+                t.OwnerProcessId.ToString(),
+                t.StartAddress,
+                t.Priority.ToString(),
+                t.BasePriority.ToString(),
+                t.PriorityName,
+                t.ContextSwitches.ToString(),
+                t.ThreadStateName,
+                t.WaitReasonName)
+
+                rowList.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Me.Cursor = Cursors.Default
+
+        Catch ex As Exception
+            Me.Cursor = Cursors.Default
+            AppUtils.Log($"Error occurred while enumerating threads for PID {pid}: {ex.Message}")
+        End Try
+    End Function
+
+    Public Async Function ViewNetworkConnections(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Network Connections for PID: {pid}"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Network"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colProtocol", .HeaderText = "Protocol", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colLocalAddr", .HeaderText = "Local Address", .Width = 175})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colLocalPort", .HeaderText = "Local Port", .Width = 90})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colRemoteAddr", .HeaderText = "Remote Address", .Width = 175})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colRemotePort", .HeaderText = "Remote Port", .Width = 90})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colState", .HeaderText = "State", .Width = 120})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colPID", .HeaderText = "PID", .Width = 80})
+
+        Me.Cursor = Cursors.WaitCursor
+
+        Try
+
+            Dim debugAction As Action(Of String) = _log
+
+            ' Run native enumeration off the UI thread
+            Dim connections = Await Task.Run(Function()
+                                                 Return HandleEnumerator.EnumerateNetworkConnections(pid, debugAction)
+                                             End Function)
+
+            Dim rowList As New List(Of DataGridViewRow)
+
+            For Each c In connections
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                c.Protocol,
+                c.LocalAddress,
+                c.LocalPort.ToString(),
+                If(String.IsNullOrEmpty(c.RemoteAddress), "*", c.RemoteAddress),
+                If(c.RemotePort = 0, "*", c.RemotePort.ToString()),
+                If(String.IsNullOrEmpty(c.State), "-", c.State),
+                c.OwningPid.ToString())
+
+                rowList.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Me.Cursor = Cursors.Default
+
+            AppUtils.Log($"Found {connections.Count} network connection(s)/endpoint(s) for PID {pid}")
+
+        Catch ex As Exception
+            Me.Cursor = Cursors.Default
+            AppUtils.Log($"Error occurred while enumerating network connections for PID {pid}: {ex.Message}")
+        End Try
+    End Function
+
+    ' System-wide view: every named pipe server visible in \\.\pipe\.
+    Public Async Function ViewSystemNamedPipes(pid As Integer) As Task
+        Me.Text = "System Named Pipes (\\.\pipe\)"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "SystemPipes"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colName", .HeaderText = "Pipe Name", .Width = 280})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colPid", .HeaderText = "Owner PID", .Width = 90})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colProc", .HeaderText = "Owner Process", .Width = 180})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colInst", .HeaderText = "Instances", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colMax", .HeaderText = "Max", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colIn", .HeaderText = "In Buf", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colOut", .HeaderText = "Out Buf", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colNote", .HeaderText = "Note", .Width = 120})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim debugAction As Action(Of String) = _log
+            Dim pipes = Await Task.Run(Function()
+                                           Return PipeAlpcEnumerator.EnumerateSystemNamedPipes(debugAction)
+                                       End Function)
+
+            Dim rows As New List(Of DataGridViewRow)
+            For Each p In pipes
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                p.Name,
+                                If(p.OwnerPid = 0, "?", p.OwnerPid.ToString()),
+                                p.OwnerProcess,
+                                If(p.CurrentInstances < 0, "?", p.CurrentInstances.ToString()),
+                                PipeAlpcEnumerator.FormatMaxInstances(p.MaxInstances),
+                                If(p.InBufferSize < 0, "?", p.InBufferSize.ToString()),
+                                If(p.OutBufferSize < 0, "?", p.OutBufferSize.ToString()),
+                                p.Note)
+                rows.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rows.Count > 0 Then Me.Dgv2.Rows.AddRange(rows.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            AppUtils.Log($"Found {pipes.Count} named pipe(s) in \\.\pipe\.")
+        Catch ex As Exception
+            AppUtils.Log($"Error enumerating system named pipes: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    Private Function VerifyIsDll(filePath As String) As Boolean
+        If Not String.Equals(Path.GetExtension(filePath), ".dll", StringComparison.OrdinalIgnoreCase) Then
+            AppUtils.Log($"File is not a DLL: {filePath}")
+            Return False
+        End If
+        Return True
+    End Function
+
+    Private Async Function ViewExportedFunctions(modulePath As String) As Task
+        If Not VerifyIsDll(modulePath) Then Return
+
+        If Not File.Exists(modulePath) Then
+            AppUtils.Log($"Module file not found: {modulePath}")
+            Return
+        End If
+
+        Dim moduleName = Path.GetFileName(modulePath)
+
+        Me.Text = $"Exported Functions - {moduleName}"
+        Me.CurrentModulePath = modulePath
+        Me.CurrentViewMode = "Function"
+        Me._manualMapBase = 0UL
+        Me._manualMapName = ""
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Dim colFunc = New DataGridViewTextBoxColumn With {
+                .HeaderText = "Function Name",
+                .ReadOnly = True,
+                .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+            }
+
+        Dim colRVA = New DataGridViewTextBoxColumn With {
+                .HeaderText = "RVA",
+                .ReadOnly = True,
+                .Width = 175
+            }
+
+        Me.Dgv2.Columns.AddRange(colFunc, colRVA)
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim functions As String() = Nothing
+
+            Await Task.Run(Sub()
+                               functions = XExeAndXDll.GetDllExportedFunctionsFormatted(modulePath, _log)
+                           End Sub)
+
+            If functions Is Nothing OrElse functions.Length = 0 OrElse
+       (functions.Length = 1 AndAlso functions(0).StartsWith("Error:")) Then
+                AppUtils.Log($"No exported functions found in {moduleName}.")
+                Return
+            End If
+
+            Dim validCount As Integer = 0
+
+            For Each func As String In functions
+                If Not func.StartsWith("Error:") AndAlso func.Contains(":") Then
+                    Dim parts = func.Split(":"c)
+                    If parts.Length = 2 Then
+                        Dim rawName = parts(0)
+                        Dim displayName = DemangleMsvc(rawName)
+                        Dim rowIdx = Me.Dgv2.Rows.Add(displayName, parts(1))
+                        Dim rvaText = parts(1).TrimStart("0"c).TrimStart("x"c, "X"c)
+                        Dim rva As UInteger
+                        UInteger.TryParse(rvaText, Globalization.NumberStyles.HexNumber, Nothing, rva)
+                        Me.Dgv2.Rows(rowIdx).Tag = New ExportedFunctionRow With {
+                            .RawName = rawName,
+                            .Rva = rva
+                        }
+                        validCount += 1
+                    End If
+                End If
+            Next
+
+            If validCount = 0 Then
+                AppUtils.Log($"No valid exported functions found in {moduleName}.")
+            End If
+
+        Catch ex As Exception
+            ' Include ex.Message so failures are actually diagnosable
+            AppUtils.Log($"Error populating functions for {moduleName}: {ex.GetType.Name}: {ex.Message}")
+
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    Private Async Sub ViewExportedFunctionsFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        ' Manual-mapped DLLs have no on-disk path — route them through the
+        ' remote-memory export walker instead of the file-based one.
+        Dim mi = TryCast(Dgv2.CurrentRow.Tag, HandleEnumerator.ModuleInfo)
+        If mi IsNot Nothing AndAlso mi.IsManualMapped Then
+            Dim baseAddr As Long
+            If Not Long.TryParse(mi.BaseAddress.TrimStart("0"c).TrimStart("x"c, "X"c),
+                                  Globalization.NumberStyles.HexNumber, Nothing, baseAddr) Then
+                AppUtils.Log($"Could not parse manual-mapped base: {mi.BaseAddress}")
+                Return
+            End If
+            Await ViewManualMappedExportedFunctions(CurrentProcessId, baseAddr, mi.Name)
+            Return
+        End If
+
+        Dim modulePath As String = Dgv2.CurrentRow.Cells(1).Value?.ToString()
+
+        Await ViewExportedFunctions(modulePath)
+    End Sub
+
+    ' Manual-mapped counterpart to ViewExportedFunctions.  Same grid layout,
+    ' but the export table comes from process memory instead of disk — there
+    ' is no on-disk anchor for a manual map, so file-based parsing is not an
+    ' option.  CurrentModulePath is cleared so BuildASnippet refuses gracefully
+    ' with its existing "No module path set." message rather than attempting
+    ' to compile a snippet against a path that doesn't exist.
+    Private Async Function ViewManualMappedExportedFunctions(pid As Integer,
+                                                              remoteBase As Long,
+                                                              displayName As String) As Task
+        Dim label As String = $"{displayName} (manual-mapped @ 0x{remoteBase:X})"
+
+        Me.Text = $"Exported Functions - {label}"
+        Me.CurrentModulePath = ""
+        Me.CurrentViewMode = "Function"
+        Me._manualMapBase = CULng(remoteBase)
+        Me._manualMapName = displayName
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Dim colFunc = New DataGridViewTextBoxColumn With {
+                .HeaderText = "Function Name",
+                .ReadOnly = True,
+                .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+            }
+        Dim colRVA = New DataGridViewTextBoxColumn With {
+                .HeaderText = "RVA",
+                .ReadOnly = True,
+                .Width = 175
+            }
+        Me.Dgv2.Columns.AddRange(colFunc, colRVA)
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim functions As String() = Nothing
+
+            Await Task.Run(Sub()
+                               functions = HandleEnumerator.GetManualMappedExports(pid, remoteBase, _log)
+                           End Sub)
+
+            If functions Is Nothing OrElse functions.Length = 0 Then
+                AppUtils.Log($"No exported functions found in manual-mapped image at 0x{remoteBase:X}.")
+                Return
+            End If
+
+            Dim validCount As Integer = 0
+            For Each func As String In functions
+                If func.Contains(":") Then
+                    Dim parts = func.Split(":"c)
+                    If parts.Length = 2 Then
+                        Dim rawName = parts(0)
+                        Dim demangled = DemangleMsvc(rawName)
+                        Dim rowIdx = Me.Dgv2.Rows.Add(demangled, parts(1))
+                        Dim rvaText = parts(1).TrimStart("0"c).TrimStart("x"c, "X"c)
+                        Dim rva As UInteger
+                        UInteger.TryParse(rvaText, Globalization.NumberStyles.HexNumber, Nothing, rva)
+                        ' Stash the raw (still-mangled) name + parsed RVA on the row —
+                        ' the reverser needs both to demangle or to read prologue bytes,
+                        ' and the display name in cell 0 gets mutated in place by later
+                        ' Resolve/Reverse calls so it can't be recovered from there.
+                        Me.Dgv2.Rows(rowIdx).Tag = New ExportedFunctionRow With {
+                            .RawName = rawName,
+                            .Rva = rva
+                        }
+                        validCount += 1
+                    End If
+                End If
+            Next
+
+            If validCount = 0 Then
+                AppUtils.Log($"No valid exported functions parsed from manual-mapped image at 0x{remoteBase:X}.")
+            End If
+
+        Catch ex As Exception
+            AppUtils.Log($"Error populating manual-mapped exports for 0x{remoteBase:X}: {ex.GetType.Name}: {ex.Message}")
+
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    Private Sub BuildASnippet(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        ' Two modes: manual-mapped (no on-disk path, target resolved via
+        ' remoteBase + rva at inject-time) and the classic file-based mode.
+        ' Manual-mapped rows carry no CurrentModulePath — _manualMapBase
+        ' stands in for it and switches the snippet pipeline to the
+        ' RunTargetPtr export path.
+        Dim isManualMapped As Boolean = _manualMapBase <> 0UL
+        If Not isManualMapped AndAlso String.IsNullOrEmpty(CurrentModulePath) Then
+            AppUtils.Log("No module path set.")
+            Return
+        End If
+
+        Try
+            Dim row = Dgv2.CurrentRow
+
+            ' Canonical function name comes from the row's tag (set at
+            ' population time and never mutated), with a regex/verbatim
+            ' fallback for rows that somehow arrived without one.  Sourcing
+            ' the name from tag instead of cell 0 means BuildASnippet keeps
+            ' working after Resolve or Reverse has rewritten cell 0 into a
+            ' formatted signature.
+            Dim functionName As String = ResolveRowFunctionName(row)
+            If String.IsNullOrEmpty(functionName) Then
+                AppUtils.Log("Invalid function information.")
+                Return
+            End If
+
+            Dim resolvedSig As String = Nothing
+            Dim resolvedParams As List(Of SymbolResolver.ResolvedParameter) = Nothing
+
+            ' Cache-first: the ResolvedFunction stored by Resolve/Reverse
+            ' has structured type info (TypeTree, ordinals) that beats
+            ' re-parsing cell 0 as a text string.  Both resolvers now key
+            ' the cache by whatever ResolveRowFunctionName returns, so the
+            ' lookup hits on the same name we just extracted.
+            Dim cachedFunc As SymbolResolver.ResolvedFunction = Nothing
+            If _resolvedFuncCache.TryGetValue(functionName, cachedFunc) AndAlso cachedFunc IsNot Nothing Then
+                resolvedSig = FormatResolvedSignature(cachedFunc, functionName)
+                resolvedParams = cachedFunc.Parameters
+            Else
+                ' No cached ResolvedFunction — if cell 0 has already been
+                ' rewritten into a formatted signature ("TYPE __cc name(args)"),
+                ' fall back to parsing it as text.  Textual params lack the
+                ' full type tree the cache would have, but they're still
+                ' enough for the template builder's placeholder generation.
+                Dim cellText As String = If(row.Cells(0).Value?.ToString(), "")
+                If cellText.Contains("(") Then
+                    resolvedSig = cellText
+                    resolvedParams = ParseSignatureParameters(cellText)
+                End If
+                ' Still unresolved (bare export name, cache miss)? The form
+                ' opens immediately and the async resolve below fills it in
+                ' when symbols land.  NEVER resolve synchronously here:
+                ' SymbolResolver may pull a PDB over the network on a cold
+                ' cache and would block the UI 30-60s.
+            End If
+
+            ' Manual-mapped rows need remoteBase + exportRva computed here so the
+            ' snippet form can hand the pipeline a resolved target address; the
+            ' RVA came in via cell 1 as "0xRRRRRRRR".
+            Dim targetRemote As ULong = 0UL
+            Dim dllLabel As String
+            If isManualMapped Then
+                Dim rvaText As String = Dgv2.CurrentRow.Cells(1).Value?.ToString()
+                Dim rva As ULong = 0UL
+                If Not String.IsNullOrEmpty(rvaText) Then
+                    Dim trimmed = rvaText.TrimStart("0"c).TrimStart("x"c, "X"c)
+                    ULong.TryParse(trimmed, Globalization.NumberStyles.HexNumber, Nothing, rva)
+                End If
+                If rva = 0UL Then
+                    AppUtils.Log($"Could not parse export RVA '{rvaText}' for {functionName}.")
+                    Return
+                End If
+                targetRemote = _manualMapBase + rva
+                dllLabel = If(String.IsNullOrEmpty(_manualMapName), "<manual-mapped>", _manualMapName)
+            Else
+                dllLabel = Path.GetFileName(CurrentModulePath)
+            End If
+
+            Dim form3 = New SnippetCallForm With {
+                .ProcessId = CurrentProcessId,
+                .DllName = dllLabel,
+                .FunctionName = functionName,
+                .ResolvedParameters = resolvedParams,
+                .ResolvedSignature = resolvedSig,
+                .TargetRemoteAddress = targetRemote
+            }
+            form3.Show()
+
+            ' If we opened with no resolved params, ask SymbolResolver to work
+            ' on it in the background and push results back into the open form.
+            ' This preserves both invariants: the form is on-screen immediately,
+            ' AND when a slow PDB fetch finishes, the user gets the pre-filled
+            ' template without having to close and reopen.
+            ' Skip in manual-mapped mode: there is no on-disk module for
+            ' SymbolResolver to open, and the target's own PDB (if it exists)
+            ' can't be located from just a remote base.
+            If resolvedParams Is Nothing AndAlso Not isManualMapped Then
+                ResolveParametersForFunction(functionName, CurrentModulePath, Dgv2.CurrentRow.Index, form3)
+            End If
+
+        Catch ex As Exception
+            AppUtils.Log($"Error calling function: {ex.Message}")
+        End Try
+    End Sub
+
+    ' Parses a resolved C-style signature string into a flat list of
+    ' ResolvedParameter objects that Form3 uses to build dynamic input rows.
+    ' Handles signatures in the format produced by SymbolResolver / header parser:
+    '   BOOL __stdcall MessageBoxW(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType)
+    Friend Shared Function ParseSignatureParameters(signature As String) As List(Of SymbolResolver.ResolvedParameter)
+        Dim result As New List(Of SymbolResolver.ResolvedParameter)
+
+        ' Extract the content inside the outermost parentheses
+        Dim parenOpen As Integer = signature.IndexOf("("c)
+        Dim parenClose As Integer = signature.LastIndexOf(")"c)
+        If parenOpen < 0 OrElse parenClose <= parenOpen Then Return result
+
+        Dim paramBlock As String = signature.Substring(parenOpen + 1, parenClose - parenOpen - 1).Trim()
+        If String.IsNullOrWhiteSpace(paramBlock) OrElse
+       paramBlock.Equals("void", StringComparison.OrdinalIgnoreCase) OrElse
+       paramBlock.Equals("VOID", StringComparison.OrdinalIgnoreCase) Then
+            Return result
+        End If
+
+        ' Split on commas, respecting nested parentheses (function pointer params)
+        Dim parts As New List(Of String)
+        Dim depth As Integer = 0
+        Dim cur As New System.Text.StringBuilder()
+        For Each ch As Char In paramBlock
+            Select Case ch
+                Case "("c : depth += 1 : cur.Append(ch)
+                Case ")"c : depth -= 1 : cur.Append(ch)
+                Case ","c
+                    If depth = 0 Then
+                        parts.Add(cur.ToString().Trim())
+                        cur.Clear()
+                    Else
+                        cur.Append(ch)
+                    End If
+                Case Else : cur.Append(ch)
+            End Select
+        Next
+        If cur.Length > 0 Then parts.Add(cur.ToString().Trim())
+
+        ' SAL annotation prefixes to strip (common ones from Windows SDK / phnt).
+        ' IMPORTANT: patterns are anchored with \b word boundaries on both sides so that
+        ' substrings like "IN" inside "LARGE_INTEGER" or "OUT" inside "ROUTINE" are never
+        ' matched.  Underscore is a word character in .NET regex, so "_In_" already has
+        ' natural word boundaries when it appears as a standalone token before a type name.
+        Dim salPrefixes() As String = {
+        "_In_reads_bytes_opt_", "_Out_writes_bytes_to_opt_", "_Out_writes_bytes_to_",
+        "_Out_writes_bytes_all_opt_", "_Out_writes_bytes_all_", "_Out_writes_bytes_opt_",
+        "_Out_writes_bytes_", "_In_reads_bytes_",
+        "_Out_writes_to_opt_", "_Out_writes_to_", "_Out_writes_all_opt_", "_Out_writes_all_",
+        "_In_reads_", "_Out_writes_",
+        "_Inout_updates_bytes_all_opt_", "_Inout_updates_bytes_all_",
+        "_Inout_updates_bytes_opt_", "_Inout_updates_bytes_",
+        "_Inout_updates_all_opt_", "_Inout_updates_all_", "_Inout_updates_opt_", "_Inout_updates_",
+        "_Out_updates_bytes_all_opt_", "_Out_updates_bytes_all_",
+        "_Out_updates_bytes_opt_", "_Out_updates_bytes_",
+        "_Out_updates_all_opt_", "_Out_updates_all_", "_Out_updates_opt_", "_Out_updates_",
+        "_In_updates_bytes_opt_", "_In_updates_bytes_",
+        "_In_opt_", "_Out_opt_", "_Inout_opt_",
+        "_In_", "_Out_", "_Inout_", "_In_z_", "_Out_z_",
+        "OPTIONAL", "IN", "OUT", "__in", "__out", "__inout"
+    }
+
+        For ordinal As Integer = 0 To parts.Count - 1
+            Dim part As String = parts(ordinal).Trim()
+            If String.IsNullOrWhiteSpace(part) OrElse part = "..." Then Continue For
+
+            ' Strip SAL annotations — word boundaries prevent matching inside type names.
+            For Each sal In salPrefixes
+                Dim pattern As String = "\b" & System.Text.RegularExpressions.Regex.Escape(sal) & "\b(\([^)]*\))?\s*"
+                part = System.Text.RegularExpressions.Regex.Replace(part, pattern, "").Trim()
+            Next
+            If String.IsNullOrWhiteSpace(part) Then Continue For
+
+            Dim param As New SymbolResolver.ResolvedParameter()
+            param.Ordinal = ordinal
+
+            Dim tokens() As String = part.Split(New Char() {" "c}, StringSplitOptions.RemoveEmptyEntries)
+            If tokens.Length = 0 Then Continue For
+
+            If tokens.Length = 1 Then
+                param.TypeName = tokens(0)
+                param.Name = $"param{ordinal}"
+            Else
+                ' Last token is the parameter name (possibly prefixed with *)
+                Dim lastName As String = tokens(tokens.Length - 1)
+                Dim stars As Integer = lastName.Length - lastName.TrimStart("*"c).Length
+                Dim cleanName As String = lastName.TrimStart("*"c)
+                param.Name = If(cleanName.Length > 0 AndAlso
+                            (Char.IsLetter(cleanName(0)) OrElse cleanName(0) = "_"c),
+                            cleanName, $"param{ordinal}")
+                param.TypeName = (String.Join(" ", tokens.Take(tokens.Length - 1)) &
+                              New String("*"c, stars)).Trim()
+            End If
+
+            If String.IsNullOrWhiteSpace(param.TypeName) Then param.TypeName = "?"
+            result.Add(param)
+        Next
+
+        Return result
+    End Function
+
+    ' Resolves parameters for a single function row using DbgHelp and updates the grid.
+    ' Formats a ResolvedFunction into the grid cell string used by both resolve helpers.
+    Private Shared Function FormatResolvedSignature(func As SymbolResolver.ResolvedFunction,
+                                                    fallbackName As String) As String
+        Dim name = If(Not String.IsNullOrWhiteSpace(func?.Name), func.Name, fallbackName)
+        Dim retPart = If(String.IsNullOrWhiteSpace(func?.ReturnType), "", func.ReturnType.Trim() & " ")
+        Dim ccPart = If(String.IsNullOrWhiteSpace(func?.CallingConvention), "", func.CallingConvention.Trim() & " ")
+        If func Is Nothing OrElse func.Parameters.Count = 0 Then Return $"{retPart}{ccPart}{name}()"
+        Dim paramList = String.Join(", ", func.Parameters.Select(Function(p) $"{p.TypeName} {p.Name}"))
+        Return $"{retPart}{ccPart}{name}({paramList})"
+    End Function
+
+    ' targetForm is optional: when provided, the resolved signature/params
+    ' are pushed into it via SetResolvedSignature so an already-open Call Form
+    ' can refresh its template as soon as symbols arrive.  Resolve failures
+    ' are also forwarded so the user sees the error in the form's own log
+    ' instead of only in the main app log.
+    Private Sub ResolveParametersForFunction(functionName As String,
+                                              modulePath As String,
+                                              rowIndex As Integer,
+                                              Optional targetForm As SnippetCallForm = Nothing)
+        AppUtils.Log($"Resolving parameters for {functionName} via symbol server...")
+        Dim debugAction As Action(Of String) = _log
+
+        Task.Run(Sub()
+                     Try
+                         Dim resolved = SymbolResolver.ResolveFunctionParameters(
+                             modulePath,
+                             New String() {functionName},
+                             Nothing,
+                             debugAction)
+
+                         Dim resolvedFunc As SymbolResolver.ResolvedFunction =
+                             If(resolved.Count > 0, resolved(0), Nothing)
+
+                         Dim paramStr As String = If(resolvedFunc IsNot Nothing,
+                             FormatResolvedSignature(resolvedFunc, functionName),
+                             functionName)
+
+                         Me.BeginInvoke(Sub()
+                                            Try
+                                                ' Cache the full ResolvedFunction so BuildASnippet can pass
+                                                ' pre-computed out-buf sizes to Form3 without re-running DbgHelp.
+                                                If resolvedFunc IsNot Nothing Then
+                                                    _resolvedFuncCache(functionName) = resolvedFunc
+                                                End If
+                                                If Dgv2.Rows.Count > rowIndex Then
+                                                    Dgv2.Rows(rowIndex).Cells(0).Value = paramStr
+                                                    AppUtils.Log($"Resolved: {paramStr}")
+                                                End If
+                                            Catch ex As Exception
+                                                AppUtils.Log($"ERROR updating grid: {ex.Message}")
+                                            End Try
+                                        End Sub)
+
+                         ' Push into an open Call Form if one asked for it.
+                         ' SetResolvedSignature marshals to the form's UI thread
+                         ' internally, so calling it from the background is safe.
+                         If targetForm IsNot Nothing AndAlso Not targetForm.IsDisposed Then
+                             Try
+                                 If resolvedFunc IsNot Nothing Then
+                                     targetForm.SetResolvedSignature(paramStr, resolvedFunc.Parameters)
+                                 Else
+                                     targetForm.SetResolvedSignature(Nothing, Nothing,
+                                         $"No symbols found for {functionName}.")
+                                 End If
+                             Catch
+                                 ' Form was closed between the IsDisposed check
+                                 ' and the invoke — ignore.
+                             End Try
+                         End If
+                     Catch ex As Exception
+                         debugAction($"ERROR resolving {functionName}: {ex.Message}")
+                         If targetForm IsNot Nothing AndAlso Not targetForm.IsDisposed Then
+                             Try
+                                 targetForm.SetResolvedSignature(Nothing, Nothing, ex.Message)
+                             Catch
+                             End Try
+                         End If
+                     End Try
+                 End Sub)
+    End Sub
+
+    ' Resolves parameters for ALL functions in the current module.
+    ' Results are batched and pushed to the UI in one BeginInvoke per chunk
+    ' rather than one per row, to avoid flooding the message queue.
+    Private Sub ResolveAllParameters(modulePath As String)
+        AppUtils.Log($"Resolving ALL parameters for {IO.Path.GetFileName(modulePath)} — this may take a while...")
+        Dim debugAction As Action(Of String) = _log
+
+        ' Snapshot grid state on the UI thread before going async.  Use the
+        ' row's canonical name (tag → cell-0 regex → verbatim) so rows whose
+        ' cell was rewritten by a prior Reverse Params run — now holding a
+        ' formatted signature — still resolve against their real export name.
+        Dim rowData As New List(Of (Index As Integer, Name As String))
+        For i As Integer = 0 To Dgv2.Rows.Count - 1
+            Dim resolvedName As String = ResolveRowFunctionName(Dgv2.Rows(i))
+            If Not String.IsNullOrEmpty(resolvedName) Then rowData.Add((i, resolvedName))
+        Next
+
+        Const ChunkSize As Integer = 50   ' rows updated per BeginInvoke
+
+        Task.Run(Sub()
+                     Try
+                         Dim allNames = rowData.Select(Function(r) r.Name)
+                         Dim resolved = SymbolResolver.ResolveFunctionParameters(
+                             modulePath, allNames, Nothing, debugAction)
+
+                         ' Build name → first result lookup; GroupBy handles duplicate exports
+                         Dim lookup = resolved _
+                             .GroupBy(Function(f) f.Name, StringComparer.Ordinal) _
+                             .ToDictionary(Function(g) g.Key, Function(g) g.First(), StringComparer.Ordinal)
+
+                         ' Build all formatted strings on the background thread, then push
+                         ' to UI in chunks so the grid stays responsive during large resolves.
+                         ' Also carry the resolved func objects so we can cache them on the UI thread.
+                         Dim updates As New List(Of (Index As Integer, Text As String, Func As SymbolResolver.ResolvedFunction))(rowData.Count)
+                         For Each row In rowData
+                             Dim func As SymbolResolver.ResolvedFunction = Nothing
+                             Dim paramStr As String = If(lookup.TryGetValue(row.Name, func),
+                                                         FormatResolvedSignature(func, row.Name),
+                                                         row.Name)
+                             updates.Add((row.Index, paramStr, func))
+                         Next
+
+                         Dim i As Integer = 0
+                         While i < updates.Count
+                             Dim chunk = updates.Skip(i).Take(ChunkSize).ToList()
+                             i += ChunkSize
+                             Me.BeginInvoke(Sub()
+                                                For Each upd In chunk
+                                                    Try
+                                                        ' Cache the ResolvedFunction so Form3 gets pre-computed out-buf sizes.
+                                                        If upd.Func IsNot Nothing Then
+                                                            _resolvedFuncCache(upd.Func.Name) = upd.Func
+                                                        End If
+                                                        If Dgv2.Rows.Count > upd.Index Then
+                                                            Dgv2.Rows(upd.Index).Cells(0).Value = upd.Text
+                                                        End If
+                                                    Catch
+                                                    End Try
+                                                Next
+                                            End Sub)
+                         End While
+
+                         debugAction($"Finished resolving all parameters for {IO.Path.GetFileName(modulePath)}")
+                     Catch ex As Exception
+                         debugAction($"ERROR in ResolveAllParameters: {ex.Message}")
+                     End Try
+                 End Sub)
+    End Sub
+
+    Private Sub OnResolveOneClick(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Dim row = Dgv2.CurrentRow
+        ' Prefer the row's tag over cell 0 — the cell may have been rewritten
+        ' by a prior Reverse Params run into a formatted signature ("LONG
+        ' __cdecl Foo(void* param0)"), which SymbolResolver can't look up.
+        ' The tag's RawName is the original export string from the DLL and
+        ' is what phnt/PDB/SDK actually key on.
+        Dim funcName As String = ResolveRowFunctionName(row)
+        If String.IsNullOrEmpty(funcName) OrElse String.IsNullOrEmpty(CurrentModulePath) Then Return
+        ResolveParametersForFunction(funcName, CurrentModulePath, row.Index)
+    End Sub
+
+    ' Extracts the canonical function name for a row, tolerating whatever the
+    ' cell has been rewritten to.  Priority:
+    '   1. row.Tag.RawName (set at population time in both view modes; never
+    '      mutated by Reverse/Resolve).
+    '   2. Cell 0 text after stripping a resolved-signature wrapper —
+    '      "TYPE __cc name(args)" → "name" via the same regex BuildASnippet
+    '      uses.
+    '   3. Cell 0 verbatim as a last resort.
+    Private Shared Function ResolveRowFunctionName(row As DataGridViewRow) As String
+        Dim tag = TryCast(row.Tag, ExportedFunctionRow)
+        If tag IsNot Nothing AndAlso Not String.IsNullOrEmpty(tag.RawName) Then
+            Return tag.RawName
+        End If
+
+        Dim cellText As String = If(row.Cells(0).Value?.ToString(), "")
+        If cellText.Contains("(") Then
+            Dim m = System.Text.RegularExpressions.Regex.Match(cellText, "\b(\w+)\s*\(")
+            If m.Success Then Return m.Groups(1).Value
+        End If
+
+        Dim colonPos As Integer = cellText.IndexOf(":"c)
+        Return If(colonPos > 0, cellText.Substring(0, colonPos).Trim(), cellText.Trim())
+    End Function
+
+    ' Handler for the manual-mapped "Reverse Params" context menu item.
+    ' Tries Tier 1 (demangle) first — it costs almost nothing and yields
+    ' precise types — then falls back to Tier 2 (prologue analysis in the
+    ' target's own memory) for extern "C" exports where demangling has no
+    ' signal.  The recovered ResolvedFunction is cached and folded into
+    ' the row's display cell so a subsequent Build Call Snippet picks it
+    ' up like any other resolved row.
+    Private Sub OnReverseParamsManualMappedClick(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        If _manualMapBase = 0UL Then
+            AppUtils.Log("Reverse Params: current view is not showing a manually-mapped image.")
+            Return
+        End If
+
+        Dim row = Dgv2.CurrentRow
+        Dim tag = TryCast(row.Tag, ExportedFunctionRow)
+        If tag Is Nothing OrElse String.IsNullOrEmpty(tag.RawName) Then
+            AppUtils.Log("Reverse Params: row is missing its manual-mapped metadata.")
+            Return
+        End If
+
+        Dim rowIndex As Integer = row.Index
+        Dim rawName As String = tag.RawName
+        Dim rva As UInteger = tag.Rva
+        Dim pid As Integer = CurrentProcessId
+        Dim baseAddr As ULong = _manualMapBase
+        Dim debugAction As Action(Of String) = _log
+
+        AppUtils.Log($"Reversing parameters for {rawName} at RVA 0x{rva:X}...")
+
+        ' The reversers are pure/CPU-bound (demangle is a dbghelp call,
+        ' prologue is a single ReadProcessMemory + Iced decode of ~256 bytes)
+        ' but running them on a background thread keeps the UI responsive
+        ' if the process is paged out and the RPM stalls for a moment.
+        Task.Run(Sub()
+                     Try
+                         Dim result = ExportReverser.TryReverseByDemangling(
+                             rawName, rva,
+                             AddressOf DisplayForm.ParseSignatureParameters,
+                             debugAction)
+                         If result Is Nothing Then
+                             result = ExportReverser.TryReverseByPrologue(
+                                 pid, baseAddr, rva,
+                                 If(String.IsNullOrEmpty(rawName), $"sub_{rva:X}", rawName),
+                                 debugAction)
+                         End If
+
+                         If result Is Nothing OrElse result.Function Is Nothing Then
+                             AppUtils.Log($"Reverse Params: could not recover a signature for {rawName}.")
+                             Return
+                         End If
+
+                         Dim displayName As String = If(rawName.StartsWith("?"),
+                                                        SymbolResolver.DemangleMsvc(rawName),
+                                                        result.Function.Name)
+                         Dim paramStr As String = FormatResolvedSignature(result.Function, displayName)
+
+                         Me.BeginInvoke(Sub()
+                                            Try
+                                                _resolvedFuncCache(rawName) = result.Function
+                                                ' Also cache under the demangled/display name so BuildASnippet's
+                                                ' cache lookup (which uses whatever ends up in cell 0) hits.
+                                                If displayName IsNot Nothing AndAlso displayName <> rawName Then
+                                                    _resolvedFuncCache(displayName) = result.Function
+                                                End If
+                                                If Dgv2.Rows.Count > rowIndex Then
+                                                    Dgv2.Rows(rowIndex).Cells(0).Value = paramStr
+                                                End If
+                                                Dim methodLabel = If(result.Method = ExportReverser.ReverseMethod.Demangle,
+                                                                     "demangle", "prologue analysis")
+                                                AppUtils.Log($"Reverse Params ({methodLabel}): {paramStr}")
+                                                If Not String.IsNullOrEmpty(result.Notes) Then
+                                                    AppUtils.Log($"    Note: {result.Notes}")
+                                                End If
+                                            Catch ex As Exception
+                                                AppUtils.Log($"ERROR updating grid after reverse: {ex.Message}")
+                                            End Try
+                                        End Sub)
+                     Catch ex As Exception
+                         AppUtils.Log($"ERROR in Reverse Params for {rawName}: {ex.GetType.Name}: {ex.Message}")
+                     End Try
+                 End Sub)
+    End Sub
+
+    ' Disk-based counterpart to the manual-mapped reverser.  For DLLs that
+    ' have no PDB and aren't in phnt/SDK headers — third-party runtimes,
+    ' game DLLs, adware, custom drivers' companion DLLs — this offers a
+    ' best-effort signature without a network round-trip: demangle the
+    ' export name when possible, otherwise walk the prologue bytes read
+    ' from the FILE on disk (not the loaded module in memory — disk gives
+    ' original, unhooked bytes).
+    Private Sub OnReverseParamsDiskClick(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        If String.IsNullOrEmpty(CurrentModulePath) Then
+            AppUtils.Log("Reverse Params: no module path — use Resolve on a manual-mapped view.")
+            Return
+        End If
+
+        Dim row = Dgv2.CurrentRow
+        Dim tag = TryCast(row.Tag, ExportedFunctionRow)
+        If tag Is Nothing OrElse String.IsNullOrEmpty(tag.RawName) Then
+            AppUtils.Log("Reverse Params: row is missing its export metadata.")
+            Return
+        End If
+
+        Dim rowIndex As Integer = row.Index
+        Dim rawName As String = tag.RawName
+        Dim rva As UInteger = tag.Rva
+        Dim dllPath As String = CurrentModulePath
+        Dim debugAction As Action(Of String) = _log
+
+        AppUtils.Log($"Reversing parameters for {rawName} at RVA 0x{rva:X} ({IO.Path.GetFileName(dllPath)})...")
+
+        Task.Run(Sub()
+                     Try
+                         Dim result = ExportReverser.TryReverseByDemangling(
+                             rawName, rva,
+                             AddressOf DisplayForm.ParseSignatureParameters,
+                             debugAction)
+                         If result Is Nothing Then
+                             result = ExportReverser.TryReverseByPrologueFromFile(
+                                 dllPath, rva,
+                                 If(String.IsNullOrEmpty(rawName), $"sub_{rva:X}", rawName),
+                                 debugAction)
+                         End If
+
+                         If result Is Nothing OrElse result.Function Is Nothing Then
+                             AppUtils.Log($"Reverse Params: could not recover a signature for {rawName}.")
+                             Return
+                         End If
+
+                         Dim displayName As String = If(rawName.StartsWith("?"),
+                                                        SymbolResolver.DemangleMsvc(rawName),
+                                                        result.Function.Name)
+                         Dim paramStr As String = FormatResolvedSignature(result.Function, displayName)
+
+                         Me.BeginInvoke(Sub()
+                                            Try
+                                                _resolvedFuncCache(rawName) = result.Function
+                                                If displayName IsNot Nothing AndAlso displayName <> rawName Then
+                                                    _resolvedFuncCache(displayName) = result.Function
+                                                End If
+                                                If Dgv2.Rows.Count > rowIndex Then
+                                                    Dgv2.Rows(rowIndex).Cells(0).Value = paramStr
+                                                End If
+                                                Dim methodLabel = If(result.Method = ExportReverser.ReverseMethod.Demangle,
+                                                                     "demangle", "prologue analysis")
+                                                AppUtils.Log($"Reverse Params ({methodLabel}): {paramStr}")
+                                                If Not String.IsNullOrEmpty(result.Notes) Then
+                                                    AppUtils.Log($"    Note: {result.Notes}")
+                                                End If
+                                            Catch ex As Exception
+                                                AppUtils.Log($"ERROR updating grid after reverse: {ex.Message}")
+                                            End Try
+                                        End Sub)
+                     Catch ex As Exception
+                         AppUtils.Log($"ERROR in Reverse Params for {rawName}: {ex.GetType.Name}: {ex.Message}")
+                     End Try
+                 End Sub)
+    End Sub
+
+    ' Resolve parameters for every function in the grid
+    Private Sub OnResolveAllClick(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+
+        Dim confirm = MessageBox.Show(
+            Me,
+            $"This will download/load the PDB for {IO.Path.GetFileName(CurrentModulePath)} and resolve all function signatures." &
+            vbCrLf & vbCrLf &
+            "First run may take around 30-60 seconds while symbols download. Continue?",
+            "Resolve All Parameters",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question)
+        If confirm = DialogResult.Yes Then
+            ResolveAllParameters(CurrentModulePath)
+        End If
+    End Sub
+
+    Private Async Sub ToolStripButtonHandles_Click(sender As Object, e As EventArgs) Handles ToolStripButtonHandles.Click
+        Await ShowProcHandles(CurrentProcessId)
+    End Sub
+
+    Private Async Sub ToolStripButtonModules_Click(sender As Object, e As EventArgs) Handles ToolStripButtonModules.Click
+        Await ShowProcModules(CurrentProcessId)
+    End Sub
+
+    Private Sub ToolStripButtonExportDgv2_Click(sender As Object, e As EventArgs) Handles ToolStripButtonExportDgv2.Click
+        Dim filepicker As New SaveFileDialog() With {
+            .Title = "Export Grid to JSON File",
+            .Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*",
+            .DefaultExt = "json",
+            .FileName = "grid.json",
+            .OverwritePrompt = True,
+            .AddExtension = True
+        }
+        If filepicker.ShowDialog(Me) = DialogResult.OK Then
+            Me.Cursor = Cursors.WaitCursor
+            Dim bRet = AppUtils.ExportDgvToJsonFile(filepicker.FileName, Dgv2, Me.Text)
+            Me.Cursor = Cursors.Default
+            If bRet = True Then
+                AppUtils.Log($"Exported grid to {filepicker.FileName}")
+            Else
+                AppUtils.Log($"Failed to export grid to {filepicker.FileName}")
+            End If
+        End If
+    End Sub
+
+    Private Sub Form2_FormClosed(sender As Object, e As EventArgs) Handles Me.FormClosed
+        _peInfoPath = ""
+        _cachedPe = Nothing
+        _cachedPePath = ""
+    End Sub
+
+    Private Sub Form2_ResizeBegin(sender As Object, e As EventArgs) Handles Me.ResizeBegin
+        Dgv2.Visible = False
+    End Sub
+
+    Private Sub Form2_ResizeEnd(sender As Object, e As EventArgs) Handles Me.ResizeEnd
+        Dgv2.Visible = True
+    End Sub
+
+    Private Async Sub ToolStripButtonThreads_Click(sender As Object, e As EventArgs) Handles ToolStripButtonThreads.Click
+        Await ViewThreads(CurrentProcessId)
+    End Sub
+
+    Private Async Sub ToolStripButtonNetwork_Click(sender As Object, e As EventArgs) Handles ToolStripButtonNetwork.Click
+        Await ViewNetworkConnections(CurrentProcessId)
+    End Sub
+
+    Private Sub ToolStripButtonSearch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonSearch.Click
+        Dim sRet As String = AppUtils.FindInDgv(Dgv2)
+        If Not String.IsNullOrEmpty(sRet) Then
+            AppUtils.Log(sRet)
+        End If
+    End Sub
+
+    Public Sub OpenOrViewPEInfo(procId As Integer)
+        If procId > 0 Then
+            Try
+                Using proc As Process = Process.GetProcessById(procId)
+                    Dim exePath As String = proc.MainModule?.FileName
+                    If Not String.IsNullOrWhiteSpace(exePath) Then
+                        Me.CurrentProcessId = procId
+                        ViewPeInfo(exePath, procId).FireAndForget()
+                        Return
+                    End If
+                End Using
+            Catch ex As Exception
+                AppUtils.Log($"Could not get path for PID {procId}: {ex.Message}")
+                Return
+            End Try
+        End If
+
+        ' No valid/selected process — open file picker
+        Using ofd As New OpenFileDialog()
+            ofd.Title = "Open PE File"
+            ofd.Filter = "PE Files (*.exe;*.dll;*.sys)|*.exe;*.dll;*.sys|All Files (*.*)|*.*"
+            Select Case ofd.ShowDialog(Me)
+                Case DialogResult.OK
+                    ViewPeInfo(ofd.FileName).FireAndForget()
+                Case DialogResult.Cancel
+                    AppUtils.Log("Open PE File canceled by user.")
+                Case Else
+                    AppUtils.Log("Unexpected dialog result when opening PE file.")
+            End Select
+        End Using
+    End Sub
+
+    Private Sub ToolStripButtonPEInfo_Click(sender As Object, e As EventArgs) Handles ToolStripButtonPEInfo.Click
+        OpenOrViewPEInfo(CurrentProcessId)
+    End Sub
+
+    Private Async Sub ToolStripButtonMemRegions_Click(sender As Object, e As EventArgs) Handles ToolStripButtonMemRegions.Click
+        Await MemRegionsToDgv3(CurrentProcessId)
+    End Sub
+
+    ' =========================================================================
+    ' Thread register popup — reads TID from selected Thread-view row (#8)
+    ' =========================================================================
+    Private Sub ViewThreadRegistersFromDgv(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim tidStr = Dgv2.CurrentRow.Cells("colTID").Value?.ToString()
+        Dim tid As UInteger
+        If Not UInteger.TryParse(tidStr, tid) Then
+            AppUtils.Log("Could not parse thread ID from selected row.")
+            Return
+        End If
+
+        Dim regs = XExeAndXDll.GetThreadRegisters(tid, CurrentProcessId, _log)
+        If Not regs.Success Then
+            AppUtils.Log($"GetThreadRegisters failed: {regs.ErrorMessage}")
+            Return
+        End If
+
+        Dim txt As New System.Text.StringBuilder()
+        txt.AppendLine($"Thread {tid}  —  PID {CurrentProcessId}")
+        txt.AppendLine()
+        txt.AppendLine($"  RIP = 0x{regs.Rip:X16}    RSP = 0x{regs.Rsp:X16}")
+        txt.AppendLine($"  RAX = 0x{regs.Rax:X16}    RBX = 0x{regs.Rbx:X16}")
+        txt.AppendLine($"  RCX = 0x{regs.Rcx:X16}    RDX = 0x{regs.Rdx:X16}")
+        txt.AppendLine($"  RBP = 0x{regs.Rbp:X16}    RSI = 0x{regs.Rsi:X16}")
+        txt.AppendLine($"  RDI = 0x{regs.Rdi:X16}    EFL = 0x{regs.EFlags:X8}")
+        txt.AppendLine($"  R8  = 0x{regs.R8:X16}    R9  = 0x{regs.R9:X16}")
+        txt.AppendLine($"  R10 = 0x{regs.R10:X16}    R11 = 0x{regs.R11:X16}")
+        txt.AppendLine($"  R12 = 0x{regs.R12:X16}    R13 = 0x{regs.R13:X16}")
+        txt.AppendLine($"  R14 = 0x{regs.R14:X16}    R15 = 0x{regs.R15:X16}")
+        txt.AppendLine($"  CS  = 0x{regs.SegCs:X4}")
+        ShowValuePreviewPopup($"Registers — TID {tid}", txt.ToString())
+    End Sub
+
+    Private Function GetSelectedTid() As UInteger
+        If Dgv2.CurrentRow Is Nothing Then Return 0UI
+        Dim tidStr = Dgv2.CurrentRow.Cells("colTID").Value?.ToString()
+        Dim tid As UInteger
+        Return If(UInteger.TryParse(tidStr, tid), tid, 0UI)
+    End Function
+
+    ' Walks the target thread's SEH chain and pushes the result into Dgv2
+    ' as a new "SehChain" view.  Bitness-aware: x86 targets get FS:[0]
+    ' walking, x64 targets get StackWalk64 + UNWIND_INFO decoding.  The
+    ' whole thing runs off the UI thread because both paths suspend the
+    ' target thread and read process memory, and the x64 path parses PE
+    ' headers on top of that.
+    Private Async Sub ThreadMenu_ShowSehChain(sender As Object, e As EventArgs)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI Then
+            AppUtils.Log("No thread selected.")
+            Return
+        End If
+        Await ShowSehChain(CurrentProcessId, tid)
+    End Sub
+
+    Public Async Function ShowSehChain(pid As Integer, tid As UInteger) As Task
+        Me.Text = $"SEH Chain — PID {pid} TID {tid}  [walking...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "SehChain"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colIdx", .HeaderText = "#", .Width = 40})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colKind", .HeaderText = "Kind", .Width = 60})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFrame", .HeaderText = "Frame VA", .Width = 160})
+        ' Every frame gets a module-attribution string, whether or not it
+        ' has an SEH handler.  Same firebrick rule as handler backing: if
+        ' the frame's PC lands in private RX pages (JIT / manual map /
+        ' shellcode), the row lights up.
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colFrameBacking", .HeaderText = "Frame Backing", .Width = 240})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFunc", .HeaderText = "Function VA", .Width = 160})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHandlerKind", .HeaderText = "Handler Kind", .Width = 130})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHandler", .HeaderText = "Handler VA", .Width = 160})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colHandlerBacking", .HeaderText = "Handler Backing", .Width = 260})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colNote", .HeaderText = "Note",
+            .MinimumWidth = 200,
+            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim debugAction As Action(Of String) = _log
+            Dim r As SehChainViewer.SehChainResult = Nothing
+            Await Task.Run(Sub() r = SehChainViewer.WalkSehChain(pid, tid, 64, debugAction))
+
+            If r Is Nothing Then
+                Me.Text = $"SEH Chain — PID {pid} TID {tid}  |  (no result)"
+                Return
+            End If
+            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+                AppUtils.Log($"SEH chain walk: {r.ErrorMessage}")
+                Me.Text = $"SEH Chain — PID {pid} TID {tid}  |  {r.ErrorMessage}"
+                Return
+            End If
+
+            Dim mods = SnapshotTargetModules(pid)
+            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            Dim rows As New List(Of DataGridViewRow)
+            Dim handlerCount As Integer = 0
+
+            For Each ent In r.Entries
+                Dim handlerStr As String = If(ent.HandlerAddress = 0UL, "—", $"0x{ent.HandlerAddress:X}")
+                Dim handlerBacking As String = ""
+                Dim handlerOutside As Boolean = False
+                If ent.HandlerAddress <> 0UL Then
+                    Dim loc = LocateAddressInModules(ent.HandlerAddress, mods)
+                    handlerBacking = loc.Text
+                    handlerOutside = loc.OutsideModules
+                End If
+
+                Dim frameBacking As String = ""
+                Dim frameOutside As Boolean = False
+                If ent.FrameAddress <> 0UL Then
+                    Dim frLoc = LocateAddressInModules(ent.FrameAddress, mods)
+                    frameBacking = frLoc.Text
+                    frameOutside = frLoc.OutsideModules
+                End If
+
+                Dim funcStr As String = If(ent.FunctionBeginAddress = 0UL, "", $"0x{ent.FunctionBeginAddress:X}")
+
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                ent.Index.ToString(),
+                                ent.Kind,
+                                $"0x{ent.FrameAddress:X}",
+                                frameBacking,
+                                funcStr,
+                                If(String.IsNullOrEmpty(ent.HandlerKind), "—", ent.HandlerKind),
+                                handlerStr,
+                                handlerBacking,
+                                ent.Note)
+                ' Two red-flag conditions:
+                '   * Handler VA in non-image memory — someone installed an
+                '     SEH handler pointing at private RX pages (classic
+                '     shellcode hooking pattern).
+                '   * Frame VA in non-image memory — the executing code
+                '     itself is JIT / manual-mapped / shellcode.  Same
+                '     level of "worth looking at" for a defender.
+                If handlerOutside OrElse frameOutside Then
+                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    row.DefaultCellStyle.Font = boldFont
+                End If
+                If ent.HasSehHandler Then handlerCount += 1
+                rows.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rows.Count > 0 Then Me.Dgv2.Rows.AddRange(rows.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Dim tibSuffix As String = ""
+            If r.Bitness = "x86" AndAlso r.TibExceptionListHead <> 0UL Then
+                tibSuffix = $"  |  FS:[0]=0x{r.TibExceptionListHead:X}"
+            End If
+            Me.Text = $"SEH Chain — PID {pid} TID {tid} ({r.Bitness})  |  " &
+                      $"{rows.Count} frame(s)  |  {handlerCount} with handler{tibSuffix}"
+            AppUtils.Log($"SEH chain for PID {pid} TID {tid}: {rows.Count} frame(s), {handlerCount} with handler.")
+        Catch ex As Exception
+            AppUtils.Log($"ShowSehChain error: {ex.Message}")
+            Me.Text = $"SEH Chain — PID {pid} TID {tid}  |  {ex.Message}"
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    Private Sub ThreadMenu_ShowWaitChain(sender As Object, e As EventArgs)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI Then
+            AppUtils.Log("No thread selected.")
+            Return
+        End If
+        Dim f As New WaitChainForm(tid) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 60)
+        }
+        f.Show()
+    End Sub
+
+    Private Sub ThreadMenu_ResolveStartAddr(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim addrStr = If(Dgv2.CurrentRow.Cells("colStart").Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(addrStr) Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim pid = CurrentProcessId
+        Task.Run(Function() HandleEnumerator.ResolveThreadStartAddress(pid, addrStr)) _
+            .ContinueWith(Sub(t)
+                              Me.Cursor = Cursors.Default
+                              Dim result = If(t.Exception IsNot Nothing, $"Error: {t.Exception.InnerException?.Message}", t.Result)
+                              AppUtils.Log($"[Resolve] {addrStr} → {result}")
+                              ShowValuePreviewPopup($"Start Address — {addrStr}", result)
+                          End Sub, TaskScheduler.FromCurrentSynchronizationContext())
+    End Sub
+
+    Private Sub ThreadMenu_Suspend(sender As Object, e As EventArgs)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI Then Return
+        Dim err = XExeAndXDll.SuspendThreadById(tid)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Suspended TID {tid}")
+            ViewThreads(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] SuspendThread TID {tid} failed: {err}")
+            MessageBox.Show(err, "Suspend Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub ThreadMenu_Resume(sender As Object, e As EventArgs)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI Then Return
+        Dim err = XExeAndXDll.ResumeThreadById(tid)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Resumed TID {tid}")
+            ViewThreads(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] ResumeThread TID {tid} failed: {err}")
+            MessageBox.Show(err, "Resume Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub ThreadMenu_Terminate(sender As Object, e As EventArgs)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI Then Return
+        Dim confirm = MessageBox.Show(
+            $"Terminate thread TID {tid}? This may crash or destabilize the process.",
+            "Confirm Terminate Thread",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+        If confirm <> DialogResult.Yes Then Return
+        Dim err = XExeAndXDll.TerminateThreadById(tid)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Terminated TID {tid}")
+            ViewThreads(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] TerminateThread TID {tid} failed: {err}")
+            MessageBox.Show(err, "Terminate Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    ' =========================================================================
+    ' Token info view (#6)
+    ' =========================================================================
+    Public Async Function ViewTokenInfo(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Token Info for PID: {pid}"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Token"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colField", .HeaderText = "Field", .Width = 180})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .Width = 450})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim info = Await Task.Run(Function() HandleEnumerator.GetProcessTokenInfo(pid, _log))
+            Dim rowList As New List(Of DataGridViewRow)
+
+            Dim addRow As Action(Of String, String) = Sub(field As String, value As String)
+                                                          Dim r As New DataGridViewRow()
+                                                          r.CreateCells(Dgv2, field, value)
+                                                          rowList.Add(r)
+                                                      End Sub
+
+            If Not info.Success Then
+                addRow("Error", info.ErrorMessage)
+            Else
+                addRow("User", $"{info.Domain}\{info.UserName}")
+                addRow("SID", info.Sid)
+                addRow("Integrity Level", info.IntegrityLevel)
+                addRow("Session ID", info.SessionId.ToString())
+                addRow("Token Type", info.TokenTypeName)
+                addRow("", "")
+                addRow("─── Privileges ───", $"({info.Privileges.Count} total)")
+                For Each priv In info.Privileges.OrderBy(Function(p) p.Name)
+                    Dim state As String = If(priv.Enabled, "Enabled", If(priv.EnabledDefault, "Default-Enabled", "Disabled"))
+                    addRow($"  {priv.Name}", state)
+                Next
+            End If
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+        Catch ex As Exception
+            AppUtils.Log($"ViewTokenInfo error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' Hook scan view (#2 / #3)
+    ' =========================================================================
+    Public Async Function ViewHookScan(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Hook Scan for PID: {pid}  [scanning...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "HookScan"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colModule", .HeaderText = "Module", .Width = 160})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFunction", .HeaderText = "Function", .Width = 220})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVA", .HeaderText = "VA", .Width = 140})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colType", .HeaderText = "Hook Type", .Width = 140})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBytes", .HeaderText = "First Bytes", .Width = 310})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim results = Await Task.Run(Function() XExeAndXDll.ScanForHooks(pid, _log, includeClean:=False))
+
+            Dim sorted = results.OrderByDescending(Function(r) r.IsHooked) _
+                                .ThenBy(Function(r) r.ModuleName) _
+                                .ThenBy(Function(r) r.FunctionName).ToList()
+
+            Dim rowList As New List(Of DataGridViewRow)
+            For Each h In sorted
+                Dim r As New DataGridViewRow()
+                r.CreateCells(Dgv2, h.ModuleName, h.FunctionName, $"0x{h.ExpectedVa:X}", h.HookType, h.FirstBytes)
+                If h.IsHooked Then
+                    r.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    r.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+                End If
+                rowList.Add(r)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Dim hookCount = results.Where(Function(r) r.IsHooked).Count()
+            Me.Text = $"Hook Scan — PID {pid}  |  {hookCount} hooked / {results.Count} exports scanned"
+        Catch ex As Exception
+            AppUtils.Log($"ViewHookScan error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' Process mitigations view — host-side probe of GetProcessMitigationPolicy
+    ' =========================================================================
+    ' No injection involved: MitigationsProbe.ProbeMitigations opens the
+    ' target with PROCESS_QUERY_INFORMATION and calls kernel32's
+    ' GetProcessMitigationPolicy directly.  Answers "why did LoadLibraryW
+    ' return NULL?" without needing to run any code inside the target — a
+    ' snippet-based diagnostic couldn't, since the same mitigations that
+    ' block injection block the snippet.  Rows whose decoded flags include a
+    ' known injection-blocker (CIG.MicrosoftSignedOnly, ACG.ProhibitDynamicCode,
+    ' ImageLoad.NoRemoteImages/NoLowMandatoryLabelImages, etc.) render
+    ' Firebrick + bold, same convention as ScanForHooks.
+    Public Async Function ViewMitigations(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Process Mitigations — PID {pid}  [querying...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Mitigations"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPolicy", .HeaderText = "Policy", .Width = 220})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colRaw", .HeaderText = "Raw Flags", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDecoded", .HeaderText = "Decoded", .Width = 320})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNotes", .HeaderText = "Notes", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim results = Await Task.Run(Function() MitigationsProbe.ProbeMitigations(pid, _log))
+
+            If results.Count = 0 Then
+                Me.Text = $"Process Mitigations — PID {pid}  |  could not open process (protected? insufficient privileges?)"
+                Return
+            End If
+
+            Dim rowList As New List(Of DataGridViewRow)()
+            Dim concernCount As Integer = 0
+            For Each m In results
+                Dim r As New DataGridViewRow()
+                If m.QueryOk Then
+                    r.CreateCells(Dgv2, m.PolicyName, $"0x{m.RawFlags:X8}", m.Decoded, m.Notes)
+                Else
+                    r.CreateCells(Dgv2, m.PolicyName, "-", $"(query failed, err=0x{m.LastError:X})", m.Notes)
+                End If
+                If m.InjectionConcern Then
+                    r.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    r.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+                    concernCount += 1
+                End If
+                rowList.Add(r)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            If concernCount > 0 Then
+                Me.Text = $"Process Mitigations — PID {pid}  |  {concernCount} injection-affecting mitigation(s) active"
+            Else
+                Me.Text = $"Process Mitigations — PID {pid}  |  no injection-affecting mitigations detected"
+            End If
+        Catch ex As Exception
+            AppUtils.Log($"ViewMitigations error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' VEH view — target's vectored exception / continue handlers
+    ' =========================================================================
+    ' Backing enumeration is VehViewer.EnumerateVeh; this function only owns
+    ' the UI switching and address→module resolution.  Entries whose decoded
+    ' handler lands OUTSIDE any loaded module (JIT, manual map, shellcode)
+    ' get Firebrick + bold, matching the Scan-for-Hooks style.
+    Public Async Function VectoredHandlersToDgv3(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Vectored Exception Handlers — PID {pid}  [enumerating...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Veh"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colIdx", .HeaderText = "#", .Width = 40})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colKind", .HeaderText = "List", .Width = 90})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colRefs", .HeaderText = "Refs", .Width = 55})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNode", .HeaderText = "Node VA", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colEnc", .HeaderText = "Encoded", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDec", .HeaderText = "Decoded Handler", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colWhere", .HeaderText = "Location", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r As VehViewer.VehResult = Nothing
+            Await Task.Run(Sub() r = VehViewer.EnumerateVeh(pid, _log))
+
+            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+                AppUtils.Log($"VectoredHandlersToDgv3: {r.ErrorMessage}")
+                Me.Text = $"Vectored Exception Handlers — PID {pid}  |  {r.ErrorMessage}"
+                Return
+            End If
+
+            Dim mods = SnapshotTargetModules(pid)
+            Dim rowList As New List(Of DataGridViewRow)
+            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+
+            For Each h In r.Handlers
+                Dim location = LocateAddressInModules(h.DecodedHandler, mods)
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                h.Index.ToString(),
+                                h.Kind,
+                                h.RefCount.ToString(),
+                                $"0x{h.NodeAddress:X}",
+                                $"0x{h.EncodedHandler:X}",
+                                $"0x{h.DecodedHandler:X}",
+                                location.Text)
+                If location.OutsideModules Then
+                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    row.DefaultCellStyle.Font = boldFont
+                End If
+                rowList.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Dim flagged = rowList.Where(Function(rr) rr.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick).Count()
+            Me.Text = $"Vectored Exception Handlers — PID {pid}  |  {r.Handlers.Count} handler(s)  |  {flagged} non-image  |  Cookie=0x{r.ProcessCookie:X}  |  VehHead=0x{r.VehListEntryVa:X}  |  VchHead=0x{r.VchListEntryVa:X}"
+        Catch ex As Exception
+            AppUtils.Log($"VectoredHandlersToDgv3 error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' SEH view — target's dynamic function tables (RtlpDynamicFunctionTable)
+    ' =========================================================================
+    ' Complements the VEH view: shows every RtlAddFunctionTable /
+    ' RtlInstallFunctionTableCallback registration in the target.  Rows
+    ' whose [MinAddress, MaxAddress] range is not backed by any loaded
+    ' module get Firebrick — that's the manual-map / JIT signature.
+    Public Async Function SehTablesToDgv3(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"SEH Function Tables — PID {pid}  [enumerating...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "SehTable"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colIdx", .HeaderText = "#", .Width = 40})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colType", .HeaderText = "Type", .Width = 130})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMin", .HeaderText = "MinAddress", .Width = 130})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMax", .HeaderText = "MaxAddress", .Width = 130})
+        ' HMODULE for image-registered tables (RF_SORTED / RF_UNSORTED loaded
+        ' from a DLL's .pdata section); 0 for dynamic ones (RF_CALLBACK /
+        ' RF_KERNEL_DYNAMIC).  Making it explicit turns "is this legit image
+        ' code or a runtime-installed handler?" into a glance rather than an
+        ' inference from Type + FunctionTable overlap.
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBase", .HeaderText = "Base HMODULE", .Width = 170})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colCount", .HeaderText = "Entries", .Width = 60})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTable", .HeaderText = "Function Table", .Width = 130})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colCallback", .HeaderText = "Callback", .Width = 120})
+        ' Symbolic resolution of the Callback address against the target's
+        ' loaded modules.  Empty for RF_SORTED/RF_UNSORTED entries (they have
+        ' no callback); "coreclr.dll+0x1CF00" or similar for RF_CALLBACK
+        ' entries — that's how the operator identifies the CLR-owned rows at
+        ' a glance without having to memorize the raw runtime address.
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colCallbackBacking",
+            .HeaderText = "Callback Backing",
+            .Width = 220
+        })
+        ' MinimumWidth guarantees Backing stays readable even when Fill's remaining-space
+        ' calculation gets squeezed (DPI scaling / scrollbars / toolstrip padding).
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colWhere",
+            .HeaderText = "Backing",
+            .MinimumWidth = 320,
+            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+        })
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r As SehViewer.SehTableResult = Nothing
+            Await Task.Run(Sub() r = SehViewer.EnumerateDynamicFunctionTables(pid, _log))
+
+            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+                AppUtils.Log($"SehTablesToDgv3: {r.ErrorMessage}")
+                Me.Text = $"SEH Function Tables — PID {pid}  |  {r.ErrorMessage}"
+                Return
+            End If
+
+            _sehModulesSnapshot = SnapshotTargetModules(pid)
+            Dim mods = _sehModulesSnapshot
+            Dim rowList As New List(Of DataGridViewRow)
+            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+
+            For Each t In r.Tables
+                Dim location = LocateAddressInModules(t.MinimumAddress, mods)
+                ' The range covers [MinAddress, MaxAddress).  Suspect if the
+                ' start isn't inside any module — a JIT-registered table
+                ' points at private RX pages, exactly what a manual mapper
+                ' produces.
+                ' The Callback field is only meaningful for RF_CALLBACK entries.
+                ' RF_SORTED / RF_UNSORTED tables don't have a callback at all,
+                ' and RF_KERNEL_DYNAMIC entries share the union slot with
+                ' unrelated data — the enumerator can hand back garbage that
+                ' happens to resolve to a real module or look like a UTF-16
+                ' string ("wtrew…"), both of which mislead at a glance.  For
+                ' anything that isn't RF_CALLBACK, blank both columns so only
+                ' authentic runtime-owned callbacks light up.
+                Dim isCallbackKind As Boolean = (t.TypeCode = 2UI)  ' 2 = RF_CALLBACK
+                Dim callbackStr As String = ""
+                Dim callbackBacking As String = ""
+                Dim callbackOutsideModules As Boolean = False
+                If isCallbackKind Then
+                    callbackStr = If(t.Callback = 0UL, "—", $"0x{t.Callback:X}")
+                    If t.Callback <> 0UL Then
+                        Dim cbLoc = LocateAddressInModules(t.Callback, mods)
+                        callbackBacking = cbLoc.Text
+                        callbackOutsideModules = cbLoc.OutsideModules
+                    End If
+                End If
+
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                t.Index.ToString(),
+                                SehViewer.TypeCodeName(t.TypeCode),
+                                $"0x{t.MinimumAddress:X}",
+                                $"0x{t.MaximumAddress:X}",
+                                FormatBaseAddress(t.BaseAddress, mods),
+                                t.EntryCount.ToString(),
+                                $"0x{t.FunctionTable:X}",
+                                callbackStr,
+                                callbackBacking,
+                                location.Text)
+                ' Two independent red-flag signals:
+                '   1. The covered code range (MinAddress) doesn't live in
+                '      any loaded module — private RX pages / JIT / manual map.
+                '   2. The callback itself doesn't live in any loaded module
+                '      — someone called RtlInstallFunctionTableCallback with
+                '      a callback pointer in unbacked memory.  That is real
+                '      IOC territory (only real runtimes install into their
+                '      own DLL's code).
+                If location.OutsideModules OrElse callbackOutsideModules Then
+                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    row.DefaultCellStyle.Font = boldFont
+                End If
+                rowList.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Dim flagged = rowList.Where(Function(rr) rr.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick).Count()
+            ' ListHead lives in the pre-suffix portion so the JIT filter's
+            ' RefreshSehTitleFromVisibility (which strips everything after the
+            ' first " | ") preserves it across toggles.  Otherwise the head
+            ' VA would vanish on the first filter click.
+            Me.Text = $"SEH Function Tables — PID {pid} (ListHead=0x{r.TableHeadVa:X})  |  {r.Tables.Count} table(s)  |  {flagged} non-image"
+        Catch ex As Exception
+            AppUtils.Log($"SehTablesToDgv3 error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' Shared helper: snapshot the target's loaded modules as [base, end) ranges
+    ' sorted by base, so LocateAddressInModules can do a linear or bisected
+    ' lookup without re-enumerating for every row.
+    Private Structure ModuleRange
+        Public Base As ULong
+        Public [End] As ULong
+        Public Name As String
+    End Structure
+
+    Private Function SnapshotTargetModules(pid As Integer) As List(Of ModuleRange)
+        Dim ranges As New List(Of ModuleRange)
+        Try
+            Using p = Process.GetProcessById(pid)
+                For Each m As ProcessModule In p.Modules
+                    ranges.Add(New ModuleRange With {
+                        .Base = CULng(m.BaseAddress.ToInt64()),
+                        .End = CULng(m.BaseAddress.ToInt64()) + CULng(m.ModuleMemorySize),
+                        .Name = m.ModuleName
+                    })
+                Next
+            End Using
+        Catch
+            ' Access denied on modules (protected / PPL target) — grid falls
+            ' back to raw addresses.  Nothing is flagged "non-image" in that
+            ' case, which is the safe default.
+        End Try
+        ranges.Sort(Function(a, b) a.Base.CompareTo(b.Base))
+        Return ranges
+    End Function
+
+    Private Function LocateAddressInModules(addr As ULong, mods As List(Of ModuleRange)) _
+                                          As (Text As String, OutsideModules As Boolean)
+        If addr = 0UL Then Return ("(null)", False)
+        If mods Is Nothing OrElse mods.Count = 0 Then Return ($"0x{addr:X}", False)
+        For Each m In mods
+            If addr >= m.Base AndAlso addr < m.End Then
+                Return ($"{m.Name}+0x{addr - m.Base:X}", False)
+            End If
+        Next
+        Return ("(non-image — JIT / manual map / shellcode)", True)
+    End Function
+
+    ' Formats a BaseAddress / HMODULE for the SEH grid.  0 (the RF_CALLBACK
+    ' and RF_KERNEL_DYNAMIC case) becomes "—".  An exact base match against
+    ' a loaded module drops the "+0x0" suffix so the cell reads "ntdll.dll"
+    ' rather than "ntdll.dll+0x0".  Anything else falls back to whatever
+    ' LocateAddressInModules produces.
+    Private Function FormatBaseAddress(baseAddr As ULong, mods As List(Of ModuleRange)) As String
+        If baseAddr = 0UL Then Return "—"
+        Dim loc = LocateAddressInModules(baseAddr, mods)
+        If loc.Text.EndsWith("+0x0") Then Return loc.Text.Substring(0, loc.Text.Length - 4)
+        Return loc.Text
+    End Function
+
+    ' ── VEH / SEH context-menu handlers ──────────────────────────────────────
+    ' Both views share a "read live memory, disassemble or hex-edit it" pattern
+    ' because the target address may be inside a module (disk-file disasm
+    ' would also work) or in private RX pages (only live read works).  Using
+    ' the memory path for both keeps them consistent and correct.
+
+    Private Async Sub VehMenu_Disassemble(sender As Object, e As EventArgs)
+        Await DisassembleTargetAddress(GetCellHex("colDec"), "VEH decoded handler")
+    End Sub
+
+    Private Async Sub VehMenu_HexEditor(sender As Object, e As EventArgs)
+        Await OpenTargetAddressInHex(GetCellHex("colDec"), "VEH decoded handler")
+    End Sub
+
+    Private Async Sub SehChainMenu_DisassembleHandler(sender As Object, e As EventArgs)
+        Await DisassembleTargetAddress(GetCellHex("colHandler"), "SEH chain handler")
+    End Sub
+
+    Private Async Sub SehChainMenu_HexHandler(sender As Object, e As EventArgs)
+        Await OpenTargetAddressInHex(GetCellHex("colHandler"), "SEH chain handler")
+    End Sub
+
+    Private Async Sub SehMenu_Disassemble(sender As Object, e As EventArgs)
+        Await DisassembleTargetAddress(GetCellHex("colMin"), "SEH dynamic table")
+    End Sub
+
+    ' Reads colCallback (the RF_CALLBACK entry's callback pointer, which for
+    ' healthy managed processes lands inside coreclr.dll / clr.dll and for
+    ' non-image rows is exactly the "who installed this?" question the
+    ' operator wants to answer next) and disassembles at that VA.  The menu
+    ' item is only offered on RF_CALLBACK rows, so parsing should always
+    ' succeed; if it fails, DisassembleTargetAddress logs a clean error.
+    Private Async Sub SehMenu_DisassembleCallback(sender As Object, e As EventArgs)
+        Await DisassembleTargetAddress(GetCellHex("colCallback"), "SEH RF_CALLBACK handler")
+    End Sub
+
+    Private Async Sub SehMenu_HexEditor(sender As Object, e As EventArgs)
+        Await OpenTargetAddressInHex(GetCellHex("colMin"), "SEH dynamic table")
+    End Sub
+
+    ' Fingerprints a row as a CoreCLR JIT stub registration.  Every JIT stub
+    ' registers a single RUNTIME_FUNCTION for a single code page and embeds
+    ' the RUNTIME_FUNCTION table INSIDE that code page — so FunctionTable
+    ' lands between MinAddress and MaxAddress.  Combined with Type=
+    ' RF_KERNEL_DYNAMIC and Entries=1, this catches the CoreCLR pattern
+    ' cleanly without false-positiving on real single-entry registrations
+    ' (those keep their FunctionTable in a separate .pdata region).
+    Private Function IsCoreClrJitRow(row As DataGridViewRow) As Boolean
+        If row Is Nothing Then Return False
+        Dim tType = If(row.Cells("colType").Value?.ToString(), "")
+        Dim entries = If(row.Cells("colCount").Value?.ToString(), "")
+        If tType <> "RF_KERNEL_DYNAMIC" OrElse entries <> "1" Then Return False
+
+        Dim minStr = If(row.Cells("colMin").Value?.ToString(), "")
+        Dim maxStr = If(row.Cells("colMax").Value?.ToString(), "")
+        Dim tblStr = If(row.Cells("colTable").Value?.ToString(), "")
+        Dim minV As ULong = 0UL, maxV As ULong = 0UL, tblV As ULong = 0UL
+        If Not TryParseHexUL(minStr, minV) Then Return False
+        If Not TryParseHexUL(maxStr, maxV) Then Return False
+        If Not TryParseHexUL(tblStr, tblV) Then Return False
+        Return tblV >= minV AndAlso tblV < maxV
+    End Function
+
+    ' Filters the System Named Pipes grid to rows whose Owner PID matches
+    ' CurrentProcessId (the process the user right-clicked on before opening
+    ' the "All Named Pipes" view).  Toggles: if any row is currently hidden,
+    ' shows everything again; otherwise hides every row that isn't owned by
+    ' the current PID.  Title bar reflects the filter state so the user
+    ' knows they're looking at a subset.
+    Private Sub SystemPipesMenu_ToggleFilterToCurrentPid(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then Return
+
+        Dim currentlyFiltered As Boolean = False
+        For Each rr As DataGridViewRow In Dgv2.Rows
+            If Not rr.Visible Then
+                currentlyFiltered = True
+                Exit For
+            End If
+        Next
+
+        Dim pidStr As String = CurrentProcessId.ToString()
+        Dim shown As Integer = 0
+        Dim hidden As Integer = 0
+
+        Dgv2.SuspendLayout()
+        Try
+            If currentlyFiltered Then
+                For Each rr As DataGridViewRow In Dgv2.Rows
+                    rr.Visible = True
+                    shown += 1
+                Next
+            Else
+                For Each rr As DataGridViewRow In Dgv2.Rows
+                    Dim owner = If(rr.Cells("colPid").Value?.ToString(), "")
+                    If owner = pidStr Then
+                        rr.Visible = True
+                        shown += 1
+                    Else
+                        rr.Visible = False
+                        hidden += 1
+                    End If
+                Next
+            End If
+        Finally
+            Dgv2.ResumeLayout()
+        End Try
+
+        ' Rebuild title suffix in the same shape the SEH view uses so the
+        ' pattern is consistent across grids with filter state.
+        Dim baseTitle As String = Me.Text
+        Dim bar As Integer = baseTitle.IndexOf(" | ")
+        If bar > 0 Then baseTitle = baseTitle.Substring(0, bar)
+        If currentlyFiltered Then
+            Me.Text = $"{baseTitle}  |  {shown} pipe(s)"
+        Else
+            Me.Text = $"{baseTitle}  |  {shown} shown  |  {hidden} hidden (not owned by PID {pidStr})"
+        End If
+        AppUtils.Log(
+            If(currentlyFiltered,
+               $"System pipes view: filter cleared, showing all {shown} pipe(s).",
+               $"System pipes view: filtered to PID {pidStr} — {shown} shown, {hidden} hidden."))
+    End Sub
+
+    Private Function TryParseHexUL(s As String, ByRef value As ULong) As Boolean
+        value = 0UL
+        If String.IsNullOrEmpty(s) Then Return False
+        If s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then s = s.Substring(2)
+        Return ULong.TryParse(s, Globalization.NumberStyles.HexNumber,
+                              Globalization.CultureInfo.InvariantCulture, value)
+    End Function
+
+    ' Fingerprints a row as a CoreCLR *JIT code heap* — the larger, callback-
+    ' driven kind that actually holds JIT-compiled method bodies (as opposed
+    ' to the per-method precode stubs matched by IsCoreClrJitRow above).
+    ' Every such registration:
+    '   * uses RF_CALLBACK (the OS asks the CLR "what's the unwind info for
+    '     this RIP?" via a static callback rather than a pre-materialized
+    '     RUNTIME_FUNCTION table),
+    '   * has that callback pointing at a well-known function inside the
+    '     .NET runtime module — coreclr.dll on modern .NET, clr.dll on
+    '     .NET Framework.
+    ' Resolving the callback address to a module is done via the snapshot
+    ' cached in _sehModulesSnapshot when the grid was populated; if that
+    ' snapshot is unavailable (target died / access denied), the classifier
+    ' returns False and no rows get hidden.
+    Private Function IsCoreClrJitHeapRow(row As DataGridViewRow) As Boolean
+        If row Is Nothing Then Return False
+
+        Dim tType = If(row.Cells("colType").Value?.ToString(), "")
+        If tType <> "RF_CALLBACK" Then Return False
+
+        ' Read the resolved Callback Backing string that SehTablesToDgv3 has
+        ' already produced.  Reusing it (instead of re-parsing colCallback and
+        ' walking the module snapshot) keeps the classifier consistent with
+        ' what the user sees in the grid and drops the runtime dependency on
+        ' _sehModulesSnapshot at toggle-time.
+        Dim backing = If(row.Cells("colCallbackBacking").Value?.ToString(), "")
+        If String.IsNullOrEmpty(backing) Then Return False
+        Return backing.StartsWith("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
+               backing.StartsWith("clr.dll", StringComparison.OrdinalIgnoreCase)
+    End Function
+
+    ' Toggles visibility of every CoreCLR-JIT-stub-looking row and refreshes
+    ' the title bar.  The two JIT filters (stubs + code heaps) are independent
+    ' — either or both can be active — and the title-update helper reflects
+    ' whatever the current visibility state is, so the two toggles compose
+    ' cleanly without stomping each other's suffix.
+    Private Sub SehMenu_ToggleJitStubs(sender As Object, e As EventArgs)
+        Dim currentlyHidden As Boolean = False
+        For Each rr As DataGridViewRow In Dgv2.Rows
+            If Not rr.Visible AndAlso IsCoreClrJitRow(rr) Then
+                currentlyHidden = True
+                Exit For
+            End If
+        Next
+        Dim hide As Boolean = Not currentlyHidden
+
+        Dim jitCount As Integer = 0
+        Dgv2.SuspendLayout()
+        Try
+            For Each rr As DataGridViewRow In Dgv2.Rows
+                If IsCoreClrJitRow(rr) Then
+                    rr.Visible = Not hide
+                    jitCount += 1
+                End If
+            Next
+        Finally
+            Dgv2.ResumeLayout()
+        End Try
+
+        RefreshSehTitleFromVisibility()
+        AppUtils.Log($"SEH view: {If(hide, "hidden", "shown")} {jitCount} CoreCLR JIT stub(s).")
+    End Sub
+
+    Private Sub SehMenu_ToggleJitCodeHeaps(sender As Object, e As EventArgs)
+        If _sehModulesSnapshot Is Nothing OrElse _sehModulesSnapshot.Count = 0 Then
+            AppUtils.Log("SEH view: no module snapshot available (target inaccessible), " &
+                         "cannot classify JIT code heaps.")
+            Return
+        End If
+
+        Dim currentlyHidden As Boolean = False
+        For Each rr As DataGridViewRow In Dgv2.Rows
+            If Not rr.Visible AndAlso IsCoreClrJitHeapRow(rr) Then
+                currentlyHidden = True
+                Exit For
+            End If
+        Next
+        Dim hide As Boolean = Not currentlyHidden
+
+        Dim heapCount As Integer = 0
+        Dgv2.SuspendLayout()
+        Try
+            For Each rr As DataGridViewRow In Dgv2.Rows
+                If IsCoreClrJitHeapRow(rr) Then
+                    rr.Visible = Not hide
+                    heapCount += 1
+                End If
+            Next
+        Finally
+            Dgv2.ResumeLayout()
+        End Try
+
+        RefreshSehTitleFromVisibility()
+        AppUtils.Log($"SEH view: {If(hide, "hidden", "shown")} {heapCount} CoreCLR JIT code heap(s).")
+    End Sub
+
+    ' Rebuilds the SEH-view title suffix from the current row-visibility
+    ' state.  Called by both JIT toggles so their tallies compose — a user
+    ' can hide both filters and see e.g. "20 shown | 72 stub(s) hidden | 15
+    ' heap(s) hidden".  The stub and heap classifiers are mutually exclusive
+    ' by construction (one requires RF_KERNEL_DYNAMIC, the other RF_CALLBACK)
+    ' so the same row is never double-counted.
+    Private Sub RefreshSehTitleFromVisibility()
+        Dim shown As Integer = 0
+        Dim stubsHidden As Integer = 0
+        Dim heapsHidden As Integer = 0
+        For Each rr As DataGridViewRow In Dgv2.Rows
+            If rr.Visible Then
+                shown += 1
+            Else
+                If IsCoreClrJitRow(rr) Then
+                    stubsHidden += 1
+                ElseIf IsCoreClrJitHeapRow(rr) Then
+                    heapsHidden += 1
+                End If
+            End If
+        Next
+
+        Dim baseTitle As String = Me.Text
+        Dim bar As Integer = baseTitle.IndexOf(" | ")
+        If bar > 0 Then baseTitle = baseTitle.Substring(0, bar)
+
+        Dim sb As New System.Text.StringBuilder(baseTitle)
+        sb.Append($"  |  {shown} shown")
+        If stubsHidden > 0 Then sb.Append($"  |  {stubsHidden} CoreCLR JIT stub(s) hidden")
+        If heapsHidden > 0 Then sb.Append($"  |  {heapsHidden} CoreCLR JIT code heap(s) hidden")
+        Me.Text = sb.ToString()
+    End Sub
+
+    Private Function GetCellHex(colName As String) As ULong
+        If Dgv2.CurrentRow Is Nothing Then Return 0UL
+        Dim s = If(Dgv2.CurrentRow.Cells(colName).Value?.ToString(), "")
+        If s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then s = s.Substring(2)
+        Dim v As ULong = 0UL
+        ULong.TryParse(s, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, v)
+        Return v
+    End Function
+
+    Private Async Function DisassembleTargetAddress(addr As ULong, label As String) As Task
+        If addr = 0UL Then
+            AppUtils.Log($"{label}: address is 0.")
+            Return
+        End If
+        Const ReadBytes As Integer = 256
+        Me.Cursor = Cursors.WaitCursor
+        Dim pid = CurrentProcessId
+        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
+        Try
+            Await Task.Run(Sub()
+                               Dim baseHex = $"0x{addr:X}"
+                               Dim res = XExeAndXDll.ReadMemoryRegion(pid, baseHex, ReadBytes)
+                               If res.Data Is Nothing Then Throw New Exception(res.ErrorMessage)
+                               instrs = PeInspector.DisassembleBytes(res.Data, addr, 64, 0, -1, _log)
+                               If instrs Is Nothing OrElse instrs.Count = 0 Then
+                                   Throw New Exception("No instructions decoded.")
+                               End If
+                           End Sub)
+        Catch ex As Exception
+            AppUtils.Log($"{label} disassemble: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        ShowDisassemblyForm(instrs, $"{label} @ 0x{addr:X}", Nothing)
+    End Function
+
+    Private Async Function OpenTargetAddressInHex(addr As ULong, label As String) As Task
+        If addr = 0UL Then
+            AppUtils.Log($"{label}: address is 0.")
+            Return
+        End If
+        Const ReadBytes As Integer = 4096
+        Me.Cursor = Cursors.WaitCursor
+        Dim pid = CurrentProcessId
+        Dim bytes As Byte() = Nothing
+        Try
+            Await Task.Run(Sub()
+                               Dim baseHex = $"0x{addr:X}"
+                               Dim res = XExeAndXDll.ReadMemoryRegion(pid, baseHex, ReadBytes)
+                               If res.Data Is Nothing Then Throw New Exception(res.ErrorMessage)
+                               bytes = res.Data
+                           End Sub)
+        Catch ex As Exception
+            AppUtils.Log($"{label} hex-edit: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        Dim title As String = $"{label} — PID {pid}  @  0x{addr:X16}"
+        Dim f As New HexEditorForm With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadBytes(bytes, title, CLng(addr), pid)
+    End Function
+
+    ' =========================================================================
+    ' Window enumeration view (#10)
+    ' =========================================================================
+    Public Async Function ViewWindowList(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Windows for PID: {pid}"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Windows"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHwnd", .HeaderText = "HWND", .Width = 120})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTitle", .HeaderText = "Title", .Width = 220})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colClass", .HeaderText = "Class", .Width = 180})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVisible", .HeaderText = "Visible", .Width = 70})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSize", .HeaderText = "Size", .Width = 110})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPos", .HeaderText = "Position", .Width = 110})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStyle", .HeaderText = "Style", .Width = 120})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colExStyle", .HeaderText = "ExStyle", .Width = 120})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim windows = Await Task.Run(Function() HandleEnumerator.EnumerateProcessWindows(pid, _log))
+            Dim rowList As New List(Of DataGridViewRow)
+            For Each w In windows
+                Dim r As New DataGridViewRow()
+                r.CreateCells(Dgv2,
+                    w.Handle,
+                    w.Title,
+                    w.ClassName,
+                    If(w.IsVisible, "Yes", "No"),
+                    $"{w.Width}x{w.Height}",
+                    $"({w.X}, {w.Y})",
+                    w.Style,
+                    w.ExStyle)
+                rowList.Add(r)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+            Me.Text = $"Windows — PID {pid}  |  {windows.Count} window(s)"
+        Catch ex As Exception
+            AppUtils.Log($"ViewWindowList error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' Heap block view (#15)
+    ' =========================================================================
+    Public Async Function ViewHeap(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Heap Blocks for PID: {pid}  [enumerating...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Heap"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHeapId", .HeaderText = "Heap ID", .Width = 130})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colAddress", .HeaderText = "Address", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSize", .HeaderText = "Size (bytes)", .Width = 120})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFlags", .HeaderText = "Flags", .Width = 120})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            ' Heap32Next can be slow enough on a heap-heavy process that the scan
+            ' looks hung with no feedback — this nudges the title bar every couple
+            ' thousand blocks so it's visibly still moving. BeginInvoke (not Invoke)
+            ' because the background thread doesn't need to wait for it, and a
+            ' disposed-form race just means the update is silently dropped.
+            Dim onProgress As Action(Of Integer) =
+                Sub(count As Integer)
+                    If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
+                    Try
+                        Me.BeginInvoke(Sub() Me.Text = $"Heap Blocks for PID: {pid}  [enumerating... {count:N0} so far]")
+                    Catch
+                        ' Form closed between the check above and the call — nothing to update.
+                    End Try
+                End Sub
+
+            ' Row materialization (CreateCells + string formatting for up to 50k rows)
+            ' moved into the same Task.Run as the enumeration itself — for a large heap
+            ' this loop is real CPU work, and running it after the Await would put it
+            ' back on the UI thread with nothing to keep the message pump alive. This
+            ' is safe because Dgv2's Columns are set up synchronously above, before
+            ' Task.Run starts, and nothing else touches Dgv2 until AddRange below.
+            Dim scanResult = Await Task.Run(
+                Function()
+                    Dim blocksInner = HandleEnumerator.EnumerateHeapBlocks(
+                        pid, maxBlocks:=50000, debugAction:=_log, onProgress:=onProgress)
+                    Dim rows As New List(Of DataGridViewRow)
+                    For Each b In blocksInner
+                        Dim r As New DataGridViewRow()
+                        r.CreateCells(Dgv2,
+                            $"0x{b.HeapId:X}",
+                            $"0x{b.Address:X}",
+                            b.BlockSize.ToString(),
+                            b.FlagsText)
+                        rows.Add(r)
+                    Next
+                    Return (count:=blocksInner.Count, rows:=rows)
+                End Function)
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If scanResult.rows.Count > 0 Then Me.Dgv2.Rows.AddRange(scanResult.rows.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+            Me.Text = $"Heap Blocks — PID {pid}  |  {scanResult.count} blocks{If(scanResult.count >= 50000, " (capped at 50k)", "")}"
+        Catch ex As Exception
+            AppUtils.Log($"ViewHeap error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' Module integrity check view (#13)
+    ' =========================================================================
+    Public Async Function ViewModuleIntegrity(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Module Integrity — PID {pid}  [checking...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "ModuleIntegrity"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colModule", .HeaderText = "Module", .Width = 160})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBase", .HeaderText = "Base", .Width = 140})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colChecked", .HeaderText = "Bytes Checked", .Width = 120})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMismatch", .HeaderText = "Mismatches", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNote", .HeaderText = "Note", .Width = 320})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim results = Await Task.Run(Function() HandleEnumerator.CheckModuleIntegrity(pid, _log))
+            _integrityResults = results
+
+            Dim sorted = results.OrderByDescending(Function(r) r.IsTampered).ThenBy(Function(r) r.ModuleName).ToList()
+
+            Dim rowList As New List(Of DataGridViewRow)
+            For Each m In sorted
+                Dim r As New DataGridViewRow()
+                r.CreateCells(Dgv2,
+                    m.ModuleName,
+                    m.BaseAddress,
+                    If(m.IsTampered, "TAMPERED", "Clean"),
+                    If(m.BytesChecked > 0, m.BytesChecked.ToString(), "—"),
+                    If(m.BytesMismatch > 0, m.BytesMismatch.ToString(), "0"),
+                    m.Note)
+                If m.IsTampered Then
+                    r.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    r.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+                End If
+                rowList.Add(r)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Dim tampered = results.Where(Function(r) r.IsTampered).Count()
+            Me.Text = $"Module Integrity — PID {pid}  |  {tampered} tampered / {results.Count} modules"
+        Catch ex As Exception
+            AppUtils.Log($"ViewModuleIntegrity error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' "Process ▾" dropdown handlers — mirror the MainAppForm context menu
+    ' items but operate on the currently loaded process (CurrentProcessId).
+    ' =========================================================================
+
+    Private Function GetCurrentProcName() As String
+        If CurrentProcessId <= 0 Then Return "Unknown"
+        Try
+            Using proc = Process.GetProcessById(CurrentProcessId)
+                Return proc.ProcessName
+            End Using
+        Catch
+            Return "Unknown"
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' Handle view handlers
+    ' =========================================================================
+    Private Sub HandleMenu_OpenInExplorer(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim name = If(Dgv2.CurrentRow.Cells(3)?.Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(name) Then Return
+        Try
+            Process.Start(New ProcessStartInfo("explorer.exe", $"/select,""{name}""") With {.UseShellExecute = True})
+        Catch ex As Exception
+            AppUtils.Log($"Open in Explorer failed: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub HandleMenu_ViewPeInfo(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim name = If(Dgv2.CurrentRow.Cells(3)?.Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(name) OrElse Not IO.File.Exists(name) Then
+            AppUtils.Log($"File not found: {name}")
+            Return
+        End If
+        ViewPeInfo(name).FireAndForget()
+    End Sub
+
+    ' =========================================================================
+    ' MemRegion view handlers
+    ' =========================================================================
+
+    ' Recolors any row where Type == "PRV" AND Protection contains "EXECUTE" in
+    ' Firebrick + bold — matching the style Scan for Hooks uses for hooked
+    ' entries.  MEM_PRIVATE with executable protection is the canonical
+    ' fingerprint of a manually mapped image (reflective loader, packed
+    ' stage, shellcode allocation); every legitimately loaded module is
+    ' MEM_IMAGE.  Not a definitive verdict — JITs (CLR, V8, Java) also
+    ' produce private RX pages — but a strong first-pass filter for
+    ' anomalous executable memory.
+    Private Sub MemRegMenu_HighlightAnomalousRx(sender As Object, e As EventArgs)
+        Dim flagged As Integer = 0
+        Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+        For Each row As DataGridViewRow In Dgv2.Rows
+            Dim tType As String = If(row.Cells("colType").Value?.ToString(), "")
+            Dim tProt As String = If(row.Cells("colProt").Value?.ToString(), "")
+            If tType = "PRV" AndAlso tProt.Contains("EXECUTE") Then
+                row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                row.DefaultCellStyle.Font = boldFont
+                flagged += 1
+            End If
+        Next
+        AppUtils.Log(
+            $"Flagged {flagged} MEM_PRIVATE region(s) with executable protection — " &
+            "the canonical manual-map / reflective-loader signature. " &
+            "JIT allocations (CLR, V8, Java) can look similar; check the region data.")
+    End Sub
+
+    Private Function GetMemRegionBase() As String
+        If Dgv2.CurrentRow Is Nothing Then Return ""
+        Return If(Dgv2.CurrentRow.Cells("colBase").Value?.ToString(), "")
+    End Function
+
+    Private Function GetMemRegionSizeBytes() As Long
+        If Dgv2.CurrentRow Is Nothing Then Return 0
+        Dim sizeStr = If(Dgv2.CurrentRow.Cells("colSize").Value?.ToString(), "")
+        ' Format is "0x1000 (4 KB)" — take the hex part before the space
+        Dim hexPart = sizeStr.Split(" "c)(0).TrimStart("0"c).TrimStart("x"c, "X"c)
+        Dim v As Long = 0
+        Long.TryParse(hexPart, Globalization.NumberStyles.HexNumber, Nothing, v)
+        Return v
+    End Function
+
+    Private Sub MemRegMenu_SetProtection(newProtect As UInteger)
+        Dim baseHex = GetMemRegionBase()
+        Dim sizeBytes = GetMemRegionSizeBytes()
+        If String.IsNullOrEmpty(baseHex) OrElse sizeBytes = 0 Then Return
+        Dim err = XExeAndXDll.ChangeMemoryProtection(CurrentProcessId, baseHex, sizeBytes, newProtect)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Changed protection of {baseHex} (0x{sizeBytes:X} bytes) to 0x{newProtect:X}")
+            MemRegionsToDgv3(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] ChangeMemoryProtection failed: {err}")
+            MessageBox.Show(err, "Protection Change Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub MemRegMenu_DumpToFile(sender As Object, e As EventArgs)
+        Dim baseHex = GetMemRegionBase()
+        Dim sizeBytes = GetMemRegionSizeBytes()
+        If String.IsNullOrEmpty(baseHex) OrElse sizeBytes = 0 Then Return
+
+        Using sfd As New SaveFileDialog()
+            sfd.Title = "Dump Memory Region"
+            sfd.Filter = "Binary Files (*.bin)|*.bin|All Files (*.*)|*.*"
+            sfd.FileName = $"region_{baseHex.TrimStart("0"c, "x"c, "X"c)}.bin"
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            Dim savePath = sfd.FileName
+
+            Me.Cursor = Cursors.WaitCursor
+            Dim pid = CurrentProcessId
+            Task.Run(Function() XExeAndXDll.ReadMemoryRegion(pid, baseHex, sizeBytes)) _
+                .ContinueWith(Sub(t)
+                                  Me.Cursor = Cursors.Default
+                                  If t.Exception IsNot Nothing Then
+                                      AppUtils.Log($"DumpToFile error: {t.Exception.InnerException?.Message}")
+                                      Return
+                                  End If
+                                  Dim result = t.Result
+                                  If result.Data Is Nothing Then
+                                      AppUtils.Log($"[-] Dump failed: {result.ErrorMessage}")
+                                      MessageBox.Show(result.ErrorMessage, "Dump Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                                      Return
+                                  End If
+                                  IO.File.WriteAllBytes(savePath, result.Data)
+                                  AppUtils.Log($"[+] Dumped {result.Data.Length:N0} bytes from {baseHex} to {savePath}")
+                              End Sub, TaskScheduler.FromCurrentSynchronizationContext())
+        End Using
+    End Sub
+
+    Private Async Sub MemRegMenu_Disassemble(sender As Object, e As EventArgs)
+        Dim baseHex = GetMemRegionBase()
+        Dim sizeBytes = GetMemRegionSizeBytes()
+        If String.IsNullOrEmpty(baseHex) OrElse sizeBytes = 0 Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim pid = CurrentProcessId
+        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
+
+        Try
+            Await Task.Run(Sub()
+                               Dim result = XExeAndXDll.ReadMemoryRegion(pid, baseHex, sizeBytes)
+                               If result.Data Is Nothing Then Throw New Exception(result.ErrorMessage)
+
+                               Dim va As Long = 0
+                               Long.TryParse(baseHex.TrimStart("0"c).TrimStart("x"c, "X"c),
+                                             Globalization.NumberStyles.HexNumber, Nothing, va)
+
+                               instrs = PeInspector.DisassembleBytes(
+                                   result.Data, CULng(va), 64, 0, -1, _log)
+
+                               If instrs Is Nothing OrElse instrs.Count = 0 Then
+                                   Throw New Exception("No instructions decoded.")
+                               End If
+                           End Sub)
+        Catch ex As Exception
+            AppUtils.Log($"MemRegion disassemble: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        ShowDisassemblyForm(instrs, $"Memory Region @ {baseHex}", Nothing)
+    End Sub
+
+    ' =========================================================================
+    ' Windows view handlers
+    ' =========================================================================
+    Private Sub WindowsMenu_ToggleVisible(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim hwnd = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "")
+        Dim isVisible = If(Dgv2.CurrentRow.Cells("colVisible").Value?.ToString(), "") = "Yes"
+        Dim err = HandleEnumerator.SetWindowVisibility(hwnd, Not isVisible)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] {If(isVisible, "Hidden", "Shown")} window {hwnd}")
+            ViewWindowList(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] SetWindowVisibility failed: {err}")
+        End If
+    End Sub
+
+    Private Sub WindowsMenu_BringToFront(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim hwnd = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "")
+        HandleEnumerator.BringWindowToFront(hwnd)
+        AppUtils.Log($"[+] Brought window {hwnd} to front")
+    End Sub
+
+    Private Sub WindowsMenu_SendClose(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim hwnd = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "")
+        Dim title = If(Dgv2.CurrentRow.Cells("colTitle").Value?.ToString(), "")
+        Dim confirm = MessageBox.Show(
+            $"Send WM_CLOSE to window {hwnd}{If(String.IsNullOrEmpty(title), "", $" (""{title}"")")}?",
+            "Confirm WM_CLOSE", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+        If confirm <> DialogResult.Yes Then Return
+        Dim err = HandleEnumerator.SendWindowClose(hwnd)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] WM_CLOSE sent to {hwnd}")
+            ViewWindowList(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] SendWindowClose failed: {err}")
+            MessageBox.Show(err, "Send WM_CLOSE Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Async Sub WindowsMenu_Screenshot(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim hwnd = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "")
+        Dim title = If(Dgv2.CurrentRow.Cells("colTitle").Value?.ToString(), "")
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim result = Await Task.Run(Function() HandleEnumerator.CaptureWindow(hwnd))
+        Me.Cursor = Cursors.Default
+
+        If result.Image Is Nothing Then
+            AppUtils.Log($"[-] Screenshot failed: {result.ErrorMessage}")
+            MessageBox.Show(result.ErrorMessage, "Screenshot Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Dim bmp = result.Image
+        Dim dpiScale As Single = Me.DeviceDpi / 96.0!
+        Dim maxW = SystemInformation.WorkingArea.Width - CInt(120 * dpiScale)
+        Dim maxH = SystemInformation.WorkingArea.Height - CInt(120 * dpiScale)
+        Dim dlgW = Math.Max(CInt(400 * dpiScale), Math.Min(bmp.Width + CInt(40 * dpiScale), maxW))
+        Dim dlgH = Math.Max(CInt(300 * dpiScale), Math.Min(bmp.Height + CInt(80 * dpiScale), maxH))
+
+        Dim dlg As New Form() With {
+            .Text = $"Screenshot — {If(String.IsNullOrEmpty(title), hwnd, title)} ({bmp.Width}×{bmp.Height})",
+            .Size = New Drawing.Size(dlgW, dlgH),
+            .MinimumSize = New Drawing.Size(CInt(300 * dpiScale), CInt(200 * dpiScale)),
+            .StartPosition = FormStartPosition.CenterParent,
+            .FormBorderStyle = FormBorderStyle.Sizable,
+            .MaximizeBox = True,
+            .MinimizeBox = False
+        }
+
+        Dim tbl As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 1,
+            .RowCount = 2,
+            .Padding = New Padding(8)
+        }
+        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        dlg.Controls.Add(tbl)
+
+        Dim pic As New PictureBox() With {
+            .Dock = DockStyle.Fill,
+            .Image = bmp,
+            .SizeMode = PictureBoxSizeMode.Zoom,
+            .BackColor = Drawing.Color.Black,
+            .Margin = New Padding(0, 0, 0, 6)
+        }
+        tbl.Controls.Add(pic, 0, 0)
+
+        Dim btnBar As New FlowLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .FlowDirection = FlowDirection.RightToLeft,
+            .AutoSize = True,
+            .Margin = New Padding(0)
+        }
+        Dim btnClose As New Button() With {.Text = "Close", .Width = CInt(88 * dpiScale), .Height = CInt(28 * dpiScale), .DialogResult = DialogResult.Cancel}
+        Dim btnCopy As New Button() With {.Text = "Copy", .Width = CInt(88 * dpiScale), .Height = CInt(28 * dpiScale)}
+        Dim btnSave As New Button() With {.Text = "Save As...", .Width = CInt(88 * dpiScale), .Height = CInt(28 * dpiScale)}
+        btnBar.Controls.AddRange({btnClose, btnCopy, btnSave})
+        tbl.Controls.Add(btnBar, 0, 1)
+        dlg.CancelButton = btnClose
+
+        AddHandler btnCopy.Click, Sub(s As Object, ce As EventArgs)
+                                      Clipboard.SetImage(bmp)
+                                      AppUtils.Log($"[+] Screenshot of {hwnd} copied to clipboard")
+                                  End Sub
+
+        AddHandler btnSave.Click, Sub(s As Object, se As EventArgs)
+                                      Using sfd As New SaveFileDialog()
+                                          sfd.Title = "Save Screenshot"
+                                          sfd.Filter = "PNG Image (*.png)|*.png|JPEG Image (*.jpg)|*.jpg|Bitmap (*.bmp)|*.bmp"
+                                          sfd.FileName = $"screenshot_{hwnd.TrimStart("0"c, "x"c, "X"c)}.png"
+                                          If sfd.ShowDialog(dlg) = DialogResult.OK Then
+                                              Dim fmt = If(sfd.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase),
+                                                           Drawing.Imaging.ImageFormat.Jpeg,
+                                                           If(sfd.FileName.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase),
+                                                              Drawing.Imaging.ImageFormat.Bmp,
+                                                              Drawing.Imaging.ImageFormat.Png))
+                                              bmp.Save(sfd.FileName, fmt)
+                                              AppUtils.Log($"[+] Screenshot saved to {sfd.FileName}")
+                                          End If
+                                      End Using
+                                  End Sub
+
+        AddHandler dlg.FormClosed, Sub(s As Object, fe As FormClosedEventArgs) bmp.Dispose()
+
+        dlg.ShowDialog(Me)
+    End Sub
+
+    ' =========================================================================
+    ' Network view handlers
+    ' =========================================================================
+    Private Sub NetworkMenu_CopyRemoteIp(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr").Value?.ToString(), "")
+        If Not String.IsNullOrEmpty(ip) Then Clipboard.SetText(ip)
+    End Sub
+
+    Private Sub NetworkMenu_BlockFirewall(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr").Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(ip) Then Return
+
+        Dim confirm = MessageBox.Show(
+            $"Add a Windows Firewall outbound block rule for {ip}?",
+            "Block with Firewall", MessageBoxButtons.YesNo, MessageBoxIcon.Question)
+        If confirm <> DialogResult.Yes Then Return
+
+        Dim ruleName = $"ProcAnalyzer_Block_{ip}_{DateTime.Now:yyyyMMdd_HHmmss}"
+        Dim args = $"advfirewall firewall add rule name=""{ruleName}"" dir=out action=block remoteip={ip}"
+        Try
+            Dim psi As New ProcessStartInfo("netsh.exe", args) With {
+                .UseShellExecute = True,
+                .Verb = "runas",
+                .WindowStyle = ProcessWindowStyle.Hidden,
+                .CreateNoWindow = True
+            }
+            Dim proc = Process.Start(psi)
+            proc?.WaitForExit(5000)
+            AppUtils.Log($"[+] Firewall rule added: block outbound to {ip}  (rule: {ruleName})")
+        Catch ex As Exception
+            AppUtils.Log($"[-] Firewall block failed: {ex.Message}")
+            MessageBox.Show($"Failed to add firewall rule: {ex.Message}",
+                            "Firewall Block Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End Try
+    End Sub
+
+    ' =========================================================================
+    ' Windows view — Decode Style Flags
+    ' =========================================================================
+    Private Sub WindowsMenu_DecodeStyle(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim hwnd = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "")
+        Dim styleStr = If(Dgv2.CurrentRow.Cells("colStyle").Value?.ToString(), "0x0")
+        Dim exStyleStr = If(Dgv2.CurrentRow.Cells("colExStyle").Value?.ToString(), "0x0")
+
+        Dim styleMask As Long = 0
+        Dim exStyleMask As Long = 0
+        Long.TryParse(styleStr.TrimStart("0"c).TrimStart("x"c, "X"c), Globalization.NumberStyles.HexNumber, Nothing, styleMask)
+        Long.TryParse(exStyleStr.TrimStart("0"c).TrimStart("x"c, "X"c), Globalization.NumberStyles.HexNumber, Nothing, exStyleMask)
+
+        Dim groups = WinApiFlags.GetAllGroups()
+        Dim wsGroup = groups.FirstOrDefault(Function(g) g.Name.StartsWith("Window Styles"))
+        Dim wsExGroup = groups.FirstOrDefault(Function(g) g.Name.StartsWith("Extended Window Styles"))
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"HWND    : {hwnd}")
+        sb.AppendLine($"Style   : {styleStr}")
+        sb.AppendLine($"ExStyle : {exStyleStr}")
+        sb.AppendLine()
+        sb.AppendLine("─── Style (WS_*) ───")
+        If wsGroup IsNot Nothing Then
+            Dim any = False
+            For Each entry In wsGroup.Entries
+                If entry.Value > 0 AndAlso (styleMask And entry.Value) = entry.Value Then
+                    sb.AppendLine($"  {entry.Label}")
+                    any = True
+                End If
+            Next
+            If Not any Then sb.AppendLine("  (none)")
+        End If
+        sb.AppendLine()
+        sb.AppendLine("─── Extended Style (WS_EX_*) ───")
+        If wsExGroup IsNot Nothing Then
+            Dim any = False
+            For Each entry In wsExGroup.Entries
+                If entry.Value > 0 AndAlso (exStyleMask And entry.Value) = entry.Value Then
+                    sb.AppendLine($"  {entry.Label}")
+                    any = True
+                End If
+            Next
+            If Not any Then sb.AppendLine("  (none)")
+        End If
+
+        ShowValuePreviewPopup($"Window Styles — {hwnd}", sb.ToString())
+    End Sub
+
+    ' =========================================================================
+    ' HookScan view — Disassemble at VA
+    ' =========================================================================
+    Private Async Sub HookScanMenu_Disassemble(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim modName = If(Dgv2.CurrentRow.Cells("colModule").Value?.ToString(), "")
+        Dim funcName = If(Dgv2.CurrentRow.Cells("colFunction").Value?.ToString(), "")
+        Dim vaStr = If(Dgv2.CurrentRow.Cells("colVA").Value?.ToString(), "")
+
+        Dim va As Long = 0
+        If Not Long.TryParse(vaStr.TrimStart("0"c).TrimStart("x"c, "X"c),
+                             Globalization.NumberStyles.HexNumber, Nothing, va) Then
+            AppUtils.Log($"Could not parse VA: {vaStr}")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim pid = CurrentProcessId
+        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
+        Dim graph As PeInspector.ModuleCallGraph = Nothing
+
+        Try
+            Await Task.Run(Sub()
+                               Dim mods = HandleEnumerator.EnumerateModules(pid)
+                               Dim m = mods.FirstOrDefault(Function(x) x.Name.Equals(modName, StringComparison.OrdinalIgnoreCase))
+                               If m Is Nothing Then Throw New Exception($"Module '{modName}' not found in PID {pid}")
+
+                               Dim modBase As Long = 0
+                               If Not Long.TryParse(m.BaseAddress.TrimStart("0"c).TrimStart("x"c, "X"c),
+                                                    Globalization.NumberStyles.HexNumber, Nothing, modBase) Then
+                                   Throw New Exception($"Could not parse module base: {m.BaseAddress}")
+                               End If
+
+                               Dim rva = CULng(va - modBase)
+                               Dim pe = GetOrParsePe(m.FileName)
+                               If pe Is Nothing OrElse Not pe.IsValidPe Then Throw New Exception($"Could not parse PE: {m.FileName}")
+
+                               instrs = PeInspector.DisassembleFunctionAtRva(pe, rva, -1, _log, True)
+                               If instrs Is Nothing OrElse instrs.Count = 0 Then Throw New Exception("No instructions disassembled.")
+
+                               graph = PeInspector.BuildModuleCallGraph(pe, _log, startRva:=rva,
+                                   maxPerFunctionInstructions:=-1, maxNodes:=-1, scanTextForSeeds:=False)
+                           End Sub)
+        Catch ex As Exception
+            AppUtils.Log($"HookScan disassemble: {ex.Message}")
+            Return
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        ShowDisassemblyForm(instrs, $"{modName}!{funcName} @ {vaStr}", graph)
+    End Sub
+
+    ' =========================================================================
+    ' ModuleIntegrity view — View PE Info / Show Tampered Bytes
+    ' =========================================================================
+    Private Sub ModuleIntMenu_ViewPeInfo(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing OrElse _integrityResults Is Nothing Then Return
+        Dim modName = If(Dgv2.CurrentRow.Cells("colModule").Value?.ToString(), "")
+        Dim res = _integrityResults.FirstOrDefault(Function(r) r.ModuleName = modName)
+        If res Is Nothing OrElse Not IO.File.Exists(res.ModulePath) Then
+            AppUtils.Log($"Module file not found for '{modName}'")
+            Return
+        End If
+        ViewPeInfo(res.ModulePath).FireAndForget()
+    End Sub
+
+    Private Sub ModuleIntMenu_ShowTamperedBytes(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing OrElse _integrityResults Is Nothing Then Return
+        Dim modName = If(Dgv2.CurrentRow.Cells("colModule").Value?.ToString(), "")
+        Dim res = _integrityResults.FirstOrDefault(Function(r) r.ModuleName = modName)
+        If res Is Nothing Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim pid = CurrentProcessId
+        Task.Run(Function() HandleEnumerator.GetModuleTamperedDiff(pid, res.ModulePath, res.BaseAddress)) _
+            .ContinueWith(Sub(t)
+                              Me.Cursor = Cursors.Default
+                              If t.Exception IsNot Nothing Then
+                                  AppUtils.Log($"GetModuleTamperedDiff error: {t.Exception.InnerException?.Message}")
+                                  Return
+                              End If
+                              Dim diff = t.Result
+                              If Not diff.Success Then
+                                  AppUtils.Log($"GetModuleTamperedDiff: {diff.ErrorMessage}")
+                                  Return
+                              End If
+                              Dim sb As New Text.StringBuilder()
+                              sb.AppendLine($"Module  : {diff.ModuleName}")
+                              sb.AppendLine($"Section : {diff.SectionName}")
+                              sb.AppendLine($"Checked : {diff.TotalChecked:N0} bytes  |  Mismatches: {diff.TotalDiffs}")
+                              If diff.TotalDiffs = 0 Then
+                                  sb.AppendLine("(no differences found on re-scan)")
+                              Else
+                                  sb.AppendLine()
+                                  ' Group consecutive offsets into runs for readability
+                                  Dim runs As New List(Of List(Of HandleEnumerator.ByteDiff))
+                                  Dim curRun As List(Of HandleEnumerator.ByteDiff) = Nothing
+                                  For Each d In diff.Diffs
+                                      If curRun Is Nothing OrElse d.Offset <> curRun(curRun.Count - 1).Offset + 1 Then
+                                          curRun = New List(Of HandleEnumerator.ByteDiff)
+                                          runs.Add(curRun)
+                                      End If
+                                      curRun.Add(d)
+                                  Next
+                                  sb.AppendLine($"  {"Offset",-12}  {"Disk",-24}  Live")
+                                  sb.AppendLine($"  {"──────────────────────────────────────────────────────"}")
+                                  For Each run In runs
+                                      If run.Count = 1 Then
+                                          Dim d = run(0)
+                                          sb.AppendLine($"  0x{d.Offset:X8}    {d.DiskByte:X2}                        {d.LiveByte:X2}")
+                                      Else
+                                          Dim diskHex = String.Join(" ", run.Select(Function(d) d.DiskByte.ToString("X2")))
+                                          Dim liveHex = String.Join(" ", run.Select(Function(d) d.LiveByte.ToString("X2")))
+                                          sb.AppendLine($"  0x{run(0).Offset:X8}    [{diskHex}]")
+                                          sb.AppendLine($"  {"",-12}    [{liveHex}]   ({run.Count} bytes)")
+                                      End If
+                                  Next
+                                  If diff.TotalDiffs > diff.Diffs.Count Then
+                                      sb.AppendLine()
+                                      sb.AppendLine($"  ... and {diff.TotalDiffs - diff.Diffs.Count} more mismatch(es) not shown.")
+                                  End If
+                              End If
+                              ShowValuePreviewPopup($"Tampered Bytes — {diff.ModuleName}", sb.ToString())
+                          End Sub, TaskScheduler.FromCurrentSynchronizationContext())
+    End Sub
+
+    Private Sub ProcMenu_ViewToken(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ViewTokenInfo(CurrentProcessId).FireAndForget()
+    End Sub
+
+    Private Sub TokenMenu_EnablePrivilege(sender As Object, e As EventArgs)
+        TokenAdjustPrivilege(True)
+    End Sub
+
+    Private Sub TokenMenu_DisablePrivilege(sender As Object, e As EventArgs)
+        TokenAdjustPrivilege(False)
+    End Sub
+
+    Private Sub TokenAdjustPrivilege(enable As Boolean)
+        Dim row = Dgv2.CurrentRow
+        If row Is Nothing Then Return
+        Dim privName = If(row.Cells("colField").Value?.ToString(), "").Trim()
+        If String.IsNullOrWhiteSpace(privName) Then Return
+
+        Dim err = HandleEnumerator.SetPrivilegeState(CurrentProcessId, privName, enable)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] {If(enable, "Enabled", "Disabled")} privilege '{privName}' on PID {CurrentProcessId}")
+            ViewTokenInfo(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] Failed to {If(enable, "enable", "disable")} privilege '{privName}': {err}")
+            MessageBox.Show(err, "Privilege Edit Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub ProcMenu_ViewWindows(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ViewWindowList(CurrentProcessId).FireAndForget()
+    End Sub
+
+    Private Sub ProcMenu_ViewHeap(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ViewHeap(CurrentProcessId).FireAndForget()
+    End Sub
+
+    Private Sub ProcMenu_ViewSystemNamedPipes(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ViewSystemNamedPipes(CurrentProcessId).FireAndForget()
+    End Sub
+
+    Private Sub ProcMenu_LivePacketCapture(sender As Object, e As EventArgs)
+        ProcessActions.ShowLivePacketCapture(CurrentProcessId, Me)
+    End Sub
+
+    Private Sub ProcMenu_PktMonCapture(sender As Object, e As EventArgs)
+        ProcessActions.ShowPktMonCapture(CurrentProcessId, Me)
+    End Sub
+
+    Private Sub ProcMenu_LiveApiTracer(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.ShowLiveApiTracer(CurrentProcessId, Me)
+    End Sub
+
+    Private Sub ProcMenu_VehViewer(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        VectoredHandlersToDgv3(CurrentProcessId).FireAndForget()
+    End Sub
+
+    Private Sub ProcMenu_SehTables(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        SehTablesToDgv3(CurrentProcessId).FireAndForget()
+    End Sub
+
+    Private Sub ProcMenu_ScanHooks(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ViewHookScan(CurrentProcessId).FireAndForget()
+    End Sub
+
+    Private Sub ProcMenu_ViewSyscalls(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.ShowSyscallViewer(CurrentProcessId, Me)
+    End Sub
+
+    Private Sub ProcMenu_ModuleIntegrity(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ViewModuleIntegrity(CurrentProcessId).FireAndForget()
+    End Sub
+
+    Private Sub ProcMenu_ViewMitigations(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ViewMitigations(CurrentProcessId).FireAndForget()
+    End Sub
+
+    ' The Stolen Handles dialog snapshots the DisplayForm's CurrentProcessId
+    ' at open time as the *plant destination*.  Opens even when we've stolen
+    ' nothing yet — the dialog just shows an empty grid, which itself is a
+    ' useful diagnostic ("did I actually steal that handle earlier?").
+    Private Sub ProcMenu_StolenHandles(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.ShowStolenHandles(CurrentProcessId, Me)
+    End Sub
+
+    Private Sub ProcMenu_AttachDebugger(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.AttachDebugger(CurrentProcessId, Me)
+    End Sub
+
+    Private Sub ProcMenu_DebugStrings(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.ShowDebugStringCapture(CurrentProcessId)
+    End Sub
+
+    Private Sub ProcMenu_RunSnippet(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.RunSnippet(CurrentProcessId, Me)
+    End Sub
+
+    Private Async Sub ProcMenu_ScanMalware(sender As Object, e As EventArgs)
+        Dim path As String = _peInfoPath
+        If String.IsNullOrEmpty(path) AndAlso CurrentProcessId > 0 Then
+            Try
+                Using proc = Process.GetProcessById(CurrentProcessId)
+                    path = proc.MainModule?.FileName
+                End Using
+            Catch ex As Exception
+                AppUtils.Log($"Could not get executable path for PID {CurrentProcessId}: {ex.Message}")
+            End Try
+        End If
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("No PE file available — open a process view or PE Info first.")
+            Return
+        End If
+        Await ProcessActions.ScanMalwareAtPath(path, Me, _log)
+    End Sub
+
+    Private Sub ProcMenu_InjectDll(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.InjectDll(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    End Sub
+
+    Private Sub ProcMenu_InjectDllManualMap(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.InjectDllManualMap(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    End Sub
+
+    Private Sub ProcMenu_InjectExe(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.InjectExe(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    End Sub
+
+    Private Sub ProcMenu_InjectExeParentSpoof(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.InjectExeParentSpoof(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    End Sub
+
+    Private Sub ProcMenu_InjectExeThreadHijack(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.InjectExeThreadHijack(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    End Sub
+
+    Private Sub ProcMenu_InjectShellcode(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.InjectShellcode(CurrentProcessId, GetCurrentProcName(), Me)
+    End Sub
+
+    Private Sub ProcMenu_HollowProcess(sender As Object, e As EventArgs)
+        ProcessActions.HollowProcess(Me, _log)
+    End Sub
+
+End Class

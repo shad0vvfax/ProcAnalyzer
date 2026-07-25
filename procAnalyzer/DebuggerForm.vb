@@ -1,0 +1,1200 @@
+Imports System.Text
+
+' Pass-1 debugger UI on top of DebugSession.  Live event log, register panel
+' refreshed on every stop, and Break/Continue/Step/Detach buttons.  No
+' breakpoint UI yet (pass 2) and no stack unwinder (also pass 2 — we do dump
+' the top few qwords of the stack read remotely as a rough view).
+'
+' Everything DebugSession raises comes in on its own worker thread; we marshal
+' to the UI thread via BeginInvoke in the two event handlers.
+Public Class DebuggerForm
+    Inherits Form
+
+    Private ReadOnly _session As DebugSession
+    ' PID is known upfront for attach mode; for launch mode we populate it
+    ' when the session's Start() fills DebugSession.Pid from CreateProcess.
+    ' Same story for _bitness — attach can call IsRemoteProcess32Bit right
+    ' away, launch has to wait until the target actually exists.
+    Private _pid As UInteger
+    Private _bitness As Integer = 64
+
+    Private WithEvents BtnBreak As Button
+    Private WithEvents BtnContinue As Button
+    Private WithEvents BtnStep As Button
+    Private WithEvents BtnStepOver As Button
+    Private WithEvents BtnDetach As Button
+    Private WithEvents BtnSetBp As Button
+    Private LblStatus As Label
+
+    Private TxtLog As TextBox        ' event log — appended in order
+    Private TxtRegs As TextBox       ' register snapshot on stop
+    Private TxtStack As TextBox      ' raw stack qwords
+    Private DgvThreads As DataGridView
+    Private DgvBreakpoints As DataGridView
+    Private DgvCallStack As DataGridView ' symbolised stack of _focusTid
+    Private DgvDisasm As DataGridView ' bottom-of-form disassembly around RIP
+
+    ' The most recent stop snapshot from DebugSession — kept so a click on
+    ' the threads pane can rebuild regs/stack/disasm for any thread without
+    ' waiting for another stop event.
+    Private _lastSnap As DebugSession.StopSnapshot = Nothing
+    ' Per-module PE parse cache.  Each new stop's disasm needs the PE of
+    ' whatever module RIP lands in — parsing costs ~50-500ms for a big DLL,
+    ' so we hold onto them.  Keyed by full path (case-insensitive on Windows).
+    Private ReadOnly _peCache As New Dictionary(Of String, PeInspector.PeFileInfo)(StringComparer.OrdinalIgnoreCase)
+    ' State for PageDown "extend forward" scrolling — the absolute VA
+    ' immediately past the last decoded instruction, so ExtendDisasm knows
+    ' where to keep reading from.  Reset on every stop by RefreshDisasm.
+    Private _disasmNextVA As Long = 0
+    ' PE + base of the module the current disasm was decoded against, used
+    ' by ExtendDisasm so continuation instructions get the same symbolic
+    ' resolution rather than falling back to raw addresses.
+    Private _disasmPe As PeInspector.PeFileInfo = Nothing
+    Private _disasmBaseOffset As Long = 0
+    ' Focus thread's TID.  On each stop we default to the thread the
+    ' exception fired on; clicking a different row in DgvThreads updates
+    ' this and re-renders the register/disasm/stack panes.
+    Private _focusTid As UInteger = 0
+    ' Suppress the SelectionChanged handler while we programmatically refill
+    ' DgvThreads on a new stop — otherwise resetting the CurrentRow while
+    ' Rows.Clear/Add is running fires SelectionChanged repeatedly with
+    ' garbage TIDs before the "focus row" is even added.
+    Private _threadsFilling As Boolean = False
+    ' Cancels the background thread-RIP backfill when a new stop arrives so
+    ' we never race an old fetch task against a new set of DGV rows.  Nothing
+    ' until the first stop; replaced (and previous cancelled) on each subsequent.
+    Private _threadRipCts As Threading.CancellationTokenSource = Nothing
+
+    ' Distinct colours for Stopped (bright) vs Running (dimmed) so the
+    ' user always knows whether the panes reflect current or stale state.
+    Private ReadOnly _fgActive As Drawing.Color = Drawing.Color.FromArgb(220, 220, 220)
+    Private ReadOnly _fgStale As Drawing.Color = Drawing.Color.FromArgb(110, 110, 110)
+
+    Public Sub New(pid As UInteger)
+        _pid = pid
+        _bitness = If(XExeAndXDll.IsRemoteProcess32Bit(CInt(pid)), 32, 64)
+        _session = New DebugSession(pid)
+        AddHandler _session.StateChanged, AddressOf OnSessionStateChanged
+        AddHandler _session.EventLogged, AddressOf OnSessionEventLogged
+        InitForm()
+    End Sub
+
+    ' Launch-mode constructor.  _pid stays 0 until CreateProcess resolves
+    ' it inside DebugSession's loop; the form title and bitness get updated
+    ' in OnSessionStateChanged once the target actually exists.
+    Public Sub New(exePath As String, Optional args As String = "")
+        _pid = 0UI
+        _bitness = 64      ' initial guess; corrected on first Running event
+        _session = New DebugSession(exePath, args)
+        AddHandler _session.StateChanged, AddressOf OnSessionStateChanged
+        AddHandler _session.EventLogged, AddressOf OnSessionEventLogged
+        InitForm()
+        Me.Text = $"Debugger — {IO.Path.GetFileName(exePath)} (launching…)"
+    End Sub
+
+    Private Sub InitForm()
+        Me.Text = $"Debugger — PID {_pid}"
+        Me.Size = New Drawing.Size(1100, 720)
+        Me.MinimumSize = New Drawing.Size(720, 400)
+        Me.StartPosition = FormStartPosition.CenterScreen
+        Me.AutoScaleMode = AutoScaleMode.Dpi
+        Me.AutoScaleDimensions = New Drawing.SizeF(96.0!, 96.0!)
+
+        ' ── Toolbar ──────────────────────────────────────────────────────────
+        Dim toolbar As New Panel() With {.Dock = DockStyle.Top, .Height = 40}
+
+        BtnBreak = New Button() With {.Text = "Break", .Left = 6, .Top = 6, .Width = 70, .Height = 28, .Enabled = False}
+        BtnContinue = New Button() With {.Text = "Continue (F5)", .Left = 82, .Top = 6, .Width = 110, .Height = 28, .Enabled = False}
+        BtnStep = New Button() With {.Text = "Step Into (F11)", .Left = 198, .Top = 6, .Width = 110, .Height = 28, .Enabled = False}
+        BtnStepOver = New Button() With {.Text = "Step Over (F10)", .Left = 314, .Top = 6, .Width = 110, .Height = 28, .Enabled = False}
+        BtnDetach = New Button() With {.Text = "Detach", .Left = 430, .Top = 6, .Width = 70, .Height = 28, .Enabled = False}
+        BtnSetBp = New Button() With {.Text = "Set BP…", .Left = 506, .Top = 6, .Width = 80, .Height = 28, .Enabled = False}
+
+        LblStatus = New Label() With {
+            .Text = "Attaching…",
+            .Left = 596, .Top = 12, .Width = 460, .Height = 20,
+            .Anchor = AnchorStyles.Left Or AnchorStyles.Right Or AnchorStyles.Top,
+            .ForeColor = Drawing.Color.DimGray, .AutoSize = False
+        }
+
+        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnDetach, BtnSetBp, LblStatus})
+
+        ' ── Outer top/bottom split ───────────────────────────────────────────
+        ' Orientation.Horizontal = a horizontal splitter bar = panels stacked
+        ' top/bottom.  (WinForms naming is about the bar, not the layout.)
+        ' Panel1 holds everything from the previous layout (log + right panes);
+        ' Panel2 is the new full-width disassembly view.
+        Dim mainSplit As New SplitContainer() With {
+            .Dock = DockStyle.Fill, .Orientation = Orientation.Horizontal
+        }
+        Me.Controls.Add(mainSplit)
+        Me.Controls.Add(toolbar)
+        toolbar.Dock = DockStyle.Top          ' re-dock explicitly after Add
+
+        ' Top area = left log | right stack of panes.
+        Dim topSplit As New SplitContainer() With {
+            .Dock = DockStyle.Fill, .Orientation = Orientation.Vertical
+        }
+        mainSplit.Panel1.Controls.Add(topSplit)
+
+        TxtLog = New TextBox() With {
+            .Multiline = True, .ReadOnly = True,
+            .ScrollBars = ScrollBars.Both, .WordWrap = False,
+            .Dock = DockStyle.Fill,
+            .Font = New Drawing.Font("Consolas", 9.0!),
+            .BackColor = Drawing.Color.FromArgb(20, 20, 20),
+            .ForeColor = Drawing.Color.FromArgb(220, 220, 220)
+        }
+        topSplit.Panel1.Controls.Add(TxtLog)
+
+        Dim rightTop As New SplitContainer() With {
+            .Dock = DockStyle.Fill, .Orientation = Orientation.Horizontal
+        }
+        topSplit.Panel2.Controls.Add(rightTop)
+
+        ' Tabbed pane: one tab for the thread list, another for the BP list.
+        ' Same pane real-estate; no need to shrink the register/stack view.
+        Dim tabsInfo As New TabControl() With {.Dock = DockStyle.Fill}
+        Dim tabThreads As New TabPage("Threads")
+        Dim tabBps As New TabPage("Breakpoints")
+        Dim tabStack As New TabPage("Call Stack")
+        tabsInfo.TabPages.Add(tabThreads)
+        tabsInfo.TabPages.Add(tabBps)
+        tabsInfo.TabPages.Add(tabStack)
+        rightTop.Panel1.Controls.Add(tabsInfo)
+
+        DgvThreads = New DataGridView() With {
+            .Dock = DockStyle.Fill,
+            .AllowUserToAddRows = False, .AllowUserToDeleteRows = False, .AllowUserToResizeRows = False,
+            .ReadOnly = True, .RowHeadersVisible = False,
+            .SelectionMode = DataGridViewSelectionMode.FullRowSelect, .MultiSelect = False,
+            .BackgroundColor = Drawing.SystemColors.Window
+        }
+        DgvThreads.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTid", .HeaderText = "TID", .Width = 80})
+        DgvThreads.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colRip", .HeaderText = "Current RIP", .Width = 240})
+        DgvThreads.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colWhy", .HeaderText = "Reason", .Width = 220})
+        AppUtils.EnableDoubleBuffering(DgvThreads)
+        AddHandler DgvThreads.SelectionChanged, AddressOf DgvThreads_SelectionChanged
+        tabThreads.Controls.Add(DgvThreads)
+
+        DgvBreakpoints = New DataGridView() With {
+            .Dock = DockStyle.Fill,
+            .AllowUserToAddRows = False, .AllowUserToDeleteRows = False, .AllowUserToResizeRows = False,
+            .ReadOnly = True, .RowHeadersVisible = False,
+            .SelectionMode = DataGridViewSelectionMode.FullRowSelect, .MultiSelect = False,
+            .BackgroundColor = Drawing.SystemColors.Window
+        }
+        DgvBreakpoints.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBpAddr", .HeaderText = "Address", .Width = 160})
+        DgvBreakpoints.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBpLabel", .HeaderText = "Label", .Width = 200})
+        DgvBreakpoints.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBpFlags", .HeaderText = "Flags", .Width = 80})
+        ' Right-click → remove
+        Dim bpMenu As New ContextMenuStrip()
+        bpMenu.Items.Add("Remove Breakpoint", Nothing, AddressOf RemoveSelectedBreakpoint)
+        DgvBreakpoints.ContextMenuStrip = bpMenu
+        AppUtils.EnableDoubleBuffering(DgvBreakpoints)
+        AddHandler DgvBreakpoints.MouseDown, AddressOf DgvBreakpoints_MouseDown
+        tabBps.Controls.Add(DgvBreakpoints)
+
+        DgvCallStack = New DataGridView() With {
+            .Dock = DockStyle.Fill,
+            .AllowUserToAddRows = False, .AllowUserToDeleteRows = False, .AllowUserToResizeRows = False,
+            .ReadOnly = True, .RowHeadersVisible = False,
+            .SelectionMode = DataGridViewSelectionMode.FullRowSelect, .MultiSelect = False,
+            .BackgroundColor = Drawing.SystemColors.Window,
+            .AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None
+        }
+        DgvCallStack.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFrame", .HeaderText = "#", .Width = 32})
+        DgvCallStack.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPc", .HeaderText = "PC", .Width = 140})
+        DgvCallStack.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSym", .HeaderText = "Symbol", .Width = 320})
+        DgvCallStack.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSrc", .HeaderText = "Source", .Width = 260})
+        AppUtils.EnableDoubleBuffering(DgvCallStack)
+        tabStack.Controls.Add(DgvCallStack)
+
+        Dim regStack As New SplitContainer() With {
+            .Dock = DockStyle.Fill, .Orientation = Orientation.Horizontal
+        }
+        rightTop.Panel2.Controls.Add(regStack)
+
+        TxtRegs = New TextBox() With {
+            .Multiline = True, .ReadOnly = True,
+            .ScrollBars = ScrollBars.Both, .WordWrap = False,
+            .Dock = DockStyle.Fill,
+            .Font = New Drawing.Font("Consolas", 9.5!),
+            .BackColor = Drawing.Color.FromArgb(20, 20, 20),
+            .ForeColor = Drawing.Color.FromArgb(220, 220, 220)
+        }
+        regStack.Panel1.Controls.Add(TxtRegs)
+
+        TxtStack = New TextBox() With {
+            .Multiline = True, .ReadOnly = True,
+            .ScrollBars = ScrollBars.Both, .WordWrap = False,
+            .Dock = DockStyle.Fill,
+            .Font = New Drawing.Font("Consolas", 9.5!),
+            .BackColor = Drawing.Color.FromArgb(20, 20, 20),
+            .ForeColor = Drawing.Color.FromArgb(220, 220, 220)
+        }
+        regStack.Panel2.Controls.Add(TxtStack)
+
+        ' Bottom area: disassembly.  Reader-friendly grid with distinct columns
+        ' rather than a monospace text blob so the address / bytes / mnemonic
+        ' align cleanly at any font size.
+        DgvDisasm = New DataGridView() With {
+            .Dock = DockStyle.Fill,
+            .AllowUserToAddRows = False, .AllowUserToDeleteRows = False, .AllowUserToResizeRows = False,
+            .ReadOnly = True, .RowHeadersVisible = False,
+            .SelectionMode = DataGridViewSelectionMode.FullRowSelect, .MultiSelect = False,
+            .AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None,
+            .BackgroundColor = Drawing.Color.FromArgb(20, 20, 20),
+            .DefaultCellStyle = New DataGridViewCellStyle() With {
+                .BackColor = Drawing.Color.FromArgb(20, 20, 20),
+                .ForeColor = Drawing.Color.FromArgb(220, 220, 220),
+                .SelectionBackColor = Drawing.Color.FromArgb(60, 60, 90),
+                .SelectionForeColor = Drawing.Color.White,
+                .Font = New Drawing.Font("Consolas", 9.5!)
+            },
+            .ColumnHeadersDefaultCellStyle = New DataGridViewCellStyle() With {
+                .BackColor = Drawing.Color.FromArgb(30, 30, 30),
+                .ForeColor = Drawing.Color.FromArgb(220, 220, 220),
+                .Font = New Drawing.Font("Consolas", 9.5!, Drawing.FontStyle.Bold)
+            },
+            .EnableHeadersVisualStyles = False,
+            .GridColor = Drawing.Color.FromArgb(40, 40, 40)
+        }
+        DgvDisasm.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colAddr", .HeaderText = "Address", .Width = 160})
+        DgvDisasm.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBytes", .HeaderText = "Bytes", .Width = 200})
+        DgvDisasm.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMnem", .HeaderText = "Mnemonic", .Width = 90})
+        DgvDisasm.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colOps", .HeaderText = "Operands", .Width = 700})
+        AppUtils.EnableDoubleBuffering(DgvDisasm)
+
+        ' Right-click on a row → Toggle Breakpoint.  Reuse the same
+        ' click-focuses-row pattern the other grids in the app use so the
+        ' menu always applies to the row under the pointer, not whichever
+        ' happens to be selected.
+        Dim disasmMenu As New ContextMenuStrip()
+        disasmMenu.Items.Add("Toggle Breakpoint (F9)", Nothing, AddressOf ToggleBreakpointOnCurrentRow)
+        DgvDisasm.ContextMenuStrip = disasmMenu
+        AddHandler DgvDisasm.MouseDown, AddressOf DgvDisasm_MouseDown
+        AddHandler DgvDisasm.KeyDown, AddressOf DgvDisasm_KeyDown
+
+        mainSplit.Panel2.Controls.Add(DgvDisasm)
+
+        ' Split sizes only settle after the form has laid out.  Set them after
+        ' Handle exists so the layout math sees real client sizes.
+        AddHandler Me.Shown, Sub()
+                                 mainSplit.SplitterDistance = CInt(Me.ClientSize.Height * 0.55)
+                                 topSplit.SplitterDistance = CInt(topSplit.ClientSize.Width * 0.55)
+                                 rightTop.SplitterDistance = CInt(rightTop.ClientSize.Height * 0.28)
+                                 regStack.SplitterDistance = CInt(regStack.ClientSize.Height * 0.55)
+                                 _session.Start()
+                             End Sub
+
+        ' F5 / F11 shortcuts.  Not wired via KeyPreview so buttons can still
+        ' get their own accelerators — this covers "keyboard-driven stepping"
+        ' without stealing focus from any child.
+        Me.KeyPreview = True
+        AddHandler Me.KeyDown, AddressOf OnFormKeyDown
+    End Sub
+
+    Private Sub OnFormKeyDown(sender As Object, e As KeyEventArgs)
+        Select Case e.KeyCode
+            Case Keys.F5
+                If BtnContinue.Enabled Then _session.SendContinue()
+                e.Handled = True
+            Case Keys.F11
+                If BtnStep.Enabled Then _session.SendStepInto()
+                e.Handled = True
+            Case Keys.F9
+                If BtnSetBp.Enabled Then ToggleBreakpointOnCurrentRow(Nothing, Nothing)
+                e.Handled = True
+            Case Keys.F10
+                If BtnStepOver.Enabled Then StepOver()
+                e.Handled = True
+        End Select
+    End Sub
+
+    Private Sub DgvBreakpoints_MouseDown(sender As Object, e As MouseEventArgs)
+        If e.Button <> MouseButtons.Right Then Return
+        Dim hit = DgvBreakpoints.HitTest(e.X, e.Y)
+        If hit.RowIndex >= 0 Then
+            Try
+                DgvBreakpoints.CurrentCell = DgvBreakpoints.Rows(hit.RowIndex).Cells(0)
+            Catch
+            End Try
+        End If
+    End Sub
+
+    Private Sub RemoveSelectedBreakpoint(sender As Object, e As EventArgs)
+        Dim bpMgr = _session.Breakpoints
+        If bpMgr Is Nothing OrElse DgvBreakpoints.CurrentRow Is Nothing Then Return
+        Dim addrText = DgvBreakpoints.CurrentRow.Cells(0).Value?.ToString()
+        Dim raw = If(addrText, "").Trim()
+        If raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then raw = raw.Substring(2)
+        Dim v As ULong = 0UL
+        If Not ULong.TryParse(raw, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, v) Then Return
+        Dim addr As New IntPtr(CLng(v))
+        Dim err = bpMgr.Clear(addr)
+        AppendLog($"[BP] Removed 0x{v:X}" & If(err = "", "", $" — {err}"))
+        RefreshBreakpointsPane()
+        If _lastSnap IsNot Nothing AndAlso BtnContinue.Enabled Then RefreshDisasm(_lastSnap)
+    End Sub
+
+    Private Sub RefreshBreakpointsPane()
+        DgvBreakpoints.Rows.Clear()
+        Dim bpMgr = _session.Breakpoints
+        If bpMgr Is Nothing Then Return
+        For Each bp In bpMgr.Breakpoints
+            Dim addrText = $"0x{bp.Address.ToInt64():X}"
+            Dim flags As String = If(bp.OneShot, "one-shot ", "") & If(bp.Enabled, "enabled", "disabled")
+            DgvBreakpoints.Rows.Add(addrText, bp.Label, flags.Trim())
+        Next
+    End Sub
+
+    Private Sub DgvDisasm_MouseDown(sender As Object, e As MouseEventArgs)
+        If e.Button <> MouseButtons.Right Then Return
+        Dim hit = DgvDisasm.HitTest(e.X, e.Y)
+        If hit.RowIndex >= 0 Then
+            Try
+                DgvDisasm.CurrentCell = DgvDisasm.Rows(hit.RowIndex).Cells(0)
+            Catch
+            End Try
+        End If
+    End Sub
+
+    Private Sub DgvDisasm_KeyDown(sender As Object, e As KeyEventArgs)
+        ' PageDown extends the buffer by 32 more instructions.  Down/End at
+        ' the last row do the same — matches how most disassembler UIs let
+        ' you keep pressing Down until you reach what you want.  Do NOT
+        ' handle backward scroll; heuristic reverse decoders on x86 are
+        ' unreliable enough that offering it would just mislead.
+        Dim atLastRow As Boolean = DgvDisasm.CurrentRow IsNot Nothing AndAlso
+                                    DgvDisasm.CurrentRow.Index = DgvDisasm.Rows.Count - 1
+        If e.KeyCode = Keys.PageDown OrElse
+           (atLastRow AndAlso (e.KeyCode = Keys.Down OrElse e.KeyCode = Keys.End)) Then
+            ExtendDisasm(32)
+            e.Handled = True
+            Return
+        End If
+
+        ' Home / Ctrl+Home → jump back to the current RIP row.  Useful after
+        ' PageDown'ing forward through a function and wanting to snap back
+        ' to where execution actually is.
+        If e.KeyCode = Keys.Home Then
+            ScrollDisasmToRip()
+            e.Handled = True
+        End If
+    End Sub
+
+    Private Sub ToggleBreakpointOnCurrentRow(sender As Object, e As EventArgs)
+        Dim bpMgr = _session.Breakpoints
+        If bpMgr Is Nothing Then Return
+        If DgvDisasm.CurrentRow Is Nothing Then Return
+        Dim addrText = DgvDisasm.CurrentRow.Cells(0).Value?.ToString()
+        If String.IsNullOrEmpty(addrText) Then Return
+        Dim raw = addrText.Trim()
+        If raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then raw = raw.Substring(2)
+        Dim v As ULong = 0UL
+        If Not ULong.TryParse(raw, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, v) Then Return
+
+        Dim addr As New IntPtr(CLng(v))
+        If bpMgr.IsBreakpointAt(addr) Then
+            Dim err = bpMgr.Clear(addr)
+            AppendLog($"[BP] Cleared 0x{v:X}" & If(err = "", "", $" — {err}"))
+        Else
+            Dim err = bpMgr.Set(addr, "user")
+            AppendLog($"[BP] Set 0x{v:X}" & If(err = "", "", $" — {err}"))
+        End If
+        RefreshBreakpointsPane()
+        If _lastSnap IsNot Nothing AndAlso BtnContinue.Enabled Then RefreshDisasm(_lastSnap)
+    End Sub
+
+    ' ── Session event marshaling ──────────────────────────────────────────────
+
+    Private Sub OnSessionEventLogged(msg As String)
+        If Me.IsDisposed Then Return
+        If InvokeRequired Then
+            Try : BeginInvoke(Sub() OnSessionEventLogged(msg)) : Catch : End Try
+            Return
+        End If
+        AppendLog(msg)
+    End Sub
+
+    Private Sub OnSessionStateChanged(state As DebugSession.SessionState,
+                                       snap As DebugSession.StopSnapshot,
+                                       msg As String)
+        If Me.IsDisposed Then Return
+        If InvokeRequired Then
+            Try : BeginInvoke(Sub() OnSessionStateChanged(state, snap, msg)) : Catch : End Try
+            Return
+        End If
+
+        LblStatus.Text = $"[{state}]  {msg}"
+        AppendLog($"— {state}: {msg}")
+
+        ' Launch mode: PID (and consequently bitness) aren't known until
+        ' CreateProcess returns inside the session's loop.  As soon as the
+        ' session reports a live PID, snapshot both and update the title.
+        If _pid = 0UI AndAlso _session.Pid <> 0UI Then
+            _pid = _session.Pid
+            Try
+                _bitness = If(XExeAndXDll.IsRemoteProcess32Bit(CInt(_pid)), 32, 64)
+            Catch
+                _bitness = 64
+            End Try
+            Me.Text = $"Debugger — PID {_pid}"
+        End If
+
+        Select Case state
+            Case DebugSession.SessionState.Running
+                BtnBreak.Enabled = True
+                BtnContinue.Enabled = False
+                BtnStep.Enabled = False
+                BtnStepOver.Enabled = False
+                BtnDetach.Enabled = True
+                BtnSetBp.Enabled = True
+                SetPanesStale(True)
+
+            Case DebugSession.SessionState.Stopped
+                BtnBreak.Enabled = False
+                BtnContinue.Enabled = True
+                BtnStep.Enabled = True
+                BtnStepOver.Enabled = True
+                BtnDetach.Enabled = True
+                BtnSetBp.Enabled = True
+                SetPanesStale(False)
+                _lastSnap = snap
+                RefreshSnapshotPanes(snap)
+                ' One-shot BPs (step-over) self-clear on hit; make sure the
+                ' pane reflects that without waiting for the next user action.
+                RefreshBreakpointsPane()
+
+            Case DebugSession.SessionState.Detached,
+                 DebugSession.SessionState.ExitedByTarget,
+                 DebugSession.SessionState.AttachFailed
+                BtnBreak.Enabled = False
+                BtnContinue.Enabled = False
+                BtnStep.Enabled = False
+                BtnStepOver.Enabled = False
+                BtnDetach.Enabled = False
+                BtnSetBp.Enabled = False
+                ' Wipe the last-stop content so it isn't presented as
+                ' current state.  The DGV row highlight can still move on
+                ' click (it's just row selection), but the register /
+                ' stack / disasm / call-stack panes get a plain "session
+                ' ended" note so nothing stale is visible.
+                ClearPanesForEndedSession()
+
+            Case DebugSession.SessionState.Attaching
+                ' Buttons remain disabled until we hit Running/Stopped.
+        End Select
+    End Sub
+
+    Private Sub AppendLog(msg As String)
+        ' Prefix every line with a wall-clock timestamp so the user can see
+        ' where time is spent — the initial LOAD_DLL / CREATE_THREAD flurry
+        ' on attach is dozens of events per second and it's not obvious
+        ' otherwise whether a delay is DbgHelp, PDB download, or just the
+        ' loader unspooling a large process.  TextBox.AppendText handles
+        ' carriage-return scrolling & memory better than concatenating .Text.
+        TxtLog.AppendText($"[{DateTime.Now:HH:mm:ss.fff}] {msg}{Environment.NewLine}")
+    End Sub
+
+    Private Sub RefreshSnapshotPanes(snap As DebugSession.StopSnapshot)
+        If snap Is Nothing Then Return
+
+        ' Default focus to the thread the exception fired on.
+        _focusTid = snap.Tid
+
+        RefillThreadsPane(snap.Tid, snap.ExceptionCode, snap.ExceptionAddress)
+        RefreshFocusThreadPanes()
+    End Sub
+
+    ' Enumerates every TID in the target and shows a row per thread.  We
+    ' populate Current RIP ONLY for the exception thread here — that's a
+    ' fast single-thread lookup.  Every other row is displayed with a
+    ' placeholder RIP and its context is fetched lazily when the user
+    ' clicks that row.  Fetching all 250+ threads' registers on every stop
+    ' was doing >1000 syscalls per stop and — worse — churning
+    ' Suspend/Resume across the entire process, which stresses shell
+    ' dialogs and other multi-thread UIs enough to hang them.  Lazy is
+    ' both faster AND less intrusive.
+    Private Sub RefillThreadsPane(exceptionTid As UInteger, exceptionCode As UInteger, exceptionAddr As IntPtr)
+        _threadsFilling = True
+        Try
+            DgvThreads.Rows.Clear()
+            Dim tids = XExeAndXDll.ListThreadIds(CInt(_pid))
+            Dim focusRow As Integer = -1
+            For Each tid In tids
+                Dim ripStr As String = "(click to inspect)"
+                Dim reason As String = ""
+                If tid = exceptionTid Then
+                    Dim regs = XExeAndXDll.GetThreadRegisters(tid, CInt(_pid), Nothing)
+                    If regs IsNot Nothing AndAlso regs.Success Then
+                        ripStr = _session.FormatAddress(New IntPtr(CLng(regs.Rip)))
+                    Else
+                        ripStr = "(unreadable)"
+                    End If
+                    reason = $"[EXC] 0x{exceptionCode:X8} @ {_session.FormatAddress(exceptionAddr)}"
+                End If
+                Dim rowIdx = DgvThreads.Rows.Add(tid.ToString(), ripStr, reason)
+                If tid = exceptionTid Then
+                    focusRow = rowIdx
+                    ' Tint the exception thread's row so the eye lands on it
+                    ' without hunting through hundreds of rows.
+                    DgvThreads.Rows(rowIdx).DefaultCellStyle.BackColor = Drawing.Color.FromArgb(70, 55, 30)
+                    DgvThreads.Rows(rowIdx).DefaultCellStyle.ForeColor = Drawing.Color.FromArgb(255, 235, 180)
+                End If
+            Next
+            If focusRow >= 0 Then
+                DgvThreads.ClearSelection()
+                DgvThreads.Rows(focusRow).Selected = True
+                DgvThreads.CurrentCell = DgvThreads.Rows(focusRow).Cells(0)
+            End If
+        Finally
+            _threadsFilling = False
+        End Try
+
+        ' Background backfill of every non-exception thread's RIP so the
+        ' user sees actual values instead of "(click to inspect)".  Runs
+        ' after the DGV is already visible so the stop feels instant, and
+        ' is cancelled the moment the next stop begins refilling — no
+        ' racing an old fetch against a new set of rows.  Threads are
+        ' already suspended by the debug loop during a stop, so the
+        ' nested SuspendThread inside GetThreadRegisters is a no-op cost.
+        _threadRipCts?.Cancel()
+        Dim cts As New Threading.CancellationTokenSource()
+        _threadRipCts = cts
+        Dim ct = cts.Token
+        Dim pid = _pid
+        Task.Run(Sub() BackfillThreadRipsAsync(pid, exceptionTid, ct))
+    End Sub
+
+    Private Sub BackfillThreadRipsAsync(pid As UInteger, skipTid As UInteger, ct As Threading.CancellationToken)
+        Try
+            Dim tids = XExeAndXDll.ListThreadIds(CInt(pid))
+            For Each tid In tids
+                If ct.IsCancellationRequested Then Return
+                If tid = skipTid Then Continue For
+                Dim regs = XExeAndXDll.GetThreadRegisters(tid, CInt(pid), Nothing)
+                If ct.IsCancellationRequested Then Return
+                Dim ripDisplay As String
+                If regs IsNot Nothing AndAlso regs.Success Then
+                    ' BitConverter reinterpret matches the pattern used in
+                    ' WalkThreadStack — a ULong with the high bit set would
+                    ' throw from CLng, and while user-mode RIPs shouldn't
+                    ' reach there, dead / exiting threads occasionally
+                    ' report garbage register state.
+                    Dim ripLong As Long = BitConverter.ToInt64(BitConverter.GetBytes(regs.Rip), 0)
+                    ripDisplay = _session.FormatAddress(New IntPtr(ripLong))
+                ElseIf regs IsNot Nothing AndAlso regs.ErrorMessage IsNot Nothing AndAlso
+                       regs.ErrorMessage.Contains("err 87") Then
+                    ripDisplay = "(exited)"
+                Else
+                    ripDisplay = "(unreadable)"
+                End If
+                Dim capturedTid = tid
+                Dim capturedRip = ripDisplay
+                Try
+                    BeginInvoke(Sub() UpdateThreadRipRow(capturedTid, capturedRip, ct))
+                Catch
+                    ' Form disposed mid-fetch.  Nothing to do.
+                    Return
+                End Try
+            Next
+        Catch
+            ' Any unexpected fault is best-effort — the placeholders remain
+            ' and the user can still click a row to fetch on demand.
+        End Try
+    End Sub
+
+    Private Sub UpdateThreadRipRow(tid As UInteger, ripDisplay As String, ct As Threading.CancellationToken)
+        If Me.IsDisposed OrElse ct.IsCancellationRequested Then Return
+        For Each row As DataGridViewRow In DgvThreads.Rows
+            Dim rowTid As UInteger
+            If UInteger.TryParse(row.Cells(0).Value?.ToString(), rowTid) AndAlso rowTid = tid Then
+                ' Don't clobber the exception-row highlight already set.
+                If Object.Equals(row.Cells(1).Value, "(click to inspect)") Then
+                    row.Cells(1).Value = ripDisplay
+                End If
+                Exit For
+            End If
+        Next
+    End Sub
+
+    ' Blank the per-thread inspection panes and post a plain "session
+    ' ended" note.  Called both when we first transition into a terminal
+    ' state and when the user clicks a different thread row afterward —
+    ' otherwise the panes stay frozen on the last successful refresh's
+    ' content (e.g. "TID 22500 — thread has exited") regardless of which
+    ' row the user selects.
+    Private Sub ClearPanesForEndedSession()
+        Dim label As String
+        Select Case _session.State
+            Case DebugSession.SessionState.Detached
+                label = "Debug session detached — thread state no longer available."
+            Case DebugSession.SessionState.ExitedByTarget
+                label = "Target process exited — no threads to inspect."
+            Case DebugSession.SessionState.AttachFailed
+                label = "Attach failed — no debug session established."
+            Case Else
+                label = "Debug session ended."
+        End Select
+        TxtRegs.Text = label & Environment.NewLine & "Attach again to inspect threads."
+        TxtStack.Text = ""
+        DgvDisasm.Rows.Clear()
+        If DgvCallStack IsNot Nothing Then DgvCallStack.Rows.Clear()
+    End Sub
+
+    Private Sub DgvThreads_SelectionChanged(sender As Object, e As EventArgs)
+        If _threadsFilling Then Return
+        If DgvThreads.CurrentRow Is Nothing Then Return
+        Dim tidStr = DgvThreads.CurrentRow.Cells(0).Value?.ToString()
+        Dim tid As UInteger
+        If Not UInteger.TryParse(tidStr, tid) Then Return
+        If tid = _focusTid Then Return
+        _focusTid = tid
+        RefreshFocusThreadPanes()
+    End Sub
+
+    ' Re-reads the currently-focused thread's registers and rebuilds the
+    ' register / stack / disassembly panes from that.  Called on every stop
+    ' (from RefreshSnapshotPanes) and every threads-pane click.  Also used
+    ' by the exception thread on stop — the snapshot's Registers are just
+    ' the seed, we always re-read here so the "focus thread" path is the
+    ' single source of truth for what those three panes display.
+    Private Sub RefreshFocusThreadPanes()
+        ' Ignore clicks while the target is running.  The enumeration is
+        ' from the previous stop, so any specific TID we look up here has
+        ' likely died in the meantime (nvwgf2umx / thread-pool workers exit
+        ' aggressively).  The user should Break or wait for the next stop
+        ' before inspecting a specific thread.
+        ' Don't touch the panes while the target is running — the dimmed
+        ' "stale" snapshot from the previous stop stays visible, which is
+        ' more useful than replacing it with a nag and blanking everything.
+        ' The click is effectively a no-op until we're stopped again.
+        ' EXCEPT for terminal states (Detached / target exited): those need
+        ' the panes actively cleared, otherwise every click on a different
+        ' row still shows the last successful refresh's TID and message —
+        ' which looks like the click did nothing, since the highlight
+        ' moves but the panes are frozen on an unrelated thread.
+        If Not BtnContinue.Enabled Then
+            Select Case _session.State
+                Case DebugSession.SessionState.Detached,
+                     DebugSession.SessionState.ExitedByTarget,
+                     DebugSession.SessionState.AttachFailed
+                    ClearPanesForEndedSession()
+            End Select
+            Return
+        End If
+
+        Dim r = XExeAndXDll.GetThreadRegisters(_focusTid, CInt(_pid), Nothing)
+
+        ' Update the corresponding threads-pane row's RIP column now that we
+        ' have a real value — so a row the user has clicked stops showing
+        ' "(click to inspect)" and shows the real module+offset instead.
+        ' Dead threads (err 87) get flagged in the RIP column so the user can
+        ' see at a glance which rows won't respond to clicks anymore.
+        Dim threadIsDead As Boolean = r IsNot Nothing AndAlso Not r.Success AndAlso
+                                       r.ErrorMessage IsNot Nothing AndAlso
+                                       r.ErrorMessage.Contains("err 87")
+        For Each row As DataGridViewRow In DgvThreads.Rows
+            Dim rowTid As UInteger
+            If UInteger.TryParse(row.Cells(0).Value?.ToString(), rowTid) AndAlso rowTid = _focusTid Then
+                If r IsNot Nothing AndAlso r.Success Then
+                    row.Cells(1).Value = _session.FormatAddress(New IntPtr(CLng(r.Rip)))
+                ElseIf threadIsDead Then
+                    row.Cells(1).Value = "(exited)"
+                Else
+                    row.Cells(1).Value = "(unreadable)"
+                End If
+                Exit For
+            End If
+        Next
+
+        Dim sb As New StringBuilder()
+        If r Is Nothing OrElse Not r.Success Then
+            If threadIsDead Then
+                sb.AppendLine($"TID {_focusTid} — thread has exited since the last stop.")
+                sb.AppendLine("Continue to the next stop for a fresh thread list.")
+            Else
+                sb.AppendLine($"GetThreadRegisters(TID {_focusTid}) failed: {If(r Is Nothing, "(no result)", r.ErrorMessage)}")
+            End If
+            TxtRegs.Text = sb.ToString()
+            TxtStack.Text = ""
+            DgvDisasm.Rows.Clear()
+            Return
+        End If
+
+        sb.AppendLine($"TID {_focusTid}")
+        sb.AppendLine()
+        sb.AppendLine($"  RIP = 0x{r.Rip:X16}    RSP = 0x{r.Rsp:X16}")
+        sb.AppendLine($"  RAX = 0x{r.Rax:X16}    RBX = 0x{r.Rbx:X16}")
+        sb.AppendLine($"  RCX = 0x{r.Rcx:X16}    RDX = 0x{r.Rdx:X16}")
+        sb.AppendLine($"  RBP = 0x{r.Rbp:X16}    RSI = 0x{r.Rsi:X16}")
+        sb.AppendLine($"  RDI = 0x{r.Rdi:X16}    EFL = 0x{r.EFlags:X8}")
+        sb.AppendLine($"  R8  = 0x{r.R8:X16}    R9  = 0x{r.R9:X16}")
+        sb.AppendLine($"  R10 = 0x{r.R10:X16}    R11 = 0x{r.R11:X16}")
+        sb.AppendLine($"  R12 = 0x{r.R12:X16}    R13 = 0x{r.R13:X16}")
+        sb.AppendLine($"  R14 = 0x{r.R14:X16}    R15 = 0x{r.R15:X16}")
+        sb.AppendLine($"  CS  = 0x{r.SegCs:X4}")
+        TxtRegs.Text = sb.ToString()
+
+        TxtStack.Text = BuildStackDump(New DebugSession.StopSnapshot() With {.Registers = r})
+        RefreshCallStack()
+        RefreshDisasm(New DebugSession.StopSnapshot() With {.Registers = r})
+    End Sub
+
+    ' Rebuild the Call Stack tab from _focusTid using the DebugSession's
+    ' persistent DbgHelp handle.  x64-only; on a wow64 target the walker
+    ' returns an empty list and we surface that as a single explanatory
+    ' row so the pane isn't just silently blank.
+    Private Sub RefreshCallStack()
+        If DgvCallStack Is Nothing Then Return
+        DgvCallStack.Rows.Clear()
+
+        If _bitness <> 64 Then
+            DgvCallStack.Rows.Add("", "", "(x86 stack walk not yet supported)", "")
+            Return
+        End If
+        If _focusTid = 0UI Then Return
+
+        Dim frames = _session.WalkThreadStack(_focusTid)
+        If frames Is Nothing OrElse frames.Count = 0 Then
+            DgvCallStack.Rows.Add("", "", "(no frames — thread may have exited or symbols unavailable)", "")
+            Return
+        End If
+
+        For Each f In frames
+            Dim pcText = $"0x{f.AddrPc:X16}"
+            Dim symText As String
+            If Not String.IsNullOrEmpty(f.SymbolName) Then
+                Dim modPart = If(String.IsNullOrEmpty(f.ModuleShortName), "", f.ModuleShortName & "!")
+                symText = If(f.SymbolDisplacement = 0UL,
+                             $"{modPart}{f.SymbolName}",
+                             $"{modPart}{f.SymbolName}+0x{f.SymbolDisplacement:X}")
+            ElseIf Not String.IsNullOrEmpty(f.ModuleShortName) AndAlso f.ModuleBase <> 0UL Then
+                ' No public symbol but we know which module — show module+offset
+                ' so unknown frames still tell the reader what code is running.
+                symText = $"{f.ModuleShortName}+0x{(f.AddrPc - f.ModuleBase):X}"
+            Else
+                symText = "?"
+            End If
+            Dim srcText As String = ""
+            If Not String.IsNullOrEmpty(f.FileName) Then
+                srcText = $"{IO.Path.GetFileName(f.FileName)}:{f.LineNumber}"
+            End If
+            DgvCallStack.Rows.Add(f.FrameIndex.ToString(), pcText, symText, srcText)
+        Next
+    End Sub
+
+    ' Toggles the register/stack/disasm panes into a dimmed "stale — target
+    ' is running, this is history" state so the user isn't misled by a
+    ' snapshot that looks live but hasn't refreshed since the last stop.
+    Private Sub SetPanesStale(stale As Boolean)
+        Dim fg = If(stale, _fgStale, _fgActive)
+        TxtRegs.ForeColor = fg
+        TxtStack.ForeColor = fg
+        DgvDisasm.DefaultCellStyle.ForeColor = fg
+        DgvThreads.DefaultCellStyle.ForeColor = fg
+        If DgvCallStack IsNot Nothing Then DgvCallStack.DefaultCellStyle.ForeColor = fg
+        ' Force the disasm grid to redraw immediately — DefaultCellStyle
+        ' changes don't invalidate the visible rows on their own.
+        DgvDisasm.Invalidate()
+        DgvThreads.Invalidate()
+        If DgvCallStack IsNot Nothing Then DgvCallStack.Invalidate()
+    End Sub
+
+    Private Sub RefreshDisasm(snap As DebugSession.StopSnapshot)
+        DgvDisasm.Rows.Clear()
+        Dim r = snap.Registers
+        If r Is Nothing OrElse Not r.Success Then Return
+        Dim hProc = _session.ProcessHandle
+        If hProc = IntPtr.Zero Then Return
+
+        ' 128 bytes covers ~20-32 instructions on x64 and ~30-40 on x86 — the
+        ' pane defaults to about that many visible rows on a normal window
+        ' size, and we don't need to hold much more just to browse forward.
+        Dim ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(r.Rip)), 128, Nothing)
+        If ripBytes Is Nothing OrElse ripBytes.Length = 0 Then
+            DgvDisasm.Rows.Add("(RIP unreadable)", "", "", "")
+            Return
+        End If
+
+        ' Look up which module RIP is in, so DisassembleBytes can resolve
+        ' intra-module branches and IAT calls to their symbolic names
+        ' (module!export style) instead of just showing raw addresses.  The
+        ' PE's addresses are RVAs relative to its image base, so we feed
+        ' the decoder a startRva relative to the module base and add the
+        ' base back for the Address column in the display loop.
+        Dim modBase As IntPtr = IntPtr.Zero
+        Dim modPath As String = Nothing
+        Dim modPe As PeInspector.PeFileInfo = Nothing
+        Dim baseOffset As Long = 0
+        If _session.TryResolveModuleForAddress(New IntPtr(CLng(r.Rip)), modBase, modPath) Then
+            If Not _peCache.TryGetValue(modPath, modPe) Then
+                Try
+                    modPe = PeInspector.ParsePe(modPath)
+                Catch
+                    modPe = Nothing
+                End Try
+                _peCache(modPath) = modPe
+            End If
+            If modPe IsNot Nothing AndAlso modPe.IsValidPe Then
+                baseOffset = modBase.ToInt64()
+            Else
+                modPe = Nothing   ' Parse failed or non-PE — fall back to raw disasm
+            End If
+        End If
+
+        Dim decodeStartRva As ULong = If(modPe IsNot Nothing, CULng(CLng(r.Rip) - baseOffset), r.Rip)
+        Dim instrs = PeInspector.DisassembleBytes(
+            code:=ripBytes,
+            startRva:=decodeStartRva,
+            bitness:=_bitness,
+            fileOffset:=0,
+            maxInstructions:=32,
+            pe:=modPe)
+
+        ' Remember what module/PE we decoded against and where the next
+        ' unread byte is, so ExtendDisasm can continue from here on PageDown.
+        _disasmPe = modPe
+        _disasmBaseOffset = baseOffset
+
+        Dim bpMgr = _session.Breakpoints
+        Dim bpStyle As New DataGridViewCellStyle() With {
+            .BackColor = Drawing.Color.FromArgb(90, 30, 30),
+            .ForeColor = Drawing.Color.FromArgb(255, 200, 200),
+            .SelectionBackColor = Drawing.Color.FromArgb(140, 40, 40),
+            .SelectionForeColor = Drawing.Color.White
+        }
+        For Each ins In instrs
+            ' ins.RVA is relative to the module base when we passed a PE; add
+            ' the base back for display and for BP hit-testing.  When no PE
+            ' is available, decode was in absolute VA space and baseOffset=0.
+            Dim absVA As Long = CLng(ins.RVA) + baseOffset
+            Dim addrText As String = If(_bitness = 64,
+                $"0x{absVA:X16}",
+                $"0x{absVA:X8}")
+            Dim operandText As String = SymbolizeBranchOperand(ins, baseOffset)
+            Dim rowIdx = DgvDisasm.Rows.Add(addrText, ins.Bytes, ins.Mnemonic, operandText)
+            ' Tint red for any address that has an active BP — makes the BPs
+            ' immediately visible in the current disasm window.
+            If bpMgr IsNot Nothing AndAlso bpMgr.IsBreakpointAt(New IntPtr(absVA)) Then
+                DgvDisasm.Rows(rowIdx).DefaultCellStyle = bpStyle
+            End If
+        Next
+
+        ' Row 0 is the current RIP — colour it distinctly so the eye lands on
+        ' it without hunting for the address.  A muted amber tint matches the
+        ' "current instruction" convention most debuggers use without being
+        ' visually noisy against the dark theme.  If a BP tint was applied
+        ' above, we still override to amber so the current-instruction
+        ' indicator wins the visual priority — the row IS a BP hit but
+        ' what matters right now is that it's where execution is.
+        If DgvDisasm.Rows.Count > 0 Then
+            Dim hi As New DataGridViewCellStyle() With {
+                .BackColor = Drawing.Color.FromArgb(80, 60, 20),
+                .ForeColor = Drawing.Color.FromArgb(255, 235, 180),
+                .SelectionBackColor = Drawing.Color.FromArgb(110, 85, 25),
+                .SelectionForeColor = Drawing.Color.White
+            }
+            DgvDisasm.Rows(0).DefaultCellStyle = hi
+            ' Prefix a "→" marker on the address column so even without the
+            ' tint (dimmed during Running, off-screen after scroll, or in a
+            ' colour-blind view) the current-execution row is unmistakable.
+            Dim addr0 = DgvDisasm.Rows(0).Cells(0).Value?.ToString()
+            If Not String.IsNullOrEmpty(addr0) AndAlso Not addr0.StartsWith("→") Then
+                DgvDisasm.Rows(0).Cells(0).Value = "→ " & addr0
+            End If
+            DgvDisasm.CurrentCell = DgvDisasm.Rows(0).Cells(0)
+        End If
+
+        _disasmNextVA = ComputeNextVA(instrs, r.Rip)
+    End Sub
+
+    ' Scrolls the disasm pane so row 0 (the current RIP) is visible again
+    ' after the user has PageDown'd forward.  Bound to Home / Ctrl+Home.
+    Private Sub ScrollDisasmToRip()
+        If DgvDisasm.Rows.Count = 0 Then Return
+        Try
+            DgvDisasm.FirstDisplayedScrollingRowIndex = 0
+            DgvDisasm.CurrentCell = DgvDisasm.Rows(0).Cells(0)
+        Catch
+        End Try
+    End Sub
+
+    ' Returns the absolute VA one byte past the last decoded instruction —
+    ' the address ExtendDisasm should start reading from on PageDown.
+    ' Iced's DisassembledInstruction doesn't expose Length directly, but
+    ' the Bytes hex string is space-separated pairs so counting entries
+    ' gives us the byte count.
+    Private Function ComputeNextVA(instrs As List(Of PeInspector.DisassembledInstruction),
+                                     ripFallback As ULong) As Long
+        If instrs Is Nothing OrElse instrs.Count = 0 Then Return CLng(ripFallback)
+        Dim last = instrs(instrs.Count - 1)
+        Dim lastRvaAbs As Long = CLng(last.RVA) + _disasmBaseOffset
+        Dim insLen As Integer = 0
+        If Not String.IsNullOrEmpty(last.Bytes) Then
+            insLen = last.Bytes.Split({" "c}, StringSplitOptions.RemoveEmptyEntries).Length
+        End If
+        If insLen <= 0 Then insLen = 1
+        Return lastRvaAbs + insLen
+    End Function
+
+    ' Reads N more instructions of remote memory past _disasmNextVA and
+    ' appends them to the disasm grid without clearing what's already
+    ' there.  Forward-only by design — reliably decoding backward from an
+    ' arbitrary x86 address is a hard problem (variable-length encoding,
+    ' padding, jump tables), and heuristic reverse decoders get it wrong
+    ' often enough that not offering it is more honest.
+    Private Sub ExtendDisasm(instructionCount As Integer)
+        If Not BtnContinue.Enabled Then Return   ' only extend while stopped
+        Dim hProc = _session.ProcessHandle
+        If hProc = IntPtr.Zero Then Return
+        If _disasmNextVA = 0 Then Return
+
+        ' Rough upper bound: 15 bytes per instruction is the x86/x64 max,
+        ' so instructionCount * 15 always fits.  Cap at 512 to avoid
+        ' hammering RPM with pointlessly large reads.
+        Dim readSize As Integer = Math.Min(instructionCount * 15, 512)
+        Dim bytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(_disasmNextVA), readSize, Nothing)
+        If bytes Is Nothing OrElse bytes.Length = 0 Then Return
+
+        Dim startRvaAbs As Long = _disasmNextVA
+        Dim decodeStartRva As ULong = If(_disasmPe IsNot Nothing,
+                                          CULng(startRvaAbs - _disasmBaseOffset),
+                                          CULng(startRvaAbs))
+
+        Dim instrs = PeInspector.DisassembleBytes(
+            code:=bytes, startRva:=decodeStartRva, bitness:=_bitness,
+            fileOffset:=0, maxInstructions:=instructionCount, pe:=_disasmPe)
+        If instrs Is Nothing OrElse instrs.Count = 0 Then Return
+
+        Dim bpMgr = _session.Breakpoints
+        Dim bpStyle As New DataGridViewCellStyle() With {
+            .BackColor = Drawing.Color.FromArgb(90, 30, 30),
+            .ForeColor = Drawing.Color.FromArgb(255, 200, 200),
+            .SelectionBackColor = Drawing.Color.FromArgb(140, 40, 40),
+            .SelectionForeColor = Drawing.Color.White
+        }
+        For Each ins In instrs
+            Dim absVA As Long = CLng(ins.RVA) + _disasmBaseOffset
+            Dim addrText As String = If(_bitness = 64,
+                $"0x{absVA:X16}",
+                $"0x{absVA:X8}")
+            Dim operandText As String = SymbolizeBranchOperand(ins, _disasmBaseOffset)
+            Dim rowIdx = DgvDisasm.Rows.Add(addrText, ins.Bytes, ins.Mnemonic, operandText)
+            If bpMgr IsNot Nothing AndAlso bpMgr.IsBreakpointAt(New IntPtr(absVA)) Then
+                DgvDisasm.Rows(rowIdx).DefaultCellStyle = bpStyle
+            End If
+        Next
+        _disasmNextVA = ComputeNextVA(instrs, CULng(_disasmNextVA))
+    End Sub
+
+    ' Post-process a decoded instruction's operand text: if it's still a
+    ' bare "0x…" address on a call/jmp/Jcc, try the session's DbgHelp
+    ' symboliser and substitute the resolved label.  This picks up cross-
+    ' module direct calls (call ntdll!RtlAcquireSRWLockExclusive) and
+    ' non-export internal symbols (call ntdll!LdrpDrainWorkQueue) — the
+    ' cases DisassembleBytes' PE-only resolver can't reach.  Any comment
+    ' after ';' is preserved.
+    Private Function SymbolizeBranchOperand(ins As PeInspector.DisassembledInstruction,
+                                             baseOffset As Long) As String
+        Dim ops As String = If(ins.Operands, "")
+        If String.IsNullOrEmpty(ops) OrElse ins.TargetRva = 0UL Then Return ops
+        Dim mnem As String = If(ins.Mnemonic, "")
+        Dim isBranch As Boolean = mnem.Equals("call", StringComparison.OrdinalIgnoreCase) _
+                                   OrElse mnem.Equals("jmp", StringComparison.OrdinalIgnoreCase) _
+                                   OrElse (mnem.Length >= 2 AndAlso mnem.StartsWith("j", StringComparison.OrdinalIgnoreCase))
+        If Not isBranch Then Return ops
+
+        ' Split off any trailing "; comment" so we don't clobber it.
+        Dim semiIdx As Integer = ops.IndexOf(";"c)
+        Dim addrPart As String = If(semiIdx >= 0, ops.Substring(0, semiIdx).Trim(), ops.Trim())
+        Dim commentPart As String = If(semiIdx >= 0, ops.Substring(semiIdx), "")
+
+        If Not addrPart.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then Return ops
+        For Each ch In addrPart.Substring(2)
+            If Not Uri.IsHexDigit(ch) Then Return ops
+        Next
+
+        Dim targetVA As Long = CLng(ins.TargetRva) + baseOffset
+        Dim label As String = _session.TrySymbolize(New IntPtr(targetVA))
+        If String.IsNullOrEmpty(label) Then Return ops
+        Return If(commentPart.Length = 0, label, label & " " & commentPart)
+    End Function
+
+    Private Function BuildStackDump(snap As DebugSession.StopSnapshot) As String
+        Dim sb As New StringBuilder()
+        Dim r = snap.Registers
+        If r Is Nothing OrElse Not r.Success Then Return ""
+
+        Dim hProc As IntPtr = _session.ProcessHandle
+        If hProc = IntPtr.Zero Then
+            sb.AppendLine("Session process handle unavailable — skipping stack/code dump.")
+            Return sb.ToString()
+        End If
+
+        ' 32 qwords is enough to see caller RIPs, arg-slot spills, and the
+        ' return-address chain without wasting screen real estate on padding
+        ' zeros.  Bytes at RIP moved to the disassembly pane at the bottom
+        ' of the form — decoded rather than raw hex, easier to eyeball.
+        sb.AppendLine("Stack (RSP →):")
+        Dim rspBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(r.Rsp)), 8 * 32, Nothing)
+        If rspBytes IsNot Nothing AndAlso rspBytes.Length >= 8 Then
+            For i As Integer = 0 To (rspBytes.Length \ 8) - 1
+                Dim val As ULong = BitConverter.ToUInt64(rspBytes, i * 8)
+                sb.AppendLine($"  [RSP+{i * 8,3:D}]  0x{val:X16}")
+            Next
+        Else
+            sb.AppendLine("  (unreadable)")
+        End If
+        Return sb.ToString()
+    End Function
+
+    ' ── Button handlers ───────────────────────────────────────────────────────
+
+    Private Sub BtnBreak_Click(sender As Object, e As EventArgs) Handles BtnBreak.Click
+        _session.SendBreak()
+    End Sub
+
+    Private Sub BtnContinue_Click(sender As Object, e As EventArgs) Handles BtnContinue.Click
+        _session.SendContinue()
+    End Sub
+
+    Private Sub BtnStep_Click(sender As Object, e As EventArgs) Handles BtnStep.Click
+        _session.SendStepInto()
+    End Sub
+
+    Private Sub BtnStepOver_Click(sender As Object, e As EventArgs) Handles BtnStepOver.Click
+        StepOver()
+    End Sub
+
+    ' Decodes the current RIP's instruction.  If it's a CALL, drops a one-
+    ' shot breakpoint at (RIP + instruction length) and Continues — the
+    ' target runs the CALL and stops on return.  Any other instruction
+    ' falls through to Step Into so the user still gets forward motion.
+    Private Sub StepOver()
+        Dim bpMgr = _session.Breakpoints
+        If bpMgr Is Nothing OrElse _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing OrElse Not _lastSnap.Registers.Success Then
+            _session.SendStepInto()
+            Return
+        End If
+
+        Dim rip = _lastSnap.Registers.Rip
+        Dim hProc = _session.ProcessHandle
+        If hProc = IntPtr.Zero Then
+            _session.SendStepInto()
+            Return
+        End If
+
+        ' 16 bytes is the max x86/x64 instruction length — one is enough.
+        Dim bytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(rip)), 16, Nothing)
+        If bytes Is Nothing OrElse bytes.Length = 0 Then
+            _session.SendStepInto()
+            Return
+        End If
+
+        Dim instrs = PeInspector.DisassembleBytes(
+            code:=bytes, startRva:=rip, bitness:=_bitness,
+            fileOffset:=0, maxInstructions:=1)
+        If instrs Is Nothing OrElse instrs.Count = 0 Then
+            _session.SendStepInto()
+            Return
+        End If
+
+        Dim ins = instrs(0)
+        Dim isCall As Boolean = ins.Mnemonic IsNot Nothing AndAlso
+                                ins.Mnemonic.StartsWith("call", StringComparison.OrdinalIgnoreCase)
+        If Not isCall Then
+            _session.SendStepInto()
+            Return
+        End If
+
+        ' Instruction length: recover from the space-separated hex byte
+        ' representation Iced formatted for us.
+        Dim insLen As Integer = ins.Bytes.Split({" "c}, StringSplitOptions.RemoveEmptyEntries).Length
+        If insLen <= 0 OrElse insLen > 16 Then
+            _session.SendStepInto()
+            Return
+        End If
+
+        Dim returnAddr As New IntPtr(CLng(rip) + insLen)
+        Dim setErr = bpMgr.Set(returnAddr, "step-over", oneShot:=True)
+        If setErr <> "" Then
+            AppendLog($"[BP] step-over BP failed: {setErr}")
+            _session.SendStepInto()
+            Return
+        End If
+        AppendLog($"[BP] step-over one-shot at 0x{returnAddr.ToInt64():X}")
+        RefreshBreakpointsPane()
+        _session.SendContinue()
+    End Sub
+
+    Private Sub BtnDetach_Click(sender As Object, e As EventArgs) Handles BtnDetach.Click
+        _session.SendDetach()
+    End Sub
+
+    Private Sub BtnSetBp_Click(sender As Object, e As EventArgs) Handles BtnSetBp.Click
+        If _session.Breakpoints Is Nothing Then
+            AppendLog("[BP] Not attached yet.")
+            Return
+        End If
+        ' InputBox is enough for MVP — one line, three formats documented
+        ' in the prompt.  A richer dialog can come later.
+        Dim prompt As String = "Address, module!symbol, or module+offset" & vbCrLf & vbCrLf &
+                               "Examples:" & vbCrLf &
+                               "  0x7FFB3A9C1C0A" & vbCrLf &
+                               "  ntdll!NtCreateFile" & vbCrLf &
+                               "  kernel32+0x1234"
+        Dim input = Microsoft.VisualBasic.Interaction.InputBox(prompt, "Set Breakpoint", "")
+        If String.IsNullOrWhiteSpace(input) Then Return
+
+        Dim addr As IntPtr = IntPtr.Zero
+        Dim label As String = ""
+        Dim resolveErr = _session.ResolveBreakpointTarget(input, addr, label)
+        If resolveErr <> "" Then
+            AppendLog($"[BP] Could not set: {resolveErr}")
+            Return
+        End If
+        Dim setErr = _session.Breakpoints.Set(addr, label)
+        If setErr <> "" Then
+            AppendLog($"[BP] Set failed: {setErr}")
+            Return
+        End If
+        AppendLog($"[BP] Set at 0x{addr.ToInt64():X} — {label}")
+        RefreshBreakpointsPane()
+        ' Repaint disasm so BP tint on any visible rows updates.
+        If _lastSnap IsNot Nothing AndAlso BtnContinue.Enabled Then RefreshDisasm(_lastSnap)
+    End Sub
+
+    Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
+        ' Fire-and-forget detach if the user closes the window mid-session.
+        ' The DebugSession thread cleans up its own handles.
+        Try
+            _session.SendDetach()
+        Catch
+        End Try
+        MyBase.OnFormClosing(e)
+    End Sub
+
+    ' Called from MainAppForm.OnFormClosing when the app is shutting down
+    ' with active debug sessions.  Sends the Detach command, waits up to
+    ' timeoutMs for the debug loop to actually finish (run
+    ' DebugActiveProcessStop, CloseHandle, SymCleanup), then closes this
+    ' window.  Bounded so a wedged target can't stall app exit.
+    Public Sub RequestDetachAndClose(timeoutMs As Integer)
+        Try
+            _session.SendDetach()
+        Catch
+        End Try
+        Try
+            _session.WaitForDetach(timeoutMs)
+        Catch
+        End Try
+        Try
+            Me.Close()
+        Catch
+        End Try
+    End Sub
+
+End Class

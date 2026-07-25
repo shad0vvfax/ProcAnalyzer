@@ -1,0 +1,4755 @@
+Imports System.ComponentModel
+Imports System.Linq
+Imports System.Net
+Imports System.Net.Http
+Imports System.Net.Sockets
+Imports System.Runtime.InteropServices
+Imports System.Text
+Imports System.Text.Json
+Imports System.Threading
+Imports System.Threading.Tasks
+
+Public Module HandleEnumerator
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' P/Invoke constants
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Const STATUS_SUCCESS As Integer = 0
+    Private Const STATUS_INFO_LENGTH_MISMATCH As Integer = &HC0000004
+    Private Const SystemExtendedHandleInformation As Integer = 64
+    Private Const ObjectNameInformation As Integer = 1
+    Private Const PROCESS_DUP_HANDLE As UInteger = &H40UI
+    Private Const DUPLICATE_CLOSE_SOURCE As UInteger = &H1UI
+    Private Const DUPLICATE_SAME_ACCESS As UInteger = &H2UI
+    Private Const ObjectTypeInformation As Integer = 2
+    Private Const FILE_TYPE_UNKNOWN As UInteger = 0UI
+    Private Const FILE_TYPE_DISK As UInteger = 1UI
+    Private Const FILE_TYPE_CHAR As UInteger = 2UI
+    Private Const FILE_TYPE_PIPE As UInteger = 3UI
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Tuning constants
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Const HandleNameQueryThreshold As Int64 = 0   ' 0 = always query
+    Private Const MaxParallelNameQueries As Integer = 16
+    Private Const HandleNameQueryTimeoutMs As Integer = 30000  ' 30 seconds
+
+    ' Per-handle timeout for each NtQueryObject/GetFinalPathNameByHandle query (milliseconds).
+    ' 500 ms is generous — a hung pipe/named-object query will be abandoned
+    ' quickly enough that the overall scan stays responsive.
+    Private Const PerHandleTimeoutMs As Integer = 500
+
+    ' A query that exceeds PerHandleTimeoutMs is abandoned by giving up on the
+    ' worker's Thread.Join wait — but the underlying OS thread is still stuck
+    ' inside the blocking syscall and CANNOT be safely force-terminated from
+    ' user mode (the old Thread.Abort API is unreliable/obsolete and risks
+    ' corrupting kernel state). Each stuck query therefore permanently leaks
+    ' one background thread for the remaining lifetime of the process.
+    ' If an entire class of handles is hanging (e.g. many half-open named
+    ' pipes), bail out of further name queries once this many have gone
+    ' over time, instead of leaking one thread per remaining handle.
+    Private Const MaxStuckHandleQueries As Integer = 8
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' SYSTEM_HANDLE_INFORMATION_EX layout (64-bit)
+    '   Header  : 16 bytes  (NumberOfHandles: ULONG_PTR, Reserved: ULONG_PTR)
+    '   Entry   : 40 bytes each
+    '     +0   Object          PVOID       (8)
+    '     +8   UniqueProcessId ULONG_PTR   (8)
+    '     +16  HandleValue     ULONG_PTR   (8)
+    '     +24  GrantedAccess   ULONG       (4)
+    '     +28  CreatorBackTId  USHORT      (2)
+    '     +30  ObjectTypeIndex USHORT      (2)
+    '     +32  HandleAttributes ULONG      (4)
+    '     +36  Reserved        ULONG       (4)
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Const HeaderSize As Int32 = 16
+    Private Const EntrySize As Int32 = 40
+    Private Const EntryOffPid As Int32 = 8
+    Private Const EntryOffHandle As Int32 = 16
+    Private Const EntryOffGrantedAccess As Int32 = 24
+    Private Const EntryOffTypeIdx As Int32 = 30
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' UNICODE_STRING pointer offset inside OBJECT_NAME_INFORMATION
+    '   32-bit: Length@0, MaxLength@2, Buffer ptr@4  → offset 4
+    '   64-bit: Length@0, MaxLength@2, pad@4,  Buffer ptr@8  → offset 8
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private ReadOnly UniStrBufOffset As Integer = If(IntPtr.Size = 8, 8, 4)
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Native thread enumeration via NtQuerySystemInformation(SystemProcessInformation)
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Const SystemProcessInformation As Integer = 5
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure UNICODE_STRING_NATIVE
+        Public Length As UShort
+        Public MaximumLength As UShort
+        Public Buffer As IntPtr
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure CLIENT_ID_NATIVE
+        Public UniqueProcess As IntPtr
+        Public UniqueThread As IntPtr
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure SYSTEM_THREAD_INFORMATION_NATIVE
+        Public KernelTime As Long
+        Public UserTime As Long
+        Public CreateTime As Long
+        Public WaitTime As UInteger
+        Public StartAddress As IntPtr
+        Public ClientId As CLIENT_ID_NATIVE
+        Public Priority As Integer
+        Public BasePriority As Integer
+        Public ContextSwitches As UInteger
+        Public ThreadState As UInteger
+        Public WaitReason As UInteger
+    End Structure
+
+    ' This follows the richer/native layout commonly used for SystemProcessInformation.
+    ' It is a practical struct for native parsing.
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure SYSTEM_PROCESS_INFORMATION_NATIVE
+        Public NextEntryOffset As UInteger
+        Public NumberOfThreads As UInteger
+        Public WorkingSetPrivateSize As Long
+        Public HardFaultCount As UInteger
+        Public NumberOfThreadsHighWatermark As UInteger
+        Public CycleTime As ULong
+        Public CreateTime As Long
+        Public UserTime As Long
+        Public KernelTime As Long
+        Public ImageName As UNICODE_STRING_NATIVE
+        Public BasePriority As Integer
+        Public UniqueProcessId As IntPtr
+        Public InheritedFromUniqueProcessId As IntPtr
+        Public HandleCount As UInteger
+        Public SessionId As UInteger
+        Public UniqueProcessKey As IntPtr
+        Public PeakVirtualSize As IntPtr
+        Public VirtualSize As IntPtr
+        Public PageFaultCount As UInteger
+        Public PeakWorkingSetSize As IntPtr
+        Public WorkingSetSize As IntPtr
+        Public QuotaPeakPagedPoolUsage As IntPtr
+        Public QuotaPagedPoolUsage As IntPtr
+        Public QuotaPeakNonPagedPoolUsage As IntPtr
+        Public QuotaNonPagedPoolUsage As IntPtr
+        Public PagefileUsage As IntPtr
+        Public PeakPagefileUsage As IntPtr
+        Public PrivatePageCount As IntPtr
+        Public ReadOperationCount As Long
+        Public WriteOperationCount As Long
+        Public OtherOperationCount As Long
+        Public ReadTransferCount As Long
+        Public WriteTransferCount As Long
+        Public OtherTransferCount As Long
+    End Structure
+
+    Public Class NativeThreadInfo
+        Public Property ThreadId As UInteger
+        Public Property OwnerProcessId As UInteger
+        Public Property StartAddress As String
+        Public Property Priority As Integer
+        Public Property BasePriority As Integer
+        Public Property PriorityName As String
+        Public Property ContextSwitches As UInteger
+        Public Property ThreadState As UInteger
+        Public Property ThreadStateName As String
+        Public Property WaitReason As UInteger
+        Public Property WaitReasonName As String
+    End Class
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Native thread state / wait reason decoding
+    ' Names mirror KTHREAD_STATE and KWAIT_REASON used with
+    ' SYSTEM_THREAD_INFORMATION.
+    ' ─────────────────────────────────────────────────────────────────────────
+
+    Private Enum KThreadState As UInteger
+        Initialized = 0
+        Ready = 1
+        Running = 2
+        Standby = 3
+        Terminated = 4
+        Waiting = 5
+        Transition = 6
+        DeferredReady = 7
+        GateWaitObsolete = 8
+        WaitingForProcessInSwap = 9
+        MaximumThreadState = 10
+    End Enum
+
+    Private Enum KWaitReason As UInteger
+        Executive = 0
+        FreePage = 1
+        PageIn = 2
+        PoolAllocation = 3
+        DelayExecution = 4
+        Suspended = 5
+        UserRequest = 6
+        WrExecutive = 7
+        WrFreePage = 8
+        WrPageIn = 9
+        WrPoolAllocation = 10
+        WrDelayExecution = 11
+        WrSuspended = 12
+        WrUserRequest = 13
+        WrEventPair = 14
+        WrQueue = 15
+        WrLpcReceive = 16
+        WrLpcReply = 17
+        WrVirtualMemory = 18
+        WrPageOut = 19
+        WrRendezvous = 20
+        WrKeyedEvent = 21
+        WrTerminated = 22
+        WrProcessInSwap = 23
+        WrCpuRateControl = 24
+        WrCalloutStack = 25
+        WrKernel = 26
+        WrResource = 27
+        WrPushLock = 28
+        WrMutex = 29
+        WrQuantumEnd = 30
+        WrDispatchInt = 31
+        WrPreempted = 32
+        WrYieldExecution = 33
+        WrFastMutex = 34
+        WrGuardedMutex = 35
+        WrRundown = 36
+        WrAlertByThreadId = 37
+        WrDeferredPreempt = 38
+        WrPhysicalFault = 39
+        WrIoRing = 40
+        WrMdlCache = 41
+        WrRcu = 42
+        MaximumWaitReason = 43
+    End Enum
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Module enumeration (ToolHelp)
+    ' ─────────────────────────────────────────────────────────────────────────
+    <StructLayout(LayoutKind.Sequential, CharSet:=CharSet.Unicode)>
+    Private Structure MODULEENTRY32W
+        Public dwSize As UInteger
+        Public th32ModuleID As UInteger
+        Public th32ProcessID As UInteger
+        Public GlblcntUsage As UInteger
+        Public ProccntUsage As UInteger
+        Public modBaseAddr As IntPtr
+        Public modBaseSize As UInteger
+        Public hModule As IntPtr
+
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=256)>
+        Public szModule As String
+
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=260)>
+        Public szExePath As String
+    End Structure
+
+    Public Class ModuleInfo
+        Public Property Name As String
+        Public Property FileName As String
+        Public Property BaseAddress As String
+        Public Property Size As UInteger
+        Public Property IsManualMapped As Boolean
+    End Class
+
+    Public Class NativeProcessInfo
+        Public Property ProcessId As Integer
+        Public Property ParentProcessId As Integer
+        Public Property ParentProcessName As String
+
+        Public Property ImageName As String
+        Public Property FullPath As String
+        Public Property CommandLine As String
+
+        ' Owner / security
+        Public Property UserName As String
+        Public Property DomainName As String
+        Public Property Sid As String
+        Public ReadOnly Property Owner As String
+            Get
+                If String.IsNullOrWhiteSpace(UserName) Then Return ""
+                If String.IsNullOrWhiteSpace(DomainName) Then Return UserName
+                Return DomainName & "\" & UserName
+            End Get
+        End Property
+
+        ' Session / start
+        Public Property SessionId As UInteger
+        Public Property StartTime As DateTime?
+
+        ' Counts
+        Public Property ThreadCount As Integer
+        Public Property HandleCount As Integer
+
+        ' Memory
+        Public Property WorkingSetBytes As Long
+        Public ReadOnly Property WorkingSetMB As Double
+            Get
+                Return Math.Round(WorkingSetBytes / 1024.0 / 1024.0, 2)
+            End Get
+        End Property
+
+        Public Property PeakWorkingSetBytes As Long
+        Public ReadOnly Property PeakWorkingSetMB As Double
+            Get
+                Return Math.Round(PeakWorkingSetBytes / 1024.0 / 1024.0, 2)
+            End Get
+        End Property
+
+        Public Property VirtualMemoryBytes As Long
+        Public ReadOnly Property VirtualMemoryMB As Double
+            Get
+                Return Math.Round(VirtualMemoryBytes / 1024.0 / 1024.0, 2)
+            End Get
+        End Property
+
+        Public Property PeakVirtualMemoryBytes As Long
+        Public ReadOnly Property PeakVirtualMemoryMB As Double
+            Get
+                Return Math.Round(PeakVirtualMemoryBytes / 1024.0 / 1024.0, 2)
+            End Get
+        End Property
+
+        Public Property PrivateBytes As Long
+        Public ReadOnly Property PrivateMB As Double
+            Get
+                Return Math.Round(PrivateBytes / 1024.0 / 1024.0, 2)
+            End Get
+        End Property
+
+        Public Property PageFaultCount As UInteger
+
+        Public Property QuotaPagedPoolBytes As Long
+        Public Property QuotaNonPagedPoolBytes As Long
+        Public Property PagefileUsageBytes As Long
+        Public Property PeakPagefileUsageBytes As Long
+
+        ' Priority
+        Public Property BasePriority As Integer
+        Public Property PriorityClassValue As UInteger
+        Public Property PriorityClassName As String
+
+        ' CPU
+        Public Property KernelTime100ns As Long
+        Public Property UserTime100ns As Long
+        Public Property CpuPercent As Double
+        Public Property SampleTickMs As Long
+
+        Public ReadOnly Property TotalCpuTime As TimeSpan
+            Get
+                Dim total100ns As Long = 0
+                If KernelTime100ns > 0 Then total100ns += KernelTime100ns
+                If UserTime100ns > 0 Then total100ns += UserTime100ns
+                Return TimeSpan.FromTicks(total100ns)
+            End Get
+        End Property
+
+        ' IO
+        Public Property ReadOperationCount As Long
+        Public Property WriteOperationCount As Long
+        Public Property OtherOperationCount As Long
+
+        Public Property ReadTransferBytes As Long
+        Public Property WriteTransferBytes As Long
+        Public Property OtherTransferBytes As Long
+    End Class
+
+    Private Structure CpuSnapshot
+        Public TotalCpu100ns As Long
+        Public SampleTickMs As Long
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure SID_AND_ATTRIBUTES
+        Public Sid As IntPtr
+        Public Attributes As UInteger
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure TOKEN_USER
+        Public User As SID_AND_ATTRIBUTES
+    End Structure
+
+    Private ReadOnly ProcessCpuSnapshots As New Dictionary(Of Integer, CpuSnapshot)
+    Private ReadOnly CpuSnapshotLock As New Object()
+
+    Private ReadOnly INVALID_HANDLE_VALUE As IntPtr = New IntPtr(-1)
+
+    Private Const TOKEN_QUERY As UInteger = &H8UI
+    Private Const TOKEN_ADJUST_PRIVILEGES As UInteger = &H20UI
+    Private Const SE_PRIVILEGE_ENABLED As UInteger = &H2UI
+    Private Const TokenUser As Integer = 1
+    Private Const ProcessCommandLineInformation As Integer = 60
+
+    ' PROCESS_VM_READ intentionally excluded — not used by enumeration and requires
+    ' SeDebugPrivilege to open elevated/PPL processes, causing false "<Access Denied>"
+    ' when running without a debugger (VS enables SeDebugPrivilege; standalone does not).
+    Private Const PROCESS_QUERY_READ_FLAGS As UInteger =
+        PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_QUERY_INFORMATION
+
+    Private Const PROCESS_NAME_NATIVE As UInteger = &H1UI
+
+    Private Const ABOVE_NORMAL_PRIORITY_CLASS As UInteger = &H8000UI
+    Private Const BELOW_NORMAL_PRIORITY_CLASS As UInteger = &H4000UI
+    Private Const HIGH_PRIORITY_CLASS As UInteger = &H80UI
+    Private Const IDLE_PRIORITY_CLASS As UInteger = &H40UI
+    Private Const NORMAL_PRIORITY_CLASS As UInteger = &H20UI
+    Private Const REALTIME_PRIORITY_CLASS As UInteger = &H100UI
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' P/Invoke declarations
+    ' ─────────────────────────────────────────────────────────────────────────
+    <DllImport("ntdll.dll")>
+    Private Function NtQueryInformationProcess(
+                        ProcessHandle As IntPtr,
+                        ProcessInformationClass As Integer,
+                        ProcessInformation As IntPtr,
+                        ProcessInformationLength As Integer,
+                        ByRef ReturnLength As Integer
+                    ) As Integer
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True)>
+    Private Function OpenProcessToken(
+                        ProcessHandle As IntPtr,
+                        DesiredAccess As UInteger,
+                        ByRef TokenHandle As IntPtr
+                    ) As Boolean
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True)>
+    Private Function GetTokenInformation(
+                        TokenHandle As IntPtr,
+                        TokenInformationClass As Integer,
+                        TokenInformation As IntPtr,
+                        TokenInformationLength As Integer,
+                        ByRef ReturnLength As Integer
+                    ) As Boolean
+    End Function
+
+    <DllImport("advapi32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function LookupAccountSid(
+                        lpSystemName As String,
+                        Sid As IntPtr,
+                        Name As StringBuilder,
+                        ByRef cchName As Integer,
+                        ReferencedDomainName As StringBuilder,
+                        ByRef cchReferencedDomainName As Integer,
+                        ByRef peUse As Integer
+                    ) As Boolean
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True)>
+    Private Function ConvertSidToStringSid(
+                        Sid As IntPtr,
+                        ByRef StringSid As IntPtr
+                    ) As Boolean
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True, CharSet:=CharSet.Unicode)>
+    Private Function LookupPrivilegeValue(
+                        lpSystemName As String,
+                        lpName As String,
+                        ByRef lpLuid As LUID
+                    ) As Boolean
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True)>
+    Private Function AdjustTokenPrivileges(
+                        TokenHandle As IntPtr,
+                        DisableAllPrivileges As Boolean,
+                        ByRef NewState As TOKEN_PRIVILEGES,
+                        BufferLength As UInteger,
+                        PreviousState As IntPtr,
+                        ReturnLength As IntPtr
+                    ) As Boolean
+    End Function
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure LUID
+        Public LowPart As UInteger
+        Public HighPart As Integer
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure LUID_AND_ATTRIBUTES
+        Public Luid As LUID
+        Public Attributes As UInteger
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure TOKEN_PRIVILEGES
+        Public PrivilegeCount As UInteger
+        Public Privileges As LUID_AND_ATTRIBUTES
+    End Structure
+
+    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function QueryFullProcessImageName(
+                                    hProcess As IntPtr,
+                                    dwFlags As UInteger,
+                                    lpExeName As StringBuilder,
+                                    ByRef lpdwSize As UInteger
+                                ) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function GetPriorityClass(hProcess As IntPtr) As UInteger
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="Module32FirstW", CharSet:=CharSet.Unicode, SetLastError:=True, ExactSpelling:=True)>
+    Private Function Module32FirstW(hSnapshot As IntPtr,
+                                ByRef lpme As MODULEENTRY32W) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="Module32NextW", CharSet:=CharSet.Unicode, SetLastError:=True, ExactSpelling:=True)>
+    Private Function Module32NextW(hSnapshot As IntPtr,
+                               ByRef lpme As MODULEENTRY32W) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function GetFileType(hFile As IntPtr) As UInteger
+    End Function
+
+    <DllImport("ntdll.dll")>
+    Private Function NtQuerySystemInformation(infoClass As UInteger,
+                                          info As IntPtr,
+                                          infoLength As UInteger,
+                                          ByRef returnLength As UInteger) As Integer
+    End Function
+
+    <DllImport("ntdll.dll")>
+    Private Function NtQueryObject(hObject As IntPtr,
+                               objectInformationClass As UInteger,
+                               objectInformation As IntPtr,
+                               objectInformationLength As UInteger,
+                               ByRef returnLength As UInteger) As Integer
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function DuplicateHandle(hSourceProcess As IntPtr, hSourceHandle As IntPtr, hTargetProcess As IntPtr, ByRef lpTargetHandle As IntPtr, dwDesiredAccess As UInteger, bInheritHandle As Boolean, dwOptions As UInteger) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll")>
+    Private Function GetCurrentProcess() As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function GetFinalPathNameByHandle(hFile As IntPtr,
+                                           lpszFilePath As System.Text.StringBuilder,
+                                           cchFilePath As Integer,
+                                           dwFlags As Integer) As Integer
+    End Function
+
+    ' IP Helper API — used for per-process network connection enumeration
+    ' (the same approach netstat/TCPView/Process Explorer use).
+    <DllImport("iphlpapi.dll", SetLastError:=True)>
+    Private Function GetExtendedTcpTable(pTcpTable As IntPtr,
+                                     ByRef pdwOutBufLen As UInteger,
+                                     bOrder As Boolean,
+                                     ulAf As UInteger,
+                                     TableClass As Integer,
+                                     Reserved As UInteger) As UInteger
+    End Function
+
+    <DllImport("iphlpapi.dll", SetLastError:=True)>
+    Private Function GetExtendedUdpTable(pUdpTable As IntPtr,
+                                     ByRef pdwOutBufLen As UInteger,
+                                     bOrder As Boolean,
+                                     ulAf As UInteger,
+                                     TableClass As Integer,
+                                     Reserved As UInteger) As UInteger
+    End Function
+
+    ' Legacy (pre-OWNER_PID) row used only to *write* a connection state via
+    ' SetTcpEntry — IPv4 only, no IPv6 equivalent exists in IP Helper.
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure MIB_TCPROW
+        Public dwState As UInteger
+        Public dwLocalAddr As UInteger
+        Public dwLocalPort As UInteger
+        Public dwRemoteAddr As UInteger
+        Public dwRemotePort As UInteger
+    End Structure
+
+    <DllImport("iphlpapi.dll", SetLastError:=True)>
+    Private Function SetTcpEntry(ByRef pTcpRow As MIB_TCPROW) As UInteger
+    End Function
+
+    Private Function DecodePriorityClass(priorityClass As UInteger) As String
+        If priorityClass = 0UI Then
+            Dim err = Marshal.GetLastWin32Error()
+
+            If err <> 0 Then
+                Return $"<Error {err}>"
+            Else
+                Return "<Unavailable>"
+            End If
+        End If
+
+        Select Case priorityClass
+            Case IDLE_PRIORITY_CLASS
+                Return "Idle"
+            Case BELOW_NORMAL_PRIORITY_CLASS
+                Return "Below Normal"
+            Case NORMAL_PRIORITY_CLASS
+                Return "Normal"
+            Case ABOVE_NORMAL_PRIORITY_CLASS
+                Return "Above Normal"
+            Case HIGH_PRIORITY_CLASS
+                Return "High"
+            Case REALTIME_PRIORITY_CLASS
+                Return "Realtime"
+            Case Else
+                ' Rare but useful fallback
+                Return $"Unknown (0x{priorityClass:X})"
+        End Select
+    End Function
+
+    Private Function DecodeThreadPriority(priority As Integer) As String
+        Select Case priority
+            Case -15 : Return "Idle"
+            Case -2 : Return "Lowest"
+            Case -1 : Return "Below Normal"
+            Case 0 : Return "Normal"
+            Case 1 : Return "Above Normal"
+            Case 2 : Return "Highest"
+            Case 15 : Return "Time Critical"
+            Case 16 : Return "Realtime Idle"
+            Case 17 : Return "Realtime Lowest"
+            Case 18 : Return "Realtime Below Normal"
+            Case 19 : Return "Realtime Normal"
+            Case 20 : Return "Realtime Above Normal"
+            Case 21 : Return "Realtime Highest"
+            Case 31 : Return "Realtime Time Critical"
+            Case Else
+                If priority >= 1 AndAlso priority <= 15 Then
+                    Return $"Normal+{priority}"
+                ElseIf priority >= 16 AndAlso priority <= 31 Then
+                    Return $"Realtime+{priority - 16}"
+                End If
+                Return $"Unknown ({priority})"
+        End Select
+    End Function
+
+    Private Function ComputeCpuPercent(pid As Integer,
+                                   totalCpu100ns As Long,
+                                   sampleTickMs As Long) As Double
+        SyncLock CpuSnapshotLock
+            Dim prev As CpuSnapshot = Nothing
+            Dim hasPrev As Boolean = ProcessCpuSnapshots.TryGetValue(pid, prev)
+
+            ProcessCpuSnapshots(pid) = New CpuSnapshot With {
+            .TotalCpu100ns = totalCpu100ns,
+            .SampleTickMs = sampleTickMs
+        }
+
+            If Not hasPrev Then Return 0.0R
+
+            Dim deltaCpu100ns As Long = totalCpu100ns - prev.TotalCpu100ns
+            ' Stopwatch.GetTimestamp() is monotonic on all .NET versions and never wraps.
+            ' Convert tick delta to milliseconds using Stopwatch.Frequency.
+            Dim deltaMs As Long = ((sampleTickMs - prev.SampleTickMs) * 1000L) \ Stopwatch.Frequency
+
+            If deltaCpu100ns < 0 OrElse deltaMs <= 0 Then Return 0.0R
+
+            ' 1 ms = 10,000 × 100ns intervals
+            Dim cpuMs As Double = deltaCpu100ns / 10000.0
+            Dim logicalCpuCount As Integer = Math.Max(1, Environment.ProcessorCount)
+
+            Dim pct As Double = (cpuMs / (deltaMs * logicalCpuCount)) * 100.0
+            Return Math.Round(Math.Max(0.0, pct), 2)
+        End SyncLock
+    End Function
+
+    Private Function NtTimeToNullableDateTime(ntTime As Long) As DateTime?
+        Try
+            If ntTime <= 0 Then Return Nothing
+            Return DateTime.FromFileTimeUtc(ntTime)
+        Catch
+            Return Nothing
+        End Try
+    End Function
+
+    Private Function GetProcessCommandLineSafe(
+    hProcess As IntPtr,
+    Optional debugAction As Action(Of String) = Nothing
+) As String
+
+        If hProcess = IntPtr.Zero Then Return "<Access Denied>"
+
+        Dim pBuf As IntPtr = IntPtr.Zero
+        Dim bufSize As Integer = 4096
+
+        Try
+            pBuf = Marshal.AllocHGlobal(bufSize)
+
+            Dim retLen As Integer = 0
+            Dim status As Integer = NtQueryInformationProcess(
+            hProcess,
+            ProcessCommandLineInformation,
+            pBuf,
+            bufSize,
+            retLen)
+
+            If status = STATUS_INFO_LENGTH_MISMATCH AndAlso retLen > 0 Then
+                Marshal.FreeHGlobal(pBuf)
+                pBuf = IntPtr.Zero
+
+                bufSize = retLen + 512
+                pBuf = Marshal.AllocHGlobal(bufSize)
+
+                status = NtQueryInformationProcess(
+                hProcess,
+                ProcessCommandLineInformation,
+                pBuf,
+                bufSize,
+                retLen)
+            End If
+
+            If status <> STATUS_SUCCESS Then
+                Return "<Access Denied>"
+            End If
+
+            Dim value As String = ReadUnicodeStringFromNtBuffer(pBuf)
+            If String.IsNullOrWhiteSpace(value) Then
+                Return ""
+            End If
+
+            Return value
+        Catch ex As Exception
+            AppUtils.DebugLog($"WARNING: GetProcessCommandLineSafe failed: {ex.Message}", debugAction)
+            Return "<Access Denied>"
+        Finally
+            If pBuf <> IntPtr.Zero Then Marshal.FreeHGlobal(pBuf)
+        End Try
+    End Function
+
+    Private Function GetProcessOwnerInfoSafe(
+                        hProcess As IntPtr,
+                        ByRef domainName As String,
+                        ByRef userName As String,
+                        ByRef sidText As String,
+                        Optional debugAction As Action(Of String) = Nothing
+                    ) As Boolean
+
+        domainName = ""
+        userName = ""
+        sidText = ""
+
+        If hProcess = IntPtr.Zero Then
+            Return False
+        End If
+
+        Dim hToken As IntPtr = IntPtr.Zero
+        Dim pTokenInfo As IntPtr = IntPtr.Zero
+
+        Try
+            If Not OpenProcessToken(hProcess, TOKEN_QUERY, hToken) OrElse hToken = IntPtr.Zero Then
+                Return False
+            End If
+
+            Dim needed As Integer = 0
+            Call GetTokenInformation(hToken, TokenUser, IntPtr.Zero, 0, needed)
+            If needed <= 0 Then
+                Return False
+            End If
+
+            pTokenInfo = Marshal.AllocHGlobal(needed)
+
+            If Not GetTokenInformation(hToken, TokenUser, pTokenInfo, needed, needed) Then
+                Return False
+            End If
+
+            Dim tu As TOKEN_USER = Marshal.PtrToStructure(Of TOKEN_USER)(pTokenInfo)
+            If tu.User.Sid = IntPtr.Zero Then
+                Return False
+            End If
+
+            ' SID string
+            Dim pStringSid As IntPtr = IntPtr.Zero
+            If ConvertSidToStringSid(tu.User.Sid, pStringSid) AndAlso pStringSid <> IntPtr.Zero Then
+                sidText = Marshal.PtrToStringUni(pStringSid)
+                LocalFree(pStringSid)
+            End If
+
+            ' Account name
+            Dim cchName As Integer = 256
+            Dim cchDomain As Integer = 256
+            Dim nameSb As New StringBuilder(cchName)
+            Dim domainSb As New StringBuilder(cchDomain)
+            Dim sidUse As Integer = 0
+
+            If LookupAccountSid(
+            Nothing,
+            tu.User.Sid,
+            nameSb,
+            cchName,
+            domainSb,
+            cchDomain,
+            sidUse) Then
+
+                userName = nameSb.ToString()
+                domainName = domainSb.ToString()
+            Else
+                ' SID may be resolvable only as SID text
+                userName = ""
+                domainName = ""
+            End If
+
+            Return True
+        Catch ex As Exception
+            AppUtils.DebugLog($"WARNING: GetProcessOwnerInfoSafe failed: {ex.Message}", debugAction)
+            Return False
+        Finally
+            If pTokenInfo <> IntPtr.Zero Then Marshal.FreeHGlobal(pTokenInfo)
+            If hToken <> IntPtr.Zero Then CloseHandle(hToken)
+        End Try
+    End Function
+
+    Private Sub ResolveParentProcessNames(processes As List(Of NativeProcessInfo))
+        If processes Is Nothing OrElse processes.Count = 0 Then Exit Sub
+
+        Dim pidToName As New Dictionary(Of Integer, String)()
+
+        For Each p In processes
+            If p Is Nothing Then Continue For
+            If Not pidToName.ContainsKey(p.ProcessId) Then
+                pidToName(p.ProcessId) = If(String.IsNullOrWhiteSpace(p.ImageName), "", p.ImageName)
+            End If
+        Next
+
+        For Each p In processes
+            If p Is Nothing Then Continue For
+
+            If p.ParentProcessId <= 0 Then
+                p.ParentProcessName = ""
+            ElseIf pidToName.ContainsKey(p.ParentProcessId) Then
+                p.ParentProcessName = pidToName(p.ParentProcessId)
+            Else
+                p.ParentProcessName = "<Exited>"
+            End If
+        Next
+    End Sub
+
+    ' Enables SeDebugPrivilege in the current process token.
+    ' This is what VS does automatically when hosting a debug session.
+    ' Allows OpenProcess to succeed against elevated and system processes
+    ' that would otherwise return ERROR_ACCESS_DENIED.
+    ' Defender does not block this — it is a standard OS operation used by
+    ' Task Manager, Process Explorer, and all similar tools.
+    ' Returns True if the privilege was successfully enabled.
+    Public Function EnableSeDebugPrivilege() As Boolean
+        Dim hToken As IntPtr = IntPtr.Zero
+        Try
+            If Not OpenProcessToken(GetCurrentProcess(),
+                                    TOKEN_ADJUST_PRIVILEGES Or TOKEN_QUERY,
+                                    hToken) Then
+                Return False
+            End If
+
+            Dim luid As LUID
+            If Not LookupPrivilegeValue(Nothing, "SeDebugPrivilege", luid) Then
+                Return False
+            End If
+
+            Dim tp As New TOKEN_PRIVILEGES With {
+                .PrivilegeCount = 1UI,
+                .Privileges = New LUID_AND_ATTRIBUTES With {
+                    .Luid = luid,
+                    .Attributes = SE_PRIVILEGE_ENABLED
+                }
+            }
+
+            AdjustTokenPrivileges(hToken, False, tp, 0UI, IntPtr.Zero, IntPtr.Zero)
+            ' AdjustTokenPrivileges returns TRUE even on partial failure;
+            ' ERROR_NOT_ALL_ASSIGNED (1300) means the privilege wasn't in the token.
+            Return Marshal.GetLastWin32Error() = 0
+        Finally
+            If hToken <> IntPtr.Zero Then CloseHandle(hToken)
+        End Try
+    End Function
+
+    Public Function EnumerateProcessesNative(
+                        Optional includeFullPath As Boolean = True,
+                        Optional includePriorityClass As Boolean = True,
+                        Optional includeCommandLine As Boolean = True,
+                        Optional includeOwner As Boolean = True,
+                        Optional debugAction As Action(Of String) = Nothing
+                    ) As List(Of NativeProcessInfo)
+
+        Dim result As New List(Of NativeProcessInfo)
+        Dim buffer As IntPtr = IntPtr.Zero
+        Dim bufSize As UInteger = 1024UI * 1024UI ' 1 MB initial
+
+        Try
+            Dim needed As UInteger = 0UI
+            Dim status As Integer
+            Dim retries As Integer = 0
+
+            Do
+                If buffer <> IntPtr.Zero Then
+                    Marshal.FreeHGlobal(buffer)
+                    buffer = IntPtr.Zero
+                End If
+
+                buffer = Marshal.AllocHGlobal(New IntPtr(CLng(bufSize)))
+
+                status = NtQuerySystemInformation(
+                CUInt(SystemProcessInformation),
+                buffer,
+                bufSize,
+                needed)
+
+                If status = STATUS_SUCCESS Then Exit Do
+
+                If status <> STATUS_INFO_LENGTH_MISMATCH Then
+                    AppUtils.DebugLog($"ERROR: NtQuerySystemInformation(SystemProcessInformation) failed, NTSTATUS=0x{status:X8}", debugAction)
+                    Return result
+                End If
+
+                bufSize = Math.Max(bufSize * 2UI, needed + 65536UI)
+                retries += 1
+
+                If retries > 8 Then
+                    AppUtils.DebugLog("ERROR: Process buffer growth exceeded 8 retries — aborting.", debugAction)
+                    Return result
+                End If
+            Loop
+
+            AppUtils.DebugLog($"[Processes] NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}", debugAction)
+
+            Dim pCurrent As IntPtr = buffer
+            Dim sampleTickMs As Long = Stopwatch.GetTimestamp()
+
+            Do
+                Dim spi As SYSTEM_PROCESS_INFORMATION_NATIVE =
+                Marshal.PtrToStructure(Of SYSTEM_PROCESS_INFORMATION_NATIVE)(pCurrent)
+
+                Dim pid As Integer = pCurrentProcessIdToInt32(spi.UniqueProcessId)
+                Dim parentPid As Integer = pCurrentProcessIdToInt32(spi.InheritedFromUniqueProcessId)
+
+                Dim imageName As String = ""
+                If spi.ImageName.Buffer <> IntPtr.Zero AndAlso spi.ImageName.Length > 0 Then
+                    imageName = Marshal.PtrToStringUni(spi.ImageName.Buffer, spi.ImageName.Length \ 2)
+                End If
+
+                If String.IsNullOrWhiteSpace(imageName) Then
+                    imageName = If(pid = 0, "Idle", "System")
+                End If
+
+                Dim fullPath As String = imageName
+                Dim commandLine As String = ""
+                Dim priorityClassVal As UInteger = 0UI
+                Dim priorityClassName As String = "<Unavailable>"
+
+                Dim domainName As String = ""
+                Dim userName As String = ""
+                Dim sidText As String = ""
+
+                If includeFullPath OrElse includePriorityClass OrElse includeCommandLine OrElse includeOwner Then
+                    Dim hProc As IntPtr = IntPtr.Zero
+                    Try
+                        ' First attempt: full query access (covers command line, token, priority class).
+                        hProc = OpenProcess(PROCESS_QUERY_READ_FLAGS, False, CUInt(pid))
+                        Dim limitedOnly As Boolean = False
+
+                        ' Second attempt: PPL / system processes reject PROCESS_QUERY_INFORMATION but
+                        ' allow PROCESS_QUERY_LIMITED_INFORMATION (gives path + priority, not cmd/owner).
+                        If hProc = IntPtr.Zero Then
+                            hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+                            limitedOnly = True
+                        End If
+
+                        If hProc <> IntPtr.Zero Then
+                            If includeFullPath Then
+                                Dim cap As UInteger = 1024UI
+                                Dim sb As New StringBuilder(CInt(cap))
+                                If QueryFullProcessImageName(hProc, 0UI, sb, cap) Then
+                                    fullPath = sb.ToString()
+                                Else
+                                    fullPath = "<Access Denied>"
+                                End If
+                            End If
+
+                            If includePriorityClass Then
+                                priorityClassVal = GetPriorityClass(hProc)
+
+                                Dim lastErr As Integer = Marshal.GetLastWin32Error()
+
+                                If priorityClassVal = 0UI Then
+                                    priorityClassName = $"<Error {lastErr}>"
+                                Else
+                                    priorityClassName = DecodePriorityClass(priorityClassVal)
+                                End If
+                            End If
+
+                            If includeCommandLine AndAlso Not limitedOnly Then
+                                commandLine = GetProcessCommandLineSafe(hProc, debugAction)
+                            End If
+
+                            If includeOwner AndAlso Not limitedOnly Then
+                                Call GetProcessOwnerInfoSafe(hProc, domainName, userName, sidText, debugAction)
+                            End If
+                        Else
+                            If includeFullPath Then fullPath = "<Access Denied>"
+                            If includeCommandLine Then commandLine = "<Access Denied>"
+                        End If
+                    Catch ex As Exception
+                        If includeFullPath Then fullPath = "<Access Denied>"
+                        If includeCommandLine Then commandLine = "<Access Denied>"
+                        AppUtils.DebugLog($"WARNING: OpenProcess/extended process info failed for PID {pid}: {ex.Message}", debugAction)
+                    Finally
+                        If hProc <> IntPtr.Zero Then CloseHandle(hProc)
+                    End Try
+                End If
+
+                Dim totalCpu100ns As Long = spi.KernelTime + spi.UserTime
+                Dim cpuPct As Double = ComputeCpuPercent(pid, totalCpu100ns, sampleTickMs)
+
+                result.Add(New NativeProcessInfo With {
+                .ProcessId = pid,
+                .ParentProcessId = parentPid,
+                .ImageName = imageName,
+                .FullPath = fullPath,
+                .CommandLine = commandLine,
+                .UserName = userName,
+                .DomainName = domainName,
+                .Sid = sidText,
+                .SessionId = spi.SessionId,
+                .StartTime = NtTimeToNullableDateTime(spi.CreateTime),
+                .ThreadCount = CInt(spi.NumberOfThreads),
+                .HandleCount = CInt(spi.HandleCount),
+                .WorkingSetBytes = spi.WorkingSetSize.ToInt64(),
+                .PeakWorkingSetBytes = spi.PeakWorkingSetSize.ToInt64(),
+                .VirtualMemoryBytes = spi.VirtualSize.ToInt64(),
+                .PeakVirtualMemoryBytes = spi.PeakVirtualSize.ToInt64(),
+                .PrivateBytes = spi.PrivatePageCount.ToInt64(),
+                .PageFaultCount = spi.PageFaultCount,
+                .QuotaPagedPoolBytes = spi.QuotaPagedPoolUsage.ToInt64(),
+                .QuotaNonPagedPoolBytes = spi.QuotaNonPagedPoolUsage.ToInt64(),
+                .PagefileUsageBytes = spi.PagefileUsage.ToInt64(),
+                .PeakPagefileUsageBytes = spi.PeakPagefileUsage.ToInt64(),
+                .BasePriority = spi.BasePriority,
+                .PriorityClassValue = priorityClassVal,
+                .PriorityClassName = priorityClassName,
+                .KernelTime100ns = spi.KernelTime,
+                .UserTime100ns = spi.UserTime,
+                .CpuPercent = cpuPct,
+                .SampleTickMs = sampleTickMs,
+                .ReadOperationCount = spi.ReadOperationCount,
+                .WriteOperationCount = spi.WriteOperationCount,
+                .OtherOperationCount = spi.OtherOperationCount,
+                .ReadTransferBytes = spi.ReadTransferCount,
+                .WriteTransferBytes = spi.WriteTransferCount,
+                .OtherTransferBytes = spi.OtherTransferCount
+            })
+
+                If spi.NextEntryOffset = 0UI Then Exit Do
+                pCurrent = IntPtr.Add(pCurrent, CInt(spi.NextEntryOffset))
+            Loop
+
+            ResolveParentProcessNames(result)
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"ERROR: EnumerateProcessesNative failed: {ex.GetType.Name}: {ex.Message}", debugAction)
+        Finally
+            If buffer <> IntPtr.Zero Then Marshal.FreeHGlobal(buffer)
+        End Try
+
+        Return result
+    End Function
+
+    Private Function GetWin32ErrorMessage() As String
+        Dim errorCode As Integer = Marshal.GetLastWin32Error()
+        Return New Win32Exception(errorCode).Message
+    End Function
+
+    Public Function EnumerateModules(pid As Integer,
+                                 Optional debugAction As Action(Of String) = Nothing) As List(Of ModuleInfo)
+
+        Dim result As New List(Of ModuleInfo)
+        Dim hSnap As IntPtr = IntPtr.Zero
+
+        Try
+            hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(pid))
+
+            If hSnap = INVALID_HANDLE_VALUE Then
+                Dim err = GetWin32ErrorMessage()
+                AppUtils.DebugLog($"ERROR: CreateToolhelp32Snapshot(MODULE) failed. Error={err}", debugAction)
+                Return result
+            End If
+
+            Dim me32 As New MODULEENTRY32W()
+            ' dwSize must be set before the First call; Module32NextW does not require it.
+            me32.dwSize = CUInt(Marshal.SizeOf(GetType(MODULEENTRY32W)))
+
+            If Not Module32FirstW(hSnap, me32) Then
+                Dim err = GetWin32ErrorMessage()
+                AppUtils.DebugLog($"ERROR: Module32FirstW failed. Error={err}", debugAction)
+                Return result
+            End If
+
+            Do
+                result.Add(New ModuleInfo With {
+                .Name = me32.szModule,
+                .FileName = me32.szExePath,
+                .BaseAddress = "0x" & me32.modBaseAddr.ToInt64().ToString("X"),
+                .Size = me32.modBaseSize
+            })
+            Loop While Module32NextW(hSnap, me32)
+
+            AppUtils.DebugLog($"[Modules] PID {pid} has {result.Count} module(s).", debugAction)
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"ERROR: EnumerateModules failed for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
+        Finally
+            If hSnap <> IntPtr.Zero AndAlso hSnap <> INVALID_HANDLE_VALUE Then
+                CloseHandle(hSnap)
+            End If
+        End Try
+
+        ' Toolhelp32 only reflects PEB.Ldr, so any manually-mapped DLL
+        ' (XExeAndXDll.InjectDllManualMap) is invisible above.  Scan the
+        ' address space for PE-shaped MEM_PRIVATE regions and fold the hits
+        ' into the same list — dedup against the Toolhelp32 bases so an
+        ' image that somehow ends up in both lists is only reported once.
+        Try
+            Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+            For Each m In result
+                If Not String.IsNullOrEmpty(m.BaseAddress) Then seen.Add(m.BaseAddress)
+            Next
+
+            Dim manualMapped = EnumerateManualMappedImages(pid, debugAction)
+            Dim added As Integer = 0
+            For Each mm In manualMapped
+                If seen.Add(mm.BaseAddress) Then
+                    result.Add(mm)
+                    added += 1
+                End If
+            Next
+
+            If added > 0 Then
+                AppUtils.DebugLog(
+                    $"[Modules] PID {pid} additionally has {added} manual-mapped image(s).",
+                    debugAction)
+            End If
+        Catch ex As Exception
+            AppUtils.DebugLog(
+                $"WARNING: manual-map scan failed for PID {pid}: {ex.GetType().Name}: {ex.Message}",
+                debugAction)
+        End Try
+
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Manual-map (reflective) DLL detection
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Toolhelp32 / EnumProcessModules only see PEB.Ldr; a manual-mapped image
+    ' (XExeAndXDll.InjectDllManualMap) never gets a Ldr entry, so none of the
+    ' loader-based enumerators surface it.  The image is still visible in raw
+    ' address space: the mapping is a single VirtualAllocEx block of
+    ' MEM_PRIVATE pages that starts with a valid PE header.
+    '
+    ' Detection heuristic (very high signal, near-zero false positive):
+    '   • VirtualQueryEx walks the address space.
+    '   • Only regions where BaseAddress == AllocationBase are considered —
+    '     that's the first region of each reservation, so we never report
+    '     the same image twice even if VirtualProtectEx subdivided it.
+    '   • Region must be MEM_COMMIT + MEM_PRIVATE (loader-mapped images are
+    '     MEM_IMAGE and already show up above).
+    '   • First page must begin with "MZ", contain a valid e_lfanew pointing
+    '     at "PE\0\0", declare Machine=AMD64, Magic=PE32+, and IMAGE_FILE_DLL
+    '     set — five independent checks, so a coincidence is astronomical.
+    '
+    ' On a hit, the export directory's Name RVA is read to recover the DLL's
+    ' self-reported filename (kernel32 etc. only report the module name, not
+    ' the on-disk path — same convention as EnumerateModules for consistency).
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function VirtualQueryEx(hProcess As IntPtr,
+                                    lpAddress As IntPtr,
+                                    ByRef lpBuffer As XExeAndXDll.MEMORY_BASIC_INFORMATION,
+                                    dwLength As Integer) As Integer
+    End Function
+
+    Private Const MEM_COMMIT_MM As UInteger = &H1000UI
+    Private Const MEM_PRIVATE_MM As UInteger = &H20000UI
+    Private Const IMAGE_FILE_DLL As UShort = &H2000US
+    Private Const IMAGE_FILE_MACHINE_I386 As UShort = &H14CUS
+    Private Const IMAGE_FILE_MACHINE_AMD64 As UShort = &H8664US
+    Private Const IMAGE_NT_OPTIONAL_HDR32_MAGIC As UShort = &H10BUS
+    Private Const IMAGE_NT_OPTIONAL_HDR64_MAGIC As UShort = &H20BUS
+
+    Public Function EnumerateManualMappedImages(pid As Integer,
+                                                Optional debugAction As Action(Of String) = Nothing
+                                                ) As List(Of ModuleInfo)
+
+        Dim results As New List(Of ModuleInfo)
+
+        Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
+                                False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            AppUtils.DebugLog(
+                $"EnumerateManualMappedImages: OpenProcess failed for PID {pid} " &
+                $"(err {Marshal.GetLastWin32Error()})", debugAction)
+            Return results
+        End If
+
+        Try
+            Dim mbi As New XExeAndXDll.MEMORY_BASIC_INFORMATION()
+            Dim mbiSize As Integer = Marshal.SizeOf(mbi)
+            Dim hdr(&HFFF) As Byte              ' one page is enough for DOS + PE + a few directories
+            Dim addr As Long = 0
+            Dim bytesRead As Integer = 0
+
+            Do While VirtualQueryEx(hProc, New IntPtr(addr), mbi, mbiSize) = mbiSize
+                Dim regionSize As Long = mbi.RegionSize.ToInt64()
+                Dim baseAddr As Long = mbi.BaseAddress.ToInt64()
+                Dim nextAddr As Long = baseAddr + regionSize
+                If nextAddr <= addr Then Exit Do     ' overflow / wrap guard
+
+                If mbi.State = MEM_COMMIT_MM AndAlso
+                   mbi.Type = MEM_PRIVATE_MM AndAlso
+                   mbi.AllocationBase = mbi.BaseAddress AndAlso
+                   regionSize >= &H1000L AndAlso
+                   ReadProcessMemory_HE(hProc, mbi.BaseAddress, hdr, hdr.Length, bytesRead) AndAlso
+                   bytesRead >= &H40 Then
+
+                    ' MZ at 0, e_lfanew at 0x3C
+                    If hdr(0) = &H4D AndAlso hdr(1) = &H5A Then
+                        Dim e_lfanew As Integer = BitConverter.ToInt32(hdr, &H3C)
+
+                        ' Needs to fit the FileHeader (20 B) + at least the SizeOfImage
+                        ' field of the OptionalHeader (56 B into it) inside the buffer.
+                        If e_lfanew > 0 AndAlso e_lfanew + &H58 <= bytesRead AndAlso
+                           hdr(e_lfanew) = &H50 AndAlso hdr(e_lfanew + 1) = &H45 AndAlso
+                           hdr(e_lfanew + 2) = 0 AndAlso hdr(e_lfanew + 3) = 0 Then
+
+                            Dim machine As UShort = BitConverter.ToUInt16(hdr, e_lfanew + 4)
+                            Dim characteristics As UShort = BitConverter.ToUInt16(hdr, e_lfanew + &H16)
+                            Dim optMagic As UShort = BitConverter.ToUInt16(hdr, e_lfanew + &H18)
+                            Dim sizeOfImage As UInteger = BitConverter.ToUInt32(hdr, e_lfanew + &H50)
+
+                            ' PE32 (x86) or PE32+ (x64) DLL — both bitnesses are
+                            ' now valid manual-map results.  The machine field
+                            ' and optional-header magic must agree.  512 MB
+                            ' SizeOfImage is a generous sanity cap either way.
+                            Dim is64 As Boolean = machine = IMAGE_FILE_MACHINE_AMD64 AndAlso
+                                                    optMagic = IMAGE_NT_OPTIONAL_HDR64_MAGIC
+                            Dim is32 As Boolean = machine = IMAGE_FILE_MACHINE_I386 AndAlso
+                                                    optMagic = IMAGE_NT_OPTIONAL_HDR32_MAGIC
+
+                            If (is64 OrElse is32) AndAlso
+                               (characteristics And IMAGE_FILE_DLL) <> 0US AndAlso
+                               sizeOfImage > 0UI AndAlso sizeOfImage <= &H20000000UI Then
+
+                                ' Recover the DLL's self-reported name from Data
+                                ' Directory 0 (Export).  PE32+ locates it at
+                                ' e_lfanew + 0x88; PE32 at e_lfanew + 0x78.
+                                ' A DLL without exports is still counted; it
+                                ' just falls back to a generic tag.
+                                Dim expDirOff As Integer = If(is64, &H88, &H78)
+                                Dim modName As String = "<manual-mapped>"
+                                If e_lfanew + expDirOff + 4 <= bytesRead Then
+                                    Dim expDirRva As UInteger = BitConverter.ToUInt32(hdr, e_lfanew + expDirOff)
+                                    If expDirRva <> 0UI AndAlso CULng(expDirRva) + 16UL <= CULng(sizeOfImage) Then
+                                        Dim recovered = TryReadExportName(hProc, baseAddr, expDirRva, sizeOfImage)
+                                        If Not String.IsNullOrEmpty(recovered) Then
+                                            modName = recovered
+                                        End If
+                                    End If
+                                End If
+
+                                results.Add(New ModuleInfo With {
+                                    .Name = modName,
+                                    .FileName = "",
+                                    .BaseAddress = "0x" & baseAddr.ToString("X"),
+                                    .Size = If(sizeOfImage > CUInt(Int32.MaxValue),
+                                               CUInt(Int32.MaxValue), sizeOfImage),
+                                    .IsManualMapped = True
+                                })
+
+                                AppUtils.DebugLog(
+                                    $"[Modules] Manual-mapped DLL '{modName}' at 0x{baseAddr:X} " &
+                                    $"(SizeOfImage=0x{sizeOfImage:X})", debugAction)
+                            End If
+                        End If
+                    End If
+                End If
+
+                addr = nextAddr
+            Loop
+
+        Catch ex As Exception
+            AppUtils.DebugLog(
+                $"ERROR: EnumerateManualMappedImages failed for PID {pid}: " &
+                $"{ex.GetType().Name}: {ex.Message}", debugAction)
+        Finally
+            CloseHandle(hProc)
+        End Try
+
+        Return results
+    End Function
+
+    ' Reads the IMAGE_EXPORT_DIRECTORY.Name string at the given RVA, walking
+    ' the remote memory (there is no on-disk anchor for a manual-mapped
+    ' image, only the mapped image itself).  Returns Nothing on any read
+    ' failure or if the string is not printable ASCII.
+    Private Function TryReadExportName(hProc As IntPtr,
+                                       remoteBase As Long,
+                                       expDirRva As UInteger,
+                                       sizeOfImage As UInteger) As String
+        Try
+            Dim expDir(15) As Byte      ' Characteristics..Name span
+            Dim n As Integer = 0
+            If Not ReadProcessMemory_HE(hProc,
+                                        New IntPtr(remoteBase + CLng(expDirRva)),
+                                        expDir, expDir.Length, n) OrElse n < 16 Then
+                Return Nothing
+            End If
+
+            Dim nameRva As UInteger = BitConverter.ToUInt32(expDir, 12)
+            If nameRva = 0UI OrElse CULng(nameRva) >= CULng(sizeOfImage) Then Return Nothing
+
+            Dim nameBuf(255) As Byte
+            If Not ReadProcessMemory_HE(hProc,
+                                        New IntPtr(remoteBase + CLng(nameRva)),
+                                        nameBuf, nameBuf.Length, n) OrElse n < 1 Then
+                Return Nothing
+            End If
+
+            Dim strLen As Integer = Array.IndexOf(nameBuf, CByte(0), 0, n)
+            If strLen <= 0 Then Return Nothing
+
+            For i As Integer = 0 To strLen - 1
+                Dim b As Byte = nameBuf(i)
+                If b < &H20 OrElse b > &H7E Then Return Nothing
+            Next
+
+            Return System.Text.Encoding.ASCII.GetString(nameBuf, 0, strLen)
+        Catch
+            Return Nothing
+        End Try
+    End Function
+
+    ' Enumerates exports of a manual-mapped DLL by walking its export directory
+    ' in the target's own memory.  Returns the same "Name:0xRRRRRRRR" strings
+    ' sorted by name that XExeAndXDll.GetDllExportedFunctionsFormatted produces,
+    ' so DisplayForm.ViewExportedFunctions can render the result identically.
+    '
+    ' Design: for a manual map, sections are already relocated in place, so
+    ' RVA-to-address is just (remoteBase + rva).  No RvaToOffset step is
+    ' needed — that's a file-only concern.  We batch-read the three parallel
+    ' arrays (Functions, Names, NameOrdinals) into local buffers so the loops
+    ' avoid per-slot ReadProcessMemory calls; only the name strings themselves
+    ' require a per-entry read since they are scattered pointers.
+    Public Function GetManualMappedExports(pid As Integer,
+                                            remoteBase As Long,
+                                            Optional debugAction As Action(Of String) = Nothing
+                                            ) As String()
+        Dim results As New List(Of String)()
+
+        Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
+                                False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            AppUtils.DebugLog(
+                $"GetManualMappedExports: OpenProcess failed for PID {pid} " &
+                $"(err {Marshal.GetLastWin32Error()})", debugAction)
+            Return results.ToArray()
+        End If
+
+        Try
+            ' ── PE headers: locate export directory + SizeOfImage ────────────
+            Dim hdr(&HFFF) As Byte
+            Dim bytesRead As Integer = 0
+            If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase),
+                                        hdr, hdr.Length, bytesRead) OrElse bytesRead < &H40 Then
+                AppUtils.DebugLog(
+                    $"GetManualMappedExports: could not read headers at 0x{remoteBase:X}", debugAction)
+                Return results.ToArray()
+            End If
+
+            If hdr(0) <> &H4D OrElse hdr(1) <> &H5A Then
+                AppUtils.DebugLog("GetManualMappedExports: no MZ at remote base", debugAction)
+                Return results.ToArray()
+            End If
+
+            Dim e_lfanew As Integer = BitConverter.ToInt32(hdr, &H3C)
+            If e_lfanew <= 0 OrElse e_lfanew + &H7C > bytesRead OrElse
+               hdr(e_lfanew) <> &H50 OrElse hdr(e_lfanew + 1) <> &H45 Then
+                AppUtils.DebugLog("GetManualMappedExports: bad NT headers", debugAction)
+                Return results.ToArray()
+            End If
+
+            ' Optional-header magic tells us where the data directories start:
+            ' PE32+ (0x20B) puts DataDirectory[0] at optHdr+112 = e_lfanew+0x88;
+            ' PE32  (0x10B) puts it at optHdr+96  = e_lfanew+0x78.  Anything
+            ' else and we bail — this is a manual-mapped image, so both should
+            ' be seen and neither is exotic enough to warrant special cases.
+            Dim optMagic As UShort = BitConverter.ToUInt16(hdr, e_lfanew + &H18)
+            Dim expDirOffset As Integer
+            Select Case optMagic
+                Case &H20BUS : expDirOffset = &H88
+                Case &H10BUS : expDirOffset = &H78
+                Case Else
+                    AppUtils.DebugLog(
+                        $"GetManualMappedExports: unknown optional-header magic 0x{optMagic:X4}",
+                        debugAction)
+                    Return results.ToArray()
+            End Select
+            If e_lfanew + expDirOffset + 8 > bytesRead Then
+                AppUtils.DebugLog(
+                    "GetManualMappedExports: data directories not fully in the header page",
+                    debugAction)
+                Return results.ToArray()
+            End If
+
+            Dim sizeOfImage As UInteger = BitConverter.ToUInt32(hdr, e_lfanew + &H50)
+            Dim expDirRva As UInteger = BitConverter.ToUInt32(hdr, e_lfanew + expDirOffset)
+            Dim expDirSize As UInteger = BitConverter.ToUInt32(hdr, e_lfanew + expDirOffset + 4)
+            Dim expDirEnd As UInteger = expDirRva + expDirSize
+
+            If expDirRva = 0UI OrElse expDirSize = 0UI OrElse
+               CULng(expDirRva) + 40UL > CULng(sizeOfImage) Then
+                AppUtils.DebugLog(
+                    $"GetManualMappedExports: no export directory (rva=0x{expDirRva:X}, size=0x{expDirSize:X})",
+                    debugAction)
+                Return results.ToArray()
+            End If
+
+            ' ── IMAGE_EXPORT_DIRECTORY (40 bytes) ────────────────────────────
+            '   +16 Base                       (u32)
+            '   +20 NumberOfFunctions          (u32)
+            '   +24 NumberOfNames              (u32)
+            '   +28 AddressOfFunctions         (RVA)
+            '   +32 AddressOfNames             (RVA)
+            '   +36 AddressOfNameOrdinals      (RVA)
+            Dim expDir(39) As Byte
+            If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(expDirRva)),
+                                        expDir, expDir.Length, bytesRead) OrElse bytesRead < 40 Then
+                AppUtils.DebugLog("GetManualMappedExports: could not read export directory", debugAction)
+                Return results.ToArray()
+            End If
+
+            Dim ordinalBase As UInteger = BitConverter.ToUInt32(expDir, 16)
+            Dim numberOfFunctions As UInteger = BitConverter.ToUInt32(expDir, 20)
+            Dim numberOfNames As UInteger = BitConverter.ToUInt32(expDir, 24)
+            Dim addressOfFunctions As UInteger = BitConverter.ToUInt32(expDir, 28)
+            Dim addressOfNames As UInteger = BitConverter.ToUInt32(expDir, 32)
+            Dim addressOfNameOrdinals As UInteger = BitConverter.ToUInt32(expDir, 36)
+
+            If numberOfFunctions = 0UI OrElse numberOfFunctions > 65535UI Then
+                AppUtils.DebugLog(
+                    $"GetManualMappedExports: implausible NumberOfFunctions={numberOfFunctions}",
+                    debugAction)
+                Return results.ToArray()
+            End If
+
+            ' ── Batch-read the three parallel arrays ─────────────────────────
+            Dim funcTable(CInt(numberOfFunctions) * 4 - 1) As Byte
+            If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(addressOfFunctions)),
+                                        funcTable, funcTable.Length, bytesRead) OrElse
+               bytesRead < funcTable.Length Then
+                AppUtils.DebugLog("GetManualMappedExports: could not read AddressOfFunctions", debugAction)
+                Return results.ToArray()
+            End If
+
+            Dim nameByOrdinalSlot As New Dictionary(Of UShort, String)()
+
+            If numberOfNames > 0UI AndAlso numberOfNames <= 65535UI Then
+                Dim nameTable(CInt(numberOfNames) * 4 - 1) As Byte
+                Dim ordTable(CInt(numberOfNames) * 2 - 1) As Byte
+
+                Dim namesOk As Boolean =
+                    ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(addressOfNames)),
+                                         nameTable, nameTable.Length, bytesRead) AndAlso
+                    bytesRead >= nameTable.Length
+                Dim ordsOk As Boolean =
+                    ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(addressOfNameOrdinals)),
+                                         ordTable, ordTable.Length, bytesRead) AndAlso
+                    bytesRead >= ordTable.Length
+
+                If namesOk AndAlso ordsOk Then
+                    Dim nameBuf(511) As Byte    ' export names cap at ~512 bytes in practice
+                    For i As Integer = 0 To CInt(numberOfNames) - 1
+                        Try
+                            Dim nameRva As UInteger = BitConverter.ToUInt32(nameTable, i * 4)
+                            Dim ordSlot As UShort = BitConverter.ToUInt16(ordTable, i * 2)
+                            If nameRva = 0UI OrElse CULng(nameRva) >= CULng(sizeOfImage) Then Continue For
+
+                            Dim got As Integer = 0
+                            If Not ReadProcessMemory_HE(hProc,
+                                                        New IntPtr(remoteBase + CLng(nameRva)),
+                                                        nameBuf, nameBuf.Length, got) OrElse got < 1 Then
+                                Continue For
+                            End If
+
+                            Dim strLen As Integer = Array.IndexOf(nameBuf, CByte(0), 0, got)
+                            If strLen <= 0 Then Continue For
+
+                            Dim funcName = System.Text.Encoding.ASCII.GetString(nameBuf, 0, strLen)
+                            If funcName.Length > 0 Then nameByOrdinalSlot(ordSlot) = funcName
+                        Catch
+                            Continue For
+                        End Try
+                    Next
+                Else
+                    AppUtils.DebugLog(
+                        "GetManualMappedExports: could not read Name/NameOrdinal tables; " &
+                        "returning ordinal-only exports.", debugAction)
+                End If
+            End If
+
+            ' ── Walk AddressOfFunctions ──────────────────────────────────────
+            ' Named exports:        slot has a matching name in nameByOrdinalSlot
+            ' Ordinal-only exports: slot has an RVA but no name entry
+            ' Forwarded exports:    RVA falls within the export directory VA range
+            Dim forwardedCount As Integer = 0
+            Dim ordinalOnlyCount As Integer = 0
+
+            For slot As Integer = 0 To CInt(numberOfFunctions) - 1
+                Try
+                    Dim functionRva As UInteger = BitConverter.ToUInt32(funcTable, slot * 4)
+                    If functionRva = 0UI Then Continue For   ' gap / unimplemented ordinal
+
+                    If functionRva >= expDirRva AndAlso functionRva < expDirEnd Then
+                        forwardedCount += 1
+                        Continue For
+                    End If
+
+                    Dim exportName As String
+                    If nameByOrdinalSlot.ContainsKey(CUShort(slot)) Then
+                        exportName = nameByOrdinalSlot(CUShort(slot))
+                    Else
+                        exportName = $"#{ordinalBase + CUInt(slot)}"
+                        ordinalOnlyCount += 1
+                    End If
+
+                    results.Add($"{exportName}:0x{functionRva:X8}")
+                Catch
+                    Continue For
+                End Try
+            Next
+
+            AppUtils.DebugLog(
+                $"GetManualMappedExports: {results.Count} exports " &
+                $"({ordinalOnlyCount} ordinal-only, {forwardedCount} forwarded/skipped) " &
+                $"from 0x{remoteBase:X}", debugAction)
+
+        Catch ex As Exception
+            AppUtils.DebugLog(
+                $"ERROR: GetManualMappedExports failed for PID {pid} base 0x{remoteBase:X}: " &
+                $"{ex.GetType().Name}: {ex.Message}", debugAction)
+        Finally
+            CloseHandle(hProc)
+        End Try
+
+        Return results.OrderBy(Function(f) f.Substring(0, f.IndexOf(":"c)),
+                               StringComparer.Ordinal).ToArray()
+    End Function
+
+    ' Resolves a thread start address (hex string, e.g. "0x7FFABC123456") to a
+    ' human-readable symbol by walking the process module list and export table.
+    ' Returns "module!export+offset", "module+offset", or an error string.
+    Public Function ResolveThreadStartAddress(pid As Integer, addressHex As String) As String
+        Dim va As Long
+        Dim addrStr = addressHex.TrimStart("0"c).TrimStart("x"c, "X"c)
+        If Not Long.TryParse(addrStr, Globalization.NumberStyles.HexNumber, Nothing, va) Then
+            Return $"Could not parse address: {addressHex}"
+        End If
+
+        Dim modules = EnumerateModules(pid)
+        Dim containing As ModuleInfo = Nothing
+        Dim moduleBase As Long = 0
+
+        For Each m In modules
+            Dim baseStr = m.BaseAddress.TrimStart("0"c).TrimStart("x"c, "X"c)
+            Dim mBase As Long = 0
+            If Long.TryParse(baseStr, Globalization.NumberStyles.HexNumber, Nothing, mBase) Then
+                If va >= mBase AndAlso va < mBase + CLng(m.Size) Then
+                    containing = m
+                    moduleBase = mBase
+                    Exit For
+                End If
+            End If
+        Next
+
+        If containing Is Nothing Then Return $"0x{va:X}  (address not in any loaded module)"
+
+        Dim rva As Long = va - moduleBase
+        Dim modName = IO.Path.GetFileName(containing.FileName)
+
+        If Not String.IsNullOrEmpty(containing.FileName) AndAlso IO.File.Exists(containing.FileName) Then
+            Try
+                Dim pe = PeInspector.ParsePe(containing.FileName)
+                If pe?.ExportDirectory?.Functions IsNot Nothing AndAlso pe.ExportDirectory.Functions.Count > 0 Then
+                    Dim bestExp As PeInspector.ExportedFunction = Nothing
+                    Dim bestDelta As Long = Long.MaxValue
+                    For Each exp In pe.ExportDirectory.Functions
+                        If exp.IsForwarder Then Continue For
+                        Dim delta = rva - CLng(exp.FunctionRva)
+                        If delta >= 0 AndAlso delta < bestDelta Then
+                            bestDelta = delta
+                            bestExp = exp
+                        End If
+                    Next
+                    If bestExp IsNot Nothing Then
+                        Dim sym = If(String.IsNullOrEmpty(bestExp.Name), $"#{bestExp.Ordinal}", bestExp.Name)
+                        Return If(bestDelta = 0, $"{modName}!{sym}", $"{modName}!{sym}+0x{bestDelta:X}")
+                    End If
+                End If
+            Catch
+                ' Fall through to base+offset
+            End Try
+        End If
+
+        Return $"{modName}+0x{rva:X}"
+    End Function
+
+    Public Function EnumerateThreadsNative(
+    pid As Integer,
+    Optional debugAction As Action(Of String) = Nothing
+) As List(Of NativeThreadInfo)
+
+        Dim result As New List(Of NativeThreadInfo)
+        Dim buffer As IntPtr = IntPtr.Zero
+        Dim bufSize As UInteger = 1024UI * 1024UI ' 1 MB initial
+
+        Try
+            Dim needed As UInteger = 0UI
+            Dim status As Integer
+            Dim retries As Integer = 0
+
+            Const MAX_BUFFER As Long = 128L * 1024L * 1024L ' 128 MB safety cap
+
+            ' ── STEP 1: Query SystemProcessInformation with growth loop ─────────
+            Do
+                If buffer <> IntPtr.Zero Then
+                    Marshal.FreeHGlobal(buffer)
+                    buffer = IntPtr.Zero
+                End If
+
+                buffer = Marshal.AllocHGlobal(New IntPtr(CLng(bufSize)))
+                status = NtQuerySystemInformation(
+                CUInt(SystemProcessInformation),
+                buffer,
+                bufSize,
+                needed)
+
+                If status = STATUS_SUCCESS Then Exit Do
+
+                If status <> STATUS_INFO_LENGTH_MISMATCH Then
+                    AppUtils.DebugLog(
+                    $"ERROR: NtQuerySystemInformation(SystemProcessInformation) failed, NTSTATUS=0x{status:X8}",
+                    debugAction)
+                    Return result
+                End If
+
+                Dim grownByNeeded64 As Long = CLng(needed) + 65536L
+                Dim grownByDouble64 As Long = CLng(bufSize) * 2L
+                Dim newSize64 As Long = Math.Max(grownByNeeded64, grownByDouble64)
+
+                If newSize64 <= 0 OrElse newSize64 > MAX_BUFFER Then
+                    AppUtils.DebugLog(
+                    $"ERROR: Required SystemProcessInformation buffer exceeded safety cap ({MAX_BUFFER \ 1024 \ 1024} MB).",
+                    debugAction)
+                    Return result
+                End If
+
+                bufSize = CUInt(newSize64)
+                retries += 1
+
+                If retries > 8 Then
+                    AppUtils.DebugLog(
+                    "ERROR: SystemProcessInformation buffer growth exceeded 8 retries — aborting.",
+                    debugAction)
+                    Return result
+                End If
+            Loop
+
+            AppUtils.DebugLog(
+            $"[Threads] NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}",
+            debugAction)
+
+            ' ── STEP 2: Walk the variable-length process list ───────────────────
+            Dim pCurrent As IntPtr = buffer
+            Dim spiSize As Integer = Marshal.SizeOf(GetType(SYSTEM_PROCESS_INFORMATION_NATIVE))
+            Dim stiSize As Integer = Marshal.SizeOf(GetType(SYSTEM_THREAD_INFORMATION_NATIVE))
+
+            Dim bufferStart As Long = buffer.ToInt64()
+            Dim bufferEnd As Long = bufferStart + CLng(bufSize)
+
+            Do
+                Dim currentAddr As Long = pCurrent.ToInt64()
+
+                If currentAddr < bufferStart OrElse currentAddr + spiSize > bufferEnd Then
+                    AppUtils.DebugLog(
+                    "ERROR: Process entry pointer is out of buffer bounds while enumerating threads.",
+                    debugAction)
+                    Exit Do
+                End If
+
+                Dim spi As SYSTEM_PROCESS_INFORMATION_NATIVE =
+                Marshal.PtrToStructure(Of SYSTEM_PROCESS_INFORMATION_NATIVE)(pCurrent)
+
+                Dim currentPid As Integer = pCurrentProcessIdToInt32(spi.UniqueProcessId)
+
+                If currentPid = pid Then
+                    AppUtils.DebugLog(
+                    $"Found target PID {pid}. NumberOfThreads={spi.NumberOfThreads}",
+                    debugAction)
+
+                    ' Determine how many bytes belong to this process entry.
+                    Dim entryBytes As Long
+                    If spi.NextEntryOffset <> 0UI Then
+                        entryBytes = CLng(spi.NextEntryOffset)
+                    Else
+                        entryBytes = bufferEnd - currentAddr
+                    End If
+
+                    If entryBytes < spiSize Then
+                        AppUtils.DebugLog(
+                        $"ERROR: Process entry for PID {pid} is smaller than SYSTEM_PROCESS_INFORMATION size.",
+                        debugAction)
+                        Exit Do
+                    End If
+
+                    Dim availableThreadBytes As Long = entryBytes - spiSize
+                    Dim maxThreadRecords As Integer = 0
+                    If availableThreadBytes > 0 Then
+                        maxThreadRecords = CInt(availableThreadBytes \ stiSize)
+                    End If
+
+                    Dim declaredThreadCount As Integer = CInt(spi.NumberOfThreads)
+                    Dim safeThreadCount As Integer = Math.Min(declaredThreadCount, maxThreadRecords)
+
+                    If safeThreadCount <> declaredThreadCount Then
+                        AppUtils.DebugLog(
+                        $"WARNING: PID {pid} declared {declaredThreadCount} thread(s), but only {safeThreadCount} record(s) fit in the entry. Clamping.",
+                        debugAction)
+                    End If
+
+                    Dim pThread As IntPtr = IntPtr.Add(pCurrent, spiSize)
+
+                    For i As Integer = 0 To safeThreadCount - 1
+                        Dim threadAddr As Long = pThread.ToInt64()
+
+                        If threadAddr < bufferStart OrElse threadAddr + stiSize > bufferEnd Then
+                            AppUtils.DebugLog(
+                            $"WARNING: Thread record {i} for PID {pid} would exceed buffer bounds. Stopping.",
+                            debugAction)
+                            Exit For
+                        End If
+
+                        Dim sti As SYSTEM_THREAD_INFORMATION_NATIVE =
+                        Marshal.PtrToStructure(Of SYSTEM_THREAD_INFORMATION_NATIVE)(pThread)
+
+                        result.Add(New NativeThreadInfo With {
+                        .ThreadId = CUInt(sti.ClientId.UniqueThread.ToInt64()),
+                        .OwnerProcessId = CUInt(currentPid),
+                        .StartAddress = "0x" & sti.StartAddress.ToInt64().ToString("X"),
+                        .Priority = sti.Priority,
+                        .BasePriority = sti.BasePriority,
+                        .PriorityName = DecodeThreadPriority(sti.Priority),
+                        .ContextSwitches = sti.ContextSwitches,
+                        .ThreadState = sti.ThreadState,
+                        .ThreadStateName = DecodeThreadState(sti.ThreadState),
+                        .WaitReason = sti.WaitReason,
+                        .WaitReasonName = DecodeWaitReason(sti.WaitReason)
+                    })
+
+                        pThread = IntPtr.Add(pThread, stiSize)
+                    Next
+
+                    Exit Do
+                End If
+
+                If spi.NextEntryOffset = 0UI Then Exit Do
+
+                Dim nextAddr As Long = currentAddr + CLng(spi.NextEntryOffset)
+                If nextAddr <= currentAddr OrElse nextAddr > bufferEnd Then
+                    AppUtils.DebugLog(
+                    "ERROR: NextEntryOffset would move outside the buffer while enumerating threads.",
+                    debugAction)
+                    Exit Do
+                End If
+
+                pCurrent = New IntPtr(nextAddr)
+            Loop
+
+            AppUtils.DebugLog($"PID {pid} returned {result.Count} thread(s).", debugAction)
+
+        Catch ex As Exception
+            AppUtils.DebugLog(
+            $"ERROR: Unhandled exception in EnumerateThreadsNative for PID {pid}: {ex.GetType().Name}: {ex.Message}",
+            debugAction)
+        Finally
+            If buffer <> IntPtr.Zero Then
+                Marshal.FreeHGlobal(buffer)
+            End If
+        End Try
+
+        Return result
+    End Function
+
+    ' Static arrays — indexed directly by enum value, O(1) decode.
+    Private ReadOnly ThreadStateNames As String() = {
+        "Initialized", "Ready", "Running", "Standby", "Terminated",
+        "Waiting", "Transition", "DeferredReady", "GateWaitObsolete",
+        "WaitingForProcessInSwap", "MaximumThreadState"
+    }
+
+    Private ReadOnly WaitReasonNames As String() = {
+        "Executive", "FreePage", "PageIn", "PoolAllocation", "DelayExecution",
+        "Suspended", "UserRequest", "WrExecutive", "WrFreePage", "WrPageIn",
+        "WrPoolAllocation", "WrDelayExecution", "WrSuspended", "WrUserRequest",
+        "WrEventPair", "WrQueue", "WrLpcReceive", "WrLpcReply",
+        "WrVirtualMemory", "WrPageOut", "WrRendezvous", "WrKeyedEvent",
+        "WrTerminated", "WrProcessInSwap", "WrCpuRateControl", "WrCalloutStack",
+        "WrKernel", "WrResource", "WrPushLock", "WrMutex", "WrQuantumEnd",
+        "WrDispatchInt", "WrPreempted", "WrYieldExecution", "WrFastMutex",
+        "WrGuardedMutex", "WrRundown", "WrAlertByThreadId", "WrDeferredPreempt",
+        "WrPhysicalFault", "WrIoRing", "WrMdlCache", "WrRcu",
+        "MaximumWaitReason"
+    }
+
+    Private Function DecodeThreadState(value As UInteger) As String
+        If value < CUInt(ThreadStateNames.Length) Then Return ThreadStateNames(CInt(value))
+        Return $"UnknownThreadState ({value})"
+    End Function
+
+    Private Function DecodeWaitReason(value As UInteger) As String
+        If value < CUInt(WaitReasonNames.Length) Then Return WaitReasonNames(CInt(value))
+        Return $"UnknownWaitReason ({value})"
+    End Function
+
+    ' Always use ToInt64() — this module is x64-only (EnumerateHandlesEx guards for it)
+    ' and the branch on IntPtr.Size is evaluated at JIT time anyway on x64.
+    Private Function pCurrentProcessIdToInt32(hProcess As IntPtr) As Integer
+        Return CInt(hProcess.ToInt64())
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Network connection enumeration (IP Helper API: GetExtendedTcpTable /
+    ' GetExtendedUdpTable). This is the same mechanism netstat -ano, TCPView,
+    ' and Process Explorer/Hacker use to map sockets to owning PIDs.
+    '
+    ' Table layout for every *_OWNER_PID table returned by these APIs is:
+    '   dwNumEntries : DWORD (4 bytes)
+    '   table        : array of fixed-size rows immediately following
+    '
+    ' Row layouts (all fields are DWORD-aligned, no padding):
+    '   MIB_TCPROW_OWNER_PID   (IPv4, 24 bytes):
+    '     +0  dwState  +4  dwLocalAddr  +8  dwLocalPort
+    '     +12 dwRemoteAddr  +16 dwRemotePort  +20 dwOwningPid
+    '   MIB_TCP6ROW_OWNER_PID  (IPv6, 56 bytes):
+    '     +0  ucLocalAddr[16]  +16 dwLocalScopeId   +20 dwLocalPort
+    '     +24 ucRemoteAddr[16] +40 dwRemoteScopeId  +44 dwRemotePort
+    '     +48 dwState          +52 dwOwningPid
+    '   MIB_UDPROW_OWNER_PID   (IPv4, 12 bytes):
+    '     +0  dwLocalAddr  +4  dwLocalPort  +8  dwOwningPid
+    '   MIB_UDP6ROW_OWNER_PID  (IPv6, 28 bytes):
+    '     +0  ucLocalAddr[16]  +16 dwLocalScopeId  +20 dwLocalPort  +24 dwOwningPid
+    '
+    ' Local/remote port DWORDs only use the low 16 bits, stored in network
+    ' byte order — they need a byte-swap to read as a normal port number.
+    ' Local/remote address DWORDs (IPv4) are already laid out the way
+    ' System.Net.IPAddress expects, so no swap is needed there.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Const AF_INET As UInteger = 2UI
+    Private Const AF_INET6 As UInteger = 23UI
+    Private Const TCP_TABLE_OWNER_PID_ALL As Integer = 5
+    Private Const UDP_TABLE_OWNER_PID As Integer = 1
+    Private Const ERROR_INSUFFICIENT_BUFFER As UInteger = 122UI
+
+    Private Const Tcp4RowSize As Integer = 24
+    Private Const Tcp6RowSize As Integer = 56
+    Private Const Udp4RowSize As Integer = 12
+    Private Const Udp6RowSize As Integer = 28
+
+    Private ReadOnly TcpStateNames As String() = {
+        "", "CLOSED", "LISTENING", "SYN_SENT", "SYN_RCVD", "ESTABLISHED",
+        "FIN_WAIT1", "FIN_WAIT2", "CLOSE_WAIT", "CLOSING", "LAST_ACK",
+        "TIME_WAIT", "DELETE_TCB"
+    }
+
+    Public Class NetworkConnectionInfo
+        Public Property Protocol As String        ' "TCP" or "UDP"
+        Public Property LocalAddress As String
+        Public Property LocalPort As Integer
+        Public Property RemoteAddress As String    ' "" for UDP (connectionless)
+        Public Property RemotePort As Integer       ' 0 for UDP
+        Public Property State As String             ' TCP state name; "" for UDP
+        Public Property OwningPid As Integer
+    End Class
+
+    Private Function DecodeTcpState(value As UInteger) As String
+        If value < CUInt(TcpStateNames.Length) Then Return TcpStateNames(CInt(value))
+        Return $"Unknown ({value})"
+    End Function
+
+    ' Marshal.ReadInt32 returns a signed Int32. CUInt() on a negative value
+    ' throws OverflowException (VB's numeric conversions are overflow-checked),
+    ' and any IPv4 address whose first octet is >= 128 (192.x.x.x, 172.x.x.x,
+    ' etc.) reads back as negative once the high bit lands in the sign bit.
+    ' This reinterprets the same 4 bytes as UInteger instead of doing a
+    ' checked numeric conversion, so no exception is possible.
+    Private Function ToUInt32Bits(value As Integer) As UInteger
+        Return BitConverter.ToUInt32(BitConverter.GetBytes(value), 0)
+    End Function
+
+    ' dwLocalPort/dwRemotePort store only the low WORD, in network byte order.
+    Private Function DecodePort(rawPort As UInteger) As Integer
+        Dim lo As UInteger = rawPort And &HFFFFUI
+        Return CInt(((lo And &HFFUI) << 8) Or ((lo >> 8) And &HFFUI))
+    End Function
+
+    ' Inverse of DecodePort: packs a host port number (0-65535) into the
+    ' network-byte-order low WORD that MIB_TCPROW's port fields expect.
+    Private Function EncodePort(port As Integer) As UInteger
+        Dim p As UInteger = CUInt(port) And &HFFFFUI
+        Return ((p And &HFFUI) << 8) Or ((p >> 8) And &HFFUI)
+    End Function
+
+    Private Function FormatIPv4Address(addr As UInteger) As String
+        Try
+            Return New IPAddress(CLng(addr)).ToString()
+        Catch
+            Return addr.ToString()
+        End Try
+    End Function
+
+    Private Function FormatIPv6Address(addrBytes As Byte(), scopeId As UInteger) As String
+        Try
+            Dim ip As New IPAddress(addrBytes, CLng(scopeId))
+            Return ip.ToString()
+        Catch
+            Try
+                Return New IPAddress(addrBytes).ToString()
+            Catch
+                Return "::"
+            End Try
+        End Try
+    End Function
+
+    ' Calls the given IP Helper table function with a growing buffer until it
+    ' succeeds. Returns an allocated buffer the caller must Marshal.FreeHGlobal,
+    ' or IntPtr.Zero on failure.
+    Private Function GetIpHelperTable(isTcp As Boolean,
+                                  addressFamily As UInteger,
+                                  tableClass As Integer,
+                                  debugAction As Action(Of String)) As IntPtr
+
+        Dim apiName As String = If(isTcp, "GetExtendedTcpTable", "GetExtendedUdpTable")
+        Dim size As UInteger = 0UI
+
+        ' First call with a null buffer just to learn the required size.
+        If isTcp Then
+            GetExtendedTcpTable(IntPtr.Zero, size, True, addressFamily, tableClass, 0UI)
+        Else
+            GetExtendedUdpTable(IntPtr.Zero, size, True, addressFamily, tableClass, 0UI)
+        End If
+
+        If size = 0UI Then
+            AppUtils.DebugLog($"ERROR: {apiName} returned a zero required size (af={addressFamily}).", debugAction)
+            Return IntPtr.Zero
+        End If
+
+        Dim buffer As IntPtr = IntPtr.Zero
+        Dim retries As Integer = 0
+
+        Do
+            buffer = Marshal.AllocHGlobal(New IntPtr(CLng(size)))
+
+            Dim ret As UInteger
+            If isTcp Then
+                ret = GetExtendedTcpTable(buffer, size, True, addressFamily, tableClass, 0UI)
+            Else
+                ret = GetExtendedUdpTable(buffer, size, True, addressFamily, tableClass, 0UI)
+            End If
+
+            If ret = 0UI Then Return buffer
+
+            Marshal.FreeHGlobal(buffer)
+            buffer = IntPtr.Zero
+
+            If ret <> ERROR_INSUFFICIENT_BUFFER Then
+                AppUtils.DebugLog($"ERROR: {apiName} failed, code={ret} (af={addressFamily}).", debugAction)
+                Return IntPtr.Zero
+            End If
+
+            retries += 1
+        Loop While retries <= 4
+
+        AppUtils.DebugLog($"ERROR: {apiName} buffer growth exceeded retries (af={addressFamily}).", debugAction)
+        Return IntPtr.Zero
+    End Function
+
+    Private Sub ParseTcp4Table(result As List(Of NetworkConnectionInfo), pid As Integer, debugAction As Action(Of String))
+        Dim buffer As IntPtr = GetIpHelperTable(True, AF_INET, TCP_TABLE_OWNER_PID_ALL, debugAction)
+        If buffer = IntPtr.Zero Then Return
+
+        Try
+            Dim numEntries As Integer = Marshal.ReadInt32(buffer, 0)
+            If numEntries < 0 OrElse numEntries > 200_000 Then
+                AppUtils.DebugLog($"ERROR: Implausible TCP4 entry count: {numEntries}", debugAction)
+                Return
+            End If
+
+            Dim rowBase As IntPtr = IntPtr.Add(buffer, 4)
+
+            For i As Integer = 0 To numEntries - 1
+                Dim row As IntPtr = IntPtr.Add(rowBase, i * Tcp4RowSize)
+
+                Dim state As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 0))
+                Dim localAddr As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 4))
+                Dim localPort As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 8))
+                Dim remoteAddr As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 12))
+                Dim remotePort As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 16))
+                Dim owningPid As Integer = Marshal.ReadInt32(row, 20)
+
+                If owningPid <> pid Then Continue For
+
+                result.Add(New NetworkConnectionInfo With {
+                    .Protocol = "TCP",
+                    .LocalAddress = FormatIPv4Address(localAddr),
+                    .LocalPort = DecodePort(localPort),
+                    .RemoteAddress = FormatIPv4Address(remoteAddr),
+                    .RemotePort = DecodePort(remotePort),
+                    .State = DecodeTcpState(state),
+                    .OwningPid = owningPid
+                })
+            Next
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"ERROR: Parsing TCP4 table: {ex.Message}", debugAction)
+        Finally
+            Marshal.FreeHGlobal(buffer)
+        End Try
+    End Sub
+
+    Private Sub ParseTcp6Table(result As List(Of NetworkConnectionInfo), pid As Integer, debugAction As Action(Of String))
+        Dim buffer As IntPtr = GetIpHelperTable(True, AF_INET6, TCP_TABLE_OWNER_PID_ALL, debugAction)
+        If buffer = IntPtr.Zero Then Return
+
+        Try
+            Dim numEntries As Integer = Marshal.ReadInt32(buffer, 0)
+            If numEntries < 0 OrElse numEntries > 200_000 Then
+                AppUtils.DebugLog($"ERROR: Implausible TCP6 entry count: {numEntries}", debugAction)
+                Return
+            End If
+
+            Dim rowBase As IntPtr = IntPtr.Add(buffer, 4)
+
+            For i As Integer = 0 To numEntries - 1
+                Dim row As IntPtr = IntPtr.Add(rowBase, i * Tcp6RowSize)
+
+                Dim localBytes(15) As Byte
+                Marshal.Copy(row, localBytes, 0, 16)
+                Dim localScopeId As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 16))
+                Dim localPort As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 20))
+
+                Dim remoteBytes(15) As Byte
+                Marshal.Copy(IntPtr.Add(row, 24), remoteBytes, 0, 16)
+                Dim remoteScopeId As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 40))
+                Dim remotePort As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 44))
+
+                Dim state As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 48))
+                Dim owningPid As Integer = Marshal.ReadInt32(row, 52)
+
+                If owningPid <> pid Then Continue For
+
+                result.Add(New NetworkConnectionInfo With {
+                    .Protocol = "TCP",
+                    .LocalAddress = FormatIPv6Address(localBytes, localScopeId),
+                    .LocalPort = DecodePort(localPort),
+                    .RemoteAddress = FormatIPv6Address(remoteBytes, remoteScopeId),
+                    .RemotePort = DecodePort(remotePort),
+                    .State = DecodeTcpState(state),
+                    .OwningPid = owningPid
+                })
+            Next
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"ERROR: Parsing TCP6 table: {ex.Message}", debugAction)
+        Finally
+            Marshal.FreeHGlobal(buffer)
+        End Try
+    End Sub
+
+    Private Sub ParseUdp4Table(result As List(Of NetworkConnectionInfo), pid As Integer, debugAction As Action(Of String))
+        Dim buffer As IntPtr = GetIpHelperTable(False, AF_INET, UDP_TABLE_OWNER_PID, debugAction)
+        If buffer = IntPtr.Zero Then Return
+
+        Try
+            Dim numEntries As Integer = Marshal.ReadInt32(buffer, 0)
+            If numEntries < 0 OrElse numEntries > 200_000 Then
+                AppUtils.DebugLog($"ERROR: Implausible UDP4 entry count: {numEntries}", debugAction)
+                Return
+            End If
+
+            Dim rowBase As IntPtr = IntPtr.Add(buffer, 4)
+
+            For i As Integer = 0 To numEntries - 1
+                Dim row As IntPtr = IntPtr.Add(rowBase, i * Udp4RowSize)
+
+                Dim localAddr As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 0))
+                Dim localPort As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 4))
+                Dim owningPid As Integer = Marshal.ReadInt32(row, 8)
+
+                If owningPid <> pid Then Continue For
+
+                result.Add(New NetworkConnectionInfo With {
+                    .Protocol = "UDP",
+                    .LocalAddress = FormatIPv4Address(localAddr),
+                    .LocalPort = DecodePort(localPort),
+                    .RemoteAddress = "",
+                    .RemotePort = 0,
+                    .State = "",
+                    .OwningPid = owningPid
+                })
+            Next
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"ERROR: Parsing UDP4 table: {ex.Message}", debugAction)
+        Finally
+            Marshal.FreeHGlobal(buffer)
+        End Try
+    End Sub
+
+    Private Sub ParseUdp6Table(result As List(Of NetworkConnectionInfo), pid As Integer, debugAction As Action(Of String))
+        Dim buffer As IntPtr = GetIpHelperTable(False, AF_INET6, UDP_TABLE_OWNER_PID, debugAction)
+        If buffer = IntPtr.Zero Then Return
+
+        Try
+            Dim numEntries As Integer = Marshal.ReadInt32(buffer, 0)
+            If numEntries < 0 OrElse numEntries > 200_000 Then
+                AppUtils.DebugLog($"ERROR: Implausible UDP6 entry count: {numEntries}", debugAction)
+                Return
+            End If
+
+            Dim rowBase As IntPtr = IntPtr.Add(buffer, 4)
+
+            For i As Integer = 0 To numEntries - 1
+                Dim row As IntPtr = IntPtr.Add(rowBase, i * Udp6RowSize)
+
+                Dim localBytes(15) As Byte
+                Marshal.Copy(row, localBytes, 0, 16)
+                Dim localScopeId As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 16))
+                Dim localPort As UInteger = ToUInt32Bits(Marshal.ReadInt32(row, 20))
+                Dim owningPid As Integer = Marshal.ReadInt32(row, 24)
+
+                If owningPid <> pid Then Continue For
+
+                result.Add(New NetworkConnectionInfo With {
+                    .Protocol = "UDP",
+                    .LocalAddress = FormatIPv6Address(localBytes, localScopeId),
+                    .LocalPort = DecodePort(localPort),
+                    .RemoteAddress = "",
+                    .RemotePort = 0,
+                    .State = "",
+                    .OwningPid = owningPid
+                })
+            Next
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"ERROR: Parsing UDP6 table: {ex.Message}", debugAction)
+        Finally
+            Marshal.FreeHGlobal(buffer)
+        End Try
+    End Sub
+
+    ' Returns every TCP connection/listener and UDP endpoint owned by pid,
+    ' across both IPv4 and IPv6. Safe to call without admin rights — IP Helper
+    ' returns owning PIDs for all processes regardless of caller privilege.
+    Public Function EnumerateNetworkConnections(pid As Integer,
+                                            Optional debugAction As Action(Of String) = Nothing) As List(Of NetworkConnectionInfo)
+
+        Dim result As New List(Of NetworkConnectionInfo)
+
+        Try
+            ParseTcp4Table(result, pid, debugAction)
+            ParseTcp6Table(result, pid, debugAction)
+            ParseUdp4Table(result, pid, debugAction)
+            ParseUdp6Table(result, pid, debugAction)
+
+            AppUtils.DebugLog($"[Network] PID {pid} has {result.Count} connection(s)/endpoint(s).", debugAction)
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"ERROR: EnumerateNetworkConnections failed for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
+        End Try
+
+        Return result
+    End Function
+
+    ' Forcibly terminates a local IPv4 TCP connection by setting its state to
+    ' MIB_TCP_STATE_DELETE_TCB via SetTcpEntry — the same legacy IP Helper call
+    ' tools like CurrPorts/TCPView use for a "close connection" feature. This
+    ' only affects the local machine's TCP stack entry for the connection (the
+    ' same one GetExtendedTcpTable reports); it cannot reach across the network
+    ' to affect the remote endpoint directly, though the local side closing
+    ' will normally cause a reset to be sent.
+    ' IPv6 has no equivalent IP Helper entry point, and UDP is connectionless,
+    ' so only IPv4 TCP rows are supported. Typically requires running elevated;
+    ' SetTcpEntry returns a Win32 error code (0 = success) rather than throwing.
+    Public Function CloseTcpConnection(localAddress As String,
+                                   localPort As Integer,
+                                   remoteAddress As String,
+                                   remotePort As Integer,
+                                   Optional debugAction As Action(Of String) = Nothing) As Boolean
+
+        Dim localIp As IPAddress = Nothing
+        Dim remoteIp As IPAddress = Nothing
+
+        If Not IPAddress.TryParse(localAddress, localIp) OrElse localIp.AddressFamily <> AddressFamily.InterNetwork Then
+            AppUtils.DebugLog($"[-] CloseTcpConnection: local address is not a valid IPv4 address: {localAddress}", debugAction)
+            Return False
+        End If
+
+        If Not IPAddress.TryParse(remoteAddress, remoteIp) OrElse remoteIp.AddressFamily <> AddressFamily.InterNetwork Then
+            AppUtils.DebugLog($"[-] CloseTcpConnection: remote address is not a valid IPv4 address: {remoteAddress}", debugAction)
+            Return False
+        End If
+
+        If localPort < 0 OrElse localPort > 65535 OrElse remotePort < 0 OrElse remotePort > 65535 Then
+            AppUtils.DebugLog($"[-] CloseTcpConnection: port out of range (local={localPort}, remote={remotePort}).", debugAction)
+            Return False
+        End If
+
+        Try
+            Dim row As New MIB_TCPROW With {
+                .dwState = 12UI, ' MIB_TCP_STATE_DELETE_TCB
+                .dwLocalAddr = BitConverter.ToUInt32(localIp.GetAddressBytes(), 0),
+                .dwLocalPort = EncodePort(localPort),
+                .dwRemoteAddr = BitConverter.ToUInt32(remoteIp.GetAddressBytes(), 0),
+                .dwRemotePort = EncodePort(remotePort)
+            }
+
+            Dim ret As UInteger = SetTcpEntry(row)
+
+            If ret = 0UI Then
+                AppUtils.DebugLog($"[+] Closed TCP connection {localAddress}:{localPort} -> {remoteAddress}:{remotePort}.", debugAction)
+                Return True
+            End If
+
+            If ret = 5UI Then
+                AppUtils.DebugLog($"[-] Access denied closing TCP connection {localAddress}:{localPort} -> {remoteAddress}:{remotePort}. Try running elevated.", debugAction)
+            Else
+                AppUtils.DebugLog($"[-] SetTcpEntry failed (code={ret}) for {localAddress}:{localPort} -> {remoteAddress}:{remotePort}.", debugAction)
+            End If
+
+            Return False
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"[-] CloseTcpConnection failed: {ex.GetType().Name}: {ex.Message}", debugAction)
+            Return False
+        End Try
+    End Function
+
+    ' Reverse-DNS lookup for a remote endpoint (e.g. resolving "142.250.72.46"
+    ' to "lhr25s33-in-f14.1e100.net."). Pure managed call via System.Net.Dns —
+    ' no P/Invoke needed. Works for both IPv4 and IPv6. Returns "" (with a log
+    ' message) if there's no PTR record, or the lookup otherwise fails/times out.
+    Public Function ResolveRemoteHost(ipText As String,
+                                  Optional debugAction As Action(Of String) = Nothing) As String
+
+        Dim ip As IPAddress = Nothing
+        If Not IPAddress.TryParse(ipText, ip) Then
+            AppUtils.DebugLog($"[-] ResolveRemoteHost: not a valid IP address: {ipText}", debugAction)
+            Return ""
+        End If
+
+        Try
+            Dim entry As IPHostEntry = Dns.GetHostEntry(ip)
+
+            If String.IsNullOrWhiteSpace(entry.HostName) Then
+                AppUtils.DebugLog($"[-] ResolveRemoteHost: no hostname returned for {ipText}.", debugAction)
+                Return ""
+            End If
+
+            AppUtils.DebugLog($"[+] Resolved {ipText} -> {entry.HostName}", debugAction)
+            Return entry.HostName
+
+        Catch ex As SocketException
+            AppUtils.DebugLog($"[-] ResolveRemoteHost: no PTR record for {ipText} ({ex.Message}).", debugAction)
+            Return ""
+        Catch ex As Exception
+            AppUtils.DebugLog($"[-] ResolveRemoteHost failed for {ipText}: {ex.GetType().Name}: {ex.Message}", debugAction)
+            Return ""
+        End Try
+    End Function
+
+    Public Class IpGeoInfo
+        Public Property Success As Boolean
+        Public Property ErrorMessage As String = ""
+        Public Property Country As String = ""
+        Public Property RegionName As String = ""
+        Public Property City As String = ""
+        Public Property Isp As String = ""
+        Public Property Org As String = ""
+        Public Property Asn As String = ""   ' ip-api.com's "as" field, e.g. "AS15169 Google LLC"
+    End Class
+
+    ' Shared across lookups — avoids socket exhaustion if several rows get looked
+    ' up in quick succession. Short timeout since this is a single small JSON call.
+    Private ReadOnly _geoHttpClient As New HttpClient() With {.Timeout = TimeSpan.FromSeconds(10)}
+
+    ' ip-api.com (and IP geolocation services generally) have nothing useful to
+    ' say about private, loopback, or link-local addresses — and querying them
+    ' would just waste a call against the free tier's rate limit, so we skip the
+    ' network round-trip entirely for those.
+    Private Function IsPublicRoutableIp(ip As IPAddress) As Boolean
+        If IPAddress.IsLoopback(ip) Then Return False
+        If ip.IsIPv6LinkLocal OrElse ip.IsIPv6SiteLocal OrElse ip.IsIPv6Multicast OrElse ip.IsIPv6Teredo Then Return False
+
+        Dim bytes = ip.GetAddressBytes()
+
+        If ip.AddressFamily = AddressFamily.InterNetwork Then
+            If bytes(0) = 10 Then Return False                                            ' 10.0.0.0/8
+            If bytes(0) = 172 AndAlso bytes(1) >= 16 AndAlso bytes(1) <= 31 Then Return False ' 172.16.0.0/12
+            If bytes(0) = 192 AndAlso bytes(1) = 168 Then Return False                     ' 192.168.0.0/16
+            If bytes(0) = 169 AndAlso bytes(1) = 254 Then Return False                     ' 169.254.0.0/16 (link-local)
+        ElseIf ip.AddressFamily = AddressFamily.InterNetworkV6 Then
+            If (bytes(0) And &HFE) = &HFC Then Return False                                ' fc00::/7 (unique local)
+        End If
+
+        Return True
+    End Function
+
+    Private Function GetJsonString(root As JsonElement, propName As String) As String
+        Dim el As JsonElement
+        If root.TryGetProperty(propName, el) AndAlso el.ValueKind = JsonValueKind.String Then
+            Return el.GetString()
+        End If
+        Return ""
+    End Function
+
+    ' Queries ip-api.com's free, keyless JSON endpoint for ISP/org/city/region
+    ' info on a public IP address. This is a fundamentally different lookup than
+    ' ResolveRemoteHost: it's WHOIS/geolocation-derived (which network block the
+    ' address belongs to, and who it's registered to) rather than a DNS PTR
+    ' record, so it returns useful results even for addresses with no reverse
+    ' DNS configured — which, in practice, is most of them.
+    '
+    ' Privacy note: this sends the IP address to ip-api.com over plain HTTP —
+    ' the free tier doesn't offer HTTPS. Private/loopback/link-local addresses
+    ' are rejected before any network call is made. Free tier is rate-limited
+    ' to roughly 45 requests/minute per caller IP.
+    Public Async Function LookupIpInfoAsync(ipText As String,
+                                        Optional debugAction As Action(Of String) = Nothing) As Task(Of IpGeoInfo)
+
+        Dim result As New IpGeoInfo()
+
+        Dim ip As IPAddress = Nothing
+        If Not IPAddress.TryParse(ipText, ip) Then
+            result.ErrorMessage = "Not a valid IP address."
+            AppUtils.DebugLog($"[-] LookupIpInfoAsync: not a valid IP address: {ipText}", debugAction)
+            Return result
+        End If
+
+        If Not IsPublicRoutableIp(ip) Then
+            result.ErrorMessage = "Private/loopback/link-local addresses have no public geolocation data."
+            AppUtils.DebugLog($"[-] LookupIpInfoAsync: skipping non-public address {ipText}.", debugAction)
+            Return result
+        End If
+
+        Dim url As String = $"http://ip-api.com/json/{Uri.EscapeDataString(ipText)}?fields=status,message,country,regionName,city,isp,org,as"
+
+        Try
+            Dim json As String = Await _geoHttpClient.GetStringAsync(url).ConfigureAwait(False)
+
+            Using doc = JsonDocument.Parse(json)
+                Dim root = doc.RootElement
+
+                Dim statusEl As JsonElement
+                Dim status As String = If(root.TryGetProperty("status", statusEl), statusEl.GetString(), "")
+
+                If Not status.Equals("success", StringComparison.OrdinalIgnoreCase) Then
+                    Dim msgEl As JsonElement
+                    result.ErrorMessage = If(root.TryGetProperty("message", msgEl), msgEl.GetString(), "lookup failed")
+                    AppUtils.DebugLog($"[-] LookupIpInfoAsync: {ipText} -> {result.ErrorMessage}", debugAction)
+                    Return result
+                End If
+
+                result.Success = True
+                result.Country = GetJsonString(root, "country")
+                result.RegionName = GetJsonString(root, "regionName")
+                result.City = GetJsonString(root, "city")
+                result.Isp = GetJsonString(root, "isp")
+                result.Org = GetJsonString(root, "org")
+                result.Asn = GetJsonString(root, "as")
+            End Using
+
+            AppUtils.DebugLog($"[+] LookupIpInfoAsync: {ipText} -> {result.City}, {result.RegionName}, {result.Country} ({result.Isp})", debugAction)
+
+        Catch ex As HttpRequestException
+            If ex.StatusCode = HttpStatusCode.TooManyRequests Then
+                result.ErrorMessage = "Rate limited by ip-api.com (free tier allows ~45 requests/minute). Try again shortly."
+            Else
+                result.ErrorMessage = $"Network error: {ex.Message}"
+            End If
+            AppUtils.DebugLog($"[-] LookupIpInfoAsync: {result.ErrorMessage} ({ipText})", debugAction)
+        Catch ex As TaskCanceledException
+            result.ErrorMessage = "Request timed out."
+            AppUtils.DebugLog($"[-] LookupIpInfoAsync: timeout for {ipText}.", debugAction)
+        Catch ex As Exception
+            result.ErrorMessage = ex.Message
+            AppUtils.DebugLog($"[-] LookupIpInfoAsync failed for {ipText}: {ex.GetType().Name}: {ex.Message}", debugAction)
+        End Try
+
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Public entry points
+    ' ─────────────────────────────────────────────────────────────────────────
+
+    Public Function EnumerateHandles(pid As Integer,
+                                     Optional debugAction As Action(Of String) = Nothing) As List(Of HandleInfo)
+        Return EnumerateHandlesEx(pid, HandleNameQueryThreshold,
+                                  MaxParallelNameQueries, HandleNameQueryTimeoutMs,
+                                  debugAction)
+    End Function
+
+    ' Static lookup table — O(1) vs the O(n) Select Case it replaces.
+    ' Populated once at module load; keys are the ObjectTypeIndex values from
+    ' SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX on Windows 10/11 x64.
+    Private ReadOnly KnownTypeNames As New Dictionary(Of UShort, String) From {
+        {2US, "Type"}, {3US, "Directory"}, {4US, "SymbolicLink"}, {5US, "Token"},
+        {6US, "Job"}, {7US, "Process"}, {8US, "Thread"}, {9US, "Partition"},
+        {10US, "UserApcReserve"}, {11US, "IoCompletionReserve"},
+        {12US, "ActivityReference"}, {13US, "ProcessStateChange"},
+        {14US, "ThreadStateChange"}, {15US, "CpuPartition"},
+        {16US, "PsSiloContextPaged"}, {17US, "PsSiloContextNonPaged"},
+        {18US, "DebugObject"}, {19US, "Event"}, {20US, "Mutant"},
+        {21US, "Callback"}, {22US, "Semaphore"}, {23US, "Timer"},
+        {24US, "IRTimer"}, {25US, "Profile"}, {26US, "KeyedEvent"},
+        {27US, "WindowStation"}, {28US, "Desktop"}, {29US, "Composition"},
+        {30US, "RawInputManager"}, {31US, "CoreMessaging"},
+        {32US, "ActivationObject"}, {33US, "TpWorkerFactory"},
+        {34US, "Adapter"}, {35US, "Controller"}, {36US, "Device"},
+        {37US, "Driver"}, {38US, "IoCompletion"}, {39US, "WaitCompletionPacket"},
+        {40US, "File"}, {41US, "IoRing"}, {42US, "TmTm"}, {43US, "TmTx"},
+        {44US, "TmRm"}, {45US, "TmEn"}, {46US, "Section"}, {47US, "Session"},
+        {48US, "Key"}, {49US, "RegistryTransaction"}, {50US, "DmaAdapter"},
+        {51US, "ALPC Port"}, {52US, "EnergyTracker"}, {53US, "PowerRequest"},
+        {54US, "WmiGuid"}, {55US, "EtwRegistration"},
+        {56US, "EtwSessionDemuxEntry"}, {57US, "EtwConsumer"},
+        {58US, "CoverageSampler"}, {59US, "PcwObject"},
+        {60US, "FilterConnectionPort"}, {61US, "FilterCommunicationPort"},
+        {62US, "NdisCmState"}, {63US, "DxgkSharedResource"},
+        {64US, "DxgkSharedKeyedMutexObject"}, {65US, "DxgkSharedSyncObject"},
+        {66US, "DxgkSharedSwapChainObject"}, {67US, "DxgkDisplayManagerObject"},
+        {68US, "DxgkSharedProtectedSessionObject"},
+        {69US, "DxgkSharedBundleObject"}, {70US, "DxgkCompositionObject"},
+        {71US, "VRegConfigurationContext"}
+    }
+
+    Private Function GetKnownTypeName(typeIdx As UShort) As String
+        Dim name As String = Nothing
+        If KnownTypeNames.TryGetValue(typeIdx, name) Then Return name
+        Return $"TypeIndex ({typeIdx})"
+    End Function
+
+    Private Function GetFilePathNonOwning(hFile As IntPtr) As String
+        If hFile = IntPtr.Zero Then Return Nothing
+
+        Try
+            If GetFileType(hFile) <> FILE_TYPE_DISK Then Return Nothing
+
+            Const FILE_NAME_NORMALIZED As Integer = 0
+
+            Dim cap As Integer = 512
+
+            For i As Integer = 0 To 2
+                Dim sb As New System.Text.StringBuilder(cap)
+
+                Dim n As Integer = GetFinalPathNameByHandle(
+                hFile,
+                sb,
+                sb.Capacity,
+                FILE_NAME_NORMALIZED)
+
+                If n <= 0 Then Return Nothing
+
+                If n >= cap Then
+                    cap = n + 1
+                    Continue For
+                End If
+
+                Return NormalizeFinalPath(sb.ToString())
+            Next
+
+        Catch ex As Exception
+            ' GetFinalPathNameByHandle or GetFileType raised unexpectedly; treat as no path.
+
+        End Try
+
+        Return Nothing
+    End Function
+
+    Public Function EnumerateHandlesEx(pid As Integer,
+                                   Optional nameQueryThreshold As Int64 = HandleNameQueryThreshold,
+                                   Optional maxParallel As Integer = MaxParallelNameQueries,
+                                   Optional timeoutMs As Integer = HandleNameQueryTimeoutMs,
+                                   Optional debugAction As Action(Of String) = Nothing) As List(Of HandleInfo)
+
+        Dim result As New List(Of HandleInfo)
+
+        ' This implementation assumes the 64-bit layout of SYSTEM_HANDLE_INFORMATION_EX.
+        If IntPtr.Size <> 8 Then
+            AppUtils.DebugLog("ERROR: EnumerateHandlesEx currently supports x64 only.", debugAction)
+            Return result
+        End If
+
+        If pid <= 0 Then
+            AppUtils.DebugLog($"ERROR: Invalid PID {pid}.", debugAction)
+            Return result
+        End If
+
+        ' Start smaller than 64 MB; grow as needed.
+        Dim bufSize As UInteger = 8UI * 1024UI * 1024UI   ' 8 MB
+        Dim buffer As IntPtr = IntPtr.Zero
+        Dim hProcess As IntPtr = IntPtr.Zero
+
+        Try
+            ' ── STEP 1: Query the system handle table ─────────────────────────
+            Dim status As Integer
+            Dim needed As UInteger = 0UI
+            Dim retries As Integer = 0
+
+            Do
+                If buffer <> IntPtr.Zero Then
+                    Marshal.FreeHGlobal(buffer)
+                    buffer = IntPtr.Zero
+                End If
+
+                buffer = Marshal.AllocHGlobal(New IntPtr(CLng(bufSize)))
+                status = NtQuerySystemInformation(SystemExtendedHandleInformation, buffer, bufSize, needed)
+
+                If status = 0 Then Exit Do
+
+                If status <> STATUS_INFO_LENGTH_MISMATCH Then
+                    AppUtils.DebugLog($"ERROR: NtQuerySystemInformation failed, NTSTATUS=0x{status:X8}", debugAction)
+                    Return result
+                End If
+
+                ' Grow using the larger of (needed + slop) or doubling.
+                Dim grownByNeeded64 As Int64 = CLng(needed) + 65536L
+                Dim grownByDouble64 As Int64 = CLng(bufSize) * 2L
+
+                Dim newSize64 As Int64 = Math.Max(grownByNeeded64, grownByDouble64)
+
+                ' hard cap (prevents runaway allocations / overflow)
+                Const MAX_BUFFER As Int64 = 512L * 1024L * 1024L ' 512 MB
+
+                If newSize64 > MAX_BUFFER Then
+                    AppUtils.DebugLog("ERROR: Required buffer exceeds 512 MB safety cap.", debugAction)
+                    Return result
+                End If
+
+                bufSize = CUInt(newSize64)
+
+                retries += 1
+                If retries > 8 Then
+                    AppUtils.DebugLog("ERROR: NtQuerySystemInformation buffer growth exceeded 8 retries — aborting.", debugAction)
+                    Return result
+                End If
+            Loop
+
+            AppUtils.DebugLog($"[Handles] NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}", debugAction)
+
+            ' ── STEP 2: Open the target process for handle duplication ─────────
+            hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_DUP_HANDLE, False, CUInt(pid))
+            If hProcess = IntPtr.Zero Then
+                AppUtils.DebugLog($"WARNING: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_DUP_HANDLE) failed for PID {pid} (LastError={GetWin32ErrorMessage()}).", debugAction)
+            End If
+
+            ' ── STEP 3: Parse and validate the handle table header ─────────────
+            Dim totalHandleCount As Int64 = Marshal.ReadInt64(buffer, 0)
+            Dim maxEntriesByBuffer As Int64 = (CLng(bufSize) - HeaderSize) \ EntrySize
+
+            If totalHandleCount <= 0 OrElse
+   totalHandleCount > maxEntriesByBuffer OrElse
+   totalHandleCount > 10_000_000 Then
+
+                AppUtils.DebugLog(
+        $"ERROR: Implausible handle count: {totalHandleCount} (max by buffer={maxEntriesByBuffer})",
+        debugAction)
+
+                Return result
+            End If
+
+            AppUtils.DebugLog($"[Handles] Total system handles: {totalHandleCount}", debugAction)
+
+            ' ── STEP 4 (single pass): collect handle metadata for the target PID ─
+            ' The old code did two passes: one to count (to pre-size the list) and one
+            ' to collect. The count pass walked the entire system handle table twice.
+            ' Now we do one pass with a reasonably-sized initial capacity.
+            Dim handleList As New List(Of HandleData)(512)
+            Dim parseFailures As Integer = 0
+            Const MaxParseFailures As Integer = 8
+            Dim targetPid64 As Int64 = CLng(pid)
+            Dim entryBase As IntPtr = New IntPtr(buffer.ToInt64() + HeaderSize)
+
+            For i As Int64 = 0 To totalHandleCount - 1
+                Try
+                    Dim offset As Int64 = i * CLng(EntrySize)
+
+                    If offset < 0 OrElse offset > (CLng(bufSize) - HeaderSize) Then
+                        AppUtils.DebugLog($"ERROR: Entry offset out of bounds at index {i}.", debugAction)
+                        Exit For
+                    End If
+
+                    Dim entry As IntPtr = IntPtr.Add(entryBase, CInt(offset))
+                    If Marshal.ReadInt64(entry, EntryOffPid) <> targetPid64 Then Continue For
+
+                    Dim handleVal As Int64 = Marshal.ReadInt64(entry, EntryOffHandle)
+                    Dim typeIdx As UShort = CUShort(Marshal.ReadInt16(entry, EntryOffTypeIdx))
+                    ' Same CUInt(Marshal.ReadInt32(...)) pattern used for ACE access masks in
+                    ' GetFileAccessInfo below — needed because GrantedAccess legitimately has
+                    ' the high bit set for GENERIC_READ (0x80000000), which reads back as a
+                    ' negative Int32 from Marshal.ReadInt32.
+                    Dim grantedAccess As UInteger = CUInt(Marshal.ReadInt32(entry, EntryOffGrantedAccess))
+
+                    handleList.Add(New HandleData With {
+                    .HandleValue = handleVal,
+                    .HandleHex = "0x" & handleVal.ToString("X"),
+                    .ObjectType = GetKnownTypeName(typeIdx),
+                    .TypeIndex = typeIdx,
+                    .AccessMask = grantedAccess
+                })
+
+                Catch ex As Exception
+                    parseFailures += 1
+                    AppUtils.DebugLog($"ERROR: Parsing handle entry {i}: {ex.Message}", debugAction)
+                    If parseFailures >= MaxParseFailures Then
+                        AppUtils.DebugLog("ERROR: Too many handle-table parse failures — aborting.", debugAction)
+                        Exit For
+                    End If
+                End Try
+            Next
+
+            AppUtils.DebugLog($"[Handles] PID {pid} has {handleList.Count} handle(s).", debugAction)
+
+            ' ── STEP 5: Decide whether to query names ─────────────────────────
+            Dim queryNames As Boolean
+            If nameQueryThreshold = -1L Then
+                queryNames = False
+                AppUtils.DebugLog("[Handles] Name queries disabled by threshold=-1.", debugAction)
+            ElseIf nameQueryThreshold = 0L Then
+                queryNames = (hProcess <> IntPtr.Zero)
+            Else
+                queryNames = (handleList.Count <= nameQueryThreshold) AndAlso (hProcess <> IntPtr.Zero)
+                If Not queryNames AndAlso hProcess <> IntPtr.Zero Then
+                    AppUtils.DebugLog($"WARNING: PID {pid} has {handleList.Count} handles which exceeds threshold {nameQueryThreshold}. Name queries skipped.", debugAction)
+                End If
+            End If
+
+            ' ── STEP 6: Parallel name queries ─────────────────────────────────
+            ' Each worker pulls the next unprocessed handle via Interlocked.Increment.
+            ' Per-handle timeout is enforced with a CancellationTokenSource instead of
+            ' spawning an inner Task.Run per handle — that pattern created one Task
+            ' allocation + one Wait() overhead per handle (thousands of Tasks for a
+            ' busy process). CancellationToken lets the same worker thread time out the
+            ' blocking NtQueryObject/GetFinalPathNameByHandle call cooperatively.
+            If queryNames AndAlso handleList.Count > 0 Then
+
+                Dim startTime As DateTime = DateTime.UtcNow
+                Dim queuedIndex As Integer = -1
+                ' Use Integer + Interlocked so all threads see the flag without torn reads.
+                Dim timedOutFlag As Integer = 0   ' 0 = running, 1 = timed out
+                Dim attempted As Integer = 0
+                Dim duplicated As Integer = 0
+                Dim named As Integer = 0
+                Dim dupFailed As Integer = 0
+                Dim stuckQueries As Integer = 0
+
+                Dim numWorkers As Integer = Math.Min(maxParallel, handleList.Count)
+                Dim tasks As New List(Of Task)(numWorkers)
+
+                For w As Integer = 0 To numWorkers - 1
+                    Dim t As Task = Task.Run(Sub()
+                                                 Do
+                                                     If Interlocked.CompareExchange(timedOutFlag, 0, 0) = 1 Then Exit Do
+
+                                                     Dim idx As Integer = Interlocked.Increment(queuedIndex)
+                                                     If idx >= handleList.Count Then Exit Do
+
+                                                     Interlocked.Increment(attempted)
+
+                                                     ' Overall wall-clock guard
+                                                     If timeoutMs > 0 AndAlso
+                                                        (DateTime.UtcNow - startTime).TotalMilliseconds > timeoutMs Then
+                                                         If Interlocked.Exchange(timedOutFlag, 1) = 0 Then
+                                                             AppUtils.DebugLog(
+                                                                 $"WARNING: Name query phase exceeded {timeoutMs}ms. Attempted={attempted}/{handleList.Count}",
+                                                                 debugAction)
+                                                         End If
+                                                         Exit Do
+                                                     End If
+
+                                                     Dim handleData = handleList(idx)
+                                                     Dim dupHandle As IntPtr = IntPtr.Zero
+
+                                                     ' Try DUPLICATE_SAME_ACCESS first, fall back to GENERIC_READ
+                                                     Dim dupOk As Boolean = DuplicateHandle(
+                                                         hProcess,
+                                                         New IntPtr(handleData.HandleValue),
+                                                         GetCurrentProcess(),
+                                                         dupHandle, 0UI, False,
+                                                         DUPLICATE_SAME_ACCESS)
+
+                                                     If Not dupOk OrElse dupHandle = IntPtr.Zero Then
+                                                         dupHandle = IntPtr.Zero
+                                                         dupOk = DuplicateHandle(
+                                                             hProcess,
+                                                             New IntPtr(handleData.HandleValue),
+                                                             GetCurrentProcess(),
+                                                             dupHandle,
+                                                             &H80000000UI,   ' GENERIC_READ
+                                                             False, 0UI)
+                                                     End If
+
+                                                     If Not dupOk OrElse dupHandle = IntPtr.Zero Then
+                                                         Interlocked.Increment(dupFailed)
+                                                         handleData.Name = ""
+                                                         Continue Do
+                                                     End If
+
+                                                     Interlocked.Increment(duplicated)
+
+                                                     ' Refine type name from the live duplicated handle
+                                                     Try
+                                                         Dim realType As String = GetHandleTypeNameSafe(dupHandle)
+                                                         If Not String.IsNullOrEmpty(realType) Then
+                                                             handleData.ObjectType = realType
+                                                         End If
+                                                     Catch
+                                                     End Try
+
+                                                     ' Per-handle name query with timeout via a dedicated thread.
+                                                     ' We only use a thread (rather than Task.Run) for the inner
+                                                     ' query because NtQueryObject on a hung pipe will block
+                                                     ' indefinitely — Thread.Join with a timeout is the only
+                                                     ' reliable way to abandon it without leaving the Task pool
+                                                     ' thread blocked.
+                                                     Dim nameResult As String = Nothing
+
+                                                     Dim capturedHandle As IntPtr = dupHandle
+                                                     Dim capturedType As String = handleData.ObjectType
+
+                                                     Dim queryThread As New Thread(Sub()
+                                                                                       Try
+                                                                                           If String.Equals(capturedType, "File", StringComparison.OrdinalIgnoreCase) Then
+                                                                                               nameResult = GetFilePathNonOwning(capturedHandle)
+                                                                                           Else
+                                                                                               nameResult = NtQueryObjectStringNonOwning(
+                                                                                                   capturedHandle,
+                                                                                                   CUInt(ObjectNameInformation))
+                                                                                           End If
+                                                                                       Catch
+                                                                                       End Try
+                                                                                   End Sub)
+                                                     queryThread.IsBackground = True
+                                                     queryThread.Start()
+                                                     Dim finishedInTime As Boolean = queryThread.Join(PerHandleTimeoutMs)
+
+                                                     CloseHandleOwned(dupHandle)
+
+                                                     If Not finishedInTime Then
+                                                         ' The query thread is still blocked inside the kernel call
+                                                         ' and will leak for the life of the process (see comment on
+                                                         ' MaxStuckHandleQueries). Count it, and once too many have
+                                                         ' piled up, stop spawning more rather than leaking one
+                                                         ' thread per remaining handle in a bad batch (e.g. a process
+                                                         ' with dozens of half-open named pipes).
+                                                         Dim stuckSoFar As Integer = Interlocked.Increment(stuckQueries)
+                                                         If stuckSoFar >= MaxStuckHandleQueries Then
+                                                             If Interlocked.Exchange(timedOutFlag, 1) = 0 Then
+                                                                 AppUtils.DebugLog(
+                                                                     $"WARNING: {stuckSoFar} handle name queries hung past {PerHandleTimeoutMs}ms " &
+                                                                     $"(likely half-open pipes or similar) — aborting remaining name queries for PID {pid}. " &
+                                                                     $"Note: hung background threads cannot be force-closed and may remain until this process exits.",
+                                                                     debugAction)
+                                                             End If
+                                                         End If
+                                                     End If
+
+                                                     handleData.Name = If(nameResult, "")
+                                                     If handleData.Name <> "" Then
+                                                         Interlocked.Increment(named)
+                                                     End If
+                                                 Loop
+                                             End Sub)
+                    tasks.Add(t)
+                Next
+
+                Task.WaitAll(tasks.ToArray())
+
+                AppUtils.DebugLog(
+                    $"[Handles] Name query complete. Attempted={attempted}, Duplicated={duplicated}, Named={named}, " &
+                    $"DupFailed={dupFailed}, StuckQueries={stuckQueries}, Aborted={timedOutFlag = 1}",
+                    debugAction)
+            End If
+            For Each handleData In handleList
+                result.Add(New HandleInfo With {
+                    .HandleValue = handleData.HandleHex,
+                    .ObjectType = handleData.ObjectType,
+                    .Name = If(handleData.Name, ""),
+                    .AccessMask = handleData.AccessMask,
+                    .AccessMaskHex = $"0x{handleData.AccessMask:X}"
+                })
+            Next
+
+        Catch ex As Exception
+            AppUtils.DebugLog($"ERROR: Unhandled exception in EnumerateHandlesEx for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
+        Finally
+            If hProcess <> IntPtr.Zero Then CloseHandle(hProcess)
+            If buffer <> IntPtr.Zero Then Marshal.FreeHGlobal(buffer)
+        End Try
+
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Helper: close a handle exactly once and zero the local copy
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Sub CloseHandleOwned(ByRef h As IntPtr)
+        If h = IntPtr.Zero Then Return
+
+        Dim toClose As IntPtr = h
+        h = IntPtr.Zero
+
+        Try
+            CloseHandle(toClose)
+        Catch
+            ' Swallow close failures; caller is performing best-effort cleanup only.
+        End Try
+    End Sub
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Helper: read a UNICODE_STRING from an NtQueryObject output buffer
+    ' Returns Nothing if the buffer does not contain a valid string.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Function ReadUnicodeStringFromNtBuffer(buffer As IntPtr) As String
+        If buffer = IntPtr.Zero Then Return Nothing
+
+        Try
+            Dim byteLen As Short = Marshal.ReadInt16(buffer, 0)   ' Length in bytes
+            If byteLen <= 0 Then Return Nothing
+
+            Dim strBuf As IntPtr = Marshal.ReadIntPtr(buffer, UniStrBufOffset)
+            If strBuf = IntPtr.Zero Then Return Nothing
+
+            Return Marshal.PtrToStringUni(strBuf, byteLen \ 2S)
+        Catch
+            Return Nothing
+        End Try
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Helper: synchronous NtQueryObject string query (NON-OWNING)
+    ' Caller retains ownership of hObject and must close it later if needed.
+    ' Used for ObjectTypeInformation.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Function NtQueryObjectStringNonOwning(hObject As IntPtr,
+                                              infoClass As UInteger) As String
+        If hObject = IntPtr.Zero Then Return Nothing
+
+        Dim buf As IntPtr = IntPtr.Zero
+        Dim bufSize As UInteger = 4096UI
+
+        Try
+            buf = Marshal.AllocHGlobal(New IntPtr(CLng(bufSize)))
+
+            Dim ret As UInteger = 0UI
+            Dim status As Integer = NtQueryObject(hObject, infoClass, buf, bufSize, ret)
+
+            If status = STATUS_INFO_LENGTH_MISMATCH AndAlso ret > 0UI Then
+                Marshal.FreeHGlobal(buf)
+                buf = IntPtr.Zero
+
+                bufSize = ret + 64UI
+                buf = Marshal.AllocHGlobal(New IntPtr(CLng(bufSize)))
+                status = NtQueryObject(hObject, infoClass, buf, bufSize, ret)
+            End If
+
+            If status <> STATUS_SUCCESS Then Return Nothing
+
+            Return ReadUnicodeStringFromNtBuffer(buf)
+
+        Finally
+            If buf <> IntPtr.Zero Then
+                Marshal.FreeHGlobal(buf)
+            End If
+        End Try
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' GetHandleTypeNameSafe (NON-OWNING)
+    ' Caller retains ownership of dupHandle and must close it later.
+    ' This is intentionally non-owning so EnumerateHandlesEx can still query
+    ' the type first, then query the file path or object name using the same
+    ' duplicated handle.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Function GetHandleTypeNameSafe(dupHandle As IntPtr) As String
+        Return NtQueryObjectStringNonOwning(dupHandle, CUInt(ObjectTypeInformation))
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Helper: normalize common Win32 path prefixes returned by
+    ' GetFinalPathNameByHandle.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Function NormalizeFinalPath(path As String) As String
+        If String.IsNullOrEmpty(path) Then Return path
+
+        If path.StartsWith("\\?\UNC\", StringComparison.OrdinalIgnoreCase) Then
+            ' \\?\UNC\server\share\... -> \\server\share\...
+            Return "\\" & path.Substring(8)
+        End If
+
+        If path.StartsWith("\\?\", StringComparison.OrdinalIgnoreCase) Then
+            Return path.Substring(4)
+        End If
+
+        Return path
+    End Function
+
+    Public Function CloseProcHandle(targetPid As UInteger,
+                                hVal As Long,
+                                Optional debugAction As Action(Of String) = Nothing) As Boolean
+
+        If hVal = 0 Then
+            AppUtils.DebugLog($"[-] Invalid handle value 0 for PID {targetPid}.", debugAction)
+            Return False
+        End If
+
+        Dim hProcess As IntPtr = OpenProcess(
+        PROCESS_DUP_HANDLE Or PROCESS_QUERY_LIMITED_INFORMATION,
+        False,
+        targetPid)
+
+        If hProcess = IntPtr.Zero Then
+            Dim err = GetWin32ErrorMessage()
+            AppUtils.DebugLog($"[-] OpenProcess failed for PID {targetPid}. Error={err}", debugAction)
+            Return False
+        End If
+
+        Try
+            ' DuplicateHandle with DUPLICATE_CLOSE_SOURCE closes the source handle in the
+            ' remote process AND creates a duplicate in our process. We must close that
+            ' duplicate immediately to avoid a handle leak in our own process.
+            Dim dupHandle As IntPtr = IntPtr.Zero
+
+            Dim ok As Boolean = DuplicateHandle(
+            hProcess,
+            New IntPtr(hVal),
+            GetCurrentProcess(),   ' safer than IntPtr.Zero; ensures dupHandle is valid on success
+            dupHandle,
+            0UI,
+            False,
+            DUPLICATE_CLOSE_SOURCE)
+
+            If ok AndAlso dupHandle <> IntPtr.Zero Then
+                CloseHandle(dupHandle)   ' release the duplicate we received into our process
+            End If
+
+            If Not ok Then
+                Dim err = GetWin32ErrorMessage()
+
+                If err = 5 Then
+                    AppUtils.DebugLog($"[-] Access denied closing handle 0x{hVal:X} in PID {targetPid}.", debugAction)
+                Else
+                    AppUtils.DebugLog($"[-] DuplicateHandle failed for PID {targetPid} Handle 0x{hVal:X}. Error={err}", debugAction)
+                End If
+            Else
+                AppUtils.DebugLog($"[+] Closed handle 0x{hVal:X} in PID {targetPid}.", debugAction)
+            End If
+
+            Return ok
+
+        Finally
+            CloseHandle(hProcess)
+        End Try
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Handle acquisition — two DuplicateHandle-based primitives that share
+    ' the same "give me a handle to what PID N has open" outcome but differ
+    ' in what happens to the source:
+    '   * DuplicateHandleFromProc  — non-destructive.  DUPLICATE_SAME_ACCESS
+    '     only.  Source keeps its handle; kernel object refcount goes up.
+    '     Both handles remain valid.
+    '   * StealHandleFromProc      — destructive.  DUPLICATE_SAME_ACCESS |
+    '     DUPLICATE_CLOSE_SOURCE.  Source's handle is closed atomically as
+    '     part of the same call; only our duplicate survives.  Any code in
+    '     the source still using that handle value gets STATUS_INVALID_HANDLE
+    '     on next use.
+    ' Both land the resulting local handle in the same _stolenHandles
+    ' registry so the "Stolen Handles..." dialog treats them uniformly.
+    ' Both need SeDebugPrivilege in most real cases — the tool enables that
+    ' in MainAppForm's Load handler when running elevated.
+    ' Companion to CloseProcHandle above; all three share the same primitive
+    ' (kernel32!DuplicateHandle) but with different dwOptions and different
+    ' handling of the returned local duplicate.
+    ' ─────────────────────────────────────────────────────────────────────────
+
+    Public Class StealResult
+        Public Property Succeeded As Boolean
+        Public Property LocalHandle As IntPtr
+        Public Property SourcePid As UInteger
+        Public Property SourceHandle As Long
+        Public Property Message As String = ""
+        Public Property Win32Error As Integer
+    End Class
+
+    Public Class PlantResult
+        Public Property Succeeded As Boolean
+        Public Property DestPid As UInteger
+        Public Property DestHandle As Long
+        Public Property Message As String = ""
+        Public Property Win32Error As Integer
+    End Class
+
+    ' One stolen handle plus the metadata we knew at steal time.  Type +
+    ' Name are snapshots (may drift if the source rebinds its handle slot,
+    ' but the LocalHandle we hold still refers to the ORIGINAL kernel object
+    ' — DuplicateHandle bumps its refcount).
+    Public Class StolenHandleEntry
+        Public Property SourcePid As UInteger
+        Public Property SourceHandle As Long
+        Public Property LocalHandle As IntPtr
+        Public Property TypeName As String = ""
+        Public Property Name As String = ""
+        Public Property StolenAt As Date
+    End Class
+
+    ' Session-lifetime registry of every handle we've stolen — keyed by the
+    ' (source pid, source handle) pair so a re-steal of the same slot can
+    ' either reuse the existing local handle or replace it, without leaking
+    ' the previous one.  Public via GetStolenHandles / TryGetStolenHandle so
+    ' future object-type-specific follow-ups (Process → open in DisplayForm,
+    ' Section → dump contents, Token → show privileges) can pick up handles
+    ' the analyst has already stolen without re-doing the DuplicateHandle
+    ' call.  Handles here live until the process exits; we don't close them
+    ' on removal from the dictionary because the point is to keep them
+    ' usable for the whole session.
+    Private ReadOnly _stolenHandlesLock As New Object()
+    Private ReadOnly _stolenHandles As New Dictionary(Of (UInteger, Long), StolenHandleEntry)()
+
+    Public Function DuplicateHandleFromProc(sourcePid As UInteger,
+                                            sourceHandle As Long,
+                                            Optional typeName As String = "",
+                                            Optional name As String = "",
+                                            Optional debugAction As Action(Of String) = Nothing) As StealResult
+        Dim r As New StealResult With {
+            .SourcePid = sourcePid,
+            .SourceHandle = sourceHandle
+        }
+
+        If sourceHandle = 0 OrElse sourceHandle = -1 Then
+            r.Message = $"Refusing to duplicate pseudo/invalid handle 0x{sourceHandle:X}."
+            AppUtils.DebugLog($"[Duplicate] {r.Message}", debugAction)
+            Return r
+        End If
+
+        ' Reuse an existing duplicate if we already have one for this (pid, handle).
+        ' Prevents leaking a duplicate every time the analyst right-clicks the
+        ' same row twice.  If the source's handle table has since reassigned
+        ' that slot to a different object, the caller can release the local
+        ' copy explicitly (RemoveStolenHandle) and re-duplicate.
+        SyncLock _stolenHandlesLock
+            Dim existing As StolenHandleEntry = Nothing
+            If _stolenHandles.TryGetValue((sourcePid, sourceHandle), existing) Then
+                AppUtils.DebugLog(
+                    $"[Duplicate] PID {sourcePid} handle 0x{sourceHandle:X} already held " &
+                    $"(local 0x{existing.LocalHandle.ToInt64():X}); returning cached copy.", debugAction)
+                r.Succeeded = True
+                r.LocalHandle = existing.LocalHandle
+                r.Message = "already-held (cached)"
+                Return r
+            End If
+        End SyncLock
+
+        Dim hSource As IntPtr = OpenProcess(
+            PROCESS_DUP_HANDLE Or PROCESS_QUERY_LIMITED_INFORMATION,
+            False, sourcePid)
+        If hSource = IntPtr.Zero Then
+            r.Win32Error = Marshal.GetLastWin32Error()
+            r.Message = $"OpenProcess(PROCESS_DUP_HANDLE) failed for PID {sourcePid}, err=0x{r.Win32Error:X}"
+            AppUtils.DebugLog($"[Duplicate] {r.Message}", debugAction)
+            Return r
+        End If
+
+        Try
+            Dim dup As IntPtr = IntPtr.Zero
+            Dim ok As Boolean = DuplicateHandle(
+                hSource,
+                New IntPtr(sourceHandle),
+                GetCurrentProcess(),
+                dup,
+                0UI,
+                False,
+                DUPLICATE_SAME_ACCESS)
+            If Not ok OrElse dup = IntPtr.Zero Then
+                r.Win32Error = Marshal.GetLastWin32Error()
+                r.Message = $"DuplicateHandle failed, err=0x{r.Win32Error:X} " &
+                            "(common causes: source is a protected process, " &
+                            "handle is kernel-only, or requested access is denied)."
+                AppUtils.DebugLog($"[Duplicate] {r.Message}", debugAction)
+                Return r
+            End If
+
+            SyncLock _stolenHandlesLock
+                _stolenHandles((sourcePid, sourceHandle)) = New StolenHandleEntry With {
+                    .SourcePid = sourcePid,
+                    .SourceHandle = sourceHandle,
+                    .LocalHandle = dup,
+                    .TypeName = If(typeName, ""),
+                    .Name = If(name, ""),
+                    .StolenAt = Date.Now
+                }
+            End SyncLock
+
+            r.Succeeded = True
+            r.LocalHandle = dup
+            r.Message = $"Duplicated: PID {sourcePid} handle 0x{sourceHandle:X} → local 0x{dup.ToInt64():X}"
+            AppUtils.DebugLog($"[Duplicate] {r.Message}", debugAction)
+            Return r
+        Finally
+            CloseHandle(hSource)
+        End Try
+    End Function
+
+    ' True steal — DuplicateHandle with DUPLICATE_CLOSE_SOURCE so the source
+    ' loses its handle as part of the same atomic call.  We keep the
+    ' resulting local duplicate in _stolenHandles just like the non-
+    ' destructive Duplicate path.  Deliberately does NOT reuse a cached
+    ' non-destructive duplicate from earlier: the caller asked for the
+    ' source to lose the handle, and returning a cached copy without
+    ' touching the source would silently violate that.  If a prior
+    ' non-destructive duplicate exists for the same (pid, handle), we close
+    ' our stale local copy, perform the steal fresh, and store the new
+    ' duplicate in its slot.
+    Public Function StealHandleFromProc(sourcePid As UInteger,
+                                        sourceHandle As Long,
+                                        Optional typeName As String = "",
+                                        Optional name As String = "",
+                                        Optional debugAction As Action(Of String) = Nothing) As StealResult
+        Dim r As New StealResult With {
+            .SourcePid = sourcePid,
+            .SourceHandle = sourceHandle
+        }
+
+        If sourceHandle = 0 OrElse sourceHandle = -1 Then
+            r.Message = $"Refusing to steal pseudo/invalid handle 0x{sourceHandle:X}."
+            AppUtils.DebugLog($"[Steal] {r.Message}", debugAction)
+            Return r
+        End If
+
+        Dim hSource As IntPtr = OpenProcess(
+            PROCESS_DUP_HANDLE Or PROCESS_QUERY_LIMITED_INFORMATION,
+            False, sourcePid)
+        If hSource = IntPtr.Zero Then
+            r.Win32Error = Marshal.GetLastWin32Error()
+            r.Message = $"OpenProcess(PROCESS_DUP_HANDLE) failed for PID {sourcePid}, err=0x{r.Win32Error:X}"
+            AppUtils.DebugLog($"[Steal] {r.Message}", debugAction)
+            Return r
+        End If
+
+        Try
+            Dim dup As IntPtr = IntPtr.Zero
+            Dim ok As Boolean = DuplicateHandle(
+                hSource,
+                New IntPtr(sourceHandle),
+                GetCurrentProcess(),
+                dup,
+                0UI,
+                False,
+                DUPLICATE_SAME_ACCESS Or DUPLICATE_CLOSE_SOURCE)
+            If Not ok OrElse dup = IntPtr.Zero Then
+                r.Win32Error = Marshal.GetLastWin32Error()
+                r.Message = $"DuplicateHandle(CLOSE_SOURCE) failed, err=0x{r.Win32Error:X} " &
+                            "(source's handle is unchanged on failure — see MSDN DuplicateHandle)."
+                AppUtils.DebugLog($"[Steal] {r.Message}", debugAction)
+                Return r
+            End If
+
+            SyncLock _stolenHandlesLock
+                ' Replace any stale non-destructive-duplicate entry for this
+                ' (pid, handle): close the old local, install the new one.
+                Dim existing As StolenHandleEntry = Nothing
+                If _stolenHandles.TryGetValue((sourcePid, sourceHandle), existing) Then
+                    If existing.LocalHandle <> IntPtr.Zero AndAlso existing.LocalHandle <> dup Then
+                        CloseHandle(existing.LocalHandle)
+                    End If
+                End If
+                _stolenHandles((sourcePid, sourceHandle)) = New StolenHandleEntry With {
+                    .SourcePid = sourcePid,
+                    .SourceHandle = sourceHandle,
+                    .LocalHandle = dup,
+                    .TypeName = If(typeName, ""),
+                    .Name = If(name, ""),
+                    .StolenAt = Date.Now
+                }
+            End SyncLock
+
+            r.Succeeded = True
+            r.LocalHandle = dup
+            r.Message = $"Stolen: PID {sourcePid} handle 0x{sourceHandle:X} closed in source, " &
+                        $"local 0x{dup.ToInt64():X} held here."
+            AppUtils.DebugLog($"[Steal] {r.Message}", debugAction)
+            Return r
+        Finally
+            CloseHandle(hSource)
+        End Try
+    End Function
+
+    ' Planting: DuplicateHandle from OUR process (source) into destPid
+    ' (target).  The API writes back the new handle VALUE which is
+    ' meaningful in the destination's own handle table — that's what we
+    ' return in PlantResult.DestHandle.  Our LOCAL copy of the handle is
+    ' left intact; planting is non-destructive, so the same stolen handle
+    ' can be planted into multiple destinations.  If you want to stop
+    ' holding the local duplicate afterwards, pass it to RemoveStolenHandle.
+    Public Function PlantHandleIntoProc(destPid As UInteger,
+                                        localHandle As IntPtr,
+                                        Optional debugAction As Action(Of String) = Nothing) As PlantResult
+        Dim r As New PlantResult With {.DestPid = destPid}
+
+        If localHandle = IntPtr.Zero Then
+            r.Message = "Local handle is null."
+            AppUtils.DebugLog($"[Plant] {r.Message}", debugAction)
+            Return r
+        End If
+
+        Dim hDest As IntPtr = OpenProcess(
+            PROCESS_DUP_HANDLE Or PROCESS_QUERY_LIMITED_INFORMATION,
+            False, destPid)
+        If hDest = IntPtr.Zero Then
+            r.Win32Error = Marshal.GetLastWin32Error()
+            r.Message = $"OpenProcess(PROCESS_DUP_HANDLE) failed for dest PID {destPid}, err=0x{r.Win32Error:X}"
+            AppUtils.DebugLog($"[Plant] {r.Message}", debugAction)
+            Return r
+        End If
+
+        Try
+            Dim planted As IntPtr = IntPtr.Zero
+            Dim ok As Boolean = DuplicateHandle(
+                GetCurrentProcess(),
+                localHandle,
+                hDest,
+                planted,
+                0UI,
+                False,
+                DUPLICATE_SAME_ACCESS)
+            If Not ok Then
+                r.Win32Error = Marshal.GetLastWin32Error()
+                r.Message = $"DuplicateHandle → dest PID {destPid} failed, err=0x{r.Win32Error:X}"
+                AppUtils.DebugLog($"[Plant] {r.Message}", debugAction)
+                Return r
+            End If
+
+            r.Succeeded = True
+            r.DestHandle = planted.ToInt64()
+            r.Message = $"Planted local 0x{localHandle.ToInt64():X} into PID {destPid} " &
+                        $"as handle 0x{r.DestHandle:X}"
+            AppUtils.DebugLog($"[Plant] {r.Message}", debugAction)
+            Return r
+        Finally
+            CloseHandle(hDest)
+        End Try
+    End Function
+
+    ' Snapshot of the current stolen-handle registry — safe to enumerate on
+    ' any thread since it's a copy, not the live dictionary.  Future
+    ' "stolen handles" viewer / "act on stolen handle" features iterate this.
+    Public Function GetStolenHandles() As List(Of StolenHandleEntry)
+        Dim snap As New List(Of StolenHandleEntry)()
+        SyncLock _stolenHandlesLock
+            snap.AddRange(_stolenHandles.Values)
+        End SyncLock
+        Return snap
+    End Function
+
+    Public Function TryGetStolenHandle(sourcePid As UInteger,
+                                       sourceHandle As Long,
+                                       ByRef entry As StolenHandleEntry) As Boolean
+        SyncLock _stolenHandlesLock
+            Return _stolenHandles.TryGetValue((sourcePid, sourceHandle), entry)
+        End SyncLock
+    End Function
+
+    ' Closes our local duplicate and removes it from the session registry.
+    ' Use when the analyst is done with a stolen handle — otherwise it lives
+    ' until process exit.  Does NOT touch the source's handle.
+    Public Function RemoveStolenHandle(sourcePid As UInteger, sourceHandle As Long) As Boolean
+        SyncLock _stolenHandlesLock
+            Dim existing As StolenHandleEntry = Nothing
+            If Not _stolenHandles.TryGetValue((sourcePid, sourceHandle), existing) Then Return False
+            _stolenHandles.Remove((sourcePid, sourceHandle))
+            If existing.LocalHandle <> IntPtr.Zero Then CloseHandle(existing.LocalHandle)
+            Return True
+        End SyncLock
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' File access info (DACL/owner) — AccessChk-style permission inspection
+    ' ─────────────────────────────────────────────────────────────────────────
+    Public Class FileAccessRule
+        Public Property AccountName As String = ""
+        Public Property Sid As String = ""
+        Public Property AceType As String = ""                  ' "Allow" / "Deny" / etc.
+        Public Property IsInherited As Boolean
+        Public Property InheritanceFlags As New List(Of String)
+        Public Property AccessMask As UInteger
+        Public Property AccessMaskHex As String = ""
+        Public Property Rights As New List(Of String)           ' decoded individual access bits — ground truth
+        ' Closest standard Explorer-style preset ("Full control" / "Modify" / "Read & execute" /
+        ' "Read" / "Write" / "Special permissions"). An approximation for readability;
+        ' Rights and AccessMaskHex above are authoritative.
+        Public Property FriendlySummary As String = ""
+    End Class
+
+    Public Class FileAccessInfo
+        Public Property FilePath As String = ""
+        Public Property IsDirectory As Boolean
+        Public Property OwnerAccountName As String = ""
+        Public Property OwnerSid As String = ""
+        Public Property DaclPresent As Boolean
+        Public Property Rules As New List(Of FileAccessRule)
+        Public Property Note As String = ""           ' informational, non-error context (e.g. no DACL present)
+        Public Property ErrorMessage As String = ""
+        Public ReadOnly Property Success As Boolean
+            Get
+                Return String.IsNullOrWhiteSpace(ErrorMessage)
+            End Get
+        End Property
+    End Class
+
+    ' ── P/Invoke + constants for security descriptor / ACL inspection ──────────
+    Private Const SE_FILE_OBJECT As Integer = 1
+
+    Private Const OWNER_SECURITY_INFORMATION As UInteger = &H1UI
+    Private Const DACL_SECURITY_INFORMATION As UInteger = &H4UI
+
+    Private Const AclSizeInformation As Integer = 2
+
+    Private Const ACE_OBJECT_INHERIT_FLAG As Byte = &H1
+    Private Const ACE_CONTAINER_INHERIT_FLAG As Byte = &H2
+    Private Const ACE_NO_PROPAGATE_INHERIT_FLAG As Byte = &H4
+    Private Const ACE_INHERIT_ONLY_FLAG As Byte = &H8
+    Private Const ACE_INHERITED_FLAG As Byte = &H10
+
+    ' Generic rights
+    Private Const GENERIC_ALL As UInteger = &H10000000UI
+    Private Const GENERIC_EXECUTE As UInteger = &H20000000UI
+    Private Const GENERIC_WRITE As UInteger = &H40000000UI
+    Private Const GENERIC_READ As UInteger = &H80000000UI
+
+    ' Standard rights
+    Private Const DELETE_ACCESS As UInteger = &H10000UI
+    Private Const READ_CONTROL_ACCESS As UInteger = &H20000UI
+    Private Const WRITE_DAC_ACCESS As UInteger = &H40000UI
+    Private Const WRITE_OWNER_ACCESS As UInteger = &H80000UI
+    Private Const STANDARD_RIGHTS_REQUIRED As UInteger = DELETE_ACCESS Or READ_CONTROL_ACCESS Or WRITE_DAC_ACCESS Or WRITE_OWNER_ACCESS
+
+    ' File-specific rights (bit values are shared with their directory equivalents)
+    Private Const FILE_READ_DATA As UInteger = &H1UI             ' = FILE_LIST_DIRECTORY
+    Private Const FILE_WRITE_DATA As UInteger = &H2UI            ' = FILE_ADD_FILE
+    Private Const FILE_APPEND_DATA As UInteger = &H4UI           ' = FILE_ADD_SUBDIRECTORY
+    Private Const FILE_READ_EA As UInteger = &H8UI
+    Private Const FILE_WRITE_EA As UInteger = &H10UI
+    Private Const FILE_EXECUTE_OR_TRAVERSE As UInteger = &H20UI
+    Private Const FILE_DELETE_CHILD As UInteger = &H40UI
+    Private Const FILE_READ_ATTRIBUTES As UInteger = &H80UI
+    Private Const FILE_WRITE_ATTRIBUTES As UInteger = &H100UI
+
+    ' Well-known combined rights, used only to recognize the handful of
+    ' presets Explorer's security UI shows.
+    Private Const FILE_GENERIC_READ As UInteger = READ_CONTROL_ACCESS Or FILE_READ_DATA Or FILE_READ_ATTRIBUTES Or FILE_READ_EA Or SYNCHRONIZE
+    Private Const FILE_GENERIC_WRITE As UInteger = READ_CONTROL_ACCESS Or FILE_WRITE_DATA Or FILE_WRITE_ATTRIBUTES Or FILE_WRITE_EA Or FILE_APPEND_DATA Or SYNCHRONIZE
+    Private Const FILE_GENERIC_EXECUTE As UInteger = READ_CONTROL_ACCESS Or FILE_EXECUTE_OR_TRAVERSE Or FILE_READ_ATTRIBUTES Or SYNCHRONIZE
+    Private Const FILE_ALL_ACCESS As UInteger = STANDARD_RIGHTS_REQUIRED Or SYNCHRONIZE Or &H1FFUI
+    Private Const FILE_MODIFY_ACCESS As UInteger = DELETE_ACCESS Or FILE_GENERIC_READ Or FILE_GENERIC_WRITE Or FILE_GENERIC_EXECUTE
+    Private Const FILE_READ_EXECUTE_ACCESS As UInteger = FILE_GENERIC_READ Or FILE_GENERIC_EXECUTE
+
+    ' Ordered (bit, name) pairs for DecodeFileAccessMask, walked from
+    ' high/composite bits down to the single-bit FILE_* rights so each set
+    ' bit in a mask is reported exactly once.
+    Private ReadOnly KnownFileAccessBits As UInteger() = {
+        GENERIC_ALL, GENERIC_EXECUTE, GENERIC_WRITE, GENERIC_READ,
+        WRITE_OWNER_ACCESS, WRITE_DAC_ACCESS, READ_CONTROL_ACCESS, DELETE_ACCESS, SYNCHRONIZE,
+        FILE_WRITE_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_DELETE_CHILD,
+        FILE_EXECUTE_OR_TRAVERSE, FILE_WRITE_EA, FILE_READ_EA,
+        FILE_APPEND_DATA, FILE_WRITE_DATA, FILE_READ_DATA
+    }
+    Private ReadOnly KnownFileAccessNames As String() = {
+        "GENERIC_ALL", "GENERIC_EXECUTE", "GENERIC_WRITE", "GENERIC_READ",
+        "WRITE_OWNER", "WRITE_DAC", "READ_CONTROL", "DELETE", "SYNCHRONIZE",
+        "FILE_WRITE_ATTRIBUTES", "FILE_READ_ATTRIBUTES", "FILE_DELETE_CHILD",
+        "FILE_EXECUTE/TRAVERSE", "FILE_WRITE_EA", "FILE_READ_EA",
+        "FILE_APPEND_DATA/ADD_SUBDIRECTORY", "FILE_WRITE_DATA/ADD_FILE", "FILE_READ_DATA/LIST_DIRECTORY"
+    }
+
+    ' Standard + generic rights only — the subset of an access mask whose bit
+    ' meanings are identical for EVERY kernel object type (file, process,
+    ' thread, key, section, mutant, ...). Used by DecodeAccessMaskDetailed
+    ' for handle types that don't have their own dedicated bit table like
+    ' DecodeFileAccessMask does for "File". Kept as its own array (rather than
+    ' slicing KnownFileAccessBits above) so it stays correct even if that
+    ' File-specific table's ordering or contents change later.
+    Private ReadOnly KnownStandardAccessBits As UInteger() = {
+        GENERIC_ALL, GENERIC_EXECUTE, GENERIC_WRITE, GENERIC_READ,
+        WRITE_OWNER_ACCESS, WRITE_DAC_ACCESS, READ_CONTROL_ACCESS, DELETE_ACCESS, SYNCHRONIZE
+    }
+    Private ReadOnly KnownStandardAccessNames As String() = {
+        "GENERIC_ALL", "GENERIC_EXECUTE", "GENERIC_WRITE", "GENERIC_READ",
+        "WRITE_OWNER", "WRITE_DAC", "READ_CONTROL", "DELETE", "SYNCHRONIZE"
+    }
+
+    ' Object-type-specific access-right bit tables, used by DecodeAccessMaskDetailed
+    ' for any type listed here. Every bit/name pair below comes from a publicly
+    ' documented Windows header (winnt.h, ntifs.h, or winuser.h) — composite/preset
+    ' values like PROCESS_ALL_ACCESS are deliberately NOT included here, since their
+    ' numeric value has changed across Windows versions (e.g. pre-Vista vs. Vista+);
+    ' only the individual single-bit rights are decoded, which are stable.
+    ' Keys match the exact strings GetKnownTypeName returns (see KnownTypeNames).
+    ' Any object type NOT in this dictionary (ALPC Port, ETW*, Dxgk*, Composition,
+    ' and other internal/undocumented kernel object types) has no publicly known
+    ' bit layout to decode against, so DecodeAccessMaskDetailed correctly leaves
+    ' its type-specific bits as raw hex rather than guessing.
+    Private ReadOnly TypeSpecificAccessTables As New Dictionary(Of String, (Bits As UInteger(), Names As String()))(StringComparer.OrdinalIgnoreCase) From {
+        {"Process", (
+            New UInteger() {&H1, &H2, &H4, &H8, &H10, &H20, &H40, &H80, &H100, &H200, &H400, &H800, &H1000, &H2000},
+            New String() {
+                "PROCESS_TERMINATE", "PROCESS_CREATE_THREAD", "PROCESS_SET_SESSIONID", "PROCESS_VM_OPERATION",
+                "PROCESS_VM_READ", "PROCESS_VM_WRITE", "PROCESS_DUP_HANDLE", "PROCESS_CREATE_PROCESS",
+                "PROCESS_SET_QUOTA", "PROCESS_SET_INFORMATION", "PROCESS_QUERY_INFORMATION", "PROCESS_SUSPEND_RESUME",
+                "PROCESS_QUERY_LIMITED_INFORMATION", "PROCESS_SET_LIMITED_INFORMATION"
+            })},
+        {"Thread", (
+            New UInteger() {&H1, &H2, &H8, &H10, &H20, &H40, &H80, &H100, &H200, &H400, &H800, &H1000},
+            New String() {
+                "THREAD_TERMINATE", "THREAD_SUSPEND_RESUME", "THREAD_GET_CONTEXT", "THREAD_SET_CONTEXT",
+                "THREAD_SET_INFORMATION", "THREAD_QUERY_INFORMATION", "THREAD_SET_THREAD_TOKEN", "THREAD_IMPERSONATE",
+                "THREAD_DIRECT_IMPERSONATION", "THREAD_SET_LIMITED_INFORMATION", "THREAD_QUERY_LIMITED_INFORMATION",
+                "THREAD_RESUME"
+            })},
+        {"Key", (
+            New UInteger() {&H1, &H2, &H4, &H8, &H10, &H20, &H100, &H200},
+            New String() {
+                "KEY_QUERY_VALUE", "KEY_SET_VALUE", "KEY_CREATE_SUB_KEY", "KEY_ENUMERATE_SUB_KEYS",
+                "KEY_NOTIFY", "KEY_CREATE_LINK", "KEY_WOW64_64KEY", "KEY_WOW64_32KEY"
+            })},
+        {"Section", (
+            New UInteger() {&H1, &H2, &H4, &H8, &H10, &H20},
+            New String() {
+                "SECTION_QUERY", "SECTION_MAP_WRITE", "SECTION_MAP_READ",
+                "SECTION_MAP_EXECUTE", "SECTION_EXTEND_SIZE", "SECTION_MAP_EXECUTE_EXPLICIT"
+            })},
+        {"Event", (New UInteger() {&H2}, New String() {"EVENT_MODIFY_STATE"})},
+        {"Mutant", (New UInteger() {&H1}, New String() {"MUTANT_QUERY_STATE"})},
+        {"Semaphore", (New UInteger() {&H2}, New String() {"SEMAPHORE_MODIFY_STATE"})},
+        {"Timer", (
+            New UInteger() {&H1, &H2},
+            New String() {"TIMER_QUERY_STATE", "TIMER_MODIFY_STATE"})},
+        {"Job", (
+            New UInteger() {&H1, &H2, &H4, &H8, &H10, &H20},
+            New String() {
+                "JOB_OBJECT_ASSIGN_PROCESS", "JOB_OBJECT_SET_ATTRIBUTES", "JOB_OBJECT_QUERY",
+                "JOB_OBJECT_TERMINATE", "JOB_OBJECT_SET_SECURITY_ATTRIBUTES", "JOB_OBJECT_IMPERSONATE"
+            })},
+        {"Token", (
+            New UInteger() {&H1, &H2, &H4, &H8, &H10, &H20, &H40, &H80, &H100},
+            New String() {
+                "TOKEN_ASSIGN_PRIMARY", "TOKEN_DUPLICATE", "TOKEN_IMPERSONATE", "TOKEN_QUERY",
+                "TOKEN_QUERY_SOURCE", "TOKEN_ADJUST_PRIVILEGES", "TOKEN_ADJUST_GROUPS",
+                "TOKEN_ADJUST_DEFAULT", "TOKEN_ADJUST_SESSIONID"
+            })},
+        {"WindowStation", (
+            New UInteger() {&H1, &H2, &H4, &H8, &H10, &H20, &H40, &H100, &H200},
+            New String() {
+                "WINSTA_ENUMDESKTOPS", "WINSTA_READATTRIBUTES", "WINSTA_ACCESSCLIPBOARD", "WINSTA_CREATEDESKTOP",
+                "WINSTA_WRITEATTRIBUTES", "WINSTA_ACCESSGLOBALATOMS", "WINSTA_EXITWINDOWS",
+                "WINSTA_ENUMERATE", "WINSTA_READSCREEN"
+            })},
+        {"Desktop", (
+            New UInteger() {&H1, &H2, &H4, &H8, &H10, &H20, &H40, &H80, &H100},
+            New String() {
+                "DESKTOP_READOBJECTS", "DESKTOP_CREATEWINDOW", "DESKTOP_CREATEMENU", "DESKTOP_HOOKCONTROL",
+                "DESKTOP_JOURNALRECORD", "DESKTOP_JOURNALPLAYBACK", "DESKTOP_ENUMERATE",
+                "DESKTOP_WRITEOBJECTS", "DESKTOP_SWITCHDESKTOP"
+            })},
+        {"Directory", (
+            New UInteger() {&H1, &H2, &H4, &H8},
+            New String() {"DIRECTORY_QUERY", "DIRECTORY_TRAVERSE", "DIRECTORY_CREATE_OBJECT", "DIRECTORY_CREATE_SUBDIRECTORY"})},
+        {"SymbolicLink", (New UInteger() {&H1}, New String() {"SYMBOLIC_LINK_QUERY"})},
+        {"IoCompletion", (
+            New UInteger() {&H1, &H2},
+            New String() {"IO_COMPLETION_QUERY_STATE", "IO_COMPLETION_MODIFY_STATE"})}
+    }
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure ACL_SIZE_INFORMATION
+        Public AceCount As UInteger
+        Public AclBytesInUse As UInteger
+        Public AclBytesFree As UInteger
+    End Structure
+
+    <DllImport("advapi32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function GetNamedSecurityInfo(
+                        pObjectName As String,
+                        ObjectType As Integer,
+                        SecurityInfo As UInteger,
+                        ByRef ppsidOwner As IntPtr,
+                        ByRef ppsidGroup As IntPtr,
+                        ByRef ppDacl As IntPtr,
+                        ByRef ppSacl As IntPtr,
+                        ByRef ppSecurityDescriptor As IntPtr
+                    ) As Integer   ' returns a Win32 error code directly (0 = ERROR_SUCCESS), not a BOOL
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True)>
+    Private Function GetAclInformation(
+                        pAcl As IntPtr,
+                        pAclInformation As IntPtr,
+                        nAclInformationLength As UInteger,
+                        dwAclInformationClass As Integer
+                    ) As Boolean
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True)>
+    Private Function GetAce(
+                        pAcl As IntPtr,
+                        dwAceIndex As UInteger,
+                        ByRef pAce As IntPtr
+                    ) As Boolean
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Helper: resolve a raw SID pointer to "DOMAIN\Account" plus its S-1-5-...
+    ' text form. Reuses the same LookupAccountSid/ConvertSidToStringSid
+    ' P/Invokes already declared above for process-owner resolution. Returns
+    ' False only on outright failure — a SID that can't be resolved to a
+    ' friendly name still yields a SID string.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Function ResolveSidToAccountAndString(sidPtr As IntPtr,
+                                               ByRef accountName As String,
+                                               ByRef sidString As String) As Boolean
+        accountName = Nothing
+        sidString = Nothing
+
+        If sidPtr = IntPtr.Zero Then Return False
+
+        Try
+            Dim pStringSid As IntPtr = IntPtr.Zero
+            If ConvertSidToStringSid(sidPtr, pStringSid) AndAlso pStringSid <> IntPtr.Zero Then
+                sidString = Marshal.PtrToStringUni(pStringSid)
+                LocalFree(pStringSid)
+            End If
+
+            Dim cchName As Integer = 256
+            Dim cchDomain As Integer = 256
+            Dim nameSb As New StringBuilder(cchName)
+            Dim domainSb As New StringBuilder(cchDomain)
+            Dim sidUse As Integer = 0
+
+            If LookupAccountSid(Nothing, sidPtr, nameSb, cchName, domainSb, cchDomain, sidUse) Then
+                Dim domain As String = domainSb.ToString()
+                Dim nm As String = nameSb.ToString()
+                accountName = If(String.IsNullOrWhiteSpace(domain), nm, $"{domain}\{nm}")
+            End If
+
+            Return True
+        Catch
+            Return False
+        End Try
+    End Function
+
+    Private Function DecodeAceTypeName(aceType As Byte) As String
+        Select Case aceType
+            Case 0 : Return "Allow"
+            Case 1 : Return "Deny"
+            Case 2 : Return "Audit"
+            Case 3 : Return "Alarm"
+            Case 5 : Return "Allow (Object)"
+            Case 6 : Return "Deny (Object)"
+            Case 9 : Return "Allow (Callback)"
+            Case 10 : Return "Deny (Callback)"
+            Case Else : Return $"Unknown (0x{aceType:X})"
+        End Select
+    End Function
+
+    Private Function DecodeAceFlags(aceFlags As Byte) As List(Of String)
+        Dim list As New List(Of String)
+        If (aceFlags And ACE_OBJECT_INHERIT_FLAG) <> 0 Then list.Add("ObjectInherit")
+        If (aceFlags And ACE_CONTAINER_INHERIT_FLAG) <> 0 Then list.Add("ContainerInherit")
+        If (aceFlags And ACE_NO_PROPAGATE_INHERIT_FLAG) <> 0 Then list.Add("NoPropagateInherit")
+        If (aceFlags And ACE_INHERIT_ONLY_FLAG) <> 0 Then list.Add("InheritOnly")
+        If (aceFlags And ACE_INHERITED_FLAG) <> 0 Then list.Add("Inherited")
+        Return list
+    End Function
+
+    ' Decodes every recognized bit in an access mask exactly once; any
+    ' leftover bits (vendor-specific or future flags) are reported as a
+    ' single raw-hex remainder rather than silently dropped.
+    Private Function DecodeFileAccessMask(mask As UInteger) As List(Of String)
+        Dim flags As New List(Of String)
+        Dim remaining As UInteger = mask
+
+        For i As Integer = 0 To KnownFileAccessBits.Length - 1
+            Dim bit As UInteger = KnownFileAccessBits(i)
+            If bit <> 0UI AndAlso (remaining And bit) = bit Then
+                flags.Add(KnownFileAccessNames(i))
+                remaining = remaining And (Not bit)
+            End If
+        Next
+
+        If remaining <> 0UI Then
+            flags.Add($"UNKNOWN_BITS(0x{remaining:X})")
+        End If
+
+        Return flags
+    End Function
+
+    ' Decodes a raw GrantedAccess mask from the handle table for display in the
+    ' "Decode Access Flags" context-menu action. Object-specific access rights
+    ' (the low bits below the standard/generic ones) mean something different
+    ' for every kernel object type — Process, Thread, Key, Section, Mutant,
+    ' Token, etc. all define their own bit layouts. "File" is handled by the
+    ' existing DecodeFileAccessMask (shared with the DACL/ACE inspection
+    ' feature); every other type listed in TypeSpecificAccessTables above gets
+    ' its type-specific bits decoded from that table. Object types with no
+    ' entry there (internal/undocumented kernel object types — ALPC Port,
+    ' ETW*, Dxgk*, ...) still get their standard/generic rights named
+    ' correctly (those bits are universal), with any remaining bits reported
+    ' as raw hex rather than guessed — a wrong name would be worse than an
+    ' honest "not decoded for this type".
+    ' True when DecodeAccessMaskDetailed can fully decode every bit for this
+    ' object type (it's "File", or it has an entry in TypeSpecificAccessTables)
+    ' rather than falling back to standard-rights-only + raw hex for the rest.
+    ' Callers (e.g. the "Decode Access Flags" popup) use this to decide whether
+    ' a "not fully decoded for this type" caveat is actually warranted.
+    Public Function IsAccessMaskFullyDecodable(objectTypeName As String) As Boolean
+        Dim typeNorm As String = If(objectTypeName, "").Trim()
+        Return typeNorm.Equals("File", StringComparison.OrdinalIgnoreCase) OrElse
+               TypeSpecificAccessTables.ContainsKey(typeNorm)
+    End Function
+
+    Public Function DecodeAccessMaskDetailed(mask As UInteger, objectTypeName As String) As List(Of String)
+        Dim typeNorm As String = If(objectTypeName, "").Trim()
+
+        If typeNorm.Equals("File", StringComparison.OrdinalIgnoreCase) Then
+            Return DecodeFileAccessMask(mask)
+        End If
+
+        Dim flags As New List(Of String)
+        Dim remaining As UInteger = mask
+
+        ' Standard/generic rights first — universal across every object type.
+        For i As Integer = 0 To KnownStandardAccessBits.Length - 1
+            Dim bit As UInteger = KnownStandardAccessBits(i)
+            If bit <> 0UI AndAlso (remaining And bit) = bit Then
+                flags.Add(KnownStandardAccessNames(i))
+                remaining = remaining And (Not bit)
+            End If
+        Next
+
+        ' Object-type-specific rights, if this type has a documented bit table.
+        Dim hasTypeTable As Boolean = False
+        Dim typeTable As (Bits As UInteger(), Names As String()) = Nothing
+        If TypeSpecificAccessTables.TryGetValue(typeNorm, typeTable) Then
+            hasTypeTable = True
+            For i As Integer = 0 To typeTable.Bits.Length - 1
+                Dim bit As UInteger = typeTable.Bits(i)
+                If bit <> 0UI AndAlso (remaining And bit) = bit Then
+                    flags.Add(typeTable.Names(i))
+                    remaining = remaining And (Not bit)
+                End If
+            Next
+        End If
+
+        If remaining <> 0UI Then
+            If hasTypeTable Then
+                ' A documented table exists for this type but some bits still
+                ' didn't match anything in it — likely a newer/reserved bit.
+                flags.Add($"UNKNOWN_BITS(0x{remaining:X})")
+            Else
+                flags.Add($"0x{remaining:X} (object-type-specific bits — not decoded for '{typeNorm}')")
+            End If
+        End If
+
+        Return flags
+    End Function
+
+    ' Best-effort match against the handful of presets Explorer's security UI
+    ' shows (Full control / Modify / Read & execute / Read / Write). Anything
+    ' that doesn't land on one of those exact combinations is reported as
+    ' "Special permissions" — callers should treat Rights/AccessMaskHex as
+    ' the ground truth, this is only a readability aid.
+    Private Function DecodeFriendlySummary(mask As UInteger) As String
+        Select Case mask
+            Case FILE_ALL_ACCESS : Return "Full control"
+            Case FILE_MODIFY_ACCESS : Return "Modify"
+            Case FILE_READ_EXECUTE_ACCESS : Return "Read & execute"
+            Case FILE_GENERIC_READ : Return "Read"
+            Case FILE_GENERIC_WRITE : Return "Write"
+            Case 0UI : Return "(none)"
+            Case Else : Return "Special permissions"
+        End Select
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' GetFileAccessInfo — AccessChk-style DACL/owner inspection for a single
+    ' file or directory. Reads the security descriptor via
+    ' GetNamedSecurityInfo (no SeSecurityPrivilege/SACL access required) and
+    ' decodes the owner plus every Allow/Deny ACE in the DACL. Works without
+    ' elevation as long as the caller has READ_CONTROL on the target.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Public Function GetFileAccessInfo(path As String,
+                                  Optional debugAction As Action(Of String) = Nothing) As FileAccessInfo
+
+        Dim result As New FileAccessInfo With {.FilePath = path}
+
+        If String.IsNullOrWhiteSpace(path) Then
+            result.ErrorMessage = "Path is empty."
+            Return result
+        End If
+
+        Dim fileExists As Boolean = System.IO.File.Exists(path)
+        Dim dirExists As Boolean = System.IO.Directory.Exists(path)
+
+        If Not fileExists AndAlso Not dirExists Then
+            result.ErrorMessage = "Path does not exist."
+            AppUtils.DebugLog($"ERROR: GetFileAccessInfo: '{path}' does not exist.", debugAction)
+            Return result
+        End If
+
+        result.IsDirectory = dirExists AndAlso Not fileExists
+
+        Dim pSidOwner As IntPtr = IntPtr.Zero
+        Dim pSidGroup As IntPtr = IntPtr.Zero
+        Dim pDacl As IntPtr = IntPtr.Zero
+        Dim pSacl As IntPtr = IntPtr.Zero
+        Dim pSd As IntPtr = IntPtr.Zero   ' must be freed with LocalFree on success
+
+        Try
+            Dim secInfo As UInteger = OWNER_SECURITY_INFORMATION Or DACL_SECURITY_INFORMATION
+
+            Dim status As Integer = GetNamedSecurityInfo(
+                path,
+                SE_FILE_OBJECT,
+                secInfo,
+                pSidOwner,
+                pSidGroup,
+                pDacl,
+                pSacl,
+                pSd)
+
+            If status <> 0 Then  ' GetNamedSecurityInfo returns the Win32 error code directly
+                Dim errMsg As String = New Win32Exception(status).Message
+                result.ErrorMessage = $"GetNamedSecurityInfo failed: {errMsg} (code {status})"
+                AppUtils.DebugLog($"ERROR: GetFileAccessInfo: {result.ErrorMessage} for '{path}'.", debugAction)
+                Return result
+            End If
+
+            If pSidOwner <> IntPtr.Zero Then
+                Dim ownerName As String = Nothing
+                Dim ownerSidText As String = Nothing
+                ResolveSidToAccountAndString(pSidOwner, ownerName, ownerSidText)
+                result.OwnerAccountName = If(ownerName, "")
+                result.OwnerSid = If(ownerSidText, "")
+            End If
+
+            ' A Nothing DACL pointer is a distinct state from an empty DACL:
+            ' it means no DACL is present at all, which grants implicit full
+            ' access to everyone — surface that explicitly rather than
+            ' reporting zero rules and looking like a locked-down file.
+            If pDacl = IntPtr.Zero Then
+                result.DaclPresent = False
+                result.Note = "No DACL present — implicit full access for everyone."
+                AppUtils.DebugLog($"[AccessInfo] '{path}': {result.Note}", debugAction)
+                Return result
+            End If
+
+            result.DaclPresent = True
+
+            Dim aclSizeBuf As IntPtr = IntPtr.Zero
+            Try
+                Dim aclSizeBytes As UInteger = CUInt(Marshal.SizeOf(GetType(ACL_SIZE_INFORMATION)))
+                aclSizeBuf = Marshal.AllocHGlobal(New IntPtr(CLng(aclSizeBytes)))
+
+                If Not GetAclInformation(pDacl, aclSizeBuf, aclSizeBytes, AclSizeInformation) Then
+                    Dim err = GetWin32ErrorMessage()
+                    result.ErrorMessage = $"GetAclInformation failed: {err}"
+                    AppUtils.DebugLog($"ERROR: GetFileAccessInfo: {result.ErrorMessage} for '{path}'.", debugAction)
+                    Return result
+                End If
+
+                Dim sizeInfo As ACL_SIZE_INFORMATION = Marshal.PtrToStructure(Of ACL_SIZE_INFORMATION)(aclSizeBuf)
+
+                If sizeInfo.AceCount > 0UI Then
+                    For i As UInteger = 0UI To sizeInfo.AceCount - 1UI
+                        Dim pAce As IntPtr = IntPtr.Zero
+                        If Not GetAce(pDacl, i, pAce) Then Continue For
+
+                        Try
+                            Dim aceType As Byte = Marshal.ReadByte(pAce, 0)
+                            Dim aceFlags As Byte = Marshal.ReadByte(pAce, 1)
+
+                            Select Case aceType
+                                Case 0, 1, 9, 10   ' Allow / Deny / Allow-Callback / Deny-Callback —
+                                    ' the only types where Mask@4 / SID@8 layout applies.
+                                    Dim mask As UInteger = CUInt(Marshal.ReadInt32(pAce, 4))
+                                    Dim pSid As IntPtr = IntPtr.Add(pAce, 8)
+
+                                    Dim acctName As String = Nothing
+                                    Dim sidText As String = Nothing
+                                    ResolveSidToAccountAndString(pSid, acctName, sidText)
+
+                                    result.Rules.Add(New FileAccessRule With {
+                                        .AccountName = If(String.IsNullOrWhiteSpace(acctName), "<Unresolved SID>", acctName),
+                                        .Sid = If(sidText, ""),
+                                        .AceType = DecodeAceTypeName(aceType),
+                                        .IsInherited = (aceFlags And ACE_INHERITED_FLAG) <> 0,
+                                        .InheritanceFlags = DecodeAceFlags(aceFlags),
+                                        .AccessMask = mask,
+                                        .AccessMaskHex = $"0x{mask:X}",
+                                        .Rights = DecodeFileAccessMask(mask),
+                                        .FriendlySummary = DecodeFriendlySummary(mask)
+                                    })
+
+                                Case Else
+                                    ' Object-specific / audit / other uncommon ACE types insert
+                                    ' different fields before the mask/SID; rather than risk
+                                    ' misreading the SID with the simple layout above, surface
+                                    ' that the ACE exists without decoding its contents.
+                                    result.Rules.Add(New FileAccessRule With {
+                                        .AccountName = "<not decoded — uncommon ACE type>",
+                                        .AceType = DecodeAceTypeName(aceType),
+                                        .InheritanceFlags = DecodeAceFlags(aceFlags),
+                                        .FriendlySummary = "(unsupported ACE layout)"
+                                    })
+                            End Select
+                        Catch ex As Exception
+                            AppUtils.DebugLog($"WARNING: GetFileAccessInfo: failed to decode ACE #{i} for '{path}': {ex.Message}", debugAction)
+                        End Try
+                    Next
+                End If
+
+            Finally
+                If aclSizeBuf <> IntPtr.Zero Then Marshal.FreeHGlobal(aclSizeBuf)
+            End Try
+
+            AppUtils.DebugLog($"[AccessInfo] '{path}': owner={result.OwnerAccountName}, {result.Rules.Count} ACE(s).", debugAction)
+
+        Catch ex As Exception
+            result.ErrorMessage = $"GetFileAccessInfo: {ex.Message}"
+            AppUtils.DebugLog($"ERROR: GetFileAccessInfo failed for '{path}': {ex.GetType.Name}: {ex.Message}", debugAction)
+        Finally
+            If pSd <> IntPtr.Zero Then LocalFree(pSd)
+        End Try
+
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Internal data class for parallel name querying
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Class HandleData
+        Public Property HandleValue As Int64
+        Public Property HandleHex As String
+        Public Property ObjectType As String
+        Public Property TypeIndex As UShort
+        Public Property AccessMask As UInteger
+        Public Property Name As String
+    End Class
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Heap block enumeration (Toolhelp32)
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Const TH32CS_SNAPHEAPLIST As UInteger = &H1UI
+    Private Const LF32_FIXED As UInteger = &H1UI
+    Private Const LF32_FREE As UInteger = &H2UI
+    Private Const LF32_MOVEABLE As UInteger = &H4UI
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure HEAPLIST32
+        Public dwSize As IntPtr
+        Public th32ProcessID As UInteger
+        Public th32HeapID As IntPtr
+        Public dwFlags As UInteger
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure HEAPENTRY32
+        Public dwSize As IntPtr
+        Public hHandle As IntPtr
+        Public dwAddress As IntPtr
+        Public dwBlockSize As IntPtr
+        Public dwFlags As UInteger
+        Public dwLockCount As UInteger
+        Public dwResvd As UInteger
+        Public th32ProcessID As UInteger
+        Public th32HeapID As IntPtr
+    End Structure
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function Heap32ListFirst(hSnapshot As IntPtr, ByRef lphl As HEAPLIST32) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function Heap32ListNext(hSnapshot As IntPtr, ByRef lphl As HEAPLIST32) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function Heap32First(ByRef lphe As HEAPENTRY32, th32ProcessID As UInteger, th32HeapID As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function Heap32Next(ByRef lphe As HEAPENTRY32) As Boolean
+    End Function
+
+    Public Class HeapBlockInfo
+        Public Property HeapId As ULong
+        Public Property Address As ULong
+        Public Property BlockSize As ULong
+        Public Property Flags As UInteger
+        Public ReadOnly Property FlagsText As String
+            Get
+                Dim parts As New List(Of String)
+                If (Flags And LF32_FIXED) <> 0 Then parts.Add("Fixed")
+                If (Flags And LF32_FREE) <> 0 Then parts.Add("Free")
+                If (Flags And LF32_MOVEABLE) <> 0 Then parts.Add("Moveable")
+                Return If(parts.Count > 0, String.Join("|", parts), "0x" & Flags.ToString("X"))
+            End Get
+        End Property
+    End Class
+
+    ' Heap32First/Heap32Next (Toolhelp32) is the only supported way to walk another
+    ' process's heap from outside it, and it's well known to be slow — each call does
+    ' its own internal heap validation, so a process with tens of thousands of live
+    ' allocations can take a genuinely long time to enumerate no matter what thread
+    ' this runs on. onProgress, when supplied, is invoked periodically (not on every
+    ' single block — that would just move the bottleneck to whatever the callback
+    ' does) so a caller can show the scan is still moving rather than looking hung.
+    Public Function EnumerateHeapBlocks(processId As Integer,
+                                         Optional maxBlocks As Integer = 50000,
+                                         Optional debugAction As Action(Of String) = Nothing,
+                                         Optional onProgress As Action(Of Integer) = Nothing) As List(Of HeapBlockInfo)
+        Dim results As New List(Of HeapBlockInfo)()
+        Dim truncated As Boolean = False
+        Const progressInterval As Integer = 2000
+
+        Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, CUInt(processId))
+        If snap = New IntPtr(-1) Then
+            AppUtils.DebugLog($"EnumerateHeapBlocks: snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
+            Return results
+        End If
+
+        Try
+            Dim hl As New HEAPLIST32()
+            hl.dwSize = New IntPtr(Marshal.SizeOf(hl))
+
+            If Heap32ListFirst(snap, hl) Then
+                Do
+                    Dim he As New HEAPENTRY32()
+                    he.dwSize = New IntPtr(Marshal.SizeOf(he))
+
+                    If Heap32First(he, hl.th32ProcessID, hl.th32HeapID) Then
+                        Do
+                            results.Add(New HeapBlockInfo With {
+                                .HeapId = CULng(hl.th32HeapID.ToInt64()),
+                                .Address = CULng(he.dwAddress.ToInt64()),
+                                .BlockSize = CULng(he.dwBlockSize.ToInt64()),
+                                .Flags = he.dwFlags
+                            })
+                            If results.Count Mod progressInterval = 0 Then onProgress?.Invoke(results.Count)
+                            If results.Count >= maxBlocks Then
+                                truncated = True
+                                Exit Do
+                            End If
+                        Loop While Heap32Next(he)
+                    End If
+
+                    If truncated Then Exit Do
+                Loop While Heap32ListNext(snap, hl)
+            End If
+        Finally
+            CloseHandle(snap)
+        End Try
+
+        Dim summary = $"EnumerateHeapBlocks: {results.Count} blocks in PID {processId}"
+        If truncated Then summary &= $" (truncated at {maxBlocks} — process has more)"
+        AppUtils.DebugLog(summary, debugAction)
+        Return results
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Process token / privilege inspection
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Const TokenPrivileges As Integer = 3
+    Private Const TokenIntegrityLevel As Integer = 25
+    Private Const TokenSessionId As Integer = 12
+    Private Const SE_PRIVILEGE_ENABLED_BY_DEFAULT As UInteger = &H1UI
+
+    <DllImport("advapi32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function LookupPrivilegeNameW(lpSystemName As String,
+                                           ByRef lpLuid As Long,
+                                           lpName As System.Text.StringBuilder,
+                                           ByRef cchName As Integer) As Boolean
+    End Function
+
+    Public Class PrivilegeInfo
+        Public Property Name As String = ""
+        Public Property Enabled As Boolean
+        Public Property EnabledDefault As Boolean
+    End Class
+
+    Public Class ProcessTokenInfo
+        Public Property UserName As String = ""
+        Public Property Domain As String = ""
+        Public Property Sid As String = ""
+        Public Property IntegrityLevel As String = ""
+        Public Property SessionId As UInteger
+        Public Property TokenTypeName As String = ""
+        Public Property Privileges As New List(Of PrivilegeInfo)
+        Public Property ErrorMessage As String = ""
+        Public ReadOnly Property Success As Boolean
+            Get
+                Return String.IsNullOrWhiteSpace(ErrorMessage)
+            End Get
+        End Property
+    End Class
+
+    Public Function GetProcessTokenInfo(processId As Integer,
+                                         Optional debugAction As Action(Of String) = Nothing) As ProcessTokenInfo
+        Dim info As New ProcessTokenInfo()
+
+        Dim hProcess As IntPtr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
+            info.ErrorMessage = $"OpenProcess failed (err {Marshal.GetLastWin32Error()})"
+            Return info
+        End If
+
+        Dim hToken As IntPtr = IntPtr.Zero
+        Try
+            If Not OpenProcessToken(hProcess, TOKEN_QUERY, hToken) Then
+                info.ErrorMessage = $"OpenProcessToken failed (err {Marshal.GetLastWin32Error()})"
+                Return info
+            End If
+
+            ' ── Token user (SID → account name) ──────────────────────────────
+            Dim buf As IntPtr = IntPtr.Zero
+            Try
+                Dim needed As Integer = 0
+                GetTokenInformation(hToken, TokenUser, IntPtr.Zero, 0, needed)
+                buf = Marshal.AllocHGlobal(needed)
+                If GetTokenInformation(hToken, TokenUser, buf, needed, needed) Then
+                    ' TOKEN_USER: first field is SID_AND_ATTRIBUTES with SID pointer at offset 0
+                    Dim sidPtr As IntPtr = Marshal.ReadIntPtr(buf)
+                    Dim sidStrPtr As IntPtr = IntPtr.Zero
+                    If ConvertSidToStringSid(sidPtr, sidStrPtr) Then
+                        info.Sid = Marshal.PtrToStringAnsi(sidStrPtr)
+                        LocalFree(sidStrPtr)
+                    End If
+
+                    Dim nameLen As Integer = 256
+                    Dim domainLen As Integer = 256
+                    Dim use As Integer = 0
+                    Dim nameSb As New System.Text.StringBuilder(256)
+                    Dim domainSb As New System.Text.StringBuilder(256)
+                    If LookupAccountSid(Nothing, sidPtr, nameSb, nameLen, domainSb, domainLen, use) Then
+                        info.UserName = nameSb.ToString()
+                        info.Domain = domainSb.ToString()
+                    End If
+                End If
+            Finally
+                If buf <> IntPtr.Zero Then Marshal.FreeHGlobal(buf)
+                buf = IntPtr.Zero
+            End Try
+
+            ' ── Privileges ────────────────────────────────────────────────────
+            Try
+                Dim needed As Integer = 0
+                GetTokenInformation(hToken, TokenPrivileges, IntPtr.Zero, 0, needed)
+                buf = Marshal.AllocHGlobal(needed)
+                If GetTokenInformation(hToken, TokenPrivileges, buf, needed, needed) Then
+                    Dim count As UInteger = CUInt(Marshal.ReadInt32(buf))
+                    ' TOKEN_PRIVILEGES: DWORD PrivilegeCount, LUID_AND_ATTRIBUTES Privileges[]
+                    ' LUID_AND_ATTRIBUTES: LUID (8 bytes), DWORD Attributes (4 bytes) = 12 bytes each
+                    For i As Integer = 0 To CInt(count) - 1
+                        Dim offset As Integer = 4 + i * 12
+                        Dim luid As Long = Marshal.ReadInt64(buf, offset)
+                        Dim attrs As UInteger = CUInt(Marshal.ReadInt32(buf, offset + 8))
+
+                        Dim nameSb As New System.Text.StringBuilder(256)
+                        Dim nameLen As Integer = 256
+                        LookupPrivilegeNameW(Nothing, luid, nameSb, nameLen)
+
+                        info.Privileges.Add(New PrivilegeInfo With {
+                            .Name = nameSb.ToString(),
+                            .Enabled = (attrs And SE_PRIVILEGE_ENABLED) <> 0,
+                            .EnabledDefault = (attrs And SE_PRIVILEGE_ENABLED_BY_DEFAULT) <> 0
+                        })
+                    Next
+                End If
+            Finally
+                If buf <> IntPtr.Zero Then Marshal.FreeHGlobal(buf)
+                buf = IntPtr.Zero
+            End Try
+
+            ' ── Integrity level ───────────────────────────────────────────────
+            Try
+                Dim needed As Integer = 0
+                GetTokenInformation(hToken, TokenIntegrityLevel, IntPtr.Zero, 0, needed)
+                buf = Marshal.AllocHGlobal(needed)
+                If GetTokenInformation(hToken, TokenIntegrityLevel, buf, needed, needed) Then
+                    ' TOKEN_MANDATORY_LABEL: SID_AND_ATTRIBUTES (sidPtr at +0, attrs at +ptrSize)
+                    Dim sidPtr As IntPtr = Marshal.ReadIntPtr(buf)
+                    ' Last sub-authority of the integrity SID is the RID
+                    Dim subCount As Byte = Marshal.ReadByte(New IntPtr(sidPtr.ToInt64() + 1))
+                    Dim rid As UInteger = CUInt(Marshal.ReadInt32(New IntPtr(sidPtr.ToInt64() + 8 + (subCount - 1) * 4)))
+                    If rid < &H1000UI Then
+                        info.IntegrityLevel = "Untrusted"
+                    ElseIf rid < &H2000UI Then
+                        info.IntegrityLevel = "Low"
+                    ElseIf rid < &H3000UI Then
+                        info.IntegrityLevel = "Medium"
+                    ElseIf rid < &H4000UI Then
+                        info.IntegrityLevel = "High"
+                    Else
+                        info.IntegrityLevel = "System"
+                    End If
+                End If
+            Finally
+                If buf <> IntPtr.Zero Then Marshal.FreeHGlobal(buf)
+                buf = IntPtr.Zero
+            End Try
+
+            ' ── Session ID ────────────────────────────────────────────────────
+            Try
+                Dim needed As Integer = 4
+                buf = Marshal.AllocHGlobal(4)
+                If GetTokenInformation(hToken, TokenSessionId, buf, needed, needed) Then
+                    info.SessionId = CUInt(Marshal.ReadInt32(buf))
+                End If
+            Finally
+                If buf <> IntPtr.Zero Then Marshal.FreeHGlobal(buf)
+                buf = IntPtr.Zero
+            End Try
+
+            ' ── Token type (Primary / Impersonation) ─────────────────────────
+            Try
+                Dim needed As Integer = 4
+                buf = Marshal.AllocHGlobal(4)
+                If GetTokenInformation(hToken, 8, buf, needed, needed) Then   ' TokenType = 8
+                    info.TokenTypeName = If(Marshal.ReadInt32(buf) = 1, "Primary", "Impersonation")
+                End If
+            Finally
+                If buf <> IntPtr.Zero Then Marshal.FreeHGlobal(buf)
+            End Try
+
+        Finally
+            If hToken <> IntPtr.Zero Then CloseHandle(hToken)
+            CloseHandle(hProcess)
+        End Try
+
+        Return info
+    End Function
+
+    Public Function SetPrivilegeState(processId As Integer, privilegeName As String, enable As Boolean) As String
+        Dim hProcess As IntPtr = OpenProcess(PROCESS_QUERY_INFORMATION, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
+            Return $"OpenProcess failed (err {Marshal.GetLastWin32Error()})"
+        End If
+        Try
+            Dim hToken As IntPtr = IntPtr.Zero
+            If Not OpenProcessToken(hProcess, TOKEN_ADJUST_PRIVILEGES Or TOKEN_QUERY, hToken) Then
+                Return $"OpenProcessToken failed (err {Marshal.GetLastWin32Error()})"
+            End If
+            Try
+                Dim luid As LUID
+                If Not LookupPrivilegeValue(Nothing, privilegeName, luid) Then
+                    Return $"LookupPrivilegeValue failed (err {Marshal.GetLastWin32Error()})"
+                End If
+
+                Dim tp As TOKEN_PRIVILEGES
+                tp.PrivilegeCount = 1
+                tp.Privileges.Luid = luid
+                tp.Privileges.Attributes = If(enable, SE_PRIVILEGE_ENABLED, 0UI)
+
+                Dim ok As Boolean = AdjustTokenPrivileges(hToken, False, tp, 0UI, IntPtr.Zero, IntPtr.Zero)
+                Dim lastErr As Integer = Marshal.GetLastWin32Error()
+                If Not ok Then Return $"AdjustTokenPrivileges failed (err {lastErr})"
+                If lastErr = 1300 Then   ' ERROR_NOT_ALL_ASSIGNED
+                    Return $"Privilege '{privilegeName}' could not be assigned (not held by this token)"
+                End If
+                Return ""
+            Finally
+                CloseHandle(hToken)
+            End Try
+        Finally
+            CloseHandle(hProcess)
+        End Try
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Window enumeration
+    ' ─────────────────────────────────────────────────────────────────────────
+    <DllImport("user32.dll")>
+    Private Function EnumWindows(lpEnumFunc As EnumWindowsProc, lParam As IntPtr) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function GetWindowThreadProcessId(hWnd As IntPtr, ByRef lpdwProcessId As UInteger) As UInteger
+    End Function
+
+    <DllImport("user32.dll", CharSet:=CharSet.Unicode)>
+    Private Function GetWindowTextW(hWnd As IntPtr, lpString As System.Text.StringBuilder, nMaxCount As Integer) As Integer
+    End Function
+
+    <DllImport("user32.dll", CharSet:=CharSet.Unicode)>
+    Private Function GetClassNameW(hWnd As IntPtr, lpClassName As System.Text.StringBuilder, nMaxCount As Integer) As Integer
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function IsWindowVisible(hWnd As IntPtr) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function GetWindowRect(hWnd As IntPtr, ByRef lpRect As WINDOW_RECT) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function GetWindowLongPtrW(hWnd As IntPtr, nIndex As Integer) As IntPtr
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function ShowWindow(hWnd As IntPtr, nCmdShow As Integer) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function SetForegroundWindow(hWnd As IntPtr) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function BringWindowToTop(hWnd As IntPtr) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function PostMessage(hWnd As IntPtr, Msg As UInteger, wParam As IntPtr, lParam As IntPtr) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function PrintWindow(hWnd As IntPtr, hdcBlt As IntPtr, nFlags As UInteger) As Boolean
+    End Function
+
+    Private Delegate Function EnumWindowsProc(hWnd As IntPtr, lParam As IntPtr) As Boolean
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure WINDOW_RECT
+        Public Left As Integer
+        Public Top As Integer
+        Public Right As Integer
+        Public Bottom As Integer
+    End Structure
+
+    Public Class ProcessWindowInfo
+        Public Property Handle As String = ""
+        Public Property Title As String = ""
+        Public Property ClassName As String = ""
+        Public Property X As Integer
+        Public Property Y As Integer
+        Public Property Width As Integer
+        Public Property Height As Integer
+        Public Property IsVisible As Boolean
+        Public Property Style As String = ""
+        Public Property ExStyle As String = ""
+    End Class
+
+    Public Function EnumerateProcessWindows(processId As Integer,
+                                             Optional debugAction As Action(Of String) = Nothing) As List(Of ProcessWindowInfo)
+        Dim results As New List(Of ProcessWindowInfo)()
+
+        Dim callback As EnumWindowsProc = Function(hWnd As IntPtr, lParam As IntPtr) As Boolean
+            Dim pid As UInteger = 0
+            GetWindowThreadProcessId(hWnd, pid)
+            If CInt(pid) <> processId Then Return True
+
+            Dim titleSb As New System.Text.StringBuilder(512)
+            Dim classSb As New System.Text.StringBuilder(256)
+            GetWindowTextW(hWnd, titleSb, 512)
+            GetClassNameW(hWnd, classSb, 256)
+
+            Dim rc As WINDOW_RECT
+            GetWindowRect(hWnd, rc)
+
+            Dim GWL_STYLE As Integer = -16
+            Dim GWL_EXSTYLE As Integer = -20
+            Dim style As IntPtr = GetWindowLongPtrW(hWnd, GWL_STYLE)
+            Dim exStyle As IntPtr = GetWindowLongPtrW(hWnd, GWL_EXSTYLE)
+
+            results.Add(New ProcessWindowInfo With {
+                .Handle = $"0x{hWnd.ToInt64():X}",
+                .Title = titleSb.ToString(),
+                .ClassName = classSb.ToString(),
+                .X = rc.Left,
+                .Y = rc.Top,
+                .Width = rc.Right - rc.Left,
+                .Height = rc.Bottom - rc.Top,
+                .IsVisible = IsWindowVisible(hWnd),
+                .Style = $"0x{style.ToInt64():X8}",
+                .ExStyle = $"0x{exStyle.ToInt64():X8}"
+            })
+            Return True
+        End Function
+
+        EnumWindows(callback, IntPtr.Zero)
+        AppUtils.DebugLog($"EnumerateProcessWindows: {results.Count} window(s) for PID {processId}", debugAction)
+        Return results
+    End Function
+
+    Private Function ParseHwnd(hwndHex As String) As IntPtr
+        Dim s = hwndHex.TrimStart("0"c).TrimStart("x"c, "X"c)
+        Dim v As Long = 0
+        If Long.TryParse(s, Globalization.NumberStyles.HexNumber, Nothing, v) Then Return New IntPtr(v)
+        Return IntPtr.Zero
+    End Function
+
+    Public Function SetWindowVisibility(hwndHex As String, show As Boolean) As String
+        Dim hWnd = ParseHwnd(hwndHex)
+        If hWnd = IntPtr.Zero Then Return $"Could not parse HWND: {hwndHex}"
+        Dim SW_HIDE As Integer = 0
+        Dim SW_SHOW As Integer = 5
+        ShowWindow(hWnd, If(show, SW_SHOW, SW_HIDE))
+        Return ""
+    End Function
+
+    Public Sub BringWindowToFront(hwndHex As String)
+        Dim hWnd = ParseHwnd(hwndHex)
+        If hWnd = IntPtr.Zero Then Return
+        SetForegroundWindow(hWnd)
+        BringWindowToTop(hWnd)
+    End Sub
+
+    Public Function SendWindowClose(hwndHex As String) As String
+        Dim hWnd = ParseHwnd(hwndHex)
+        If hWnd = IntPtr.Zero Then Return $"Could not parse HWND: {hwndHex}"
+        Const WM_CLOSE As UInteger = &H10UI
+        If Not PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero) Then
+            Return $"PostMessage failed (err {Marshal.GetLastWin32Error()})"
+        End If
+        Return ""
+    End Function
+
+    Public Function CaptureWindow(hwndHex As String) As (Image As Drawing.Bitmap, ErrorMessage As String)
+        Dim hWnd = ParseHwnd(hwndHex)
+        If hWnd = IntPtr.Zero Then Return (Nothing, $"Could not parse HWND: {hwndHex}")
+
+        Dim rc As WINDOW_RECT
+        GetWindowRect(hWnd, rc)
+        Dim w = rc.Right - rc.Left
+        Dim h = rc.Bottom - rc.Top
+        If w <= 0 OrElse h <= 0 Then Return (Nothing, "Window has zero or negative dimensions.")
+
+        Const PW_RENDERFULLCONTENT As UInteger = 2UI
+        Dim bmp As New Drawing.Bitmap(w, h, Drawing.Imaging.PixelFormat.Format32bppArgb)
+        Try
+            Using g = Drawing.Graphics.FromImage(bmp)
+                Dim hdc = g.GetHdc()
+                Try
+                    PrintWindow(hWnd, hdc, PW_RENDERFULLCONTENT)
+                Finally
+                    g.ReleaseHdc(hdc)
+                End Try
+            End Using
+            Return (bmp, "")
+        Catch ex As Exception
+            bmp.Dispose()
+            Return (Nothing, ex.Message)
+        End Try
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Module integrity check — compare live .text vs disk bytes
+    ' ─────────────────────────────────────────────────────────────────────────
+    <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory")>
+    Private Function ReadProcessMemory_HE(hProcess As IntPtr,
+                                           lpBaseAddress As IntPtr,
+                                           lpBuffer As Byte(),
+                                           nSize As Integer,
+                                           ByRef lpNumberOfBytesRead As Integer) As Boolean
+    End Function
+
+    Public Class ModuleIntegrityResult
+        Public Property ModuleName As String = ""
+        Public Property ModulePath As String = ""
+        Public Property BaseAddress As String = ""
+        Public Property IsTampered As Boolean
+        Public Property BytesMismatch As Integer
+        Public Property BytesChecked As Integer
+        Public Property Note As String = ""
+    End Class
+
+    Public Function CheckModuleIntegrity(processId As Integer,
+                                          Optional debugAction As Action(Of String) = Nothing) As List(Of ModuleIntegrityResult)
+        Dim results As New List(Of ModuleIntegrityResult)()
+
+        Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(processId))
+        If snap = New IntPtr(-1) Then
+            AppUtils.DebugLog($"CheckModuleIntegrity: snapshot failed", debugAction)
+            Return results
+        End If
+
+        Dim hProcess As IntPtr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
+            CloseHandle(snap)
+            AppUtils.DebugLog($"CheckModuleIntegrity: OpenProcess failed", debugAction)
+            Return results
+        End If
+
+        Try
+            Dim modEnt As New MODULEENTRY32W()
+            modEnt.dwSize = CUInt(Marshal.SizeOf(modEnt))
+
+            If Module32FirstW(snap, modEnt) Then
+                Do
+                    Dim modResult As New ModuleIntegrityResult With {
+                        .ModuleName = IO.Path.GetFileName(modEnt.szModule),
+                        .ModulePath = modEnt.szExePath,
+                        .BaseAddress = $"0x{modEnt.modBaseAddr.ToInt64():X}"
+                    }
+
+                    If Not IO.File.Exists(modEnt.szExePath) Then
+                        modResult.Note = "File not found on disk (manual-mapped?)"
+                        modResult.IsTampered = True
+                        results.Add(modResult)
+                        Continue Do
+                    End If
+
+                    Try
+                        Dim pe = PeInspector.ParsePe(modEnt.szExePath)
+                        If Not pe.IsValidPe Then
+                            modResult.Note = "PE parse failed"
+                            results.Add(modResult)
+                            Continue Do
+                        End If
+
+                        ' Find the first executable section. Match either
+                        ' IMAGE_SCN_CNT_CODE (0x20) or IMAGE_SCN_MEM_EXECUTE
+                        ' (0x20000000) — some sections carry only the latter.
+                        Dim textSec = pe.Sections.FirstOrDefault(Function(s)
+                                                                     Const IMAGE_SCN_CNT_CODE As UInteger = &H20UI
+                                                                     Const IMAGE_SCN_MEM_EXECUTE As UInteger = &H20000000UI
+                                                                     Return (s.Characteristics And (IMAGE_SCN_CNT_CODE Or IMAGE_SCN_MEM_EXECUTE)) <> 0UI
+                                                                 End Function)
+
+                        If textSec Is Nothing Then
+                            ' No .text — fall back to comparing the export directory
+                            ' so forwarder DLLs (sfc.dll, etc.) still get an integrity
+                            ' check. The primary tamper vector for a forwarder is
+                            ' rewriting the export forwarder strings.
+                            Dim fb = CheckExportDirectoryIntegrity(pe, modEnt.modBaseAddr, hProcess)
+                            modResult.BytesChecked = fb.Checked
+                            modResult.BytesMismatch = fb.Mismatch
+                            modResult.IsTampered = fb.Mismatch > 0
+                            modResult.Note = fb.Note
+                            results.Add(modResult)
+                            Continue Do
+                        End If
+
+                        Dim checkSize As Integer = CInt(Math.Min(textSec.SizeOfRawData, CUInt(65536)))
+                        Dim diskBytes(checkSize - 1) As Byte
+                        System.Buffer.BlockCopy(pe.FileBytes, CInt(textSec.PointerToRawData), diskBytes, 0, checkSize)
+
+                        Dim liveBytes(checkSize - 1) As Byte
+                        Dim read As Integer = 0
+                        Dim secRemote As New IntPtr(modEnt.modBaseAddr.ToInt64() + CLng(textSec.VirtualAddress))
+                        ReadProcessMemory_HE(hProcess, secRemote, liveBytes, checkSize, read)
+
+                        If read < checkSize Then checkSize = read
+
+                        ' Apply base relocations to diskBytes so ASLR/rebase doesn't cause false positives.
+                        Dim delta As Long = modEnt.modBaseAddr.ToInt64() - CLng(pe.OptionalHeader.ImageBase)
+                        Dim relocsApplied As Integer = 0
+                        Dim relocsSkipped As Integer = 0
+                        If delta <> 0L AndAlso pe.BaseRelocations IsNot Nothing Then
+                            Dim secStart As UInteger = textSec.VirtualAddress
+                            Dim secEnd As UInteger = secStart + CUInt(checkSize)
+                            For Each block In pe.BaseRelocations
+                                If block.PageRva + 4096UI <= secStart Then Continue For
+                                If block.PageRva >= secEnd Then Continue For
+                                For Each entry As UShort In block.Entries
+                                    Dim relocType As Integer = (CInt(entry) >> 12) And &HF
+                                    Dim relocOffInPage As Integer = CInt(entry) And &HFFF
+                                    Dim rva As UInteger = block.PageRva + CUInt(relocOffInPage)
+                                    If rva < secStart OrElse rva >= secEnd Then Continue For
+                                    Dim off As Integer = CInt(rva - secStart)
+                                    Select Case relocType
+                                        Case 0 ' IMAGE_REL_BASED_ABSOLUTE - padding, skip
+                                        Case 3 ' IMAGE_REL_BASED_HIGHLOW (x86 32-bit)
+                                            If off + 4 > checkSize Then
+                                                relocsSkipped += 1
+                                            Else
+                                                Dim v32 As UInteger = BitConverter.ToUInt32(diskBytes, off)
+                                                v32 = CUInt((CLng(v32) + delta) And &HFFFFFFFFL)
+                                                Dim b32 = BitConverter.GetBytes(v32)
+                                                System.Buffer.BlockCopy(b32, 0, diskBytes, off, 4)
+                                                relocsApplied += 1
+                                            End If
+                                        Case 10 ' IMAGE_REL_BASED_DIR64 (x64 64-bit)
+                                            If off + 8 > checkSize Then
+                                                relocsSkipped += 1
+                                            Else
+                                                Dim v64 As ULong = BitConverter.ToUInt64(diskBytes, off)
+                                                v64 = CULng(CLng(v64) + delta)
+                                                Dim b64 = BitConverter.GetBytes(v64)
+                                                System.Buffer.BlockCopy(b64, 0, diskBytes, off, 8)
+                                                relocsApplied += 1
+                                            End If
+                                        Case Else
+                                            ' HIGH/LOW/HIGHADJ/ARM_MOV32/THUMB_MOV32 etc. - not handled here
+                                            relocsSkipped += 1
+                                    End Select
+                                Next
+                            Next
+                        End If
+
+                        Dim mismatches As Integer = 0
+                        For i As Integer = 0 To checkSize - 1
+                            If diskBytes(i) <> liveBytes(i) Then mismatches += 1
+                        Next
+
+                        modResult.BytesChecked = checkSize
+                        modResult.BytesMismatch = mismatches
+                        Dim relocNote As String = ""
+                        If relocsApplied > 0 OrElse relocsSkipped > 0 Then
+                            relocNote = $" [reloc: {relocsApplied} applied, {relocsSkipped} skipped, delta=0x{delta:X}]"
+                        End If
+                        modResult.IsTampered = mismatches > 0
+                        modResult.Note = If(mismatches > 0,
+                            $"{mismatches} byte(s) differ in .text ({textSec.Name}){relocNote}",
+                            $"Clean{relocNote}")
+                    Catch ex As Exception
+                        modResult.Note = $"Error: {ex.Message}"
+                    End Try
+
+                    results.Add(modResult)
+                Loop While Module32NextW(snap, modEnt)
+            End If
+        Finally
+            CloseHandle(snap)
+            CloseHandle(hProcess)
+        End Try
+
+        AppUtils.DebugLog($"CheckModuleIntegrity: {results.Count} module(s) checked", debugAction)
+        Return results
+    End Function
+
+    ' Fallback for modules with no code section (typically forwarder DLLs like
+    ' sfc.dll). Compares the export directory region byte-for-byte disk vs live,
+    ' and — on top — resolves each forwarder string in live memory and diffs it
+    ' against the on-disk value so a hijacked forwarder shows up by name.
+    Private Function CheckExportDirectoryIntegrity(pe As PeInspector.PeFileInfo,
+                                                    modBase As IntPtr,
+                                                    hProcess As IntPtr) As (Checked As Integer, Mismatch As Integer, Note As String)
+        If pe.DataDirectories Is Nothing OrElse pe.DataDirectories.Count < 1 Then
+            Return (0, 0, "No executable section found (no export directory)")
+        End If
+        Dim dd = pe.DataDirectories(0)
+        If Not dd.IsPresent Then
+            Return (0, 0, "No executable section found (no export directory)")
+        End If
+
+        Dim diskOff As Integer = pe.RvaToOffset(dd.VirtualAddress)
+        If diskOff < 0 Then
+            Return (0, 0, "No executable section found (export dir RVA unmapped)")
+        End If
+
+        Dim size As Integer = CInt(Math.Min(dd.Size, CUInt(65536)))
+        If diskOff + size > pe.FileBytes.Length Then
+            size = pe.FileBytes.Length - diskOff
+        End If
+        If size <= 0 Then
+            Return (0, 0, "No executable section found (export dir empty)")
+        End If
+
+        Dim diskBytes(size - 1) As Byte
+        System.Buffer.BlockCopy(pe.FileBytes, diskOff, diskBytes, 0, size)
+
+        Dim liveBytes(size - 1) As Byte
+        Dim read As Integer = 0
+        Dim expRemote As New IntPtr(modBase.ToInt64() + CLng(dd.VirtualAddress))
+        ReadProcessMemory_HE(hProcess, expRemote, liveBytes, size, read)
+        If read < size Then size = read
+        If size <= 0 Then
+            Return (0, 0, "Forwarder DLL — export dir unreadable in live memory")
+        End If
+
+        Dim mismatches As Integer = 0
+        For i As Integer = 0 To size - 1
+            If diskBytes(i) <> liveBytes(i) Then mismatches += 1
+        Next
+
+        ' Resolve each forwarder string in live memory and compare by name.
+        Dim fwdDiffs As New List(Of String)()
+        Dim fwdCount As Integer = 0
+        If pe.ExportDirectory IsNot Nothing AndAlso pe.ExportDirectory.Functions IsNot Nothing Then
+            For Each fn In pe.ExportDirectory.Functions
+                If Not fn.IsForwarder Then Continue For
+                fwdCount += 1
+                Dim liveStr = ReadRemoteAsciiString(hProcess,
+                                                    New IntPtr(modBase.ToInt64() + CLng(fn.FunctionRva)),
+                                                    512)
+                If liveStr Is Nothing Then Continue For
+                If Not String.Equals(liveStr, fn.ForwarderString, StringComparison.Ordinal) Then
+                    Dim label = If(String.IsNullOrEmpty(fn.Name), $"#{fn.Ordinal}", fn.Name)
+                    fwdDiffs.Add($"{label}: '{fn.ForwarderString}' -> '{liveStr}'")
+                End If
+            Next
+        End If
+
+        Dim note As String
+        If mismatches > 0 Then
+            note = $"Forwarder DLL — {mismatches} byte(s) differ in export dir ({fwdCount} forwarders)"
+            If fwdDiffs.Count > 0 Then
+                Dim shown = String.Join("; ", fwdDiffs.Take(3))
+                Dim extra = If(fwdDiffs.Count > 3, $" (+{fwdDiffs.Count - 3} more)", "")
+                note &= $" [{shown}{extra}]"
+            End If
+        Else
+            note = $"Forwarder DLL — export dir clean ({fwdCount} forwarders)"
+        End If
+        Return (size, mismatches, note)
+    End Function
+
+    Private Function ReadRemoteAsciiString(hProcess As IntPtr, remote As IntPtr, maxLen As Integer) As String
+        Dim buf(maxLen - 1) As Byte
+        Dim read As Integer = 0
+        If Not ReadProcessMemory_HE(hProcess, remote, buf, maxLen, read) OrElse read <= 0 Then Return Nothing
+        Dim n As Integer = 0
+        While n < read AndAlso buf(n) <> 0
+            n += 1
+        End While
+        Return Encoding.ASCII.GetString(buf, 0, n)
+    End Function
+
+    Public Class ByteDiff
+        Public Property Offset As Integer
+        Public Property DiskByte As Byte
+        Public Property LiveByte As Byte
+    End Class
+
+    Public Class TamperedDiffResult
+        Public Property ModuleName As String = ""
+        Public Property SectionName As String = ""
+        Public Property TotalChecked As Integer
+        Public Property TotalDiffs As Integer
+        Public Property Diffs As New List(Of ByteDiff)()
+        Public Property ErrorMessage As String = ""
+        Public ReadOnly Property Success As Boolean
+            Get
+                Return String.IsNullOrWhiteSpace(ErrorMessage)
+            End Get
+        End Property
+    End Class
+
+    ' Re-reads the executable section of a module and returns per-byte diffs
+    ' between the on-disk image and the live process memory.
+    Public Function GetModuleTamperedDiff(processId As Integer,
+                                           modulePath As String,
+                                           baseAddressHex As String,
+                                           Optional maxDiffs As Integer = 256) As TamperedDiffResult
+        Dim result As New TamperedDiffResult() With {.ModuleName = IO.Path.GetFileName(modulePath)}
+
+        If Not IO.File.Exists(modulePath) Then
+            result.ErrorMessage = "Module file not found on disk."
+            Return result
+        End If
+
+        Dim modBase As Long = 0
+        If Not Long.TryParse(baseAddressHex.TrimStart("0"c).TrimStart("x"c, "X"c),
+                             Globalization.NumberStyles.HexNumber, Nothing, modBase) Then
+            result.ErrorMessage = $"Could not parse base address: {baseAddressHex}"
+            Return result
+        End If
+
+        Dim hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or &H10UI, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
+            result.ErrorMessage = $"OpenProcess failed (err {Marshal.GetLastWin32Error()})"
+            Return result
+        End If
+
+        Try
+            Dim pe = PeInspector.ParsePe(modulePath)
+            If Not pe.IsValidPe Then
+                result.ErrorMessage = "PE parse failed."
+                Return result
+            End If
+
+            Dim textSec = pe.Sections.FirstOrDefault(Function(s)
+                                                         Const IMAGE_SCN_CNT_CODE As UInteger = &H20UI
+                                                         Const IMAGE_SCN_MEM_EXECUTE As UInteger = &H20000000UI
+                                                         Return (s.Characteristics And (IMAGE_SCN_CNT_CODE Or IMAGE_SCN_MEM_EXECUTE)) <> 0UI
+                                                     End Function)
+
+            If textSec Is Nothing Then
+                result.ErrorMessage = "No executable section found."
+                Return result
+            End If
+
+            result.SectionName = textSec.Name
+
+            Dim checkSize = CInt(Math.Min(textSec.SizeOfRawData, CUInt(65536)))
+            Dim diskBytes(checkSize - 1) As Byte
+            System.Buffer.BlockCopy(pe.FileBytes, CInt(textSec.PointerToRawData), diskBytes, 0, checkSize)
+
+            Dim liveBytes(checkSize - 1) As Byte
+            Dim bytesRead As Integer = 0
+            Dim secRemote As New IntPtr(modBase + CLng(textSec.VirtualAddress))
+            ReadProcessMemory_HE(hProcess, secRemote, liveBytes, checkSize, bytesRead)
+
+            If bytesRead < checkSize Then checkSize = bytesRead
+            result.TotalChecked = checkSize
+
+            For i As Integer = 0 To checkSize - 1
+                If diskBytes(i) <> liveBytes(i) Then
+                    result.TotalDiffs += 1
+                    If result.Diffs.Count < maxDiffs Then
+                        result.Diffs.Add(New ByteDiff With {
+                            .Offset = i,
+                            .DiskByte = diskBytes(i),
+                            .LiveByte = liveBytes(i)
+                        })
+                    End If
+                End If
+            Next
+        Finally
+            CloseHandle(hProcess)
+        End Try
+
+        Return result
+    End Function
+
+End Module
+
+' ─────────────────────────────────────────────────────────────────────────────
+' Public result type
+' ─────────────────────────────────────────────────────────────────────────────
+Public Class HandleInfo
+    Public Property HandleValue As String
+    Public Property ObjectType As String
+    Public Property AccessMask As UInteger
+    Public Property AccessMaskHex As String
+    Public Property Name As String
+End Class

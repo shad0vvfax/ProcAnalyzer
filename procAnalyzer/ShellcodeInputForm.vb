@@ -1,0 +1,339 @@
+Imports System.IO
+Imports System.Threading.Tasks
+Imports System.Text
+
+' Shellcode editor with live Iced disassembly.
+' Accepts \x48\x31\xf6, x48x31xf6, 48 31 f6, 0x48,0x31,0xf6, or raw hex.
+' Optionally injects into a target process when constructed with a PID.
+Public Class ShellcodeInputForm
+    Inherits Form
+
+    ' ── State ─────────────────────────────────────────────────────────────────
+
+    Private ReadOnly _targetPid As Integer    ' -1 = no target, editor-only mode
+    Private ReadOnly _procName As String
+    Private _disasmTimer As Timer             ' debounce timer for auto-disassemble
+    Private _lastBytes() As Byte = {}        ' most recently parsed bytes
+
+    ' ── Controls ──────────────────────────────────────────────────────────────
+
+    Private WithEvents TxtHex As TextBox
+    Private TxtDisasm As TextBox
+    Private WithEvents CmbBitness As ComboBox
+    Private WithEvents BtnInject As Button
+    Private WithEvents BtnLoad As Button
+    Private WithEvents CmbMethod As ComboBox
+    Private LblStatus As Label
+
+    ' ── Constructor ───────────────────────────────────────────────────────────
+
+    Public Sub New(Optional targetPid As Integer = -1,
+                   Optional procName As String = "")
+        _targetPid = targetPid
+        _procName = procName
+        InitForm()
+    End Sub
+
+    Private Sub InitForm()
+        Me.Text = If(_targetPid > 0,
+            $"Shellcode Editor — Inject into PID {_targetPid} ({_procName})",
+            "Shellcode Editor")
+        Me.Size = New Drawing.Size(1000, 620)
+        Me.MinimumSize = New Drawing.Size(700, 400)
+        Me.StartPosition = FormStartPosition.CenterScreen
+        Me.AutoScaleMode = AutoScaleMode.Dpi
+        Me.AutoScaleDimensions = New Drawing.SizeF(96.0!, 96.0!)
+
+        ' ── Toolbar (two rows: controls on row 1, status label on row 2) ────────
+        Dim toolbar As New Panel() With {.Dock = DockStyle.Top, .Height = 70}
+
+        BtnLoad = New Button() With {
+            .Text = "Load File...", .Width = 100, .Left = 6, .Top = 7, .Height = 28
+        }
+
+        Dim lblBitness As New Label() With {
+            .Text = "Bitness:", .Left = 114, .Top = 12, .AutoSize = True
+        }
+
+        CmbBitness = New ComboBox() With {
+            .Left = 174, .Top = 8, .Width = 72, .Height = 28,
+            .DropDownStyle = ComboBoxStyle.DropDownList
+        }
+        CmbBitness.Items.AddRange({"x64", "x86"})
+        CmbBitness.SelectedIndex = 0
+
+        Dim lblMethod As New Label() With {
+            .Text = "Method:", .Left = 254, .Top = 12, .AutoSize = True
+        }
+
+        CmbMethod = New ComboBox() With {
+            .Left = 308, .Top = 8, .Width = 180, .Height = 28,
+            .DropDownStyle = ComboBoxStyle.DropDownList
+        }
+        CmbMethod.Items.AddRange({"RWX + CreateRemoteThread", "APC (QueueUserAPC)"})
+        CmbMethod.SelectedIndex = 0
+
+        BtnInject = New Button() With {
+            .Text = If(_targetPid > 0, $"Inject into PID {_targetPid}", "No Target"),
+            .Width = 160, .Left = 496, .Top = 7, .Height = 28,
+            .Enabled = _targetPid > 0,
+            .BackColor = If(_targetPid > 0, Drawing.Color.IndianRed, Drawing.SystemColors.Control),
+            .ForeColor = If(_targetPid > 0, Drawing.Color.White, Drawing.SystemColors.ControlText)
+        }
+
+        ' Row 2: status label anchored left+right so it stretches with the form
+        LblStatus = New Label() With {
+            .Text = "Paste shellcode on the left.",
+            .Left = 6, .Top = 46, .Height = 18,
+            .Width = toolbar.Width - 12,
+            .Anchor = AnchorStyles.Left Or AnchorStyles.Right Or AnchorStyles.Top,
+            .ForeColor = Drawing.Color.DimGray
+        }
+
+        toolbar.Controls.AddRange({BtnLoad, lblBitness, CmbBitness, lblMethod, CmbMethod, BtnInject, LblStatus})
+
+        ' ── Split container ───────────────────────────────────────────────────
+        Dim split As New SplitContainer() With {
+            .Dock = DockStyle.Fill,
+            .Orientation = Orientation.Vertical
+        }
+
+        ' Left: hex input
+        Dim lblHex As New Label() With {
+            .Text = "Shellcode (any hex format)",
+            .Dock = DockStyle.Top, .Height = 20,
+            .Font = New Drawing.Font(Me.Font, Drawing.FontStyle.Bold),
+            .Padding = New Padding(2, 2, 0, 0)
+        }
+        TxtHex = New TextBox() With {
+            .Dock = DockStyle.Fill,
+            .Multiline = True,
+            .ScrollBars = ScrollBars.Vertical,
+            .Font = New Drawing.Font("Courier New", 9.0F),
+            .WordWrap = True,
+            .AcceptsReturn = True,
+            .AcceptsTab = False
+        }
+        split.Panel1.Controls.Add(TxtHex)
+        split.Panel1.Controls.Add(lblHex)
+
+        ' Right: disassembly output
+        Dim lblDisasm As New Label() With {
+            .Text = "Disassembly (Iced / NASM)",
+            .Dock = DockStyle.Top, .Height = 20,
+            .Font = New Drawing.Font(Me.Font, Drawing.FontStyle.Bold),
+            .Padding = New Padding(2, 2, 0, 0)
+        }
+        TxtDisasm = New TextBox() With {
+            .Dock = DockStyle.Fill,
+            .Multiline = True,
+            .ReadOnly = True,
+            .ScrollBars = ScrollBars.Both,
+            .Font = New Drawing.Font("Courier New", 9.0F),
+            .WordWrap = False,
+            .BackColor = Drawing.Color.Black,
+            .ForeColor = Drawing.Color.LightGreen
+        }
+        split.Panel2.Controls.Add(TxtDisasm)
+        split.Panel2.Controls.Add(lblDisasm)
+
+        Me.Controls.Add(split)
+        Me.Controls.Add(toolbar)
+
+        ' ── Auto-disassemble timer (debounce 400 ms) ─────────────────────────
+        _disasmTimer = New Timer() With {.Interval = 400}
+        AddHandler _disasmTimer.Tick, AddressOf DisasmTimer_Tick
+    End Sub
+
+    ' ── Event handlers ────────────────────────────────────────────────────────
+
+    Private Sub TxtHex_TextChanged(sender As Object, e As EventArgs) Handles TxtHex.TextChanged
+        _disasmTimer.Stop()
+        _disasmTimer.Start()
+    End Sub
+
+    Private Sub CmbBitness_SelectedIndexChanged(sender As Object, e As EventArgs) Handles CmbBitness.SelectedIndexChanged
+        RunDisassembly()
+    End Sub
+
+    Private Sub DisasmTimer_Tick(sender As Object, e As EventArgs)
+        _disasmTimer.Stop()
+        RunDisassembly()
+    End Sub
+
+    Private Sub BtnLoad_Click(sender As Object, e As EventArgs) Handles BtnLoad.Click
+        Using ofd As New OpenFileDialog()
+            ofd.Title = "Load Shellcode"
+            ofd.Filter = "Binary Files (*.bin)|*.bin|All Files (*.*)|*.*"
+            ofd.InitialDirectory = System.IO.Path.GetDirectoryName(Application.ExecutablePath) & "\Includes\shellcode"
+            If ofd.ShowDialog(Me) <> DialogResult.OK Then Return
+
+            Dim ext = Path.GetExtension(ofd.FileName).ToLowerInvariant()
+            Dim data() As Byte = File.ReadAllBytes(ofd.FileName)
+
+            ' Format as \xNN\xNN..., 16 bytes per line
+            Dim sb As New StringBuilder(data.Length * 5)
+            For i As Integer = 0 To data.Length - 1
+                sb.Append($"\x{data(i):X2}")
+                If (i + 1) Mod 16 = 0 AndAlso i < data.Length - 1 Then sb.AppendLine()
+            Next
+            TxtHex.Text = sb.ToString()
+        End Using
+    End Sub
+
+    Private Sub CmbMethod_SelectedIndexChanged(sender As Object, e As EventArgs) Handles CmbMethod.SelectedIndexChanged
+        If CmbMethod.SelectedIndex = 1 Then
+            SetStatus("APC: shellcode runs when a thread enters an alertable wait.", Drawing.Color.DimGray)
+        Else
+            SetStatus("Paste shellcode on the left.", Drawing.Color.DimGray)
+        End If
+    End Sub
+
+    Private Sub BtnInject_Click(sender As Object, e As EventArgs) Handles BtnInject.Click
+        If _lastBytes Is Nothing OrElse _lastBytes.Length = 0 Then
+            SetStatus("Nothing to inject — enter or load shellcode first.", Drawing.Color.OrangeRed)
+            Return
+        End If
+
+        Dim useApc = CmbMethod.SelectedIndex = 1
+        Dim methodLabel = If(useApc, "APC (QueueUserAPC)", "RWX + CreateRemoteThread")
+
+        Dim confirm = MessageBox.Show(
+            Me,
+            $"Inject {_lastBytes.Length} byte(s) into PID {_targetPid} ({_procName}) via {methodLabel}?",
+            "Confirm Shellcode Injection",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning)
+        If confirm <> DialogResult.Yes Then Return
+
+        Dim result As InjectionResult
+        If useApc Then
+            result = XExeAndXDll.ApcInject(_targetPid, _lastBytes)
+        Else
+            result = XExeAndXDll.InjectShellcode(_targetPid, _lastBytes)
+        End If
+
+        If result.Succeeded Then
+            SetStatus($"Injected ({methodLabel}): {result.Message}", Drawing.Color.LimeGreen)
+        Else
+            SetStatus($"Failed: {result.Message}", Drawing.Color.OrangeRed)
+        End If
+    End Sub
+
+    ' ── Parse and disassemble ─────────────────────────────────────────────────
+
+    Private Sub RunDisassembly()
+        If TxtHex Is Nothing OrElse TxtDisasm Is Nothing Then Return
+        Dim raw = TxtHex.Text
+        If String.IsNullOrWhiteSpace(raw) Then
+            _lastBytes = {}
+            TxtDisasm.Text = ""
+            SetStatus("Paste shellcode on the left.", Drawing.Color.DimGray)
+            Return
+        End If
+
+        Dim bytes() As Byte = Nothing
+        Dim parseErr As String = ""
+        If Not TryParseShellcode(raw, bytes, parseErr) Then
+            _lastBytes = {}
+            TxtDisasm.Text = ""
+            SetStatus($"Parse error: {parseErr}", Drawing.Color.OrangeRed)
+            Return
+        End If
+
+        _lastBytes = bytes
+        Dim bitness As Integer = If(CmbBitness.SelectedIndex = 0, 64, 32)
+
+        Dim instrs = PeInspector.DisassembleBytes(bytes, 0UL, bitness, 0L, maxInstructions:=2000)
+
+        Dim sb As New StringBuilder()
+        For Each di In instrs
+            If Not String.IsNullOrEmpty(di.Text) Then
+                sb.AppendLine(di.Text)
+            Else
+                Dim offsetStr = $"{di.RVA:X4}"
+                Dim bytesCol = di.Bytes.PadRight(18)
+                Dim mnemonicCol = di.Mnemonic.PadRight(8)
+                sb.AppendLine($"{offsetStr}  {bytesCol}  {mnemonicCol}{di.Operands}")
+            End If
+        Next
+
+        TxtDisasm.Text = sb.ToString()
+        ' Scroll disassembly back to top
+        TxtDisasm.SelectionStart = 0
+        TxtDisasm.ScrollToCaret()
+
+        SetStatus($"{bytes.Length} bytes  |  {instrs.Count} instruction(s)  |  {bitness}-bit",
+                  Drawing.Color.DimGray)
+    End Sub
+
+    ' Accepts all common shellcode hex formats:
+    '   \x48\x31\xf6\x56      (C/Python escape)
+    '   x48x31xf6x56          (no backslash)
+    '   48 31 f6 56            (space-separated)
+    '   48,31,f6,56            (comma-separated)
+    '   0x48,0x31,0xf6         (0x prefix)
+    '   4831f65648             (raw hex run)
+    Private Shared Function TryParseShellcode(input As String,
+                                               ByRef result() As Byte,
+                                               ByRef errMsg As String) As Boolean
+        result = Nothing
+        errMsg = ""
+
+        ' Normalise: strip \x and x prefixes, 0x prefixes, then collect hex digit pairs
+        Dim s = input.Trim()
+
+        ' Replace \xNN or xNN → NN (with optional preceding delimiters)
+        s = System.Text.RegularExpressions.Regex.Replace(s, "\\x([0-9A-Fa-f]{2})", "$1")
+        s = System.Text.RegularExpressions.Regex.Replace(s, "\bx([0-9A-Fa-f]{2})", "$1")
+        s = System.Text.RegularExpressions.Regex.Replace(s, "0x([0-9A-Fa-f]{2})", "$1")
+
+        ' Strip all non-hex characters (spaces, commas, newlines, etc.)
+        s = System.Text.RegularExpressions.Regex.Replace(s, "[^0-9A-Fa-f]", "")
+
+        If s.Length = 0 Then
+            errMsg = "No hex digits found."
+            Return False
+        End If
+        If s.Length Mod 2 <> 0 Then
+            errMsg = $"Odd number of hex digits ({s.Length}) — incomplete byte at end."
+            Return False
+        End If
+
+        Dim bytes(s.Length \ 2 - 1) As Byte
+        Try
+            For i As Integer = 0 To bytes.Length - 1
+                bytes(i) = Convert.ToByte(s.Substring(i * 2, 2), 16)
+            Next
+        Catch ex As Exception
+            errMsg = $"Hex parse error: {ex.Message}"
+            Return False
+        End Try
+
+        result = bytes
+        Return True
+    End Function
+
+    Private Sub SetStatus(msg As String, color As Drawing.Color)
+        If LblStatus Is Nothing Then Return
+        LblStatus.Text = msg
+        LblStatus.ForeColor = color
+    End Sub
+
+    Protected Overrides Sub OnShown(e As EventArgs)
+        MyBase.OnShown(e)
+        ' Apply splitter constraints now that the container has its real pixel width.
+        Dim sc = Controls.OfType(Of SplitContainer)().FirstOrDefault()
+        If sc IsNot Nothing Then
+            sc.Panel1MinSize = 150
+            sc.Panel2MinSize = 150
+            sc.SplitterDistance = CInt(sc.Width * 0.5)
+        End If
+    End Sub
+
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        _disasmTimer.Dispose()
+        MyBase.OnFormClosed(e)
+    End Sub
+
+End Class

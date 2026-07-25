@@ -1,0 +1,784 @@
+Imports System.ComponentModel
+
+Public Class HexEditorForm
+
+    ' Either a HexFileProvider (file-backed) or a HexMemoryProvider (byte array).
+    ' Both expose GetRow, WriteBytes, TotalRows, HasUnsavedEdits, and Dispose.
+    ' We store them as Object and dispatch via TypeOf so we don't need a shared
+    ' interface (avoids modifying HexFileProvider's public surface).
+    Private _provider As Object      ' HexFileProvider | HexMemoryProvider | Nothing
+    Private _isMemoryMode As Boolean ' True when loaded from a live memory snapshot
+    ' True when the buffer has no writable backing (memory view loaded with
+    ' processId = 0, e.g. a snippet's transient output buffer). Suppresses the
+    ' "Edit Bytes..." context menu so we don't prompt the user with the live-
+    ' patch confirmation for a write that would silently no-op.
+    Private _isReadOnly As Boolean
+    Private Const BytesPerRow As Integer = 16
+
+    ' ── Public entry points ──────────────────────────────────────────────────
+
+    Public Sub LoadFile(filePath As String)
+        If String.IsNullOrWhiteSpace(filePath) Then
+            AppUtils.Log("Hex Editor: No file path provided.")
+            Return
+        End If
+
+        If Not System.IO.File.Exists(filePath) Then
+            AppUtils.Log($"Hex Editor: File not found: {filePath}")
+            Return
+        End If
+
+        _isMemoryMode = False
+        _isReadOnly = False
+        TextBoxFilename.Text = filePath
+        Dim fileBytes As Long = New System.IO.FileInfo(filePath).Length
+        Me.Text = $"Hex Editor — {System.IO.Path.GetFileName(filePath)}  ({fileBytes:#,0} bytes)"
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            OpenHexFile(filePath)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Sub
+
+    ' Loads a raw byte array from a live memory region into the hex editor.
+    ' baseAddress is the virtual address of data(0) in the target process,
+    ' used as the starting value for the Offset column.
+    ' processId is the PID of the source process; edits will be written live
+    ' via WriteProcessMemory.  Pass 0 to disable live write-back.
+    Public Sub LoadBytes(data() As Byte,
+                         Optional title As String = "",
+                         Optional baseAddress As Long = 0,
+                         Optional processId As Integer = 0)
+        If data Is Nothing OrElse data.Length = 0 Then
+            AppUtils.Log("Hex Editor: No data provided.")
+            Return
+        End If
+
+        _isMemoryMode = True
+        ' No live process to write back to → treat the view as read-only. This
+        ' covers e.g. a snippet's transient output buffer where editing bytes
+        ' would only mutate an in-memory copy that dies with the form.
+        _isReadOnly = (processId = 0)
+        TextBoxFilename.Text = If(String.IsNullOrEmpty(title), $"<memory>  ({data.Length} bytes)", title)
+        Dim displayTitle As String = If(String.IsNullOrEmpty(title), "Memory Region", title)
+        Dim readOnlySuffix As String = If(_isReadOnly, "  [read-only]", "")
+        Me.Text = $"Hex Editor — {displayTitle}  ({data.Length:#,0} bytes){readOnlySuffix}"
+
+        DataGridView1.Visible = True
+
+        DisposeProvider()
+        ClearByteSelection()
+
+        Dim mp As New HexMemoryProvider(data, BytesPerRow, baseAddress, processId)
+        _provider = mp
+
+        If mp.TotalRows > Integer.MaxValue Then
+            AppUtils.Log("Hex Editor: Region is too large for full-row virtualization.")
+            Return
+        End If
+
+        DataGridView1.RowCount = CInt(mp.TotalRows)
+        DataGridView1.Refresh()
+
+        AppUtils.Log($"Hex Editor: Loaded {data.Length} bytes into memory view.")
+    End Sub
+
+    ' Scroll the grid to a specific byte offset and highlight length bytes
+    ' starting there. Offset is a 0-based index into the currently-loaded
+    ' buffer — not a virtual address, so callers looking at PE RVAs must
+    ' translate first (PeInspector.RvaToOffset). Clamps silently to the
+    ' provider's total length; a 0/negative offset scrolls to the top.
+    ' No-op if no data is loaded.
+    Public Sub SeekToOffset(offset As Long, Optional length As Integer = 1)
+        If _provider Is Nothing Then Return
+        Dim total As Long = ProviderTotalLength()
+        If total <= 0 Then Return
+        If offset < 0 Then offset = 0
+        If offset >= total Then offset = total - 1
+        If length < 1 Then length = 1
+        If offset + length > total Then length = CInt(total - offset)
+
+        Dim targetRow As Integer = CInt(offset \ BytesPerRow)
+        If targetRow < 0 Then targetRow = 0
+        If targetRow >= DataGridView1.RowCount Then targetRow = DataGridView1.RowCount - 1
+
+        ' Same linear-byte-index space the mouse-drag selection uses, so the
+        ' existing CellPainting highlight applies without any special case.
+        _selAnchorByte = offset
+        _selCurrentByte = offset + length - 1
+
+        Try
+            ' Scroll so the target row sits about a third of the way down the
+            ' visible area — same feel as most editors' "Go to line": the hit
+            ' isn't glued to the top edge, and there's a little context above.
+            Dim displayed As Integer = DataGridView1.DisplayedRowCount(includePartialRow:=False)
+            Dim padding As Integer = Math.Max(0, displayed \ 3)
+            Dim firstRow As Integer = Math.Max(0, targetRow - padding)
+            If firstRow < DataGridView1.RowCount Then
+                DataGridView1.FirstDisplayedScrollingRowIndex = firstRow
+            End If
+            ' Move the current cell so keyboard focus lands at the target,
+            ' but leave the grid's own multi-cell selection off — the custom
+            ' paint we drew above is doing the highlight.
+            Dim col As Integer = HexColStart + CInt(offset Mod BytesPerRow)
+            If col >= 0 AndAlso col < DataGridView1.ColumnCount Then
+                DataGridView1.CurrentCell = DataGridView1.Rows(targetRow).Cells(col)
+            End If
+        Catch
+        End Try
+
+        DataGridView1.Invalidate()
+    End Sub
+
+    Private Sub SetupGrid()
+        With DataGridView1
+            .Font = New Font("Consolas", 10)
+            .CellBorderStyle = DataGridViewCellBorderStyle.None
+            .AllowUserToResizeColumns = False
+
+            .Columns.Clear()
+
+            .Columns.Add("Offset", "Offset")
+            For i As Integer = 0 To BytesPerRow - 1
+                .Columns.Add($"Byte{i}", i.ToString("X1"))
+            Next
+            For i As Integer = 0 To BytesPerRow - 1
+                .Columns.Add($"Ascii{i}", i.ToString("X1"))
+            Next
+
+            .Columns("Offset").Width = 150
+            For i As Integer = 0 To BytesPerRow - 1
+                .Columns($"Byte{i}").Width = 26
+                .Columns($"Byte{i}").HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter
+            Next
+            For i As Integer = 0 To BytesPerRow - 1
+                .Columns($"Ascii{i}").Width = 16
+                .Columns($"Ascii{i}").HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter
+            Next
+
+            ' Thicker dividers mark the boundary between the three panes
+            ' (Offset | Hex | ASCII) now that ASCII is itself many columns.
+            .Columns("Offset").DividerWidth = 1
+            .Columns($"Byte{BytesPerRow - 1}").DividerWidth = 1
+
+            ' We no longer rely on the grid's own selection model for the
+            ' highlight (see DataGridView1_CellPainting) — only for click/drag
+            ' hit-testing — so disable its native multi-cell rectangle select
+            ' to avoid two competing visuals.
+            .SelectionMode = DataGridViewSelectionMode.CellSelect
+            .MultiSelect = False
+        End With
+
+        ' Context menu for editing
+        Dim ctx As New ContextMenuStrip()
+        Dim editItem As New ToolStripMenuItem("Edit Bytes...")
+        AddHandler editItem.Click, AddressOf EditBytes_Click
+        ctx.Items.Add(editItem)
+
+        ' "Resolve as API hash…" — treats the current selection (or the
+        ' 4 bytes at the cursor if nothing is selected) as a 32-bit LE hash
+        ' and opens the resolver with it prefilled.  Available in read-only
+        ' views too, since resolving a constant doesn't need write access.
+        Dim hashItem As New ToolStripMenuItem("Resolve as API hash…")
+        AddHandler hashItem.Click, AddressOf ResolveAsApiHash_Click
+        ctx.Items.Add(hashItem)
+
+        AddHandler ctx.Opening, AddressOf DgvContextMenu_Opening
+        DataGridView1.ContextMenuStrip = ctx
+    End Sub
+
+    ' ── Continuous byte-range selection ──────────────────────────────────────
+    '
+    ' DataGridView's built-in CellSelect mode only supports rectangular
+    ' multi-cell selection (same column range on every row), which can't
+    ' represent "byte 5 of row 2 through byte 3 of row 5" — a hex editor needs
+    ' a linear/staircase range instead (rest of the first row, full middle
+    ' rows, start of the last row). So selection is tracked here as two plain
+    ' linear byte indices (row * BytesPerRow + column) rather than through the
+    ' grid's own .Selected state, and the highlight is custom-painted in
+    ' DataGridView1_CellPainting based on whether a cell's linear index falls
+    ' between them. This also means selection survives scrolling/virtualization
+    ' for free — no per-cell flags to maintain, just two Long values.
+
+    Private _selAnchorByte As Long = -1   ' linear byte index where the selection started
+    Private _selCurrentByte As Long = -1  ' linear byte index of the other end of the selection
+    Private _isDraggingSelection As Boolean = False
+
+    ' Column ranges for the two selectable panes. Both map onto the same
+    ' linear byte-index space so a selection drawn from either pane (or
+    ' dragged from one into the other) highlights consistently in both —
+    ' that's what lets clicking/dragging in the ASCII pane work exactly
+    ' like clicking/dragging in the Hex pane.
+    Private Const HexColStart As Integer = 1
+    Private Const HexColEnd As Integer = BytesPerRow
+    Private Const AsciiColStart As Integer = BytesPerRow + 1
+    Private Const AsciiColEnd As Integer = BytesPerRow * 2
+
+    Private Function IsByteColumn(columnIndex As Integer) As Boolean
+        Return (columnIndex >= HexColStart AndAlso columnIndex <= HexColEnd) OrElse
+               (columnIndex >= AsciiColStart AndAlso columnIndex <= AsciiColEnd)
+    End Function
+
+    Private Function CellToByteIndex(rowIndex As Integer, columnIndex As Integer) As Long
+        If columnIndex >= HexColStart AndAlso columnIndex <= HexColEnd Then
+            Return CLng(rowIndex) * BytesPerRow + (columnIndex - HexColStart)
+        ElseIf columnIndex >= AsciiColStart AndAlso columnIndex <= AsciiColEnd Then
+            Return CLng(rowIndex) * BytesPerRow + (columnIndex - AsciiColStart)
+        Else
+            Return -1
+        End If
+    End Function
+
+    Private Sub ClearByteSelection()
+        _selAnchorByte = -1
+        _selCurrentByte = -1
+        DataGridView1.Invalidate()
+    End Sub
+
+    Private Sub DataGridView1_MouseDown(sender As Object, e As MouseEventArgs) Handles DataGridView1.MouseDown
+        If e.Button <> MouseButtons.Left Then Return
+        Dim hit = DataGridView1.HitTest(e.X, e.Y)
+
+        ' Row-header click — convenience shortcut to select an entire row's
+        ' worth of bytes in one click, same as the old full-row selection.
+        If hit.RowIndex >= 0 AndAlso hit.ColumnIndex = -1 Then
+            Dim rowStart As Long = CLng(hit.RowIndex) * BytesPerRow
+            Dim rowEnd As Long = rowStart + BytesPerRow - 1
+            If (Control.ModifierKeys And Keys.Shift) = Keys.Shift AndAlso _selAnchorByte >= 0 Then
+                _selCurrentByte = If(rowEnd >= _selAnchorByte, rowEnd, rowStart)
+            Else
+                _selAnchorByte = rowStart
+                _selCurrentByte = rowEnd
+            End If
+            _isDraggingSelection = True
+            DataGridView1.ClearSelection()
+            DataGridView1.Invalidate()
+            Return
+        End If
+
+        If hit.RowIndex < 0 OrElse Not IsByteColumn(hit.ColumnIndex) Then
+            ' Click outside both panes (Offset, headers, blank area) — clear selection.
+            ClearByteSelection()
+            Return
+        End If
+
+        Dim byteIdx As Long = CellToByteIndex(hit.RowIndex, hit.ColumnIndex)
+
+        If (Control.ModifierKeys And Keys.Shift) = Keys.Shift AndAlso _selAnchorByte >= 0 Then
+            _selCurrentByte = byteIdx   ' extend the existing selection
+        Else
+            _selAnchorByte = byteIdx    ' start a brand-new selection
+            _selCurrentByte = byteIdx
+        End If
+
+        _isDraggingSelection = True
+        DataGridView1.ClearSelection()
+        DataGridView1.Invalidate()
+    End Sub
+
+    Private Sub DataGridView1_MouseMove(sender As Object, e As MouseEventArgs) Handles DataGridView1.MouseMove
+        If Not _isDraggingSelection Then Return
+
+        Dim hit = DataGridView1.HitTest(e.X, e.Y)
+        If hit.RowIndex < 0 Then Return
+
+        ' Clamp to the combined Hex+Ascii range so dragging into the Offset
+        ' column (or slightly past the grid edge) still extends sensibly,
+        ' and dragging from one pane straight into the other just works —
+        ' there's no gap column between them.
+        Dim col As Integer = hit.ColumnIndex
+        If col < HexColStart Then
+            col = HexColStart
+        ElseIf col > AsciiColEnd Then
+            col = AsciiColEnd
+        End If
+
+        Dim byteIdx As Long = CellToByteIndex(hit.RowIndex, col)
+        If byteIdx <> _selCurrentByte Then
+            _selCurrentByte = byteIdx
+            DataGridView1.Invalidate()
+        End If
+    End Sub
+
+    Private Sub DataGridView1_MouseUp(sender As Object, e As MouseEventArgs) Handles DataGridView1.MouseUp
+        _isDraggingSelection = False
+    End Sub
+
+    Private Sub DataGridView1_CellPainting(sender As Object, e As DataGridViewCellPaintingEventArgs) Handles DataGridView1.CellPainting
+        If e.RowIndex < 0 OrElse Not IsByteColumn(e.ColumnIndex) OrElse _selAnchorByte < 0 Then
+            Return
+        End If
+
+        Dim byteIdx As Long = CellToByteIndex(e.RowIndex, e.ColumnIndex)
+        Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+        Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
+        If byteIdx < lo OrElse byteIdx > hi Then Return
+
+        ' Manual paint: fill, draw the value in white for contrast, outline.
+        Using highlightBrush As New SolidBrush(Color.FromArgb(0, 120, 215))
+            e.Graphics.FillRectangle(highlightBrush, e.CellBounds)
+        End Using
+
+        Dim text As String = If(e.Value?.ToString(), "")
+        Using fmt As New StringFormat() With {.Alignment = StringAlignment.Center, .LineAlignment = StringAlignment.Center}
+            e.Graphics.DrawString(text, e.CellStyle.Font, Brushes.White, e.CellBounds, fmt)
+        End Using
+
+        Using borderPen As New Pen(Color.FromArgb(0, 90, 180))
+            e.Graphics.DrawRectangle(borderPen, e.CellBounds.X, e.CellBounds.Y,
+                                      e.CellBounds.Width - 1, e.CellBounds.Height - 1)
+        End Using
+
+        e.Handled = True
+    End Sub
+
+    Private Sub DgvContextMenu_Opening(sender As Object, e As System.ComponentModel.CancelEventArgs)
+        ' Suppress entirely if no data is loaded — there is nothing sensible
+        ' any menu item can do.  Otherwise show the menu and per-item enable
+        ' state is decided by the individual handlers (Edit Bytes needs both
+        ' a selection and a writable backing; Resolve as API hash only needs
+        ' the buffer to exist).
+        If _provider Is Nothing Then
+            e.Cancel = True
+            Return
+        End If
+        Dim menu As ContextMenuStrip = CType(sender, ContextMenuStrip)
+        For Each item As ToolStripItem In menu.Items
+            Select Case item.Text
+                Case "Edit Bytes..."
+                    item.Enabled = (_selAnchorByte >= 0 AndAlso Not _isReadOnly)
+                Case "Resolve as API hash…"
+                    item.Enabled = True
+            End Select
+        Next
+    End Sub
+
+    ' Reads up to 4 bytes at the current selection (or the cursor if the
+    ' selection is a single byte), reassembles them as a little-endian
+    ' UInt32, and hands that to the API-hash resolver as a preset target.
+    ' Little-endian because that's how a stored 32-bit constant appears in
+    ' memory on x86/x64 — matches how the user actually sees hashes embedded
+    ' in shellcode.
+    Private Sub ResolveAsApiHash_Click(sender As Object, e As EventArgs)
+        If _provider Is Nothing Then Return
+
+        Dim seed As String = ""
+        If _selAnchorByte >= 0 Then
+            Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+            Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
+            Dim count As Integer = CInt(Math.Min(4L, hi - lo + 1))
+            Dim buf(3) As Byte
+            For i As Integer = 0 To count - 1
+                Dim linear As Long = lo + i
+                Dim r As Integer = CInt(linear \ BytesPerRow)
+                Dim c As Integer = CInt(linear Mod BytesPerRow)
+                Dim rd As HexRow = GetRowFromProvider(r)
+                buf(i) = If(c < rd.Bytes.Length, rd.Bytes(c), CByte(0))
+            Next
+            Dim v As UInteger = BitConverter.ToUInt32(buf, 0)
+            seed = $"0x{v:X8}"
+        End If
+
+        ProcessActions.ShowApiHashResolver(Me, "", seed, -1)
+    End Sub
+
+    Private Sub EditBytes_Click(sender As Object, e As EventArgs)
+        If _provider Is Nothing OrElse _selAnchorByte < 0 Then Return
+        If _isReadOnly Then
+            AppUtils.Log("Hex Editor: This buffer has no writable target — edits are disabled.")
+            Return
+        End If
+
+        Dim loByte As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+        Dim hiByte As Long = Math.Max(_selAnchorByte, _selCurrentByte)
+        Dim byteCount As Integer = CInt(hiByte - loByte + 1)
+
+        ' The first selected byte's row tells us the absolute offset/address
+        ' to start writing at — its Offset cell plus the in-row column gives
+        ' the exact byte, same idea as before but now works for any byte,
+        ' not just row 0 of a selection.
+        Dim firstRow As Integer = CInt(loByte \ BytesPerRow)
+        Dim firstCol As Integer = CInt(loByte Mod BytesPerRow)
+
+        Dim firstOffsetStr As String = DataGridView1.Rows(firstRow).Cells("Offset").Value?.ToString().Trim()
+        Dim rowOffset As Long
+        If Not Long.TryParse(firstOffsetStr, Globalization.NumberStyles.HexNumber,
+                             Globalization.CultureInfo.InvariantCulture, rowOffset) Then
+            AppUtils.Log($"Hex Editor: Could not parse row offset '{firstOffsetStr}'.")
+            Return
+        End If
+        Dim offset As Long = rowOffset + firstCol
+
+        ' Read the current bytes for the selected range straight from the
+        ' provider (not the grid's display text), so a selection that starts
+        ' or ends mid-row still gets exactly the right bytes.
+        Dim currentBytes(byteCount - 1) As Byte
+        For i As Integer = 0 To byteCount - 1
+            Dim linearIdx As Long = loByte + i
+            Dim r As Integer = CInt(linearIdx \ BytesPerRow)
+            Dim c As Integer = CInt(linearIdx Mod BytesPerRow)
+            Dim rd As HexRow = GetRowFromProvider(r)
+            currentBytes(i) = If(c < rd.Bytes.Length, rd.Bytes(c), 0)
+        Next
+
+        ' How many bytes actually exist from this offset to the end of the
+        ' file/memory region. HexEditDialog uses this to flag an over-long
+        ' edit with a specific, actionable message instead of letting the
+        ' write fail later on a generic "exceeds boundaries" exception.
+        ' loByte is always a 0-based index into the provider data, which is
+        ' what we need here. In memory mode `offset` is an absolute virtual
+        ' address, so ProviderTotalLength() - offset would underflow to a
+        ' large negative and Math.Max would clamp it to 0.
+        Dim maxAvailable As Long = Math.Max(0L, ProviderTotalLength() - loByte)
+
+        Using dlg As New HexEditDialog(offset, currentBytes, maxAvailable)
+            If dlg.ShowDialog(Me) = DialogResult.OK Then
+
+                ' Warn before patching live process memory — this cannot be undone.
+                If _isMemoryMode Then
+                    Dim confirm As DialogResult = MessageBox.Show(
+                        Me,
+                        $"Write {dlg.EditedBytes.Length} byte(s) to 0x{offset:X16} in the live process?{vbCrLf}{vbCrLf}" &
+                        "This patches process memory directly and cannot be undone.",
+                        "Confirm Memory Patch",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning)
+                    If confirm <> DialogResult.Yes Then Return
+                End If
+
+                Try
+                    WriteBytesToProvider(offset, dlg.EditedBytes)
+                    ' Invalidate every row touched by the write (the byte count
+                    ' may have changed from the original selection length).
+                    Dim lastWrittenRow As Integer = CInt((loByte + Math.Max(1, dlg.EditedBytes.Length) - 1) \ BytesPerRow)
+                    For r As Integer = firstRow To lastWrittenRow
+                        DataGridView1.InvalidateRow(r)
+                    Next
+                    Dim dest As String = If(_isMemoryMode, "live process memory", "file")
+                    AppUtils.Log($"[+] Wrote {dlg.EditedBytes.Length} byte(s) to 0x{offset:X16} in {dest}.")
+                Catch ex As Exception
+                    AppUtils.Log($"[-] Hex Editor: Write failed at 0x{offset:X16}: {ex.Message}")
+                End Try
+            End If
+        End Using
+    End Sub
+
+    Private Sub OpenFileButton_Click(sender As Object, e As EventArgs) Handles OpenFileButton.Click
+        Using ofd As New OpenFileDialog()
+            ofd.Title = "Open file"
+            ofd.Filter = "All Files (*.*)|*.*"
+
+            If ofd.ShowDialog(Me) = DialogResult.OK Then
+                LoadFile(ofd.FileName)
+            End If
+        End Using
+    End Sub
+
+    Private Sub OpenHexFile(path As String)
+        DisposeProvider()
+        ClearByteSelection()
+
+        Dim fp As New HexFileProvider(path, BytesPerRow)
+        _provider = fp
+
+        ' DataGridView.RowCount is Integer, so this works well for many large files.
+        ' For extremely huge files, a page-based UI would be better.
+        If fp.TotalRows > Integer.MaxValue Then
+            AppUtils.Log("Hex Editor: File is too large for full-row virtualization in DataGridView.")
+            Return
+        End If
+
+        DataGridView1.RowCount = CInt(fp.TotalRows)
+        DataGridView1.Refresh()
+    End Sub
+
+    Private Sub DataGridView1_CellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs) Handles DataGridView1.CellValueNeeded
+        If _provider Is Nothing Then Return
+
+        Dim rowData As HexRow = GetRowFromProvider(e.RowIndex)
+
+        If e.ColumnIndex = 0 Then
+            e.Value = rowData.OffsetText
+        ElseIf e.ColumnIndex >= HexColStart AndAlso e.ColumnIndex <= HexColEnd Then
+            Dim byteCol As Integer = e.ColumnIndex - HexColStart
+            e.Value = If(byteCol < rowData.Bytes.Length, rowData.Bytes(byteCol).ToString("X2"), "")
+        ElseIf e.ColumnIndex >= AsciiColStart AndAlso e.ColumnIndex <= AsciiColEnd Then
+            Dim asciiCol As Integer = e.ColumnIndex - AsciiColStart
+            If asciiCol < rowData.Bytes.Length Then
+                Dim b As Byte = rowData.Bytes(asciiCol)
+                ' Strict printable ASCII only (0x20-0x7E).  Matches AppUtils.BytesToAscii,
+                ' so what the ASCII column shows lines up with what a copy-out via the
+                ' provider produces.  Bytes 0xA0-0xFF used to render as Latin-1 chars
+                ' (ÿ, þ, ë, etc.) but those are meaningless glyphs on binary data and
+                ' two of them (0xA0 NBSP, 0xAD soft hyphen) rendered as invisible slots.
+                Dim ch As Char = If(b >= 32 AndAlso b <= 126, ChrW(b), "."c)
+                e.Value = ch.ToString()
+            Else
+                e.Value = ""
+            End If
+        End If
+    End Sub
+
+    ' ── Provider dispatch helpers ────────────────────────────────────────────
+
+    'Routes GetRow to whichever provider type is currently loaded.</summary>
+    Private Function GetRowFromProvider(rowIndex As Long) As HexRow
+        If TypeOf _provider Is HexFileProvider Then
+            Return DirectCast(_provider, HexFileProvider).GetRow(rowIndex)
+        ElseIf TypeOf _provider Is HexMemoryProvider Then
+            Return DirectCast(_provider, HexMemoryProvider).GetRow(rowIndex)
+        End If
+        Return New HexRow(0, "", "")
+    End Function
+
+    'Routes WriteBytes to whichever provider type is currently loaded.</summary>
+    Private Sub WriteBytesToProvider(offset As Long, data() As Byte)
+        If TypeOf _provider Is HexFileProvider Then
+            DirectCast(_provider, HexFileProvider).WriteBytes(offset, data)
+        ElseIf TypeOf _provider Is HexMemoryProvider Then
+            DirectCast(_provider, HexMemoryProvider).WriteBytes(offset, data)
+        End If
+    End Sub
+
+    'Returns HasUnsavedEdits for whichever provider type is currently loaded.</summary>
+    Private Function ProviderHasUnsavedEdits() As Boolean
+        If TypeOf _provider Is HexFileProvider Then
+            Return DirectCast(_provider, HexFileProvider).HasUnsavedEdits
+        ElseIf TypeOf _provider Is HexMemoryProvider Then
+            Return DirectCast(_provider, HexMemoryProvider).HasUnsavedEdits
+        End If
+        Return False
+    End Function
+
+    'Returns the total addressable length (FileLength or DataLength) for
+    'whichever provider type is currently loaded. Used to tell HexEditDialog
+    'how many bytes are actually available from a given offset, so it can
+    'reject an over-long edit with a specific message instead of letting the
+    'whole multi-row write fail later on a generic out-of-range exception.</summary>
+    Private Function ProviderTotalLength() As Long
+        If TypeOf _provider Is HexFileProvider Then
+            Return DirectCast(_provider, HexFileProvider).FileLength
+        ElseIf TypeOf _provider Is HexMemoryProvider Then
+            Return DirectCast(_provider, HexMemoryProvider).DataLength
+        End If
+        Return 0
+    End Function
+
+    'Disposes whichever provider is currently loaded and clears the field.</summary>
+    Private Sub DisposeProvider()
+        If TypeOf _provider Is HexFileProvider Then
+            DirectCast(_provider, HexFileProvider).Dispose()
+        ElseIf TypeOf _provider Is HexMemoryProvider Then
+            DirectCast(_provider, HexMemoryProvider).Dispose()
+        End If
+        _provider = Nothing
+    End Sub
+
+    Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
+        If _provider IsNot Nothing Then
+            If ProviderHasUnsavedEdits() Then
+                If _isMemoryMode Then
+                    AppUtils.Log("Hex editor closed. All edits were written directly to process memory.")
+                Else
+                    AppUtils.Log("Hex editor closed. All edits were written directly to the file.")
+                End If
+            End If
+            DisposeProvider()
+        End If
+        MyBase.OnFormClosing(e)
+    End Sub
+
+    ' Briefly hides the grid during a live resize to avoid the flicker/redraw
+    ' storm DataGridView produces while its columns are being re-measured.
+    Private Sub Form4_ResizeBegin(sender As Object, e As EventArgs) Handles Me.ResizeBegin
+        DataGridView1.Visible = False
+    End Sub
+
+    Private Sub Form4_ResizeEnd(sender As Object, e As EventArgs) Handles Me.ResizeEnd
+        DataGridView1.Visible = True
+    End Sub
+
+    Private Sub Form4_Load(sender As Object, e As EventArgs) Handles Me.Load
+        EnableDoubleBuffering(DataGridView1)
+        SetupGrid()
+    End Sub
+End Class
+
+' ---------------------------------------------------------------------------
+' HexEditDialog — lightweight in-code dialog, no designer file required.
+'
+' Edits a single contiguous run of bytes starting at a given absolute offset.
+' Shown as one multi-line TextBox of space-separated hex pairs, pre-filled
+' with the current bytes. The byte count may be changed by adding/removing
+' pairs. On OK, the parsed bytes are exposed via EditedBytes.
+'
+' This used to show one TextBox per selected row (selection was whole-row
+' only). Now that Form4 tracks a continuous byte range instead of whole rows,
+' a single textbox is simpler and more natural — there's no row structure
+' left to mirror.
+' ---------------------------------------------------------------------------
+Public Class HexEditDialog
+    Inherits Form
+
+    ' Absolute file offset / virtual address of the first byte being edited.
+    Private ReadOnly _offset As Long
+
+    ' Byte count of the original selection — used only to flag a count
+    ' mismatch in the status label, not to constrain input.
+    Private ReadOnly _originalByteCount As Integer
+
+    ' Maximum number of bytes the caller can actually accept (e.g. remaining
+    ' file/memory-region length from _offset). Long.MaxValue means unlimited.
+    Private ReadOnly _maxTotalBytes As Long
+
+    Private _txtBytes As TextBox
+    Private _lblStatus As Label
+    Private _btnOk As Button
+    Private _btnCancel As Button
+
+    <Browsable(False)>
+    <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
+    Public Property EditedBytes() As Byte()
+
+    ' Layout constants
+    Private Const DlgWidth As Integer = 700
+    Private Const TxtBoxHeight As Integer = 90
+
+    Public Sub New(offset As Long, currentBytes() As Byte,
+                   Optional maxTotalBytes As Long = Long.MaxValue)
+        _offset = offset
+        _originalByteCount = currentBytes.Length
+        _maxTotalBytes = maxTotalBytes
+        InitDialog(currentBytes)
+    End Sub
+
+    Private Sub InitDialog(currentBytes() As Byte)
+        Me.Text = $"Edit Bytes — {_originalByteCount} byte(s) at 0x{_offset:X8}"
+        Me.FormBorderStyle = FormBorderStyle.FixedDialog
+        Me.MaximizeBox = False
+        Me.MinimizeBox = False
+        Me.StartPosition = FormStartPosition.CenterParent
+        Me.AutoScaleMode = AutoScaleMode.Dpi   ' let the OS scale device pixels so the dialog is the right size at any DPI
+        Me.Font = New Font("Consolas", 10)
+
+        ' ── header label ─────────────────────────────────────────────────────
+        Dim lblHeader As New Label() With {
+            .Text = "Edit bytes (space-separated hex pairs) — you may add or remove bytes:",
+            .AutoSize = False,
+            .Size = New Size(DlgWidth - 24, 20),
+            .Location = New Point(12, 12)
+        }
+
+        ' ── single textbox holding the whole contiguous run ──────────────────
+        Dim hexString As String = String.Join(" ", currentBytes.Select(Function(b) b.ToString("X2")))
+
+        _txtBytes = New TextBox() With {
+            .Location = New Point(12, 38),
+            .Size = New Size(DlgWidth - 24, TxtBoxHeight),
+            .Multiline = True,
+            .ScrollBars = ScrollBars.Vertical,
+            .Text = hexString,
+            .CharacterCasing = CharacterCasing.Upper,
+            .WordWrap = True
+        }
+        AddHandler _txtBytes.TextChanged, AddressOf Txt_TextChanged
+
+        ' ── status label ──────────────────────────────────────────────────────
+        Dim statusTop As Integer = 38 + TxtBoxHeight + 8
+        _lblStatus = New Label() With {
+            .Location = New Point(12, statusTop),
+            .Size = New Size(DlgWidth - 24, 20),
+            .Text = ""
+        }
+
+        ' ── buttons ──────────────────────────────────────────────────────────
+        Dim btnTop As Integer = statusTop + 26
+        _btnOk = New Button() With {
+            .Text = "Write",
+            .DialogResult = DialogResult.None,
+            .Location = New Point(DlgWidth - 225, btnTop),
+            .Size = New Size(100, 28)
+        }
+        AddHandler _btnOk.Click, AddressOf BtnOk_Click
+
+        _btnCancel = New Button() With {
+            .Text = "Cancel",
+            .DialogResult = DialogResult.Cancel,
+            .Location = New Point(DlgWidth - 115, btnTop),
+            .Size = New Size(100, 28)
+        }
+
+        Me.ClientSize = New Size(DlgWidth, btnTop + 38)
+        Me.Controls.AddRange({lblHeader, _txtBytes, _lblStatus, _btnOk, _btnCancel})
+        Me.AcceptButton = _btnOk
+        Me.CancelButton = _btnCancel
+
+        RefreshStatus()
+    End Sub
+
+    ' ── hex parsing helper ──────────────────────────────────────────────────
+
+    Private Function TryParseHex(input As String, ByRef bytes() As Byte) As Boolean
+        Dim tokens = input.Trim().Split(New Char() {" "c, ControlChars.Cr, ControlChars.Lf, ControlChars.Tab},
+                                         StringSplitOptions.RemoveEmptyEntries)
+        If tokens.Length = 0 Then Return False
+
+        Dim result(tokens.Length - 1) As Byte
+        For i As Integer = 0 To tokens.Length - 1
+            Dim b As Byte
+            If Not Byte.TryParse(tokens(i), Globalization.NumberStyles.HexNumber, Nothing, b) Then
+                Return False
+            End If
+            result(i) = b
+        Next
+        bytes = result
+        Return True
+    End Function
+
+    ' ── live validation ───────────────────────────────────────────────────────
+
+    Private Sub Txt_TextChanged(sender As Object, e As EventArgs)
+        RefreshStatus()
+    End Sub
+
+    Private Sub RefreshStatus()
+        Dim parsed() As Byte = Nothing
+        If Not TryParseHex(_txtBytes.Text, parsed) Then
+            _lblStatus.Text = "Invalid hex — use space-separated pairs (e.g. 4D 5A 90)"
+            _lblStatus.ForeColor = Color.Firebrick
+        ElseIf parsed.Length > _maxTotalBytes Then
+            _lblStatus.Text = $"{parsed.Length} byte(s) entered, but only {_maxTotalBytes} byte(s) are available from this offset"
+            _lblStatus.ForeColor = Color.Firebrick
+        Else
+            Dim note As String = If(parsed.Length <> _originalByteCount, $" (selection was {_originalByteCount})", "")
+            _lblStatus.Text = $"{parsed.Length} byte(s) — valid{note}"
+            _lblStatus.ForeColor = Color.Green
+        End If
+    End Sub
+
+    ' ── commit ───────────────────────────────────────────────────────────────
+
+    Private Sub BtnOk_Click(sender As Object, e As EventArgs)
+        Dim parsed() As Byte = Nothing
+        If Not TryParseHex(_txtBytes.Text, parsed) Then
+            AppUtils.Log("Hex Editor: Invalid hex input — please fix before writing.")
+            Return
+        End If
+
+        If parsed.Length > _maxTotalBytes Then
+            AppUtils.Log(
+                $"Hex Editor: {parsed.Length} byte(s) entered but only {_maxTotalBytes} byte(s) " &
+                "are available from this offset to the end of the file/region.")
+            Return
+        End If
+
+        If parsed.Length <> _originalByteCount Then
+            AppUtils.Log($"Hex Editor: Entered {parsed.Length} byte(s), selection was {_originalByteCount}. Writing {parsed.Length} byte(s).")
+        End If
+
+        EditedBytes = parsed
+        Me.DialogResult = DialogResult.OK
+        Me.Close()
+    End Sub
+End Class

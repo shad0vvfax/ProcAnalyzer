@@ -1,0 +1,189 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <RootNamespace>ProcAnalyzer</RootNamespace>
+    <AssemblyName>ProcAnalyzer</AssemblyName>
+    <UseWindowsForms>true</UseWindowsForms>
+    <StartupObject>ProcAnalyzer.MainAppForm</StartupObject>
+    <MyType>WindowsForms</MyType>
+    <OptionExplicit>On</OptionExplicit>
+    <OptionCompare>Binary</OptionCompare>
+    <OptionStrict>Off</OptionStrict>
+    <OptionInfer>On</OptionInfer>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
+    <AssemblyTitle>ProcAnalyzer</AssemblyTitle>
+    <Title>$(AssemblyTitle)</Title>
+    <ApplicationManifest>My Project\app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <WarningsAsErrors></WarningsAsErrors>
+    <NoWarn>41999,42016,42020,42021,42022</NoWarn>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
+    <WarningsAsErrors></WarningsAsErrors>
+    <NoWarn>41999,42016,42020,42021,42022</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Iced" Version="1.21.0" />
+    <PackageReference Include="WinForms.DataVisualization" Version="1.10.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <Import Include="Microsoft.VisualBasic" />
+    <Import Include="System" />
+    <Import Include="System.Collections" />
+    <Import Include="System.Collections.Generic" />
+    <Import Include="System.Data" />
+    <Import Include="System.Drawing" />
+    <Import Include="System.Diagnostics" />
+    <Import Include="System.Windows.Forms" />
+    <Import Include="System.Linq" />
+    <Import Include="System.Xml.Linq" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="ApiHashResolver.vb" />
+    <Compile Include="ApiHashResolverForm.vb" />
+    <Compile Include="SehChainViewer.vb" />
+    <Compile Include="AppUtils.vb" />
+    <Compile Include="CompileAndRun.vb" />
+    <Compile Include="ExportReverser.vb" />
+    <Compile Include="DebugStringCaptureForm.vb" />
+    <Compile Include="BreakpointManager.vb" />
+    <Compile Include="DebugSession.vb" />
+    <Compile Include="DebuggerForm.vb" />
+    <Compile Include="HexEditorForm.Designer.vb">
+      <DependentUpon>HexEditorForm.vb</DependentUpon>
+    </Compile>
+    <Compile Include="HexEditorForm.vb" />
+    <Compile Include="HexDiffViewerForm.vb" />
+    <Compile Include="DisassemblerForm.Designer.vb">
+      <DependentUpon>DisassemblerForm.vb</DependentUpon>
+    </Compile>
+    <Compile Include="DisassemblerForm.vb">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="HexFileProvider.vb" />
+    <Compile Include="MainAppForm.vb" />
+    <Compile Include="MainAppForm.Designer.vb">
+      <DependentUpon>MainAppForm.vb</DependentUpon>
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="DisplayForm.Designer.vb">
+      <DependentUpon>DisplayForm.vb</DependentUpon>
+    </Compile>
+    <Compile Include="DisplayForm.vb" />
+    <Compile Include="SnippetCallForm.Designer.vb">
+      <DependentUpon>SnippetCallForm.vb</DependentUpon>
+    </Compile>
+    <Compile Include="SnippetCallForm.vb" />
+    <Compile Include="HandleEnumerator.vb" />
+    <Compile Include="NativeMethods.vb" />
+    <Compile Include="PipeAlpcEnumerator.vb" />
+    <Compile Include="EtwPacketCapture.vb" />
+    <Compile Include="EtwPacketCaptureForm.vb" />
+    <Compile Include="PktMonCapture.vb" />
+    <Compile Include="PktMonCaptureForm.vb" />
+    <Compile Include="PcapNgWriter.vb" />
+    <Compile Include="PktMonRealtime.vb" />
+    <Compile Include="PacketFilter.vb" />
+    <Compile Include="ApiTracer.vb" />
+    <Compile Include="ApiTraceForm.vb" />
+    <Compile Include="WaitChain.vb" />
+    <Compile Include="WaitChainForm.vb" />
+    <Compile Include="VehViewer.vb" />
+    <Compile Include="SehViewer.vb" />
+    <Compile Include="ProcessActions.vb" />
+    <Compile Include="XExeAndXDll.vb" />
+    <Compile Include="MalwareScanner.vb" />
+    <Compile Include="MalwareScanReportForm.vb" />
+    <Compile Include="BatchScanForm.vb" />
+    <Compile Include="YaraEngine.vb" />
+    <Compile Include="MitigationsProbe.vb" />
+    <Compile Include="StolenHandlesForm.vb" />
+    <Compile Include="MsvcLocator.vb" />
+    <Compile Include="My Project\Settings.Designer.vb">
+      <DesignTimeSharedInput>True</DesignTimeSharedInput>
+      <AutoGen>True</AutoGen>
+      <DependentUpon>Settings.settings</DependentUpon>
+    </Compile>
+    <Compile Include="PeChartsForm.vb" />
+    <Compile Include="PeInspector.vb" />
+    <Compile Include="ShellcodeInputForm.vb" />
+    <Compile Include="SnippetTemplateBuilder.vb" />
+    <Compile Include="SyscallViewerForm.vb" />
+    <Compile Include="SymbolResolver.vb" />
+    <Compile Include="WinApiFlags.vb" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="ApiTraceForm.resx" />
+    <EmbeddedResource Include="DebuggerForm.resx" />
+    <EmbeddedResource Include="DebugStringCaptureForm.resx" />
+    <EmbeddedResource Include="EtwPacketCaptureForm.resx" />
+    <EmbeddedResource Include="MainAppForm.resx">
+      <DependentUpon>MainAppForm.vb</DependentUpon>
+      <SubType>Designer</SubType>
+    </EmbeddedResource>
+    <EmbeddedResource Include="DisplayForm.resx">
+      <DependentUpon>DisplayForm.vb</DependentUpon>
+    </EmbeddedResource>
+    <EmbeddedResource Include="SnippetCallForm.resx">
+      <DependentUpon>SnippetCallForm.vb</DependentUpon>
+    </EmbeddedResource>
+    <EmbeddedResource Include="HexEditorForm.resx">
+      <DependentUpon>HexEditorForm.vb</DependentUpon>
+    </EmbeddedResource>
+    <EmbeddedResource Include="DisassemblerForm.resx">
+      <DependentUpon>DisassemblerForm.vb</DependentUpon>
+    </EmbeddedResource>
+    <EmbeddedResource Include="MalwareScanReportForm.resx" />
+    <EmbeddedResource Include="ShellcodeInputForm.resx" />
+    <EmbeddedResource Include="SyscallViewerForm.resx" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="app.config" />
+    <None Include="packages.config" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="My Project\Settings.settings">
+      <CustomToolNamespace>My</CustomToolNamespace>
+      <Generator>SettingsSingleFileGenerator</Generator>
+      <LastGenOutput>Settings.Designer.vb</LastGenOutput>
+    </None>
+  </ItemGroup>
+  <!--
+    Mirror ProjectDir\Includes → TargetDir\Includes on every build.  Renamed
+    or removed source files get pruned from the output; changed files get
+    replaced; unchanged files (importantly: the live-loaded dbghelp.dll and
+    symsrv.dll that the running app holds open) are left alone so the build
+    doesn't fail when the app is running.
+
+    "Wipe and recopy" was the first shape and it broke exactly that case —
+    RemoveDir on Includes\ hit dbghelp.dll's file lock and failed the whole
+    build.  The three-item-group dance below is the MSBuild-idiomatic way to
+    express "sync/mirror" without shelling out to robocopy.
+
+    NOTE: symbols\ is excluded from the destination enumeration below —
+    DbgHelp's symsrv populates that subtree at runtime with downloaded PDBs
+    and none of them exist in source.  Without this exclusion every build
+    would flag every cached PDB as "stale" and delete it, defeating the
+    whole point of the on-disk PDB cache (users would re-download every
+    priority module's PDB on every attach after every build).
+  -->
+  <Target Name="CopyIncludes" AfterTargets="Build">
+    <ItemGroup>
+      <IncludesFiles Include="$(ProjectDir)Includes\**\*" />
+      <DestIncludesFiles Include="$(TargetDir)Includes\**\*" Exclude="$(TargetDir)Includes\symbols\**\*" />
+      <!-- What the destination SHOULD contain, computed by mapping every source path into TargetDir. -->
+      <_ExpectedDestFiles Include="@(IncludesFiles->'$(TargetDir)Includes\%(RecursiveDir)%(Filename)%(Extension)')" />
+      <!-- Anything in the destination that isn't in _ExpectedDestFiles is stale and gets pruned. -->
+      <_StaleDestFiles Include="@(DestIncludesFiles)" Exclude="@(_ExpectedDestFiles)" />
+    </ItemGroup>
+    <Delete Files="@(_StaleDestFiles)" ContinueOnError="true" />
+    <Copy SourceFiles="@(IncludesFiles)" DestinationFiles="@(IncludesFiles->'$(TargetDir)Includes\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+</Project>
