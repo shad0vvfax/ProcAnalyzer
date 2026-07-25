@@ -98,6 +98,7 @@
     <Compile Include="VehViewer.vb" />
     <Compile Include="SehViewer.vb" />
     <Compile Include="ProcessActions.vb" />
+    <Compile Include="ProcessMonitorForm.vb" />
     <Compile Include="XExeAndXDll.vb" />
     <Compile Include="MalwareScanner.vb" />
     <Compile Include="MalwareScanReportForm.vb" />

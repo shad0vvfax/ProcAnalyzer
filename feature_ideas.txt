@@ -17,7 +17,5 @@ ISSUES/IDEAS:
 
 -can we make this more like x64dbg or other debuggers? load all the assembly and step through as we go?
 
--add a process monitor window. include selected processes and display things like cpu utilization, mem usage, gpu usage, etc.
-
 
 

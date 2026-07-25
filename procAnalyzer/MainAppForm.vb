@@ -464,6 +464,8 @@ Public Class MainAppForm
             Return
         End If
 
+        menu.Items.Add("Monitor Selected (Live)", Nothing, AddressOf Dgv1Menu_MonitorSelected)
+        menu.Items.Add(New ToolStripSeparator())
         menu.Items.Add("View Token Info", Nothing, AddressOf Dgv1Menu_ViewToken)
         menu.Items.Add("View Windows", Nothing, AddressOf Dgv1Menu_ViewWindows)
         menu.Items.Add("View Heap Blocks", Nothing, AddressOf Dgv1Menu_ViewHeap)
@@ -515,6 +517,19 @@ Public Class MainAppForm
         Dim pid As Integer
         Return If(Integer.TryParse(pidObj.ToString(), pid), pid, -1)
     End Function
+
+    Private Sub Dgv1Menu_MonitorSelected(sender As Object, e As EventArgs)
+        Dim pids As New List(Of Integer)
+        For Each row As DataGridViewRow In Dgv1.SelectedRows
+            Dim pid As Integer
+            If Integer.TryParse(Convert.ToString(row.Cells(0).Value), pid) AndAlso pid > 0 Then
+                pids.Add(pid)
+            End If
+        Next
+        If pids.Count = 0 Then Return
+        Dim f = ProcessMonitorForm.ShowOrReuse(Me)
+        f.AddPids(pids)
+    End Sub
 
     Private Sub Dgv1Menu_ViewToken(sender As Object, e As EventArgs)
         Dim pid = GetDgv1Pid()
