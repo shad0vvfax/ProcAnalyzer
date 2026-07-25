@@ -118,6 +118,8 @@
     <Compile Include="SnippetTemplateBuilder.vb" />
     <Compile Include="SyscallViewerForm.vb" />
     <Compile Include="SymbolResolver.vb" />
+    <Compile Include="Unpacker.vb" />
+    <Compile Include="UnpackerForm.vb" />
     <Compile Include="WinApiFlags.vb" />
   </ItemGroup>
   <ItemGroup>

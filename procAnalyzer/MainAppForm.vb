@@ -828,6 +828,22 @@ Public Class MainAppForm
         frm.Show()
     End Sub
 
+    ' Runtime unpacker.  Prefills the PID from the currently selected process
+    ' in the main grid so the analyst doesn't have to re-type it; if nothing
+    ' is selected they can enter one manually inside the form.
+    Private Sub ToolStripMenuItemUnpacker_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemUnpacker.Click
+        Dim presetPid As UInteger = 0UI
+        If Dgv1.CurrentRow IsNot Nothing AndAlso Dgv1.CurrentRow.Index >= 0 Then
+            Dim pidObj = Dgv1.CurrentRow.Cells(0).Value
+            If pidObj IsNot Nothing Then
+                Dim tmp As UInteger
+                If UInteger.TryParse(pidObj.ToString(), tmp) Then presetPid = tmp
+            End If
+        End If
+        Dim f As New UnpackerForm(presetPid)
+        ShowChildForm(f)
+    End Sub
+
     Private Sub ToolStripMenuItemReloadYaraRules_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemReloadYaraRules.Click
         YaraEngine.ReloadDefaultRules()
         AppUtils.Log("YARA rule cache dropped — the next malware scan will re-compile from disk.")

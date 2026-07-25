@@ -46,6 +46,7 @@ Partial Class MainAppForm
         ToolStripMenuItemDiffFiles = New ToolStripMenuItem()
         ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
         ToolStripMenuItemBatchScan = New ToolStripMenuItem()
+        ToolStripMenuItemUnpacker = New ToolStripMenuItem()
         ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripButtonAsAdmin = New ToolStripMenuItem()
         ToolStripMenuItemReloadYaraRules = New ToolStripMenuItem()
@@ -204,7 +205,7 @@ Partial Class MainAppForm
         ' ToolStripDropDownButtonMore
         ' 
         ToolStripDropDownButtonMore.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemDiffFiles, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
+        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemDiffFiles, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemUnpacker, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
         ToolStripDropDownButtonMore.Image = CType(resources.GetObject("ToolStripDropDownButtonMore.Image"), Image)
         ToolStripDropDownButtonMore.ImageTransparentColor = Color.Magenta
         ToolStripDropDownButtonMore.Name = "ToolStripDropDownButtonMore"
@@ -234,7 +235,13 @@ Partial Class MainAppForm
         ToolStripMenuItemBatchScan.Name = "ToolStripMenuItemBatchScan"
         ToolStripMenuItemBatchScan.Size = New Size(341, 34)
         ToolStripMenuItemBatchScan.Text = "Batch Malware Scan.."
-        ' 
+        '
+        ' ToolStripMenuItemUnpacker
+        '
+        ToolStripMenuItemUnpacker.Name = "ToolStripMenuItemUnpacker"
+        ToolStripMenuItemUnpacker.Size = New Size(341, 34)
+        ToolStripMenuItemUnpacker.Text = "Unpacker..."
+        '
         ' ToolStripSeparator4
         ' 
         ToolStripSeparator4.Name = "ToolStripSeparator4"
@@ -367,6 +374,7 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemDiffFiles As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemPktMonCapture As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemBatchScan As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemUnpacker As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemReloadYaraRules As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemAbout As ToolStripMenuItem
     Friend WithEvents ToolStripButtonDebug As ToolStripButton

@@ -1,0 +1,1268 @@
+' Runtime unpacker.  Reads a mapped PE image out of a running process and
+' rewrites its headers so the on-disk layout mirrors the in-memory layout
+' (Scylla / OllyDump style, "memory-aligned").  Output is a PE that opens
+' cleanly in a disassembler with unpacked code visible.
+'
+' What this module DOES:
+'   • Enumerates loaded modules in the target (Toolhelp32).
+'   • Reads a module's PE headers + every section's virtual bytes.
+'   • Rebuilds the file: each section's PointerToRawData := VirtualAddress
+'     and SizeOfRawData := VirtualSize.  FileAlignment is bumped to match
+'     SectionAlignment so raw offsets stay legal.
+'   • Optionally patches AddressOfEntryPoint to a caller-supplied OEP RVA.
+'
+' IAT reconstruction (RebuildImports below):
+'   • Scans the dumped file for pointer-aligned runs of "either a pointer
+'     into a loaded module OR zero" — those runs are IAT candidates.
+'   • Each contiguous run is assumed to belong to a single DLL (matches how
+'     linkers lay out IATs: per-DLL blocks separated by sentinel nulls).
+'     Runs with mixed DLLs get a warning and are dropped.
+'   • For each DLL group, resolves each pointer to (export name, ordinal)
+'     via that module's on-disk PE export table (PeInspector.ParsePe).
+'   • Appends a new ".idata2" section holding IMAGE_IMPORT_DESCRIPTOR[] +
+'     per-DLL IMAGE_THUNK_DATA[] (OriginalFirstThunk) + IMAGE_IMPORT_BY_NAME
+'     records + DLL name strings.  FirstThunk points at the ORIGINAL in-image
+'     IAT VA so existing code that reads `[rip+iat_offset]` still hits the
+'     slots the loader writes fresh function pointers into.
+'   • Points DataDirectory[IMPORT] at the new descriptors.
+'
+' What this module does NOT do (yet):
+'   • Automatic OEP finding — the caller passes an OEP RVA (0 = keep the
+'     header's existing AddressOfEntryPoint).
+'   • Relocation adjustment — the dump is captured at the module's actual
+'     in-memory base, so its RVAs are correct as-is.  If the target was
+'     ASLR-rebased the dump will still open, but its ImageBase field will
+'     be the runtime base, not the original preferred base.  Tools cope.
+'
+' Threading: all P/Invokes here are synchronous per-call and take the
+' caller's hProcess as-is.  The caller is responsible for making sure the
+' target is stopped (via DebugSession) or otherwise quiescent — dumping a
+' live packer mid-decrypt would capture inconsistent bytes.
+
+Option Strict On
+Option Infer On
+
+Imports System.IO
+Imports System.Runtime.InteropServices
+Imports System.Text
+
+Public Module Unpacker
+
+    ' ── P/Invoke ──────────────────────────────────────────────────────────────
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function ReadProcessMemory(hProcess As IntPtr,
+                                        lpBaseAddress As IntPtr,
+                                        lpBuffer As Byte(),
+                                        nSize As IntPtr,
+                                        ByRef lpNumberOfBytesRead As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function VirtualQueryEx(hProcess As IntPtr,
+                                     lpAddress As IntPtr,
+                                     ByRef lpBuffer As MEMORY_BASIC_INFORMATION,
+                                     dwLength As IntPtr) As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function CreateToolhelp32Snapshot(dwFlags As UInteger, th32ProcessID As UInteger) As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True, CharSet:=CharSet.Auto)>
+    Private Function Module32First(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True, CharSet:=CharSet.Auto)>
+    Private Function Module32Next(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function CloseHandle(hObject As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function VirtualProtectEx(hProcess As IntPtr,
+                                       lpAddress As IntPtr,
+                                       dwSize As UIntPtr,
+                                       flNewProtect As UInteger,
+                                       ByRef lpflOldProtect As UInteger) As Boolean
+    End Function
+
+    Private Const PAGE_GUARD As UInteger = &H100UI
+    Private Const PAGE_NOACCESS As UInteger = &H1UI
+    Private Const MEM_COMMIT As UInteger = &H1000UI
+
+    Private ReadOnly INVALID_HANDLE_VALUE As New IntPtr(-1)
+    Private Const TH32CS_SNAPMODULE As UInteger = &H8UI
+    Private Const TH32CS_SNAPMODULE32 As UInteger = &H10UI
+
+    <StructLayout(LayoutKind.Sequential, CharSet:=CharSet.Auto)>
+    Private Structure MODULEENTRY32
+        Public dwSize As UInteger
+        Public th32ModuleID As UInteger
+        Public th32ProcessID As UInteger
+        Public GlblcntUsage As UInteger
+        Public ProccntUsage As UInteger
+        Public modBaseAddr As IntPtr
+        Public modBaseSize As UInteger
+        Public hModule As IntPtr
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=256)>
+        Public szModule As String
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=260)>
+        Public szExePath As String
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure MEMORY_BASIC_INFORMATION
+        Public BaseAddress As IntPtr
+        Public AllocationBase As IntPtr
+        Public AllocationProtect As UInteger
+        Public RegionSize As IntPtr
+        Public State As UInteger
+        Public Protect As UInteger
+        Public Type As UInteger
+    End Structure
+
+    ' ── Public types ──────────────────────────────────────────────────────────
+
+    Public Class LoadedModule
+        Public Property BaseAddress As IntPtr
+        Public Property Size As UInteger
+        Public Property ShortName As String = ""     ' "kernel32.dll"
+        Public Property FullPath As String = ""      ' "C:\Windows\System32\kernel32.dll"
+
+        Public Overrides Function ToString() As String
+            Return $"{ShortName}  base=0x{BaseAddress.ToInt64():X}  size=0x{Size:X}"
+        End Function
+    End Class
+
+    ' What the caller hands us.  hProcess must have at minimum PROCESS_VM_READ
+    ' and PROCESS_QUERY_INFORMATION.  moduleBase is the load address of the
+    ' module to dump (main EXE base for whole-program unpack; individual DLL
+    ' bases for module-level dumps).
+    Public Class UnpackTarget
+        Public Property ProcessHandle As IntPtr
+        Public Property Pid As UInteger
+        Public Property ModuleBase As IntPtr
+        Public Property ModuleShortName As String = ""     ' cosmetic, for logs
+    End Class
+
+    Public Class DumpOptions
+        Public Property OutputPath As String = ""
+        ' 0 means "keep whatever AddressOfEntryPoint is already in the mapped
+        ' image".  For an unpacker this is normally the OEP that the caller
+        ' found via manual stepping or the auto-OEP watcher, expressed as an
+        ' RVA relative to ModuleBase.
+        Public Property OepRva As UInteger = 0UI
+        ' When True the IMPORT + IAT data directories in the dumped header
+        ' are zeroed.  Packers usually leave garbage there after decrypting;
+        ' zeroing means a downstream IAT-rebuild pass has a clean slate,
+        ' and even without one the dump is less likely to crash a tool that
+        ' tries to walk the (bogus) import table.
+        Public Property ZeroImportDirectories As Boolean = True
+    End Class
+
+    Public Class DumpResult
+        Public Property Success As Boolean
+        Public Property OutputPath As String = ""
+        Public Property BytesWritten As Long
+        Public Property ErrorMessage As String = ""
+        Public Property Warnings As New List(Of String)()
+        Public Property Log As New List(Of String)()
+
+        ' Populated from the mapped-header parse — useful for the UI to
+        ' echo back "dumped 6 sections, 0x84000 bytes, entry 0x1240".
+        Public Property SectionCount As Integer
+        Public Property SizeOfImage As UInteger
+        Public Property EntryPointRva As UInteger
+    End Class
+
+    ' ── Module enumeration ────────────────────────────────────────────────────
+
+    ' Toolhelp32 snapshot of every module currently mapped into the target.
+    ' Includes the main EXE (first entry) and every DLL, native + WOW64.
+    ' Deduped by base address — Toolhelp32 with SNAPMODULE|SNAPMODULE32 on
+    ' a WOW64 process returns the same module twice (once per bitness view),
+    ' which would otherwise show as duplicate rows in the picker.
+    Public Function EnumerateLoadedModules(pid As UInteger) As List(Of LoadedModule)
+        Dim result As New List(Of LoadedModule)()
+        Dim seenBases As New HashSet(Of Long)()
+        Dim snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, pid)
+        If snap = INVALID_HANDLE_VALUE Then Return result
+        Try
+            Dim me32 As New MODULEENTRY32()
+            me32.dwSize = CUInt(Marshal.SizeOf(GetType(MODULEENTRY32)))
+            If Module32First(snap, me32) Then
+                Do
+                    Dim baseKey = me32.modBaseAddr.ToInt64()
+                    If seenBases.Add(baseKey) Then
+                        result.Add(New LoadedModule() With {
+                            .BaseAddress = me32.modBaseAddr,
+                            .Size = me32.modBaseSize,
+                            .ShortName = If(me32.szModule, ""),
+                            .FullPath = If(me32.szExePath, "")
+                        })
+                    End If
+                    me32.dwSize = CUInt(Marshal.SizeOf(GetType(MODULEENTRY32)))
+                Loop While Module32Next(snap, me32)
+            End If
+        Finally
+            CloseHandle(snap)
+        End Try
+        Return result
+    End Function
+
+    ' ── Public entry: dump a module's memory image to a PE file ───────────────
+
+    Public Function DumpModule(target As UnpackTarget, options As DumpOptions) As DumpResult
+        Dim r As New DumpResult()
+        r.OutputPath = options.OutputPath
+
+        If target Is Nothing OrElse target.ProcessHandle = IntPtr.Zero Then
+            r.ErrorMessage = "invalid target (null or zero process handle)"
+            Return r
+        End If
+        If target.ModuleBase = IntPtr.Zero Then
+            r.ErrorMessage = "invalid target (zero module base)"
+            Return r
+        End If
+        If String.IsNullOrWhiteSpace(options.OutputPath) Then
+            r.ErrorMessage = "output path required"
+            Return r
+        End If
+
+        r.Log.Add($"Dumping module {target.ModuleShortName} @ 0x{target.ModuleBase.ToInt64():X} from PID {target.Pid}")
+
+        ' Step 1 — pull enough of the PE header to see e_lfanew, NT signature,
+        ' file header, optional header, section table.  4 KB is comfortably
+        ' more than any legitimate SizeOfHeaders; if the packer trashed the
+        ' headers we're beyond salvage anyway.
+        Const HEADER_PROBE As Integer = 4096
+        Dim headerBuf = ReadRemoteBestEffort(target.ProcessHandle, target.ModuleBase, HEADER_PROBE)
+        If headerBuf.Length < 64 Then
+            r.ErrorMessage = $"could not read PE header at 0x{target.ModuleBase.ToInt64():X} (only got {headerBuf.Length} bytes)"
+            Return r
+        End If
+
+        ' Step 2 — parse the mapped header enough to know the section table.
+        Dim parsed As MappedHeader = Nothing
+        Dim parseErr = ParseMappedHeader(headerBuf, parsed)
+        If parseErr <> "" Then
+            r.ErrorMessage = "header parse: " & parseErr
+            Return r
+        End If
+
+        r.Log.Add($"PE machine=0x{parsed.Machine:X4}  sections={parsed.Sections.Count}  " &
+                  $"sizeOfImage=0x{parsed.SizeOfImage:X}  sectionAlign=0x{parsed.SectionAlignment:X}  " &
+                  $"fileAlign=0x{parsed.FileAlignment:X}")
+        r.SectionCount = parsed.Sections.Count
+        r.SizeOfImage = parsed.SizeOfImage
+
+        ' Step 3 — read every section's virtual bytes from the target.
+        ' Best-effort per section: if a section straddles an uncommitted
+        ' page the read of that page returns zeros, but the rest of the
+        ' section still comes through.  We record any short-reads as
+        ' warnings so the user knows.
+        Dim sectionBytes As New Dictionary(Of Integer, Byte())()
+        For i = 0 To parsed.Sections.Count - 1
+            Dim sec = parsed.Sections(i)
+            If sec.VirtualSize = 0UI Then
+                sectionBytes(i) = Array.Empty(Of Byte)()
+                Continue For
+            End If
+            Dim va = New IntPtr(target.ModuleBase.ToInt64() + CLng(sec.VirtualAddress))
+            Dim bytes = ReadRemoteBestEffort(target.ProcessHandle, va, CInt(sec.VirtualSize))
+            sectionBytes(i) = bytes
+            If bytes.Length < CInt(sec.VirtualSize) Then
+                r.Warnings.Add($"section {sec.Name}: only read {bytes.Length}/{sec.VirtualSize} bytes " &
+                                $"(likely partially uncommitted or paged out)")
+            End If
+        Next
+
+        ' Step 4 — build the output buffer.  Memory-aligned means:
+        '   • FileAlignment is bumped to SectionAlignment (usually 0x1000)
+        '     so raw offsets are legal at page granularity.
+        '   • Each section's PointerToRawData := VirtualAddress.
+        '   • Each section's SizeOfRawData := VirtualSize (padded up to
+        '     the new FileAlignment).
+        '   • Total file size = max(section end offset) rounded up.
+        Dim newFileAlign As UInteger = parsed.SectionAlignment
+        If newFileAlign = 0UI Then newFileAlign = &H1000UI
+
+        Dim totalSize As UInteger = parsed.SizeOfHeaders
+        For i = 0 To parsed.Sections.Count - 1
+            Dim sec = parsed.Sections(i)
+            If sec.VirtualSize = 0UI Then Continue For
+            Dim end_ = AlignUp(sec.VirtualAddress + sec.VirtualSize, newFileAlign)
+            If end_ > totalSize Then totalSize = end_
+        Next
+        ' Pad header region up to first section too.
+        Dim firstSectionVa As UInteger = UInteger.MaxValue
+        For Each s In parsed.Sections
+            If s.VirtualAddress > 0UI AndAlso s.VirtualAddress < firstSectionVa Then
+                firstSectionVa = s.VirtualAddress
+            End If
+        Next
+        If firstSectionVa <> UInteger.MaxValue AndAlso totalSize < firstSectionVa Then
+            totalSize = firstSectionVa
+        End If
+
+        Dim output(CInt(totalSize) - 1) As Byte
+
+        ' Copy the mapped headers into the output.  We only own the first
+        ' HEADER_PROBE bytes we read; if SizeOfHeaders somehow exceeds
+        ' that we clamp.  Anything past our probe zero-fills, which is
+        ' the same as what SizeOfHeaders padding would look like on disk.
+        Dim headerCopyLen = CInt(Math.Min(CUInt(headerBuf.Length),
+                                          Math.Min(parsed.SizeOfHeaders, totalSize)))
+        Buffer.BlockCopy(headerBuf, 0, output, 0, headerCopyLen)
+
+        ' Copy each section into the output at its VirtualAddress.
+        For i = 0 To parsed.Sections.Count - 1
+            Dim sec = parsed.Sections(i)
+            Dim data = sectionBytes(i)
+            If data.Length = 0 Then Continue For
+            Dim dstOff = CInt(sec.VirtualAddress)
+            Dim copyLen = Math.Min(data.Length, output.Length - dstOff)
+            If copyLen > 0 Then Buffer.BlockCopy(data, 0, output, dstOff, copyLen)
+        Next
+
+        ' Step 5 — patch the header inside the output buffer:
+        '   • FileAlignment := new alignment
+        '   • Section table entries' PointerToRawData/SizeOfRawData rewritten
+        '   • AddressOfEntryPoint set if caller supplied an OEP
+        '   • Import/IAT directories zeroed if requested
+        PatchOutputHeader(output, parsed, newFileAlign, options, r)
+
+        ' Step 6 — write to disk.
+        Try
+            File.WriteAllBytes(options.OutputPath, output)
+        Catch ex As Exception
+            r.ErrorMessage = "write failed: " & ex.Message
+            Return r
+        End Try
+
+        r.BytesWritten = output.LongLength
+        r.EntryPointRva = If(options.OepRva <> 0UI, options.OepRva, parsed.AddressOfEntryPoint)
+        r.Success = True
+        r.Log.Add($"Wrote {r.BytesWritten:N0} bytes to {options.OutputPath}  entryRVA=0x{r.EntryPointRva:X}")
+        Return r
+    End Function
+
+    ' ── Internals ─────────────────────────────────────────────────────────────
+
+    ' Best-effort remote read that walks the request page-by-page.  A single
+    ' ReadProcessMemory over an unmapped region returns False with zero bytes
+    ' transferred, giving up the whole request; splitting by page means one
+    ' bad page only zeros itself while the rest of the buffer stays valid.
+    ' Returns a buffer of exactly the requested length.  Gaps are zero-filled.
+    Private Function ReadRemoteBestEffort(hProcess As IntPtr, addr As IntPtr, size As Integer) As Byte()
+        If size <= 0 Then Return Array.Empty(Of Byte)()
+        Dim out(size - 1) As Byte
+        Const PAGE As Integer = &H1000
+        Dim off As Integer = 0
+        Dim base_ As Long = addr.ToInt64()
+        While off < size
+            Dim pageStart = base_ + off
+            Dim pageOff = CInt(pageStart And (PAGE - 1))
+            Dim chunk = Math.Min(PAGE - pageOff, size - off)
+            Dim buf(chunk - 1) As Byte
+            Dim readBytes As IntPtr = IntPtr.Zero
+            If ReadProcessMemory(hProcess, New IntPtr(pageStart), buf, New IntPtr(chunk), readBytes) Then
+                Dim got = readBytes.ToInt32()
+                If got > 0 Then Buffer.BlockCopy(buf, 0, out, off, got)
+            End If
+            off += chunk
+        End While
+        Return out
+    End Function
+
+    ' Round v up to the next multiple of align.  align must be a power of two.
+    Private Function AlignUp(v As UInteger, align As UInteger) As UInteger
+        If align = 0UI Then Return v
+        Return (v + (align - 1UI)) And Not (align - 1UI)
+    End Function
+
+    ' ── Header parsing (minimum we need to drive the dump) ────────────────────
+
+    Private Class MappedSection
+        Public Name As String = ""
+        Public VirtualSize As UInteger
+        Public VirtualAddress As UInteger
+        Public SizeOfRawData As UInteger
+        Public PointerToRawData As UInteger
+        Public Characteristics As UInteger
+        ' Absolute file offset (within our header buffer) where this section's
+        ' 40-byte header record lives.  Used by PatchOutputHeader to rewrite
+        ' the raw offset/size fields without re-scanning the header.
+        Public HeaderOffset As Integer
+    End Class
+
+    Private Class MappedHeader
+        Public Is64 As Boolean
+        Public NtHeaderOffset As Integer          ' offset of the "PE\0\0" signature
+        Public Machine As UShort
+        Public NumberOfSections As UShort
+        Public SizeOfOptionalHeader As UShort
+        Public OptionalHeaderOffset As Integer    ' start of IMAGE_OPTIONAL_HEADER
+        Public AddressOfEntryPoint As UInteger
+        Public SectionAlignment As UInteger
+        Public FileAlignment As UInteger
+        Public SizeOfImage As UInteger
+        Public SizeOfHeaders As UInteger
+        Public DataDirectoryOffset As Integer     ' offset of directory[0] in the buffer
+        Public NumberOfRvaAndSizes As UInteger
+        Public SectionTableOffset As Integer      ' offset of section headers array
+        Public Sections As New List(Of MappedSection)()
+    End Class
+
+    Private Function ParseMappedHeader(buf As Byte(), ByRef out As MappedHeader) As String
+        out = Nothing
+        If buf.Length < 64 Then Return "buffer < 64 bytes"
+        If buf(0) <> Asc("M"c) OrElse buf(1) <> Asc("Z"c) Then Return "no MZ signature"
+        Dim e_lfanew = BitConverter.ToInt32(buf, &H3C)
+        If e_lfanew < 0 OrElse e_lfanew + 24 > buf.Length Then Return $"bad e_lfanew ({e_lfanew:X})"
+
+        If buf(e_lfanew) <> Asc("P"c) OrElse buf(e_lfanew + 1) <> Asc("E"c) _
+           OrElse buf(e_lfanew + 2) <> 0 OrElse buf(e_lfanew + 3) <> 0 Then
+            Return "no PE signature at e_lfanew"
+        End If
+
+        Dim h As New MappedHeader()
+        h.NtHeaderOffset = e_lfanew
+        Dim fileHdrOff = e_lfanew + 4
+        h.Machine = BitConverter.ToUInt16(buf, fileHdrOff + 0)
+        h.NumberOfSections = BitConverter.ToUInt16(buf, fileHdrOff + 2)
+        h.SizeOfOptionalHeader = BitConverter.ToUInt16(buf, fileHdrOff + 16)
+        h.OptionalHeaderOffset = fileHdrOff + 20
+
+        If h.OptionalHeaderOffset + 2 > buf.Length Then Return "optional header truncated"
+        Dim magic = BitConverter.ToUInt16(buf, h.OptionalHeaderOffset)
+        h.Is64 = (magic = &H20BUS)
+
+        ' IMAGE_OPTIONAL_HEADER offsets we care about (relative to opt hdr start):
+        '   PE32   PE32+
+        '   0x10   0x10   AddressOfEntryPoint (UInt32)
+        '   0x20   0x20   SectionAlignment    (UInt32)
+        '   0x24   0x24   FileAlignment       (UInt32)
+        '   0x38   0x38   SizeOfImage         (UInt32)
+        '   0x3C   0x3C   SizeOfHeaders       (UInt32)
+        '   0x5C   0x6C   NumberOfRvaAndSizes (UInt32)
+        '   0x60   0x70   DataDirectory[0]    (start of array)
+        h.AddressOfEntryPoint = BitConverter.ToUInt32(buf, h.OptionalHeaderOffset + &H10)
+        h.SectionAlignment = BitConverter.ToUInt32(buf, h.OptionalHeaderOffset + &H20)
+        h.FileAlignment = BitConverter.ToUInt32(buf, h.OptionalHeaderOffset + &H24)
+        h.SizeOfImage = BitConverter.ToUInt32(buf, h.OptionalHeaderOffset + &H38)
+        h.SizeOfHeaders = BitConverter.ToUInt32(buf, h.OptionalHeaderOffset + &H3C)
+
+        Dim numDirsOff = h.OptionalHeaderOffset + If(h.Is64, &H6C, &H5C)
+        Dim dirBaseOff = h.OptionalHeaderOffset + If(h.Is64, &H70, &H60)
+        If numDirsOff + 4 > buf.Length Then Return "optional header truncated (rva count)"
+        h.NumberOfRvaAndSizes = BitConverter.ToUInt32(buf, numDirsOff)
+        h.DataDirectoryOffset = dirBaseOff
+
+        h.SectionTableOffset = h.OptionalHeaderOffset + h.SizeOfOptionalHeader
+        If h.SectionTableOffset + h.NumberOfSections * 40 > buf.Length Then
+            Return "section table truncated"
+        End If
+
+        For i = 0 To CInt(h.NumberOfSections) - 1
+            Dim off = h.SectionTableOffset + i * 40
+            Dim s As New MappedSection()
+            s.HeaderOffset = off
+            s.Name = Encoding.ASCII.GetString(buf, off, 8).TrimEnd(ChrW(0))
+            s.VirtualSize = BitConverter.ToUInt32(buf, off + 8)
+            s.VirtualAddress = BitConverter.ToUInt32(buf, off + 12)
+            s.SizeOfRawData = BitConverter.ToUInt32(buf, off + 16)
+            s.PointerToRawData = BitConverter.ToUInt32(buf, off + 20)
+            s.Characteristics = BitConverter.ToUInt32(buf, off + 36)
+            h.Sections.Add(s)
+        Next
+        out = h
+        Return ""
+    End Function
+
+    ' Rewrites the header fields inside the output buffer.  The buffer already
+    ' contains the mapped bytes verbatim; we only touch the specific fields
+    ' that a memory-aligned dump has to correct.  Every write is bounds-checked
+    ' against output.Length so a malformed input can't run off the end.
+    Private Sub PatchOutputHeader(output As Byte(),
+                                    parsed As MappedHeader,
+                                    newFileAlign As UInteger,
+                                    options As DumpOptions,
+                                    r As DumpResult)
+
+        ' FileAlignment := new alignment
+        Dim faOff = parsed.OptionalHeaderOffset + &H24
+        If faOff + 4 <= output.Length Then
+            WriteU32(output, faOff, newFileAlign)
+        End If
+
+        ' AddressOfEntryPoint (if caller provided an OEP)
+        If options.OepRva <> 0UI Then
+            Dim epOff = parsed.OptionalHeaderOffset + &H10
+            If epOff + 4 <= output.Length Then
+                WriteU32(output, epOff, options.OepRva)
+                r.Log.Add($"Patched AddressOfEntryPoint := 0x{options.OepRva:X}")
+            End If
+        End If
+
+        ' Rewrite each section's raw offset and raw size to match virtual.
+        For Each sec In parsed.Sections
+            Dim newRaw As UInteger = sec.VirtualAddress
+            Dim newRawSize As UInteger = AlignUp(sec.VirtualSize, newFileAlign)
+            Dim sizeOff = sec.HeaderOffset + 16
+            Dim ptrOff = sec.HeaderOffset + 20
+            If sizeOff + 4 <= output.Length Then WriteU32(output, sizeOff, newRawSize)
+            If ptrOff + 4 <= output.Length Then WriteU32(output, ptrOff, newRaw)
+        Next
+
+        ' Zero the IMPORT (index 1) and IAT (index 12) data directories.
+        ' Packers routinely leave the mapped IAT populated with resolved
+        ' function pointers rather than the on-disk hint/name table layout;
+        ' shipping that as-is confuses tools worse than an absent directory.
+        ' The IAT-rebuild pass (separate task) will repopulate these.
+        If options.ZeroImportDirectories Then
+            ZeroDirectory(output, parsed, index:=1, r:=r, label:="IMPORT")
+            ZeroDirectory(output, parsed, index:=12, r:=r, label:="IAT")
+            ' Bound imports (11) are also always garbage in a runtime dump.
+            ZeroDirectory(output, parsed, index:=11, r:=r, label:="BOUND_IMPORT")
+        End If
+    End Sub
+
+    Private Sub ZeroDirectory(output As Byte(),
+                                parsed As MappedHeader,
+                                index As Integer,
+                                r As DumpResult,
+                                label As String)
+        If CUInt(index) >= parsed.NumberOfRvaAndSizes Then Return
+        Dim off = parsed.DataDirectoryOffset + index * 8
+        If off + 8 > output.Length Then Return
+        Dim hadRva = BitConverter.ToUInt32(output, off)
+        Dim hadSize = BitConverter.ToUInt32(output, off + 4)
+        If hadRva <> 0UI OrElse hadSize <> 0UI Then
+            WriteU32(output, off, 0UI)
+            WriteU32(output, off + 4, 0UI)
+            r.Log.Add($"Cleared DataDirectory[{index}] {label} (was RVA=0x{hadRva:X}, size=0x{hadSize:X})")
+        End If
+    End Sub
+
+    Private Sub WriteU32(buf As Byte(), offset As Integer, value As UInteger)
+        buf(offset) = CByte(value And &HFFUI)
+        buf(offset + 1) = CByte((value >> 8) And &HFFUI)
+        buf(offset + 2) = CByte((value >> 16) And &HFFUI)
+        buf(offset + 3) = CByte((value >> 24) And &HFFUI)
+    End Sub
+
+    Private Sub WriteU16(buf As Byte(), offset As Integer, value As UShort)
+        buf(offset) = CByte(value And &HFFUS)
+        buf(offset + 1) = CByte((CInt(value) >> 8) And &HFF)
+    End Sub
+
+    Private Sub WriteU64(buf As Byte(), offset As Integer, value As ULong)
+        For i = 0 To 7
+            buf(offset + i) = CByte((value >> (i * 8)) And &HFFUL)
+        Next
+    End Sub
+
+    ' ── IAT scan + rebuild ────────────────────────────────────────────────────
+
+    Public Class RebuildImportsOptions
+        ' If set, only scan pointer slots inside this RVA range for IAT
+        ' candidates.  Zero-Zero means "scan the whole image".  A caller who
+        ' knows the original IAT lived in a specific section (say, from the
+        ' packed file's DataDirectory[IAT] before it was zeroed) can narrow
+        ' this to cut false positives.
+        Public Property ScanStartRva As UInteger = 0UI
+        Public Property ScanEndRva As UInteger = 0UI
+
+        ' Runs shorter than this many valid pointers are ignored.  Two-slot
+        ' runs happen by coincidence far more often than three-slot runs, and
+        ' real IATs almost always have at least a handful.
+        Public Property MinRunLength As Integer = 3
+
+        ' Path to write the rebuilt PE.  If empty, we overwrite dumpFilePath.
+        Public Property OutputPath As String = ""
+    End Class
+
+    Public Class RebuiltImport
+        Public Property Address As ULong        ' absolute pointer value found in the IAT
+        Public Property DllShortName As String = ""
+        Public Property FunctionName As String = ""    ' empty = imported by ordinal
+        Public Property Ordinal As UShort              ' only valid when Name is empty
+        Public Property IsByOrdinal As Boolean
+        Public Property SlotRva As UInteger     ' RVA of the IAT slot in the dumped image
+    End Class
+
+    Public Class RebuildImportsResult
+        Public Property Success As Boolean
+        Public Property OutputPath As String = ""
+        Public Property ErrorMessage As String = ""
+        Public Property Warnings As New List(Of String)()
+        Public Property Log As New List(Of String)()
+
+        Public Property DllsResolved As Integer
+        Public Property FunctionsResolved As Integer
+        Public Property FunctionsUnresolved As Integer
+        Public Property Entries As New List(Of RebuiltImport)()
+    End Class
+
+    ' Absolute-address → (dllShort, exportName-or-empty, ordinal) index built
+    ' from every loaded module's on-disk PE exports.  Forwarders are followed
+    ' one hop then dropped if they still don't resolve — matches how a real
+    ' loader would ultimately land.
+    Private Class ExportIndex
+        Public ReadOnly Table As New Dictionary(Of ULong, ExportHit)()
+        ' Sorted list of (base, endExclusive, shortName) for the "is this a
+        ' pointer into any module at all" fast check that runs on every slot.
+        Public ReadOnly Ranges As New List(Of ModuleRange)()
+
+        Public Function FindModuleFor(addr As ULong) As ModuleRange
+            ' Small N (a few hundred modules max); linear scan is fine.
+            For Each mr In Ranges
+                If addr >= mr.BaseAddr AndAlso addr < mr.EndAddr Then Return mr
+            Next
+            Return Nothing
+        End Function
+    End Class
+
+    Private Class ExportHit
+        Public DllShort As String = ""
+        Public FunctionName As String = ""
+        Public Ordinal As UShort
+        Public IsByOrdinal As Boolean
+    End Class
+
+    Private Class ModuleRange
+        Public BaseAddr As ULong
+        Public EndAddr As ULong
+        Public ShortName As String = ""
+    End Class
+
+    Private Function BuildExportIndex(modules As List(Of LoadedModule),
+                                       log As List(Of String)) As ExportIndex
+        Dim idx As New ExportIndex()
+        For Each m In modules
+            idx.Ranges.Add(New ModuleRange() With {
+                .BaseAddr = CULng(m.BaseAddress.ToInt64()),
+                .EndAddr = CULng(m.BaseAddress.ToInt64()) + CULng(m.Size),
+                .ShortName = m.ShortName
+            })
+            If String.IsNullOrWhiteSpace(m.FullPath) OrElse Not File.Exists(m.FullPath) Then
+                Continue For
+            End If
+            Dim pe As PeInspector.PeFileInfo = Nothing
+            Try
+                pe = PeInspector.ParsePe(m.FullPath)
+            Catch ex As Exception
+                log.Add($"exports: skip {m.ShortName} — parse failed: {ex.Message}")
+                Continue For
+            End Try
+            If pe Is Nothing OrElse Not pe.IsValidPe OrElse pe.ExportDirectory Is Nothing Then Continue For
+            Dim base_ = CULng(m.BaseAddress.ToInt64())
+            For Each fn In pe.ExportDirectory.Functions
+                ' Forwarders don't have a real function-pointer slot at
+                ' base+FunctionRva — the value there points into the string
+                ' table.  Skip: the forwarding target already appears as an
+                ' export in whichever DLL it forwards to, and that entry
+                ' carries the real address we'll match against.
+                If fn.IsForwarder Then Continue For
+                Dim absAddr As ULong = base_ + CULng(fn.FunctionRva)
+                If idx.Table.ContainsKey(absAddr) Then Continue For
+                idx.Table(absAddr) = New ExportHit() With {
+                    .DllShort = m.ShortName,
+                    .FunctionName = If(fn.Name, ""),
+                    .Ordinal = fn.Ordinal,
+                    .IsByOrdinal = String.IsNullOrEmpty(fn.Name)
+                }
+            Next
+        Next
+        log.Add($"exports: indexed {idx.Table.Count} function addresses across {idx.Ranges.Count} modules")
+        Return idx
+    End Function
+
+    ' Reads a pointer-sized value from buf at offset.  Returns 0 if out of
+    ' range so callers can treat truncated tail as "no more pointers".
+    Private Function ReadPointer(buf As Byte(), offset As Integer, is64 As Boolean) As ULong
+        If is64 Then
+            If offset + 8 > buf.Length Then Return 0UL
+            Return BitConverter.ToUInt64(buf, offset)
+        Else
+            If offset + 4 > buf.Length Then Return 0UL
+            Return CULng(BitConverter.ToUInt32(buf, offset))
+        End If
+    End Function
+
+    ' The scan.  Walk every pointer-aligned slot in the requested RVA range.
+    ' A "run" is a stretch of consecutive slots where each is either 0 or a
+    ' pointer into any loaded module.  When we hit a slot that's neither, or
+    ' cross a section boundary, we close the run.  A run qualifies as an IAT
+    ' if it holds ≥ MinRunLength non-zero valid pointers all resolving to the
+    ' SAME module — mixed-DLL runs are dropped with a warning (the standard
+    ' rebuild layout can't represent an interleaved IAT correctly).
+    Private Function ScanForIatRuns(image As Byte(),
+                                     parsed As MappedHeader,
+                                     idx As ExportIndex,
+                                     opts As RebuildImportsOptions,
+                                     warnings As List(Of String),
+                                     log As List(Of String)) As List(Of List(Of RebuiltImport))
+
+        Dim ptrSize As Integer = If(parsed.Is64, 8, 4)
+        Dim result As New List(Of List(Of RebuiltImport))()
+
+        For Each sec In parsed.Sections
+            If sec.VirtualSize = 0UI Then Continue For
+            Dim secStart = sec.VirtualAddress
+            Dim secEnd = sec.VirtualAddress + sec.VirtualSize
+
+            ' Clamp to the caller's RVA window if one was specified.
+            Dim scanStart = secStart
+            Dim scanEnd = secEnd
+            If opts.ScanStartRva <> 0UI OrElse opts.ScanEndRva <> 0UI Then
+                If scanStart < opts.ScanStartRva Then scanStart = opts.ScanStartRva
+                If opts.ScanEndRva <> 0UI AndAlso scanEnd > opts.ScanEndRva Then scanEnd = opts.ScanEndRva
+            End If
+            If scanEnd <= scanStart Then Continue For
+
+            ' Align to pointer boundary.
+            scanStart = AlignUp(scanStart, CUInt(ptrSize))
+
+            Dim runHits As New List(Of RebuiltImport)()
+            Dim runDll As String = Nothing
+            Dim runMixed As Boolean = False
+
+            Dim rva As UInteger = scanStart
+            While CULng(rva) + CULng(ptrSize) <= CULng(scanEnd)
+                Dim fileOff = CInt(rva)  ' memory-aligned dump: raw off = RVA
+                Dim val = ReadPointer(image, fileOff, parsed.Is64)
+
+                If val = 0UL Then
+                    ' Sentinel null — potentially the terminator between two
+                    ' DLL groups.  Keep the run alive across single nulls;
+                    ' close on 2+ consecutive nulls or a bad pointer.
+                    ' Cheapest way to encode that: peek ahead one slot.
+                    Dim peek = ReadPointer(image, fileOff + ptrSize, parsed.Is64)
+                    If peek = 0UL Then
+                        FlushRun(runHits, runDll, runMixed, opts.MinRunLength, result, warnings)
+                        runHits = New List(Of RebuiltImport)()
+                        runDll = Nothing
+                        runMixed = False
+                    End If
+                    ' single null: don't record, don't close, just advance
+                Else
+                    Dim hit As ExportHit = Nothing
+                    If idx.Table.TryGetValue(val, hit) Then
+                        Dim ri As New RebuiltImport() With {
+                            .Address = val,
+                            .DllShortName = hit.DllShort,
+                            .FunctionName = hit.FunctionName,
+                            .Ordinal = hit.Ordinal,
+                            .IsByOrdinal = hit.IsByOrdinal,
+                            .SlotRva = rva
+                        }
+                        If runDll Is Nothing Then
+                            runDll = hit.DllShort
+                        ElseIf Not String.Equals(runDll, hit.DllShort, StringComparison.OrdinalIgnoreCase) Then
+                            runMixed = True
+                        End If
+                        runHits.Add(ri)
+                    Else
+                        ' Non-zero, non-export pointer.  Could be a pointer
+                        ' into some module's data (globals in TLS callbacks,
+                        ' vtable pointers, etc.).  Treat as run terminator.
+                        FlushRun(runHits, runDll, runMixed, opts.MinRunLength, result, warnings)
+                        runHits = New List(Of RebuiltImport)()
+                        runDll = Nothing
+                        runMixed = False
+                    End If
+                End If
+
+                rva += CUInt(ptrSize)
+            End While
+            FlushRun(runHits, runDll, runMixed, opts.MinRunLength, result, warnings)
+        Next
+
+        Dim totalFns = 0
+        For Each g In result : totalFns += g.Count : Next
+        log.Add($"scan: found {result.Count} IAT run(s), {totalFns} function(s) total")
+        Return result
+    End Function
+
+    Private Sub FlushRun(hits As List(Of RebuiltImport),
+                          dll As String,
+                          mixed As Boolean,
+                          minRun As Integer,
+                          out As List(Of List(Of RebuiltImport)),
+                          warnings As List(Of String))
+        If hits.Count < minRun Then Return
+        If mixed Then
+            warnings.Add($"IAT run @ 0x{hits(0).SlotRva:X} spans multiple DLLs — dropped ({hits.Count} entries)")
+            Return
+        End If
+        out.Add(hits)
+    End Sub
+
+    ' Rebuild entry point.  Takes the memory-aligned dump produced by
+    ' DumpModule (or any equivalent file), the module list at dump time, and
+    ' options; writes a new PE with a fresh .idata2 section appended and
+    ' DataDirectory[IMPORT] pointed at it.
+    Public Function RebuildImports(dumpFilePath As String,
+                                    modules As List(Of LoadedModule),
+                                    opts As RebuildImportsOptions) As RebuildImportsResult
+        Dim r As New RebuildImportsResult()
+        r.OutputPath = If(String.IsNullOrWhiteSpace(opts.OutputPath), dumpFilePath, opts.OutputPath)
+
+        If Not File.Exists(dumpFilePath) Then
+            r.ErrorMessage = $"dump not found: {dumpFilePath}"
+            Return r
+        End If
+
+        Dim image As Byte()
+        Try
+            image = File.ReadAllBytes(dumpFilePath)
+        Catch ex As Exception
+            r.ErrorMessage = "read dump: " & ex.Message
+            Return r
+        End Try
+
+        Dim parsed As MappedHeader = Nothing
+        Dim parseErr = ParseMappedHeader(image, parsed)
+        If parseErr <> "" Then
+            r.ErrorMessage = "dump header parse: " & parseErr
+            Return r
+        End If
+        r.Log.Add($"dump: {parsed.Sections.Count} sections, {(If(parsed.Is64, "PE32+", "PE32"))}, sizeOfImage=0x{parsed.SizeOfImage:X}")
+
+        Dim idx = BuildExportIndex(modules, r.Log)
+        If idx.Table.Count = 0 Then
+            r.ErrorMessage = "no exports could be indexed from the supplied modules — cannot resolve imports"
+            Return r
+        End If
+
+        Dim runs = ScanForIatRuns(image, parsed, idx, opts, r.Warnings, r.Log)
+        If runs.Count = 0 Then
+            r.ErrorMessage = "no IAT candidate runs found — dump may already have a valid import table, or the packer's IAT layout doesn't match this scanner's assumptions"
+            Return r
+        End If
+
+        ' Flatten for the result's grand list.
+        For Each g In runs
+            r.Entries.AddRange(g)
+        Next
+        r.FunctionsResolved = r.Entries.Count
+
+        ' Build the descriptor blob for the appended section.
+        Dim blob = BuildImportBlob(runs, parsed.Is64, r)
+
+        ' Append the blob as a new section.  Pick a section RVA + raw offset
+        ' aligned to SectionAlignment / FileAlignment respectively; because
+        ' the dump is memory-aligned we use the same alignment for both.
+        Dim align_ As UInteger = parsed.SectionAlignment
+        If align_ = 0UI Then align_ = &H1000UI
+        Dim newSectionRva As UInteger = AlignUp(parsed.SizeOfImage, align_)
+        Dim newSectionRaw As UInteger = newSectionRva     ' memory-aligned
+        Dim newSectionSize As UInteger = AlignUp(CUInt(blob.Bytes.Length), align_)
+
+        ' Check there's room in the section table for one more entry: the
+        ' section table starts at parsed.SectionTableOffset and each entry
+        ' is 40 bytes.  We also need SizeOfHeaders to still cover the added
+        ' entry.  If not, we bail rather than overwrite following data.
+        Dim newSectionHdrOff = parsed.SectionTableOffset + parsed.Sections.Count * 40
+        If newSectionHdrOff + 40 > CInt(parsed.SizeOfHeaders) Then
+            r.ErrorMessage = "no room for another section header in the dump's SizeOfHeaders region"
+            Return r
+        End If
+
+        ' Grow the file to accommodate the new section's raw bytes.
+        Dim newFileSize As Integer = CInt(newSectionRaw + newSectionSize)
+        ReDim Preserve image(newFileSize - 1)
+
+        ' Rewrite the descriptors' FirstThunk/OriginalFirstThunk RVAs now
+        ' that we know newSectionRva (offsets inside blob were emitted
+        ' relative to blob start).
+        RelocateBlobRvas(blob, image, newSectionRva)
+
+        ' Copy the blob into the new section's raw slot.
+        Buffer.BlockCopy(blob.Bytes, 0, image, CInt(newSectionRaw), blob.Bytes.Length)
+
+        ' Emit the new section header.  Name ".idata2" (7 chars, fits in 8).
+        Dim nameBytes = New Byte(7) {}
+        Dim asName = Encoding.ASCII.GetBytes(".idata2")
+        Array.Copy(asName, nameBytes, asName.Length)
+        Array.Copy(nameBytes, 0, image, newSectionHdrOff, 8)
+        WriteU32(image, newSectionHdrOff + 8, CUInt(blob.Bytes.Length))      ' VirtualSize
+        WriteU32(image, newSectionHdrOff + 12, newSectionRva)                ' VirtualAddress
+        WriteU32(image, newSectionHdrOff + 16, newSectionSize)               ' SizeOfRawData
+        WriteU32(image, newSectionHdrOff + 20, newSectionRaw)                ' PointerToRawData
+        WriteU32(image, newSectionHdrOff + 24, 0UI)                          ' PointerToRelocations
+        WriteU32(image, newSectionHdrOff + 28, 0UI)                          ' PointerToLinenumbers
+        WriteU16(image, newSectionHdrOff + 32, 0US)                          ' NumberOfRelocations
+        WriteU16(image, newSectionHdrOff + 34, 0US)                          ' NumberOfLinenumbers
+        ' Characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE
+        '  (writable because the loader patches IAT slots at load-time; we
+        '   keep IAT itself in .text still, but if the packer's IAT lives in
+        '   a read-only section already, that's on the packer.)
+        WriteU32(image, newSectionHdrOff + 36, &H40000040UI Or &H80000000UI)
+
+        ' Bump NumberOfSections in the file header.
+        Dim fileHdrOff = parsed.NtHeaderOffset + 4
+        WriteU16(image, fileHdrOff + 2, CUShort(parsed.Sections.Count + 1))
+
+        ' Bump SizeOfImage.
+        WriteU32(image, parsed.OptionalHeaderOffset + &H38, newSectionRva + newSectionSize)
+
+        ' Point DataDirectory[IMPORT] at the descriptor array.
+        Dim importDirOff = parsed.DataDirectoryOffset + 1 * 8
+        WriteU32(image, importDirOff, newSectionRva + CUInt(blob.DescriptorArrayOffset))
+        WriteU32(image, importDirOff + 4, CUInt((runs.Count + 1) * 20))   ' incl. null terminator record
+
+        ' Try:
+        File.WriteAllBytes(r.OutputPath, image)
+        r.Success = True
+        r.DllsResolved = runs.Count
+        r.Log.Add($"Wrote rebuilt PE ({image.Length:N0} bytes) → {r.OutputPath}")
+        r.Log.Add($"Rebuilt {runs.Count} DLL(s), {r.FunctionsResolved} function(s)")
+        Return r
+    End Function
+
+    ' The layout we generate inside the appended section:
+    '
+    '   [ IMAGE_IMPORT_DESCRIPTOR × (nDlls+1) ]     <- descriptor array, null-terminated
+    '   for each DLL:
+    '     [ IMAGE_THUNK_DATA  × (nFns+1) ]           <- OriginalFirstThunk targets
+    '     [ dll name ASCIIZ ]
+    '     for each fn:
+    '       [ IMAGE_IMPORT_BY_NAME { Hint(2) + name(ASCIIZ) } ]
+    '
+    ' We build the blob into a MemoryStream first with placeholder RVA fields,
+    ' recording every offset that will need patching with `newSectionRva` once
+    ' the section RVA is known.  RelocateBlobRvas walks those offsets and
+    ' rewrites them in-place.
+    Private Class ImportBlob
+        Public Bytes As Byte()
+        Public DescriptorArrayOffset As Integer
+        ' Offsets inside Bytes whose U32 value needs `newSectionRva` added
+        ' to convert them from "offset within blob" to "RVA in image".
+        Public RvaFixups As New List(Of Integer)()
+        ' Descriptors whose FirstThunk should NOT be relocated (they already
+        ' hold an existing in-image RVA — the original IAT VA the packer
+        ' resolved into).  Tracked so RelocateBlobRvas can skip them.
+        Public AbsoluteFields As New HashSet(Of Integer)()
+    End Class
+
+    Private Function BuildImportBlob(runs As List(Of List(Of RebuiltImport)),
+                                       is64 As Boolean,
+                                       r As RebuildImportsResult) As ImportBlob
+        Dim blob As New ImportBlob()
+        Dim ms As New MemoryStream()
+
+        Dim nDlls = runs.Count
+        blob.DescriptorArrayOffset = 0
+
+        ' Reserve descriptor array up front (nDlls+1 records × 20 bytes).
+        Dim descTableLen = (nDlls + 1) * 20
+        ms.Write(New Byte(descTableLen - 1) {}, 0, descTableLen)
+
+        Dim ptrSize As Integer = If(is64, 8, 4)
+
+        For d = 0 To nDlls - 1
+            Dim group = runs(d)
+            Dim dllName = group(0).DllShortName
+
+            ' Emit OriginalFirstThunk array — one thunk per function + null.
+            Dim oftOffset As Integer = CInt(ms.Position)
+            Dim thunksLen = (group.Count + 1) * ptrSize
+            ms.Write(New Byte(thunksLen - 1) {}, 0, thunksLen)
+
+            ' Emit DLL name as ASCIIZ (aligned to byte, no padding needed).
+            Dim dllNameOffset As Integer = CInt(ms.Position)
+            Dim dllNameBytes = Encoding.ASCII.GetBytes(dllName)
+            ms.Write(dllNameBytes, 0, dllNameBytes.Length)
+            ms.WriteByte(0)
+
+            ' Emit each IMAGE_IMPORT_BY_NAME record, patching the OFT slot
+            ' to point at it as we go.  Ordinal imports get the high-bit
+            ' encoded thunk directly and skip the name record entirely.
+            Dim buf As Byte() = Nothing
+            For i = 0 To group.Count - 1
+                Dim fn = group(i)
+                Dim thunkSlot = oftOffset + i * ptrSize
+                If fn.IsByOrdinal Then
+                    Dim thunkVal As ULong
+                    If is64 Then
+                        thunkVal = &H8000000000000000UL Or CULng(fn.Ordinal)
+                        buf = ms.GetBuffer()
+                        WriteU64(buf, thunkSlot, thunkVal)
+                    Else
+                        thunkVal = &H80000000UL Or CULng(fn.Ordinal)
+                        buf = ms.GetBuffer()
+                        WriteU32(buf, thunkSlot, CUInt(thunkVal))
+                    End If
+                Else
+                    Dim ibnOffset As Integer = CInt(ms.Position)
+                    ' Hint (2 bytes) + name + null
+                    ms.WriteByte(0)
+                    ms.WriteByte(0)
+                    Dim nameBytes = Encoding.ASCII.GetBytes(fn.FunctionName)
+                    ms.Write(nameBytes, 0, nameBytes.Length)
+                    ms.WriteByte(0)
+
+                    ' Patch the OFT slot to reference ibnOffset (RVA once
+                    ' the blob is placed).  Record for relocation.
+                    buf = ms.GetBuffer()
+                    If is64 Then
+                        WriteU64(buf, thunkSlot, CULng(ibnOffset))
+                    Else
+                        WriteU32(buf, thunkSlot, CUInt(ibnOffset))
+                    End If
+                    ' For 64-bit, mark the low 4 bytes for +newSectionRva
+                    ' fixup.  (High 4 bytes are 0 and stay 0.)
+                    blob.RvaFixups.Add(thunkSlot)
+                End If
+            Next
+
+            ' Fill in the IMAGE_IMPORT_DESCRIPTOR for this DLL.
+            ' Layout (20 bytes):
+            '   0x00 UINT32 OriginalFirstThunk (RVA to IMAGE_THUNK_DATA[])
+            '   0x04 UINT32 TimeDateStamp
+            '   0x08 UINT32 ForwarderChain
+            '   0x0C UINT32 Name  (RVA to DLL name string)
+            '   0x10 UINT32 FirstThunk  (RVA to IAT — HERE we point at the
+            '        original in-image IAT VA so unpacked code's [rip+iat]
+            '        references still hit the loader-patched slots)
+            Dim descOff = blob.DescriptorArrayOffset + d * 20
+            Dim tmpBuf = ms.GetBuffer()
+            WriteU32(tmpBuf, descOff + 0, CUInt(oftOffset))       ' relocated by fixup
+            WriteU32(tmpBuf, descOff + 4, 0UI)
+            WriteU32(tmpBuf, descOff + 8, 0UI)
+            WriteU32(tmpBuf, descOff + 12, CUInt(dllNameOffset))  ' relocated by fixup
+            WriteU32(tmpBuf, descOff + 16, group(0).SlotRva)      ' ABSOLUTE — the packed IAT VA
+
+            blob.RvaFixups.Add(descOff + 0)
+            blob.RvaFixups.Add(descOff + 12)
+            blob.AbsoluteFields.Add(descOff + 16)
+        Next
+
+        blob.Bytes = New Byte(CInt(ms.Length) - 1) {}
+        Buffer.BlockCopy(ms.GetBuffer(), 0, blob.Bytes, 0, blob.Bytes.Length)
+        ms.Dispose()
+        Return blob
+    End Function
+
+    ' ── Section-jump auto-OEP watcher ────────────────────────────────────────
+
+    ' Which section of the target module a hit falls in.  Used by the caller
+    ' to distinguish "guard page fired inside the packer's own section" (which
+    ' happens routinely as the stub reads its own data — ignore) from "guard
+    ' page fired in a section we'd expect OEP to live in" (real candidate).
+    Public Class SectionHit
+        Public Property IsInsideModule As Boolean
+        Public Property IsPackerSourceSection As Boolean
+        Public Property SectionName As String = ""
+        Public Property SectionRva As UInteger
+        Public Property OffsetInSection As UInteger
+    End Class
+
+    ' Records what was armed so DisarmSectionJumpWatcher can walk the same
+    ' page list and clear PAGE_GUARD from every page that's still committed.
+    Public Class SectionJumpArm
+        Public Property ModuleBase As IntPtr
+        Public Property PackerSectionRva As UInteger
+        Public Property PackerSectionSize As UInteger
+        ' Sections that were armed — kept so the disarm path re-visits the
+        ' exact same range even if the target modified section metadata.
+        Public Property ArmedRanges As New List(Of Tuple(Of UInteger, UInteger))()  ' (rva, size)
+        Public Property PagesArmed As Integer
+        Public Property Warnings As New List(Of String)()
+    End Class
+
+    ' What to arm.  All-except-packer is the carpet-bomb mode; SpecificSection
+    ' guards exactly one section (the caller's pick, typically the section
+    ' they expect OEP to land in) which is quieter and works better with
+    ' packers that write into their destination section before jumping to it.
+    Public Enum ArmScope
+        AllExceptPackerSource
+        SpecificSection
+    End Enum
+
+    ' Arm PAGE_GUARD on committed pages of the target module per `scope`.
+    '   AllExceptPackerSource: every section EXCEPT [packerRva,+packerSize).
+    '   SpecificSection: only [packerRva,+packerSize) (the field is repurposed
+    '     as "the section to arm" — badly named for that mode, but keeps the
+    '     signature stable).
+    ' A guard-armed page raises STATUS_GUARD_PAGE_VIOLATION on first access;
+    ' the OS auto-clears the guard bit before delivery, so each page fires at
+    ' most once.  Requires a debugger to be attached to the target — without
+    ' one, the exception falls through to target SEH and the process dies.
+    ' Returns a SectionJumpArm describing what was armed.
+    Public Function ArmSectionJumpWatcher(hProcess As IntPtr,
+                                            moduleBase As IntPtr,
+                                            packerSectionRva As UInteger,
+                                            packerSectionSize As UInteger,
+                                            Optional scope_ As ArmScope = ArmScope.AllExceptPackerSource) As SectionJumpArm
+        Dim arm As New SectionJumpArm() With {
+            .ModuleBase = moduleBase,
+            .PackerSectionRva = packerSectionRva,
+            .PackerSectionSize = packerSectionSize
+        }
+        If hProcess = IntPtr.Zero OrElse moduleBase = IntPtr.Zero Then
+            arm.Warnings.Add("invalid handle or module base")
+            Return arm
+        End If
+
+        ' We need the section table to know what to arm.  Read headers.
+        Dim headerBuf = ReadRemoteBestEffort(hProcess, moduleBase, 4096)
+        Dim parsed As MappedHeader = Nothing
+        Dim parseErr = ParseMappedHeader(headerBuf, parsed)
+        If parseErr <> "" Then
+            arm.Warnings.Add("header parse: " & parseErr)
+            Return arm
+        End If
+
+        Dim packerEnd As UInteger = packerSectionRva + packerSectionSize
+
+        For Each sec In parsed.Sections
+            If sec.VirtualSize = 0UI Then Continue For
+            Dim secEnd = sec.VirtualAddress + sec.VirtualSize
+            Dim overlapsPacker As Boolean =
+                Not (secEnd <= packerSectionRva OrElse sec.VirtualAddress >= packerEnd)
+
+            Dim shouldArm As Boolean
+            If scope_ = ArmScope.SpecificSection Then
+                shouldArm = overlapsPacker
+            Else
+                shouldArm = Not overlapsPacker
+            End If
+            If Not shouldArm Then Continue For
+
+            arm.ArmedRanges.Add(Tuple.Create(sec.VirtualAddress, sec.VirtualSize))
+            ArmRangeGuardPages(hProcess, moduleBase, sec.VirtualAddress, sec.VirtualSize, arm)
+        Next
+
+        Return arm
+    End Function
+
+    ' Walk a section page-by-page.  For each committed page, add PAGE_GUARD to
+    ' its existing protection.  Pages that aren't committed (rare for a live
+    ' image but possible near section tails) get silently skipped — you can't
+    ' guard-arm nothing.
+    Private Sub ArmRangeGuardPages(hProcess As IntPtr,
+                                     moduleBase As IntPtr,
+                                     startRva As UInteger,
+                                     size As UInteger,
+                                     arm As SectionJumpArm)
+        Const PAGE_SIZE As UInteger = &H1000UI
+        Dim pageStart As UInteger = AlignDown(startRva, PAGE_SIZE)
+        Dim rangeEnd As UInteger = startRva + size
+        While pageStart < rangeEnd
+            Dim addr = New IntPtr(moduleBase.ToInt64() + CLng(pageStart))
+            Dim mbi As New MEMORY_BASIC_INFORMATION()
+            Dim mbiSize As New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION)))
+            If VirtualQueryEx(hProcess, addr, mbi, mbiSize) <> mbiSize Then
+                pageStart += PAGE_SIZE
+                Continue While
+            End If
+            If mbi.State = MEM_COMMIT AndAlso mbi.Protect <> 0UI AndAlso (mbi.Protect And PAGE_NOACCESS) = 0UI Then
+                Dim oldProt As UInteger = 0
+                Dim newProt = mbi.Protect Or PAGE_GUARD
+                If VirtualProtectEx(hProcess, addr, New UIntPtr(PAGE_SIZE), newProt, oldProt) Then
+                    arm.PagesArmed += 1
+                End If
+            End If
+            pageStart += PAGE_SIZE
+        End While
+    End Sub
+
+    ' Walk the same ranges ArmSectionJumpWatcher armed and clear PAGE_GUARD
+    ' from any page that still carries it.  Idempotent: pages whose guard bit
+    ' already fired (and got auto-cleared) are simply queried and left alone.
+    Public Sub DisarmSectionJumpWatcher(hProcess As IntPtr, arm As SectionJumpArm)
+        If arm Is Nothing OrElse hProcess = IntPtr.Zero Then Return
+        Const PAGE_SIZE As UInteger = &H1000UI
+        For Each range In arm.ArmedRanges
+            Dim pageStart = AlignDown(range.Item1, PAGE_SIZE)
+            Dim rangeEnd = range.Item1 + range.Item2
+            While pageStart < rangeEnd
+                Dim addr = New IntPtr(arm.ModuleBase.ToInt64() + CLng(pageStart))
+                Dim mbi As New MEMORY_BASIC_INFORMATION()
+                Dim mbiSize As New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION)))
+                If VirtualQueryEx(hProcess, addr, mbi, mbiSize) = mbiSize Then
+                    If mbi.State = MEM_COMMIT AndAlso (mbi.Protect And PAGE_GUARD) <> 0UI Then
+                        Dim oldProt As UInteger = 0
+                        Dim newProt = mbi.Protect And (Not PAGE_GUARD)
+                        VirtualProtectEx(hProcess, addr, New UIntPtr(PAGE_SIZE), newProt, oldProt)
+                    End If
+                End If
+                pageStart += PAGE_SIZE
+            End While
+        Next
+    End Sub
+
+    ' Classify a guard-page hit reported by the debugger.  The debugger
+    ' surfaces (exceptionCode, exceptionAddress) — we look up which section
+    ' of the target module the address is in, and whether that section is
+    ' the packer's source section (which we DIDN'T arm — so a hit there
+    ' means the exception came from something else the packer did).
+    Public Function ClassifyGuardHit(hProcess As IntPtr,
+                                       moduleBase As IntPtr,
+                                       hitAddress As IntPtr,
+                                       packerSectionRva As UInteger,
+                                       packerSectionSize As UInteger) As SectionHit
+        Dim r As New SectionHit()
+        Dim hitAbs = hitAddress.ToInt64()
+        Dim baseAbs = moduleBase.ToInt64()
+        If hitAbs < baseAbs Then Return r
+        Dim rva As Long = hitAbs - baseAbs
+        If rva > UInteger.MaxValue Then Return r
+
+        Dim headerBuf = ReadRemoteBestEffort(hProcess, moduleBase, 4096)
+        Dim parsed As MappedHeader = Nothing
+        If ParseMappedHeader(headerBuf, parsed) <> "" Then Return r
+        If rva >= parsed.SizeOfImage Then Return r
+        r.IsInsideModule = True
+
+        Dim rvaU = CUInt(rva)
+        For Each sec In parsed.Sections
+            If sec.VirtualSize = 0UI Then Continue For
+            If rvaU >= sec.VirtualAddress AndAlso rvaU < sec.VirtualAddress + sec.VirtualSize Then
+                r.SectionName = sec.Name
+                r.SectionRva = sec.VirtualAddress
+                r.OffsetInSection = rvaU - sec.VirtualAddress
+                Dim packerEnd = packerSectionRva + packerSectionSize
+                r.IsPackerSourceSection =
+                    Not (sec.VirtualAddress + sec.VirtualSize <= packerSectionRva OrElse
+                         sec.VirtualAddress >= packerEnd)
+                Return r
+            End If
+        Next
+        Return r
+    End Function
+
+    Private Function AlignDown(v As UInteger, align As UInteger) As UInteger
+        If align = 0UI Then Return v
+        Return v And Not (align - 1UI)
+    End Function
+
+    ' Adds `newSectionRva` to every U32 fixup site inside the blob AFTER it's
+    ' been copied into the final image buffer.  Skips slots the blob marked
+    ' as "already absolute" (FirstThunk pointing at the packed IAT VA).
+    Private Sub RelocateBlobRvas(blob As ImportBlob, image As Byte(), newSectionRva As UInteger)
+        Dim blobBaseInImage As Integer = -1
+        ' Find where the blob was placed: it's contiguous, so any RVA fixup
+        ' offset + copyDest = imageOffset; we already have the copy caller
+        ' compute newSectionRaw and copy at that offset.  We derive it here
+        ' by scanning: the caller wrote the blob at `newSectionRaw` bytes
+        ' in.  Since we don't have direct access to newSectionRaw here, take
+        ' it from the argument implicitly: memory-aligned dumps have raw =
+        ' rva, so blob raw offset = newSectionRva.
+        blobBaseInImage = CInt(newSectionRva)
+
+        For Each localOff In blob.RvaFixups
+            Dim imgOff = blobBaseInImage + localOff
+            Dim cur = BitConverter.ToUInt32(image, imgOff)
+            WriteU32(image, imgOff, cur + newSectionRva)
+        Next
+    End Sub
+
+End Module

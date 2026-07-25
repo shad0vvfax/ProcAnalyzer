@@ -23,6 +23,144 @@ Imports System.Threading
 ' the target with an unhandled INT3.
 Public Class DebugSession
 
+    ' Guard-page filter modes.  Default preserves current behavior: every
+    ' STATUS_GUARD_PAGE_VIOLATION surfaces as a normal Stopped event so any
+    ' code using the debugger for something unrelated to unpacking is
+    ' unaffected.  The Unpacker's OEP watcher flips this to ExecuteOnly
+    ' while armed so the ~thousands of read/write hits from a packer's
+    ' decompression loop auto-continue silently and only the tail-JMP into
+    ' unpacked code (an execute-access) surfaces as a stop.
+    Public Enum GuardPageFilterMode
+        SurfaceAll = 0
+        SurfaceExecuteOnly = 1
+    End Enum
+
+    ' Static registry: pid → live DebugSession.  Populated once the loop
+    ' knows the target's PID (attach mode: constructor; launch mode: after
+    ' CreateProcess), removed in the loop's Finally.  Lets a decoupled
+    ' component (UnpackerForm) find the session driving a given PID
+    ' without needing to be threaded a reference through every constructor.
+    Private Shared ReadOnly _sessionsByPid As New Dictionary(Of UInteger, DebugSession)()
+
+    Public Shared Function TryGetForPid(pid As UInteger) As DebugSession
+        SyncLock _sessionsByPid
+            Dim s As DebugSession = Nothing
+            _sessionsByPid.TryGetValue(pid, s)
+            Return s
+        End SyncLock
+    End Function
+
+    Private Sub RegisterInGlobalRegistry()
+        If Pid = 0UI Then Return
+        SyncLock _sessionsByPid
+            _sessionsByPid(Pid) = Me
+        End SyncLock
+    End Sub
+
+    Private Sub DeregisterFromGlobalRegistry()
+        If Pid = 0UI Then Return
+        SyncLock _sessionsByPid
+            Dim existing As DebugSession = Nothing
+            If _sessionsByPid.TryGetValue(Pid, existing) AndAlso ReferenceEquals(existing, Me) Then
+                _sessionsByPid.Remove(Pid)
+            End If
+        End SyncLock
+    End Sub
+
+    ' Filter mode as an Integer for Interlocked access — the debug-loop
+    ' thread reads it on every guard-page hit; the UI thread writes it
+    ' when Unpacker arms/disarms.
+    Private _guardFilter As Integer = CInt(GuardPageFilterMode.SurfaceAll)
+    Public Property GuardPageFilter As GuardPageFilterMode
+        Get
+            Return CType(Threading.Interlocked.CompareExchange(_guardFilter, 0, 0), GuardPageFilterMode)
+        End Get
+        Set(value As GuardPageFilterMode)
+            Threading.Interlocked.Exchange(_guardFilter, CInt(value))
+        End Set
+    End Property
+
+    ' Address range within which filtered (read/write) guard-page hits get
+    ' their page's PAGE_GUARD attribute re-armed via VirtualProtectEx.
+    ' Necessary because PAGE_GUARD is one-shot per fire — without re-arming,
+    ' the packer's decompression pass would silently strip the guard from
+    ' every page it touches, and the later OEP execute on any of those
+    ' pages would sail through unnoticed.  Scoped to a range (typically
+    ' the target module's [base, base+SizeOfImage)) so Windows-managed
+    ' guard pages elsewhere in the process — stack expansion in particular
+    ' — are NOT re-armed and continue to work normally.  Zero-Zero means
+    ' "don't re-arm anything" (default), preserving the pre-Unpacker
+    ' behavior for any code path that doesn't opt in.
+    Private _reArmBase As Long = 0L
+    Private _reArmEnd As Long = 0L
+    ' First-filtered-hit sentinel so we can log ONE confirmation that the
+    ' filter path is actually running, without flooding the log with the
+    ' thousands of hits that follow.
+    Private _firstFilteredHitLogged As Integer = 0
+    ' Total filtered R/W guard-page hits since the last SetGuardPageReArmRange.
+    ' Exposed as FilteredHitCount so the Unpacker's UI can display "N R/W
+    ' hits silently absorbed" and give the analyst a "still working" cue.
+    Private _filteredHitCount As Integer = 0
+    Public ReadOnly Property FilteredHitCount As Integer
+        Get
+            Return Threading.Interlocked.CompareExchange(_filteredHitCount, 0, 0)
+        End Get
+    End Property
+
+    Public Sub SetGuardPageReArmRange(baseAddr As IntPtr, endAddrExclusive As IntPtr)
+        Threading.Interlocked.Exchange(_reArmBase, baseAddr.ToInt64())
+        Threading.Interlocked.Exchange(_reArmEnd, endAddrExclusive.ToInt64())
+        Threading.Interlocked.Exchange(_firstFilteredHitLogged, 0)
+        Threading.Interlocked.Exchange(_filteredHitCount, 0)
+    End Sub
+
+    ' On-demand: re-apply PAGE_GUARD to every committed page in the currently
+    ' declared range whose current protection lacks it.  Called by the
+    ' Unpacker's "Re-arm range" button after the analyst decides the packer's
+    ' decompression pass has quieted down — inline re-arming during the pass
+    ' is not possible (would infinite-loop against instruction retry), so
+    ' this is the manual catch-up.  Returns the number of pages re-armed.
+    Public Function ReArmDeclaredRange() As Integer
+        Dim base_ = Threading.Interlocked.Read(_reArmBase)
+        Dim end_ = Threading.Interlocked.Read(_reArmEnd)
+        If base_ = 0L OrElse end_ = 0L OrElse _hProcess = IntPtr.Zero Then Return 0
+        Dim rearmed As Integer = 0
+        Dim addr As Long = base_
+        Dim mbi As New MEMORY_BASIC_INFORMATION_MIN()
+        Dim mbiSize As New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION_MIN)))
+        While addr < end_
+            If VirtualQueryEx(_hProcess, New IntPtr(addr), mbi, mbiSize) <> mbiSize Then
+                addr += &H1000L
+                Continue While
+            End If
+            Dim regionEnd As Long = mbi.BaseAddress.ToInt64() + mbi.RegionSize.ToInt64()
+            If mbi.State = MEM_COMMIT_C _
+               AndAlso (mbi.Protect And PAGE_NOACCESS_C) = 0UI _
+               AndAlso (mbi.Protect And PAGE_GUARD_C) = 0UI Then
+                ' Walk this region page by page and re-arm each.
+                Dim p As Long = Math.Max(addr, mbi.BaseAddress.ToInt64())
+                While p < regionEnd AndAlso p < end_
+                    Dim oldProt As UInteger = 0
+                    If VirtualProtectEx(_hProcess, New IntPtr(p), New UIntPtr(&H1000UI),
+                                          mbi.Protect Or PAGE_GUARD_C, oldProt) Then
+                        rearmed += 1
+                    End If
+                    p += &H1000L
+                End While
+            End If
+            addr = regionEnd
+        End While
+        Threading.Interlocked.Exchange(_firstFilteredHitLogged, 0)
+        Threading.Interlocked.Exchange(_filteredHitCount, 0)
+        Return rearmed
+    End Function
+
+    Public Sub ClearGuardPageReArmRange()
+        Threading.Interlocked.Exchange(_reArmBase, 0L)
+        Threading.Interlocked.Exchange(_reArmEnd, 0L)
+    End Sub
+
+
     ' ── Event / debug-status constants ────────────────────────────────────────
 
     Private Const EXCEPTION_DEBUG_EVENT As UInteger = 1UI
@@ -38,9 +176,57 @@ Public Class DebugSession
     Private Const DBG_CONTINUE As UInteger = &H10002UI
     Private Const DBG_EXCEPTION_NOT_HANDLED As UInteger = &H80010001UI
 
+    Private Const PAGE_GUARD_C As UInteger = &H100UI
+    Private Const PAGE_NOACCESS_C As UInteger = &H1UI
+    Private Const MEM_COMMIT_C As UInteger = &H1000UI
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function VirtualProtectEx(hProcess As IntPtr,
+                                              lpAddress As IntPtr,
+                                              dwSize As UIntPtr,
+                                              flNewProtect As UInteger,
+                                              ByRef lpflOldProtect As UInteger) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function VirtualQueryEx(hProcess As IntPtr,
+                                            lpAddress As IntPtr,
+                                            ByRef lpBuffer As MEMORY_BASIC_INFORMATION_MIN,
+                                            dwLength As IntPtr) As IntPtr
+    End Function
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure MEMORY_BASIC_INFORMATION_MIN
+        Public BaseAddress As IntPtr
+        Public AllocationBase As IntPtr
+        Public AllocationProtect As UInteger
+        Public RegionSize As IntPtr
+        Public State As UInteger
+        Public Protect As UInteger
+        Public Type As UInteger
+    End Structure
+
     Private Const EXCEPTION_BREAKPOINT As UInteger = &H80000003UI
     Private Const EXCEPTION_SINGLE_STEP As UInteger = &H80000004UI
     Private Const EXCEPTION_ACCESS_VIOLATION As UInteger = &HC0000005UI
+    ' STATUS_GUARD_PAGE_VIOLATION.  Fires the first time a guard-armed page
+    ' is accessed; the OS auto-clears the guard attribute before delivering,
+    ' so the correct response on the debugger side is DBG_CONTINUE — passing
+    ' NOT_HANDLED here would deliver an uncaught exception to the target
+    ' and kill it.  Used by the Unpacker's section-jump OEP watcher, which
+    ' arms PAGE_GUARD on every section except the packer's source section
+    ' so the first execute outside the stub raises a stop we can classify.
+    Private Const EXCEPTION_GUARD_PAGE As UInteger = &H80000001UI
+    ' STATUS_WX86_BREAKPOINT.  On a WOW64 (32-bit) process, the 32-bit ntdll
+    ' fires its own init breakpoint AFTER the 64-bit one, once the WOW64
+    ' subsystem is up and 32-bit code is ready to run.  Passing NOT_HANDLED
+    ' here would terminate the target — no SEH catches this.  Treat exactly
+    ' like the initial 64-bit attach breakpoint: auto-consume with DBG_CONTINUE.
+    Private Const STATUS_WX86_BREAKPOINT As UInteger = &H4000001FUI
+    ' STATUS_WX86_SINGLE_STEP.  The 32-bit-side counterpart of SINGLE_STEP,
+    ' fired when the trap flag single-steps a 32-bit instruction.  Same
+    ' rationale as WX86_BREAKPOINT.
+    Private Const STATUS_WX86_SINGLE_STEP As UInteger = &H4000001EUI
 
     ' Buffer size for the DEBUG_EVENT struct.  The 64-bit variant tops out at
     ' ~184 bytes (CREATE_PROCESS) — 512 is plenty of headroom for future OS
@@ -402,6 +588,11 @@ Public Class DebugSession
         ' murder the target (which is basically always what an analyst wants).
         DebugSetProcessKillOnExit(False)
 
+        ' Pid is known here for both attach and launch modes; publish us in
+        ' the global registry so decoupled components (Unpacker's OEP
+        ' watcher) can find this session and tweak GuardPageFilter.
+        RegisterInGlobalRegistry()
+
         ' The BP manager needs our process handle for its Read/Write/Protect
         ' calls, so instantiate here rather than at construction.
         _bpMgr = New BreakpointManager(_hProcess)
@@ -545,6 +736,41 @@ Public Class DebugSession
                             Exit Select
                         End If
 
+                        ' ── Filtered guard-page: silent auto-continue ────────
+                        ' When GuardPageFilter is SurfaceExecuteOnly (set by
+                        ' Unpacker while its OEP watcher is armed), suppress
+                        ' read/write guard-page hits entirely — they're the
+                        ' packer's decompression loop touching newly-guarded
+                        ' pages, thousands per unpack, all uninteresting.
+                        ' EXCEPTION_RECORD layout (offset 0x20 from union
+                        ' start): ExceptionInformation[0] carries access
+                        ' type — 0=read, 1=write, 8=execute.  Only an execute
+                        ' hit is a plausible OEP jump, so we keep surfacing
+                        ' those and drop the rest.
+                        If exCode = EXCEPTION_GUARD_PAGE _
+                           AndAlso GuardPageFilter = GuardPageFilterMode.SurfaceExecuteOnly Then
+                            Dim accessType As IntPtr = Marshal.ReadIntPtr(buf, OFF_EVENT_UNION + &H20)
+                            If accessType.ToInt64() <> 8L Then
+                                ' Silent auto-continue.  We intentionally do
+                                ' NOT re-arm the page inline: that would loop
+                                ' forever (OS clears the guard on delivery,
+                                ' we re-set it, target's retry immediately
+                                ' faults on the same page, repeat at debug-
+                                ' event rate).  Re-arming is exposed as a
+                                ' separate `ReArmDeclaredRange` call the
+                                ' Unpacker fires on user demand, once the
+                                ' packer's decompression pass looks quiet.
+                                Threading.Interlocked.Increment(_filteredHitCount)
+                                If Threading.Interlocked.CompareExchange(_firstFilteredHitLogged, 1, 0) = 0 Then
+                                    Dim accessedAddr As IntPtr = Marshal.ReadIntPtr(buf, OFF_EVENT_UNION + &H28)
+                                    Dim typeStr = If(accessType.ToInt64() = 0L, "read", "write")
+                                    RaiseEvent EventLogged($"[GUARD-FILTER] first silent {typeStr} @ 0x{accessedAddr.ToInt64():X} — further R/W hits will be quiet")
+                                End If
+                                continueStatus = DBG_CONTINUE
+                                Exit Select
+                            End If
+                        End If
+
                         ' ── Step-over-BP head: is this one of our BPs? ───────
                         Dim ourBp As BreakpointManager.Breakpoint = Nothing
                         If exCode = EXCEPTION_BREAKPOINT AndAlso _bpMgr IsNot Nothing Then
@@ -604,7 +830,10 @@ Public Class DebugSession
                         '     we accept that for now.)
                         Dim ourException As Boolean = snap.IsAttachBreakpoint OrElse
                                                        ourBp IsNot Nothing OrElse
-                                                       exCode = EXCEPTION_SINGLE_STEP
+                                                       exCode = EXCEPTION_SINGLE_STEP OrElse
+                                                       exCode = EXCEPTION_GUARD_PAGE OrElse
+                                                       exCode = STATUS_WX86_BREAKPOINT OrElse
+                                                       exCode = STATUS_WX86_SINGLE_STEP
                         Dim status As UInteger = If(ourException, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED)
 
                         Select Case cmd
@@ -649,6 +878,7 @@ Public Class DebugSession
             Loop
         Finally
             Marshal.FreeHGlobal(buf)
+            DeregisterFromGlobalRegistry()
         End Try
 
         ' Detach path: DebugActiveProcessStop tells Windows "we're leaving,
