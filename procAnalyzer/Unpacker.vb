@@ -728,9 +728,13 @@ Public Module Unpacker
             ' Align to pointer boundary.
             scanStart = AlignUp(scanStart, CUInt(ptrSize))
 
-            Dim runHits As New List(Of RebuiltImport)()
-            Dim runDll As String = Nothing
-            Dim runMixed As Boolean = False
+            ' Group model: an IAT is a single contiguous span, but WITHIN it
+            ' each DLL's thunks are their own sub-group separated by a NULL
+            ' terminator (MSVC layout).  We treat DLL change as a group
+            ' boundary, not as an error.  Non-null non-resolving pointers,
+            ' or two consecutive NULLs, end the enclosing span entirely.
+            Dim groupHits As New List(Of RebuiltImport)()
+            Dim groupDll As String = Nothing
 
             Dim rva As UInteger = scanStart
             While CULng(rva) + CULng(ptrSize) <= CULng(scanEnd)
@@ -738,49 +742,55 @@ Public Module Unpacker
                 Dim val = ReadPointer(image, fileOff, parsed.Is64)
 
                 If val = 0UL Then
-                    ' Sentinel null — potentially the terminator between two
-                    ' DLL groups.  Keep the run alive across single nulls;
-                    ' close on 2+ consecutive nulls or a bad pointer.
-                    ' Cheapest way to encode that: peek ahead one slot.
+                    ' NULL slot.  Close the current per-DLL group (its thunks
+                    ' are terminated), but don't necessarily end the whole
+                    ' span — the next slot may start another DLL's group.
+                    ' Two NULLs in a row is the real end.
+                    FlushGroup(groupHits, opts.MinRunLength, result)
+                    groupHits = New List(Of RebuiltImport)()
+                    groupDll = Nothing
                     Dim peek = ReadPointer(image, fileOff + ptrSize, parsed.Is64)
                     If peek = 0UL Then
-                        FlushRun(runHits, runDll, runMixed, opts.MinRunLength, result, warnings)
-                        runHits = New List(Of RebuiltImport)()
-                        runDll = Nothing
-                        runMixed = False
+                        ' Second null; the enclosing IAT block is done.
+                        ' Advance past the second null too so we don't
+                        ' re-process it as another group-terminator.
+                        rva += CUInt(ptrSize)
                     End If
-                    ' single null: don't record, don't close, just advance
                 Else
                     Dim hit As ExportHit = Nothing
                     If idx.Table.TryGetValue(val, hit) Then
-                        Dim ri As New RebuiltImport() With {
+                        ' If this hit belongs to a different DLL, that's the
+                        ' boundary between one DLL's thunks and the next.
+                        ' Close the current group and start a fresh one for
+                        ' the new DLL rather than treating the whole IAT as
+                        ' "mixed" and dropping the lot.
+                        If groupDll IsNot Nothing _
+                           AndAlso Not String.Equals(groupDll, hit.DllShort, StringComparison.OrdinalIgnoreCase) Then
+                            FlushGroup(groupHits, opts.MinRunLength, result)
+                            groupHits = New List(Of RebuiltImport)()
+                        End If
+                        groupDll = hit.DllShort
+                        groupHits.Add(New RebuiltImport() With {
                             .Address = val,
                             .DllShortName = hit.DllShort,
                             .FunctionName = hit.FunctionName,
                             .Ordinal = hit.Ordinal,
                             .IsByOrdinal = hit.IsByOrdinal,
                             .SlotRva = rva
-                        }
-                        If runDll Is Nothing Then
-                            runDll = hit.DllShort
-                        ElseIf Not String.Equals(runDll, hit.DllShort, StringComparison.OrdinalIgnoreCase) Then
-                            runMixed = True
-                        End If
-                        runHits.Add(ri)
+                        })
                     Else
-                        ' Non-zero, non-export pointer.  Could be a pointer
-                        ' into some module's data (globals in TLS callbacks,
-                        ' vtable pointers, etc.).  Treat as run terminator.
-                        FlushRun(runHits, runDll, runMixed, opts.MinRunLength, result, warnings)
-                        runHits = New List(Of RebuiltImport)()
-                        runDll = Nothing
-                        runMixed = False
+                        ' Non-null non-resolving pointer.  This is not an
+                        ' import slot — treat as the end of the current IAT
+                        ' span; whatever comes after is unrelated data.
+                        FlushGroup(groupHits, opts.MinRunLength, result)
+                        groupHits = New List(Of RebuiltImport)()
+                        groupDll = Nothing
                     End If
                 End If
 
                 rva += CUInt(ptrSize)
             End While
-            FlushRun(runHits, runDll, runMixed, opts.MinRunLength, result, warnings)
+            FlushGroup(groupHits, opts.MinRunLength, result)
         Next
 
         Dim totalFns = 0
@@ -789,17 +799,14 @@ Public Module Unpacker
         Return result
     End Function
 
-    Private Sub FlushRun(hits As List(Of RebuiltImport),
-                          dll As String,
-                          mixed As Boolean,
-                          minRun As Integer,
-                          out As List(Of List(Of RebuiltImport)),
-                          warnings As List(Of String))
+    ' Commit a per-DLL group to the result set if it's long enough to be
+    ' plausibly a real import group rather than a coincidental cluster of
+    ' pointers.  Kept single-purpose (no mixed-DLL check) since the caller
+    ' guarantees homogeneity — DLL changes get their own separate groups.
+    Private Sub FlushGroup(hits As List(Of RebuiltImport),
+                            minRun As Integer,
+                            out As List(Of List(Of RebuiltImport)))
         If hits.Count < minRun Then Return
-        If mixed Then
-            warnings.Add($"IAT run @ 0x{hits(0).SlotRva:X} spans multiple DLLs — dropped ({hits.Count} entries)")
-            Return
-        End If
         out.Add(hits)
     End Sub
 
