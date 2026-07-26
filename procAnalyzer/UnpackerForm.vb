@@ -50,8 +50,11 @@ Public Class UnpackerForm
     Private ReadOnly _cmbArmScope As ComboBox
     Private ReadOnly _chkExecuteOnly As CheckBox
     Private ReadOnly _btnReArm As Button
+    Private ReadOnly _btnAutoOep As Button
+    Private ReadOnly _btnHwBpOep As Button
     Private ReadOnly _hitCountTimer As Timer
     Private ReadOnly _btnRebuildOnly As Button
+    Private _autoOepArm As Unpacker.AutoOepArm = Nothing
     Private ReadOnly _txtLog As TextBox
     Private ReadOnly _lblStatus As Label
 
@@ -178,6 +181,25 @@ Public Class UnpackerForm
         AddHandler _chkExecuteOnly.CheckedChanged, AddressOf OnExecuteOnlyChanged
         Me.Controls.Add(_chkExecuteOnly)
 
+        y += RowH + P
+
+        ' HW-BP-based OEP catchers.  Auto = hook NtProtectVirtualMemory and
+        ' watch for code-friendly protect calls; HW BP on RVA = set an
+        ' execute BP on a specific address the analyst already suspects.
+        ' Both use the same underlying HardwareBreakpointManager (max 4
+        ' slots — clearing on disarm keeps that budget tidy).
+        _btnAutoOep = New Button() With {
+            .Text = "Auto-catch OEP (VirtualProtect hook)",
+            .Left = P, .Top = y, .Width = 320, .Height = 28
+        }
+        AddHandler _btnAutoOep.Click, AddressOf OnAutoOepClick
+        _btnHwBpOep = New Button() With {
+            .Text = "HW BP at OEP RVA",
+            .Left = _btnAutoOep.Right + 6, .Top = y, .Width = 180, .Height = 28
+        }
+        AddHandler _btnHwBpOep.Click, AddressOf OnHwBpOepClick
+        Me.Controls.AddRange({_btnAutoOep, _btnHwBpOep})
+
         y += RowH
 
         Dim lblOut = MakeLabel("Output file:", P, y + 4)
@@ -280,6 +302,32 @@ Public Class UnpackerForm
         ' after the form closes.
         ApplyGuardFilter(DebugSession.GuardPageFilterMode.SurfaceAll)
         SetReArmRange(IntPtr.Zero, IntPtr.Zero)
+        ' Clear any HW BPs we placed via Auto-OEP or the manual HW-BP-at-OEP
+        ' button — the 4-slot budget is shared with the rest of the debugger,
+        ' and leaking stale BPs would eat into that on the next unpack.
+        If _pid <> 0UI Then
+            Dim s = DebugSession.TryGetForPid(_pid)
+            If s IsNot Nothing AndAlso s.HwBreakpoints IsNot Nothing Then
+                Try
+                    If _autoOepArm IsNot Nothing Then
+                        If _autoOepArm.NtProtectAddr <> IntPtr.Zero Then s.HwBreakpoints.Clear(_autoOepArm.NtProtectAddr)
+                        If _autoOepArm.CurrentCandidate <> IntPtr.Zero Then s.HwBreakpoints.Clear(_autoOepArm.CurrentCandidate)
+                    End If
+                    ' User HW BPs use the "unpacker:user-oep" label — walk the
+                    ' active list and clear anything we labelled.  Leaves BPs
+                    ' set by other subsystems (Set BP… on hw path, etc.) alone.
+                    For Each bp In s.HwBreakpoints.Breakpoints.ToList()
+                        If bp.Label = "unpacker:user-oep" OrElse
+                           bp.Label = "unpacker:ntprotect" OrElse
+                           bp.Label = "unpacker:oep-candidate" Then
+                            s.HwBreakpoints.Clear(bp.Address)
+                        End If
+                    Next
+                Catch
+                End Try
+            End If
+        End If
+        _autoOepArm = Nothing
         If _hProcess <> IntPtr.Zero Then
             CloseHandle(_hProcess)
             _hProcess = IntPtr.Zero
@@ -475,6 +523,106 @@ Public Class UnpackerForm
     ' as exactly one guard-page stop.  If nothing fires, decompression
     ' likely touched every OEP-adjacent page and the dump is still usable
     ' with a blank OEP for analysis.
+    ' Feature 1: hook ntdll!NtProtectVirtualMemory with a HW execute BP that
+    ' has a silent handler.  Handler reads the call's arguments; when the
+    ' packer flips a page inside this module to a code-friendly protection
+    ' (PAGE_EXECUTE / PAGE_EXECUTE_READ — NOT PAGE_EXECUTE_READWRITE, which
+    ' packers set DURING decompression), we arm a follow-up execute BP on
+    ' that page's base.  When THAT fires, the debugger surfaces a normal
+    ' stop — that RIP is the OEP.
+    Private Sub OnAutoOepClick(sender As Object, e As EventArgs)
+        If Not CheckAttached() Then Return
+        Dim m = SelectedModule()
+        If m Is Nothing Then Return
+        Dim s = DebugSession.TryGetForPid(_pid)
+        If s Is Nothing Then
+            SetStatus("No active debug session for this PID.")
+            Return
+        End If
+
+        ' Refresh module list — the ntdll we need may not have been loaded
+        ' at Attach time on a very-early stop.
+        _modules = Unpacker.EnumerateLoadedModules(_pid)
+
+        Dim is32 As Boolean = False
+        Try
+            is32 = XExeAndXDll.IsRemoteProcess32Bit(CInt(_pid))
+        Catch
+        End Try
+
+        Dim resolveErr As String = ""
+        Dim ntProtectAddr = Unpacker.ResolveNtProtectVirtualMemory(_modules, is32, resolveErr)
+        If ntProtectAddr = IntPtr.Zero Then
+            SetStatus("Auto-OEP setup failed: " & resolveErr)
+            Return
+        End If
+
+        _autoOepArm = New Unpacker.AutoOepArm() With {
+            .NtProtectAddr = ntProtectAddr,
+            .ModuleBase = m.BaseAddress,
+            .ModuleSize = m.Size,
+            .Is32Bit = is32
+        }
+
+        Dim logger As Unpacker.AsyncLogger =
+            Sub(msg As String)
+                Try
+                    If Me.IsHandleCreated Then Me.BeginInvoke(Sub() Log(msg))
+                Catch
+                End Try
+            End Sub
+
+        Dim handler = Unpacker.MakeNtProtectHandler(s.HwBreakpoints, _autoOepArm, logger)
+        Dim setErr = s.HwBreakpoints.Set(ntProtectAddr,
+                                           HardwareBreakpointManager.HwBpType.Execute,
+                                           HardwareBreakpointManager.HwBpLen.Byte1,
+                                           "unpacker:ntprotect", handler)
+        If setErr <> "" Then
+            _autoOepArm = Nothing
+            SetStatus("Auto-OEP HW BP set failed: " & setErr)
+            Return
+        End If
+        SetStatus($"Auto-OEP armed. NtProtectVirtualMemory ({If(is32, "wow64", "x64")}) hooked at 0x{ntProtectAddr.ToInt64():X}. Continue the target; code-friendly VirtualProtect on this module will arm an OEP candidate BP and surface on execute.")
+        Log($"Auto-OEP: hooked ntdll!NtProtectVirtualMemory @ 0x{ntProtectAddr.ToInt64():X} (target is {If(is32, "32-bit", "64-bit")}).")
+    End Sub
+
+    ' Feature 2: plain execute HW BP at a caller-specified RVA.  No silent
+    ' handler — the hit surfaces normally in the debugger.  Useful when the
+    ' analyst already suspects an OEP location (from disassembly, prior
+    ' stops, or Auto-OEP's log output).
+    Private Sub OnHwBpOepClick(sender As Object, e As EventArgs)
+        If Not CheckAttached() Then Return
+        Dim m = SelectedModule()
+        If m Is Nothing Then Return
+        Dim s = DebugSession.TryGetForPid(_pid)
+        If s Is Nothing Then
+            SetStatus("No active debug session for this PID.")
+            Return
+        End If
+        Dim oepText = _txtOepRva.Text.Trim().TrimStart({"0"c, "x"c, "X"c})
+        If String.IsNullOrEmpty(oepText) Then
+            SetStatus("Enter an OEP RVA (hex) first.")
+            Return
+        End If
+        Dim oepRva As UInteger = 0UI
+        If Not UInteger.TryParse(oepText, Globalization.NumberStyles.HexNumber,
+                                 Globalization.CultureInfo.InvariantCulture, oepRva) Then
+            SetStatus("OEP RVA isn't valid hex.")
+            Return
+        End If
+        Dim absAddr = New IntPtr(m.BaseAddress.ToInt64() + CLng(oepRva))
+        Dim setErr = s.HwBreakpoints.Set(absAddr,
+                                           HardwareBreakpointManager.HwBpType.Execute,
+                                           HardwareBreakpointManager.HwBpLen.Byte1,
+                                           "unpacker:user-oep")
+        If setErr <> "" Then
+            SetStatus("HW BP set failed: " & setErr)
+            Return
+        End If
+        SetStatus($"HW execute BP armed @ 0x{absAddr.ToInt64():X} (RVA 0x{oepRva:X}). Continue the target; next execute here surfaces as a stop.")
+        Log($"HW BP: execute @ 0x{absAddr.ToInt64():X} (module RVA 0x{oepRva:X}).")
+    End Sub
+
     Private Sub OnReArmClick(sender As Object, e As EventArgs)
         If _activeArm Is Nothing Then
             SetStatus("Arm the watcher first.")

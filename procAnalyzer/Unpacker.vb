@@ -1274,4 +1274,302 @@ Public Module Unpacker
         Next
     End Sub
 
+    ' ── OEP-catching via hardware breakpoints ────────────────────────────────
+    '
+    ' Two features share the same HW BP substrate:
+    '
+    ' 1. SetOepHwBp(session, absAddr) — plain execute BP on a caller-specified
+    '    address.  The BP fires normally (no silent handler); the debugger
+    '    stops and the user sees exactly one clear "we hit this" event.
+    '    Used when the analyst already suspects an OEP location.
+    '
+    ' 2. ArmAutoOepCatch(session, moduleBase, moduleSize, is32Bit) — a two-
+    '    stage catcher that hooks ntdll!NtProtectVirtualMemory with a silent
+    '    handler.  On each call, the handler reads the args (BaseAddress,
+    '    NewAccessProtection); if the target flipped a page inside our module
+    '    to a code-friendly protection (PAGE_EXECUTE / PAGE_EXECUTE_READ),
+    '    that's the packer signalling "I'm about to jump to unpacked code."
+    '    We then arm a second HW execute BP on that page's base; when it
+    '    fires (surfaces normally, no silent handler), the debugger stops
+    '    at OEP and the log says so.
+    '
+    ' Uses at most 2 HW BP slots at a time (NtProtectVM + one OEP candidate).
+    ' Both features degrade gracefully when the session isn't attached: the
+    ' HardwareBreakpointManager.Set call returns an error string the caller
+    ' can display.
+
+    ' Windows memory-protection constants — code-friendly means "the target
+    ' is about to execute this region", which is the OEP-imminent signal.
+    Private Const PAGE_EXECUTE_C As UInteger = &H10UI
+    Private Const PAGE_EXECUTE_READ_C As UInteger = &H20UI
+    Private Const PAGE_EXECUTE_READWRITE_C As UInteger = &H40UI
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function ReadProcessMemoryU(hProcess As IntPtr,
+                                          lpBaseAddress As IntPtr,
+                                          lpBuffer As Byte(),
+                                          nSize As IntPtr,
+                                          ByRef lpNumberOfBytesRead As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function OpenThreadU(dwDesiredAccess As UInteger, bInheritHandle As Boolean, dwThreadId As UInteger) As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function SuspendThreadU(hThread As IntPtr) As UInteger
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function ResumeThreadU(hThread As IntPtr) As UInteger
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function GetThreadContextU(hThread As IntPtr, lpContext As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function Wow64GetThreadContextU(hThread As IntPtr, lpContext As IntPtr) As Boolean
+    End Function
+
+    Private Const THREAD_GET_CONTEXT_C As UInteger = &H8UI
+    Private Const THREAD_SUSPEND_RESUME_C As UInteger = &H2UI
+    Private Const CONTEXT_CTL_X64_C As UInteger = &H100001UI       ' AMD64 | CONTROL
+    Private Const CONTEXT_INT_X64_C As UInteger = &H100002UI       ' AMD64 | INTEGER
+    Private Const CONTEXT_FULL_X64_C As UInteger = CONTEXT_CTL_X64_C Or CONTEXT_INT_X64_C
+    Private Const WOW64_CONTEXT_CTL_C As UInteger = &H10001UI      ' I386 | CONTROL
+    Private Const WOW64_CONTEXT_INT_C As UInteger = &H10002UI      ' I386 | INTEGER
+    Private Const WOW64_CONTEXT_FULL_C As UInteger = WOW64_CONTEXT_CTL_C Or WOW64_CONTEXT_INT_C
+
+    ' Offsets we actually read.  Layouts are the standard published CONTEXT
+    ' and WOW64_CONTEXT structures; sizes come from the Windows SDK.
+    Private Const X64_CONTEXT_SIZE As Integer = 1232
+    Private Const X64_CTX_FLAGS_OFF As Integer = &H30
+    Private Const X64_CTX_RCX_OFF As Integer = &H80
+    Private Const X64_CTX_RDX_OFF As Integer = &H88
+    Private Const X64_CTX_R8_OFF As Integer = &HB8
+    Private Const X64_CTX_R9_OFF As Integer = &HC0
+    Private Const X64_CTX_RSP_OFF As Integer = &H98
+    Private Const X64_CTX_RIP_OFF As Integer = &HF8
+
+    Private Const WOW64_CONTEXT_SIZE As Integer = 716
+    Private Const WOW64_CTX_FLAGS_OFF As Integer = &H0
+    Private Const WOW64_CTX_ESP_OFF As Integer = &HC4
+    Private Const WOW64_CTX_EIP_OFF As Integer = &HB8
+
+    ' Reads a small snapshot of the stopped thread's registers we need for
+    ' argument decoding at NtProtectVirtualMemory entry.  Returns (rsp/esp,
+    ' rcx, rdx, r8, r9) — the x64 fastcall arg registers, plus stack ptr
+    ' for stdcall args on WOW64.  For 32-bit targets, only Rsp is meaningful
+    ' (holds ESP zero-extended); the rN fields are zero.
+    Private Class MiniRegs
+        Public Rsp As ULong
+        Public Rcx As ULong
+        Public Rdx As ULong
+        Public R8 As ULong
+        Public R9 As ULong
+        Public Rip As ULong
+    End Class
+
+    Private Function ReadMiniRegs(tid As UInteger, is32Bit As Boolean) As MiniRegs
+        Dim r As MiniRegs = Nothing
+        Dim hThread = OpenThreadU(THREAD_GET_CONTEXT_C Or THREAD_SUSPEND_RESUME_C, False, tid)
+        If hThread = IntPtr.Zero Then Return Nothing
+        Try
+            SuspendThreadU(hThread)
+            Try
+                Dim ctxSize As Integer = If(is32Bit, WOW64_CONTEXT_SIZE, X64_CONTEXT_SIZE)
+                Dim rawBuf = Marshal.AllocHGlobal(ctxSize + 16)
+                Dim aligned = New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i = 0 To ctxSize - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    If is32Bit Then
+                        Marshal.WriteInt32(aligned, WOW64_CTX_FLAGS_OFF, CInt(WOW64_CONTEXT_FULL_C))
+                        If Not Wow64GetThreadContextU(hThread, aligned) Then Return Nothing
+                        r = New MiniRegs() With {
+                            .Rsp = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_ESP_OFF)) And &HFFFFFFFFUL,
+                            .Rip = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_EIP_OFF)) And &HFFFFFFFFUL
+                        }
+                    Else
+                        Marshal.WriteInt32(aligned, X64_CTX_FLAGS_OFF, CInt(CONTEXT_FULL_X64_C))
+                        If Not GetThreadContextU(hThread, aligned) Then Return Nothing
+                        r = New MiniRegs() With {
+                            .Rsp = CULng(Marshal.ReadInt64(aligned, X64_CTX_RSP_OFF)),
+                            .Rip = CULng(Marshal.ReadInt64(aligned, X64_CTX_RIP_OFF)),
+                            .Rcx = CULng(Marshal.ReadInt64(aligned, X64_CTX_RCX_OFF)),
+                            .Rdx = CULng(Marshal.ReadInt64(aligned, X64_CTX_RDX_OFF)),
+                            .R8 = CULng(Marshal.ReadInt64(aligned, X64_CTX_R8_OFF)),
+                            .R9 = CULng(Marshal.ReadInt64(aligned, X64_CTX_R9_OFF))
+                        }
+                    End If
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            Finally
+                ResumeThreadU(hThread)
+            End Try
+        Finally
+            CloseHandle(hThread)
+        End Try
+        Return r
+    End Function
+
+    Private Function ReadRemoteU32(hProc As IntPtr, addr As ULong) As UInteger
+        Dim buf(3) As Byte
+        Dim got As IntPtr = IntPtr.Zero
+        If Not ReadProcessMemoryU(hProc, New IntPtr(CLng(addr)), buf, New IntPtr(4), got) Then Return 0UI
+        If got.ToInt32() < 4 Then Return 0UI
+        Return BitConverter.ToUInt32(buf, 0)
+    End Function
+
+    Private Function ReadRemoteU64(hProc As IntPtr, addr As ULong) As ULong
+        Dim buf(7) As Byte
+        Dim got As IntPtr = IntPtr.Zero
+        If Not ReadProcessMemoryU(hProc, New IntPtr(CLng(addr)), buf, New IntPtr(8), got) Then Return 0UL
+        If got.ToInt32() < 8 Then Return 0UL
+        Return BitConverter.ToUInt64(buf, 0)
+    End Function
+
+    ' Public: what the caller passes to hand off logging back into their UI
+    ' thread.  DebugSession's silent-handler path runs on the debug-loop
+    ' thread — invoking Log() straight from there would try to append text
+    ' to a WinForms control from the wrong thread.  Callers wrap their
+    ' Log() in BeginInvoke and pass that wrapper in.
+    Public Delegate Sub AsyncLogger(msg As String)
+
+    Public Class AutoOepArm
+        Public Property NtProtectAddr As IntPtr
+        Public Property ModuleBase As IntPtr
+        Public Property ModuleSize As UInteger
+        Public Property Is32Bit As Boolean
+        Public Property CurrentCandidate As IntPtr
+    End Class
+
+    ' Resolve target's ntdll (correct bitness) and grab NtProtectVirtualMemory
+    ' from its export table.  Returns IntPtr.Zero on failure with reason in
+    ' `err`; caller surfaces the reason in the UI.
+    Public Function ResolveNtProtectVirtualMemory(modules As List(Of LoadedModule),
+                                                    is32Bit As Boolean,
+                                                    ByRef err As String) As IntPtr
+        err = ""
+        Dim candidates = modules.Where(
+            Function(m) String.Equals(m.ShortName, "ntdll.dll", StringComparison.OrdinalIgnoreCase)).ToList()
+        If candidates.Count = 0 Then
+            err = "ntdll.dll not found in loaded module list."
+            Return IntPtr.Zero
+        End If
+        ' For WOW64 (32-bit target) the 32-bit ntdll lives below 0x80000000;
+        ' the 64-bit ntdll is way up above.  Pick the one matching the target.
+        Dim pick As LoadedModule = Nothing
+        For Each m In candidates
+            Dim low As Boolean = m.BaseAddress.ToInt64() < &H80000000L
+            If is32Bit AndAlso low Then pick = m : Exit For
+            If Not is32Bit AndAlso Not low Then pick = m : Exit For
+        Next
+        If pick Is Nothing Then pick = candidates(0)     ' single-bitness process
+        If String.IsNullOrEmpty(pick.FullPath) OrElse Not File.Exists(pick.FullPath) Then
+            err = $"ntdll.dll picked (base 0x{pick.BaseAddress.ToInt64():X}) has no accessible on-disk file."
+            Return IntPtr.Zero
+        End If
+        Dim pe As PeInspector.PeFileInfo = Nothing
+        Try
+            pe = PeInspector.ParsePe(pick.FullPath)
+        Catch ex As Exception
+            err = "ntdll PE parse failed: " & ex.Message
+            Return IntPtr.Zero
+        End Try
+        If pe Is Nothing OrElse pe.ExportDirectory Is Nothing Then
+            err = "ntdll has no export directory."
+            Return IntPtr.Zero
+        End If
+        Dim fn = pe.ExportDirectory.Functions.FirstOrDefault(
+            Function(f) String.Equals(f.Name, "NtProtectVirtualMemory", StringComparison.Ordinal))
+        If fn Is Nothing Then
+            err = "ntdll does not export NtProtectVirtualMemory (unexpected)."
+            Return IntPtr.Zero
+        End If
+        Return New IntPtr(pick.BaseAddress.ToInt64() + CLng(fn.FunctionRva))
+    End Function
+
+    ' Build the silent handler for the NtProtectVM entry BP.  Closure
+    ' captures the arm state so it can rewrite CurrentCandidate as new
+    ' code-friendly protection calls come in, plus the AsyncLogger so it
+    ' can report from the debug-loop thread back into the caller's UI.
+    Public Function MakeNtProtectHandler(hwMgr As HardwareBreakpointManager,
+                                          arm As AutoOepArm,
+                                          logger As AsyncLogger) _
+                                          As Func(Of HardwareBreakpointManager.HitInfo, IntPtr, UInteger, Boolean)
+        Return Function(hi As HardwareBreakpointManager.HitInfo, hProc As IntPtr, tid As UInteger) As Boolean
+                   Try
+                       Dim regs = ReadMiniRegs(tid, arm.Is32Bit)
+                       If regs Is Nothing Then Return True    ' can't read regs; silent pass-through
+                       Dim pBase As ULong, pSize As ULong, newProt As UInteger
+
+                       If arm.Is32Bit Then
+                           ' 32-bit stdcall: args pushed on stack.  ESP points
+                           ' at the return address; args at [ESP+4..].
+                           '   +4  = ProcessHandle
+                           '   +8  = &BaseAddress (pointer-to-pointer)
+                           '   +C  = &NumberOfBytes (pointer)
+                           '   +10 = NewAccessProtection
+                           pBase = ReadRemoteU32(hProc, regs.Rsp + 8UL)
+                           pSize = ReadRemoteU32(hProc, regs.Rsp + &HCUL)
+                           newProt = ReadRemoteU32(hProc, regs.Rsp + &H10UL)
+                       Else
+                           ' x64 fastcall: RCX=Handle, RDX=&Base, R8=&Size, R9=NewProt.
+                           pBase = regs.Rdx
+                           pSize = regs.R8
+                           newProt = CUInt(regs.R9 And &HFFFFFFFFUL)
+                       End If
+
+                       If pBase = 0UL Then Return True
+                       Dim baseAddr As ULong
+                       If arm.Is32Bit Then
+                           baseAddr = CULng(ReadRemoteU32(hProc, pBase))
+                       Else
+                           baseAddr = ReadRemoteU64(hProc, pBase)
+                       End If
+                       Dim sizeVal As UInteger = 0UI
+                       If pSize <> 0UL Then
+                           sizeVal = If(arm.Is32Bit, ReadRemoteU32(hProc, pSize), CUInt(ReadRemoteU64(hProc, pSize) And &HFFFFFFFFUL))
+                       End If
+
+                       ' Is this a code-friendly protection change inside our
+                       ' target module?  PAGE_EXECUTE_READWRITE is EXCLUDED —
+                       ' that's what packers set DURING decompression, and
+                       ' spamming candidates on every decompression-page
+                       ' protect would waste HW BP slots and mislead the user.
+                       ' We want the RWX→RX transition, which signals "done
+                       ' unpacking, about to run."
+                       Dim codeFriendly As Boolean =
+                           newProt = PAGE_EXECUTE_C OrElse newProt = PAGE_EXECUTE_READ_C
+                       Dim modBase = CULng(arm.ModuleBase.ToInt64())
+                       Dim inModule As Boolean =
+                           baseAddr >= modBase AndAlso baseAddr < modBase + CULng(arm.ModuleSize)
+                       If Not (codeFriendly AndAlso inModule) Then Return True
+
+                       ' Arm a follow-up HW execute BP at baseAddr.  If we
+                       ' already had a candidate, replace it — the packer
+                       ' may issue several protects before its final jump,
+                       ' and only the LAST code-friendly one matters.
+                       If arm.CurrentCandidate <> IntPtr.Zero AndAlso arm.CurrentCandidate <> New IntPtr(CLng(baseAddr)) Then
+                           hwMgr.Clear(arm.CurrentCandidate)
+                       End If
+                       Dim newBp = New IntPtr(CLng(baseAddr))
+                       Dim setErr = hwMgr.Set(newBp, HardwareBreakpointManager.HwBpType.Execute,
+                                                 HardwareBreakpointManager.HwBpLen.Byte1,
+                                                 "unpacker:oep-candidate")
+                       If setErr = "" Then
+                           arm.CurrentCandidate = newBp
+                           logger.Invoke($"[AUTO-OEP] code-friendly VirtualProtect on 0x{baseAddr:X} (size 0x{sizeVal:X}, prot 0x{newProt:X}); execute BP armed. Next execute here surfaces as OEP.")
+                       Else
+                           logger.Invoke($"[AUTO-OEP] wanted to arm BP @ 0x{baseAddr:X} but Set failed: {setErr}")
+                       End If
+                   Catch ex As Exception
+                       logger.Invoke($"[AUTO-OEP] handler exception: {ex.Message}")
+                   End Try
+                   Return True    ' always silent — the OEP BP is what surfaces
+               End Function
+    End Function
+
 End Module

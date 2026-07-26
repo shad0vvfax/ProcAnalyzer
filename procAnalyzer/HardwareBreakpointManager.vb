@@ -60,6 +60,15 @@ Public Class HardwareBreakpointManager
         Public Property BpLen As HwBpLen
         Public Property Enabled As Boolean = True
         Public Property Label As String = ""
+        ' Optional silent handler.  When the BP fires and this is set,
+        ' DebugSession invokes it with (HitInfo, hProcess, tid).  Return
+        ' True to auto-continue without surfacing the hit as a UI stop;
+        ' False (or Nothing) surfaces the hit normally.  Used by the
+        ' Unpacker's VirtualProtect-hook OEP catcher: the NtProtectVM
+        ' entry BP fires hundreds of times during target startup, each
+        ' silently inspected and passed through, and only the eventual
+        ' OEP execute BP (which does NOT set this handler) surfaces.
+        Public Property SilentHandler As Func(Of HitInfo, IntPtr, UInteger, Boolean)
     End Class
 
     Private ReadOnly _slots(3) As HwBreakpoint    ' Nothing = free
@@ -80,6 +89,10 @@ Public Class HardwareBreakpointManager
         Public Property Address As IntPtr
         Public Property BpType As HwBpType
         Public Property Label As String
+        ' Populated by OnHit so DebugSession can invoke the silent
+        ' handler (if any) without a second lookup.  Nothing = surface
+        ' normally (the vast majority of BPs).
+        Public Property SilentHandler As Func(Of HitInfo, IntPtr, UInteger, Boolean)
     End Class
 
     Public Sub New(processId As Integer)
@@ -132,16 +145,18 @@ Public Class HardwareBreakpointManager
     ' oneShot isn't offered — DR-based BPs are typically kept armed; the
     ' step-over path stays on the software BP manager, which is unlimited.
     Public Function [Set](addr As IntPtr, bpType As HwBpType, bpLen As HwBpLen,
-                          Optional label As String = "") As String
+                          Optional label As String = "",
+                          Optional silentHandler As Func(Of HitInfo, IntPtr, UInteger, Boolean) = Nothing) As String
         SyncLock _lock
             ' Idempotent if the exact address is already armed — update the
-            ' condition/length/label in place.
+            ' condition/length/label/handler in place.
             For i As Integer = 0 To 3
                 If _slots(i) IsNot Nothing AndAlso _slots(i).Address = addr Then
                     _slots(i).BpType = bpType
                     _slots(i).BpLen = bpLen
                     _slots(i).Enabled = True
                     If Not String.IsNullOrEmpty(label) Then _slots(i).Label = label
+                    _slots(i).SilentHandler = silentHandler
                     Return BroadcastAllThreads_Locked()
                 End If
             Next
@@ -170,7 +185,8 @@ Public Class HardwareBreakpointManager
                 .BpType = bpType,
                 .BpLen = bpLen,
                 .Enabled = True,
-                .Label = If(label, "")
+                .Label = If(label, ""),
+                .SilentHandler = silentHandler
             }
             Return BroadcastAllThreads_Locked()
         End SyncLock
@@ -215,7 +231,8 @@ Public Class HardwareBreakpointManager
                     .Slot = i,
                     .Address = bp.Address,
                     .BpType = bp.BpType,
-                    .Label = bp.Label
+                    .Label = bp.Label,
+                    .SilentHandler = bp.SilentHandler
                 }
             Next
         End SyncLock

@@ -1307,10 +1307,17 @@ Public Class DebuggerForm
     End Function
 
     Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
-        ' Fire-and-forget detach if the user closes the window mid-session.
-        ' The DebugSession thread cleans up its own handles.
+        ' Send Detach AND wait briefly for the debug loop's Finally to
+        ' actually run — it's where BPs get cleared (0xCC restored, DRs
+        ' zeroed).  Fire-and-forget would let the user close the window
+        ' and immediately quit the app, killing the background thread
+        ' before cleanup and leaving the target with corrupt bytes / armed
+        ' debug registers that fault to death on the next hit.  Bounded so
+        ' a wedged target can't stall window close indefinitely; 750ms is
+        ' the same budget MainAppForm's app-shutdown path uses.
         Try
             _session.SendDetach()
+            _session.WaitForDetach(750)
         Catch
         End Try
         MyBase.OnFormClosing(e)

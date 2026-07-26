@@ -769,6 +769,30 @@ Public Class DebugSession
                             End If
                             ' Data BPs need no RF — RIP is already past the
                             ' access that triggered them.
+
+                            ' Silent-handler path: for BPs armed by tooling that
+                            ' wants to inspect state at a hot address without
+                            ' surfacing a UI stop (Unpacker's NtProtectVM hook
+                            ' is the canonical caller).  Handler returns True
+                            ' to suppress the stop; False (or Nothing) falls
+                            ' through to normal handling.  RF still gets set
+                            ' below so the instruction doesn't re-fire.
+                            If hwHit IsNot Nothing AndAlso hwHit.SilentHandler IsNot Nothing Then
+                                Dim handled As Boolean = False
+                                Try
+                                    handled = hwHit.SilentHandler.Invoke(hwHit, _hProcess, evtTid)
+                                Catch ex As Exception
+                                    RaiseEvent EventLogged($"[HWBP-HANDLER] handler for '{hwHit.Label}' threw: {ex.Message}")
+                                End Try
+                                If handled Then
+                                    If _pendingHwBpResume.Contains(evtTid) Then
+                                        XExeAndXDll.SetThreadResumeFlag(evtTid, CInt(Pid))
+                                        _pendingHwBpResume.Remove(evtTid)
+                                    End If
+                                    continueStatus = DBG_CONTINUE
+                                    Exit Select
+                                End If
+                            End If
                         End If
 
                         ' ── Step-over-BP tail: silent re-arm ─────────────────
@@ -954,6 +978,25 @@ Public Class DebugSession
                 ContinueDebugEvent(evtPid, evtTid, continueStatus)
             Loop
         Finally
+            ' Clear every BP before releasing the debug handle.  A detached
+            ' target with leftover 0xCC bytes hits EXCEPTION_BREAKPOINT with
+            ' no debugger to consume it → unhandled INT3 → process dies.
+            ' Same story for DR-armed threads: STATUS_SINGLE_STEP is fatal
+            ' when nothing catches it.  Both writes go through _hProcess and
+            ' per-thread handles that are still valid here (we haven't
+            ' closed them yet).  If the loop exited via EXIT_PROCESS the
+            ' target's memory is already gone — WriteProcessMemory /
+            ' SetThreadContext return failure, which we swallow rather than
+            ' surface, since there's nothing to clean up in that case.
+            Try
+                If _bpMgr IsNot Nothing Then
+                    For Each bp In _bpMgr.Breakpoints.ToList()
+                        _bpMgr.Clear(bp.Address)
+                    Next
+                End If
+                If _hwBpMgr IsNot Nothing Then _hwBpMgr.ClearAll()
+            Catch
+            End Try
             Marshal.FreeHGlobal(buf)
             DeregisterFromGlobalRegistry()
         End Try
