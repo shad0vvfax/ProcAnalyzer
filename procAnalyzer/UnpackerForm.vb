@@ -127,22 +127,28 @@ Public Class UnpackerForm
         Const BtnRearmW As Integer = 260
         Const BtnGap As Integer = 6
 
+        ' Uniform button height across every OEP action row + the terminal
+        ' Dump/Rebuild row.  Previously Auto-catch OEP/HW-BP-at-OEP were 28,
+        ' Dump/Rebuild were 32, and the Arm/Disarm/Re-arm row was default
+        ' (~23) — visually inconsistent and made the layout look scattered.
+        Const BtnH As Integer = 28
+
         _btnReArm = New Button() With {
-            .Text = "Re-arm range", .Top = y - 2, .Width = BtnRearmW,
+            .Text = "Re-arm range", .Top = y - 2, .Width = BtnRearmW, .Height = BtnH,
             .Anchor = AnchorStyles.Top Or AnchorStyles.Right
         }
         _btnReArm.Left = Me.ClientSize.Width - P - BtnRearmW
         AddHandler _btnReArm.Click, AddressOf OnReArmClick
 
         _btnDisarm = New Button() With {
-            .Text = "Disarm", .Top = y - 2, .Width = BtnDisW,
+            .Text = "Disarm", .Top = y - 2, .Width = BtnDisW, .Height = BtnH,
             .Anchor = AnchorStyles.Top Or AnchorStyles.Right
         }
         _btnDisarm.Left = _btnReArm.Left - BtnGap - BtnDisW
         AddHandler _btnDisarm.Click, AddressOf OnDisarmClick
 
         _btnArm = New Button() With {
-            .Text = "Arm section-jump watcher", .Top = y - 2, .Width = BtnArmW,
+            .Text = "Arm section-jump watcher", .Top = y - 2, .Width = BtnArmW, .Height = BtnH,
             .Anchor = AnchorStyles.Top Or AnchorStyles.Right
         }
         _btnArm.Left = _btnDisarm.Left - BtnGap - BtnArmW
@@ -158,6 +164,27 @@ Public Class UnpackerForm
         _cmbArmScope.Items.Add("All sections except packer-source (noisy)")
         _cmbArmScope.SelectedIndex = 0
         Me.Controls.AddRange({_cmbArmScope, _btnArm, _btnDisarm, _btnReArm})
+
+        y += RowH + P
+
+        ' HW-BP-based OEP catchers, sitting directly under the section-jump
+        ' watcher row so all the OEP-related actions read as one visual
+        ' cluster.  Auto = hook NtProtectVirtualMemory and watch for code-
+        ' friendly protect calls; HW BP on RVA = set an execute BP on a
+        ' specific address the analyst already suspects.  Both use the same
+        ' underlying HardwareBreakpointManager (max 4 slots — clearing on
+        ' disarm keeps that budget tidy).
+        _btnAutoOep = New Button() With {
+            .Text = "Auto-catch OEP (VirtualProtect hook)",
+            .Left = P, .Top = y, .Width = 320, .Height = BtnH
+        }
+        AddHandler _btnAutoOep.Click, AddressOf OnAutoOepClick
+        _btnHwBpOep = New Button() With {
+            .Text = "HW BP at OEP RVA",
+            .Left = _btnAutoOep.Right + 6, .Top = y, .Width = 180, .Height = BtnH
+        }
+        AddHandler _btnHwBpOep.Click, AddressOf OnHwBpOepClick
+        Me.Controls.AddRange({_btnAutoOep, _btnHwBpOep})
 
         y += RowH + P
 
@@ -183,39 +210,20 @@ Public Class UnpackerForm
 
         y += RowH + P
 
-        ' HW-BP-based OEP catchers.  Auto = hook NtProtectVirtualMemory and
-        ' watch for code-friendly protect calls; HW BP on RVA = set an
-        ' execute BP on a specific address the analyst already suspects.
-        ' Both use the same underlying HardwareBreakpointManager (max 4
-        ' slots — clearing on disarm keeps that budget tidy).
-        _btnAutoOep = New Button() With {
-            .Text = "Auto-catch OEP (VirtualProtect hook)",
-            .Left = P, .Top = y, .Width = 320, .Height = 28
-        }
-        AddHandler _btnAutoOep.Click, AddressOf OnAutoOepClick
-        _btnHwBpOep = New Button() With {
-            .Text = "HW BP at OEP RVA",
-            .Left = _btnAutoOep.Right + 6, .Top = y, .Width = 180, .Height = 28
-        }
-        AddHandler _btnHwBpOep.Click, AddressOf OnHwBpOepClick
-        Me.Controls.AddRange({_btnAutoOep, _btnHwBpOep})
-
-        y += RowH
-
         Dim lblOut = MakeLabel("Output file:", P, y + 4)
         _txtOutputPath = New TextBox() With {
             .Left = P + 90, .Top = y, .Width = Me.ClientSize.Width - P - 90 - 100 - P,
             .Anchor = AnchorStyles.Top Or AnchorStyles.Left Or AnchorStyles.Right
         }
-        _btnBrowse = New Button() With {.Text = "Browse...", .Left = Me.ClientSize.Width - P - 90, .Top = y - 2, .Width = 90, .Anchor = AnchorStyles.Top Or AnchorStyles.Right}
+        _btnBrowse = New Button() With {.Text = "Browse...", .Left = Me.ClientSize.Width - P - 90, .Top = y - 2, .Width = 90, .Height = BtnH, .Anchor = AnchorStyles.Top Or AnchorStyles.Right}
         AddHandler _btnBrowse.Click, AddressOf OnBrowseClick
         Me.Controls.AddRange({lblOut, _txtOutputPath, _btnBrowse})
 
         y += RowH + P
 
-        _btnDump = New Button() With {.Text = "Dump", .Left = P, .Top = y, .Width = 140, .Height = 32}
+        _btnDump = New Button() With {.Text = "Dump", .Left = P, .Top = y, .Width = 140, .Height = BtnH}
         AddHandler _btnDump.Click, AddressOf OnDumpClick
-        _btnRebuildOnly = New Button() With {.Text = "Rebuild imports only", .Left = _btnDump.Right + 8, .Top = y, .Width = 180, .Height = 32}
+        _btnRebuildOnly = New Button() With {.Text = "Rebuild imports only", .Left = _btnDump.Right + 8, .Top = y, .Width = 180, .Height = BtnH}
         AddHandler _btnRebuildOnly.Click, AddressOf OnRebuildOnlyClick
         Me.Controls.AddRange({_btnDump, _btnRebuildOnly})
 

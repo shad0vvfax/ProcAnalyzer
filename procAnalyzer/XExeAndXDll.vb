@@ -4925,48 +4925,85 @@ Public Module XExeAndXDll
             ' inside its own Try/Finally now to guarantee cleanup.
             SuspendThread(hThread)
             Try
-                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CONTEXT64_SIZE + 16)
-                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
-                Try
-                    ' Zero the buffer then set ContextFlags
-                    For i As Integer = 0 To CONTEXT64_SIZE - 1
-                        Marshal.WriteByte(aligned, i, 0)
-                    Next
-                    Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_FULL))
-
-                    Dim ok As Boolean
-                    If is32 Then
-                        ok = Wow64GetThreadContext(hThread, aligned)
-                    Else
-                        ok = GetThreadContext(hThread, aligned)
-                    End If
-
-                    If ok Then
-                        result.Rip = ReadU64Bits(aligned, CTX_RIP_OFF)
-                        result.Rsp = ReadU64Bits(aligned, CTX_RSP_OFF)
-                        result.Rax = ReadU64Bits(aligned, CTX_RAX_OFF)
-                        result.Rcx = ReadU64Bits(aligned, CTX_RCX_OFF)
-                        result.Rdx = ReadU64Bits(aligned, CTX_RDX_OFF)
-                        result.Rbx = ReadU64Bits(aligned, CTX_RBX_OFF)
-                        result.Rbp = ReadU64Bits(aligned, CTX_RBP_OFF)
-                        result.Rsi = ReadU64Bits(aligned, CTX_RSI_OFF)
-                        result.Rdi = ReadU64Bits(aligned, CTX_RDI_OFF)
-                        result.R8 = ReadU64Bits(aligned, CTX_R8_OFF)
-                        result.R9 = ReadU64Bits(aligned, CTX_R9_OFF)
-                        result.R10 = ReadU64Bits(aligned, CTX_R10_OFF)
-                        result.R11 = ReadU64Bits(aligned, CTX_R11_OFF)
-                        result.R12 = ReadU64Bits(aligned, CTX_R12_OFF)
-                        result.R13 = ReadU64Bits(aligned, CTX_R13_OFF)
-                        result.R14 = ReadU64Bits(aligned, CTX_R14_OFF)
-                        result.R15 = ReadU64Bits(aligned, CTX_R15_OFF)
-                        result.EFlags = ReadU32Bits(aligned, CTX_EFLAGS_OFF)
-                        result.SegCs = ReadU16Bits(aligned, CTX_SEGCS_OFF)
-                    Else
-                        result.ErrorMessage = $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
-                    End If
-                Finally
-                    Marshal.FreeHGlobal(rawBuf)
-                End Try
+                ' WOW64_CONTEXT and x64 CONTEXT have DIFFERENT layouts — the
+                ' ContextFlags field sits at offset 0x30 in x64 but offset 0
+                ' in WOW64, and register offsets don't overlap at all.  Two
+                ' independent code paths so we don't try to shoehorn the two
+                ' shapes through one field-offset map (a previous version did
+                ' exactly that: set CONTEXT_FULL at x64's 0x30 for a WoW64
+                ' target, which Wow64GetThreadContext read as ContextFlags=0,
+                ' happily returned True having populated nothing, and we then
+                ' read register values from x64 offsets that were still zero
+                ' — every WoW64 thread reported all-zero registers).
+                If is32 Then
+                    Dim rawBuf As IntPtr = Marshal.AllocHGlobal(WOW64_CONTEXT_SIZE + 16)
+                    Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                    Try
+                        For i As Integer = 0 To WOW64_CONTEXT_SIZE - 1
+                            Marshal.WriteByte(aligned, i, 0)
+                        Next
+                        Marshal.WriteInt32(aligned, WOW64_CTX_FLAGS_OFF, CInt(WOW64_CONTEXT_FULL))
+                        If Wow64GetThreadContext(hThread, aligned) Then
+                            ' WOW64_CONTEXT offsets from winnt.h: Edi 0x9C,
+                            ' Esi 0xA0, Ebx 0xA4, Edx 0xA8, Ecx 0xAC, Eax 0xB0,
+                            ' Ebp 0xB4, Eip 0xB8, SegCs 0xBC, EFlags 0xC0,
+                            ' Esp 0xC4.  Map the 32-bit values onto the 64-bit
+                            ' fields so callers get a consistent view without
+                            ' arch-specific unpacking — the register panel
+                            ' will just display the high 32 bits as zero.
+                            ' R8-R15 stay 0 (they don't exist on i386).
+                            result.Rip = CULng(Marshal.ReadInt32(aligned, &HB8) And &HFFFFFFFFL)
+                            result.Rsp = CULng(Marshal.ReadInt32(aligned, &HC4) And &HFFFFFFFFL)
+                            result.Rbp = CULng(Marshal.ReadInt32(aligned, &HB4) And &HFFFFFFFFL)
+                            result.Rax = CULng(Marshal.ReadInt32(aligned, &HB0) And &HFFFFFFFFL)
+                            result.Rcx = CULng(Marshal.ReadInt32(aligned, &HAC) And &HFFFFFFFFL)
+                            result.Rdx = CULng(Marshal.ReadInt32(aligned, &HA8) And &HFFFFFFFFL)
+                            result.Rbx = CULng(Marshal.ReadInt32(aligned, &HA4) And &HFFFFFFFFL)
+                            result.Rsi = CULng(Marshal.ReadInt32(aligned, &HA0) And &HFFFFFFFFL)
+                            result.Rdi = CULng(Marshal.ReadInt32(aligned, &H9C) And &HFFFFFFFFL)
+                            result.EFlags = CUInt(Marshal.ReadInt32(aligned, &HC0) And &HFFFFFFFFL)
+                            result.SegCs = CUShort(Marshal.ReadInt16(aligned, &HBC) And &HFFFF)
+                        Else
+                            result.ErrorMessage = $"Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                        End If
+                    Finally
+                        Marshal.FreeHGlobal(rawBuf)
+                    End Try
+                Else
+                    Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CONTEXT64_SIZE + 16)
+                    Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                    Try
+                        For i As Integer = 0 To CONTEXT64_SIZE - 1
+                            Marshal.WriteByte(aligned, i, 0)
+                        Next
+                        Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_FULL))
+                        If GetThreadContext(hThread, aligned) Then
+                            result.Rip = ReadU64Bits(aligned, CTX_RIP_OFF)
+                            result.Rsp = ReadU64Bits(aligned, CTX_RSP_OFF)
+                            result.Rax = ReadU64Bits(aligned, CTX_RAX_OFF)
+                            result.Rcx = ReadU64Bits(aligned, CTX_RCX_OFF)
+                            result.Rdx = ReadU64Bits(aligned, CTX_RDX_OFF)
+                            result.Rbx = ReadU64Bits(aligned, CTX_RBX_OFF)
+                            result.Rbp = ReadU64Bits(aligned, CTX_RBP_OFF)
+                            result.Rsi = ReadU64Bits(aligned, CTX_RSI_OFF)
+                            result.Rdi = ReadU64Bits(aligned, CTX_RDI_OFF)
+                            result.R8 = ReadU64Bits(aligned, CTX_R8_OFF)
+                            result.R9 = ReadU64Bits(aligned, CTX_R9_OFF)
+                            result.R10 = ReadU64Bits(aligned, CTX_R10_OFF)
+                            result.R11 = ReadU64Bits(aligned, CTX_R11_OFF)
+                            result.R12 = ReadU64Bits(aligned, CTX_R12_OFF)
+                            result.R13 = ReadU64Bits(aligned, CTX_R13_OFF)
+                            result.R14 = ReadU64Bits(aligned, CTX_R14_OFF)
+                            result.R15 = ReadU64Bits(aligned, CTX_R15_OFF)
+                            result.EFlags = ReadU32Bits(aligned, CTX_EFLAGS_OFF)
+                            result.SegCs = ReadU16Bits(aligned, CTX_SEGCS_OFF)
+                        Else
+                            result.ErrorMessage = $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                        End If
+                    Finally
+                        Marshal.FreeHGlobal(rawBuf)
+                    End Try
+                End If
             Finally
                 ResumeThread(hThread)
             End Try

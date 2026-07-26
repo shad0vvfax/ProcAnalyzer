@@ -2628,8 +2628,18 @@ Public Module SymbolResolver
     Private Function GetThreadContext_(hThread As IntPtr, lpContext As IntPtr) As Boolean
     End Function
 
+    ' 32-bit thread context on a 64-bit host — used to walk WoW64 stacks.
+    ' Wow64GetThreadContext expects a WOW64_CONTEXT buffer (0x2CC bytes)
+    ' with ContextFlags at offset 0.  Do NOT reuse the x64 CONTEXT buffer
+    ' here — that's how you get the classic "returns True, populates nothing"
+    ' silent-fail we hit in XExeAndXDll.GetThreadRegisters.
+    <DllImport("kernel32.dll", SetLastError:=True, EntryPoint:="Wow64GetThreadContext")>
+    Private Function Wow64GetThreadContext_(hThread As IntPtr, lpContext As IntPtr) As Boolean
+    End Function
+
     ' ── Constants used only by the walker ───────────────────────────────────
     Private Const IMAGE_FILE_MACHINE_AMD64 As UInteger = &H8664UI
+    Private Const IMAGE_FILE_MACHINE_I386 As UInteger = &H14CUI
     Private Const AddrModeFlat As UInteger = 3
     Private Const CTX_FULL As UInteger = &H10000BUI
     Private Const CTX_BUF_SIZE As Integer = 1232
@@ -2637,6 +2647,17 @@ Public Module SymbolResolver
     Private Const CTX_RSP_OFF As Integer = &H98
     Private Const CTX_RBP_OFF As Integer = &HA0
     Private Const CTX_RIP_OFF As Integer = &HF8
+
+    ' WOW64_CONTEXT layout for i386 — ContextFlags at offset 0, Ebp/Eip/Esp
+    ' at the offsets below.  CONTEXT_i386_FULL = CONTEXT|CONTROL|INTEGER|SEGMENTS
+    ' (0x10007) — CTX_FULL's 0x10000B has extra bits meaningful only on x64.
+    Private Const WOW64_CTX_BUF_SIZE As Integer = &H2CC
+    Private Const WOW64_CTX_FLAGS_OFF As Integer = &H0
+    Private Const WOW64_CTX_FULL As UInteger = &H10007UI
+    Private Const WOW64_CTX_EBP_OFF As Integer = &HB4
+    Private Const WOW64_CTX_EIP_OFF As Integer = &HB8
+    Private Const WOW64_CTX_ESP_OFF As Integer = &HC4
+
     Private Const THREAD_GET_CTX_ACCESS As UInteger = &H8UI Or &H2UI ' GET_CONTEXT | SUSPEND_RESUME
 
     ' ── DbgHelp structs used only by the walker ─────────────────────────────
@@ -3066,15 +3087,19 @@ Public Module SymbolResolver
         End SyncLock
     End Function
 
-    ' Walk the given x64 thread's stack and return one StackFrameInfo per
-    ' frame, symbolised.  Assumes hProcess is the debuggee's process handle
-    ' opened with PROCESS_VM_READ | PROCESS_QUERY_INFORMATION.  Callers are
-    ' expected to invoke this only when the debug session is stopped so all
-    ' threads are already suspended — we still Suspend/Resume defensively.
+    ' Walk the given thread's stack and return one StackFrameInfo per frame,
+    ' symbolised.  Handles both native x64 and WoW64 (32-bit-on-x64) targets;
+    ' pass is32=True for the latter so the walker uses Wow64GetThreadContext,
+    ' the WOW64_CONTEXT layout, and IMAGE_FILE_MACHINE_I386 to StackWalk64.
+    ' Assumes hProcess is the debuggee's process handle opened with
+    ' PROCESS_VM_READ | PROCESS_QUERY_INFORMATION.  Callers are expected to
+    ' invoke this only when the debug session is stopped so all threads are
+    ' already suspended — we still Suspend/Resume defensively.
     ' Returns an empty list on failure; never throws.
     Public Function WalkThreadStack(hSym As IntPtr, hProcess As IntPtr, threadId As UInteger,
                                      Optional maxFrames As Integer = 64,
-                                     Optional debugAction As Action(Of String) = Nothing) As List(Of StackFrameInfo)
+                                     Optional debugAction As Action(Of String) = Nothing,
+                                     Optional is32 As Boolean = False) As List(Of StackFrameInfo)
         Dim frames As New List(Of StackFrameInfo)()
         If hSym = IntPtr.Zero OrElse hProcess = IntPtr.Zero Then Return frames
 
@@ -3085,30 +3110,54 @@ Public Module SymbolResolver
             Return frames
         End If
 
+        ' Buffer is sized for x64 CONTEXT since it's the larger of the two;
+        ' the WOW64 path uses the first WOW64_CTX_BUF_SIZE bytes.
         Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CTX_BUF_SIZE + 16)
         Dim ctx As IntPtr = New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
         Try
             SuspendThread_(hThread)
             Try
-                For i As Integer = 0 To CTX_BUF_SIZE - 1
-                    Marshal.WriteByte(ctx, i, 0)
-                Next
-                Marshal.WriteInt32(ctx, CTX_FLAGS_OFF, CInt(CTX_FULL))
-                If Not GetThreadContext_(hThread, ctx) Then
-                    AppUtils.DebugLog($"WalkThreadStack: GetThreadContext failed (err {Marshal.GetLastWin32Error()})", debugAction)
-                    Return frames
-                End If
-
                 Dim sf As STACKFRAME64
                 sf.Params = New ULong() {0UL, 0UL, 0UL, 0UL}
                 sf.Reserved = New ULong() {0UL, 0UL, 0UL}
                 sf.KdHelp.Reserved0 = New ULong() {0UL, 0UL}
-                sf.AddrPC.Offset = CULng(Marshal.ReadInt64(ctx, CTX_RIP_OFF))
                 sf.AddrPC.Mode = AddrModeFlat
-                sf.AddrFrame.Offset = CULng(Marshal.ReadInt64(ctx, CTX_RBP_OFF))
                 sf.AddrFrame.Mode = AddrModeFlat
-                sf.AddrStack.Offset = CULng(Marshal.ReadInt64(ctx, CTX_RSP_OFF))
                 sf.AddrStack.Mode = AddrModeFlat
+
+                Dim machine As UInteger
+                If is32 Then
+                    For i As Integer = 0 To WOW64_CTX_BUF_SIZE - 1
+                        Marshal.WriteByte(ctx, i, 0)
+                    Next
+                    Marshal.WriteInt32(ctx, WOW64_CTX_FLAGS_OFF, CInt(WOW64_CTX_FULL))
+                    If Not Wow64GetThreadContext_(hThread, ctx) Then
+                        AppUtils.DebugLog($"WalkThreadStack: Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                        Return frames
+                    End If
+                    ' EIP/EBP/ESP are 32-bit fields — zero-extend into the
+                    ' 64-bit STACKFRAME64 slots.  ReadInt32 followed by
+                    ' &HFFFFFFFFL mask avoids OverflowException when EIP
+                    ' happens to have the high bit set (0x80000000+ user
+                    ' addresses on /LARGEADDRESSAWARE processes).
+                    sf.AddrPC.Offset = CULng(Marshal.ReadInt32(ctx, WOW64_CTX_EIP_OFF) And &HFFFFFFFFL)
+                    sf.AddrFrame.Offset = CULng(Marshal.ReadInt32(ctx, WOW64_CTX_EBP_OFF) And &HFFFFFFFFL)
+                    sf.AddrStack.Offset = CULng(Marshal.ReadInt32(ctx, WOW64_CTX_ESP_OFF) And &HFFFFFFFFL)
+                    machine = IMAGE_FILE_MACHINE_I386
+                Else
+                    For i As Integer = 0 To CTX_BUF_SIZE - 1
+                        Marshal.WriteByte(ctx, i, 0)
+                    Next
+                    Marshal.WriteInt32(ctx, CTX_FLAGS_OFF, CInt(CTX_FULL))
+                    If Not GetThreadContext_(hThread, ctx) Then
+                        AppUtils.DebugLog($"WalkThreadStack: GetThreadContext failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                        Return frames
+                    End If
+                    sf.AddrPC.Offset = CULng(Marshal.ReadInt64(ctx, CTX_RIP_OFF))
+                    sf.AddrFrame.Offset = CULng(Marshal.ReadInt64(ctx, CTX_RBP_OFF))
+                    sf.AddrStack.Offset = CULng(Marshal.ReadInt64(ctx, CTX_RSP_OFF))
+                    machine = IMAGE_FILE_MACHINE_AMD64
+                End If
 
                 SyncLock _dbgHelpLock
                     EnsureWalkerCallbacks()
@@ -3117,7 +3166,7 @@ Public Module SymbolResolver
                     End If
                     Dim idx As Integer = 0
                     Do While idx < maxFrames
-                        If Not StackWalk64(IMAGE_FILE_MACHINE_AMD64, hSym, hThread, sf,
+                        If Not StackWalk64(machine, hSym, hThread, sf,
                                             ctx, IntPtr.Zero,
                                             _pFnTableAccess, _pFnGetModBase, IntPtr.Zero) Then
                             Dim err = Marshal.GetLastWin32Error()

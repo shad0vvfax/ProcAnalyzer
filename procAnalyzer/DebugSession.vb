@@ -1356,14 +1356,20 @@ Public Class DebugSession
         Return If(disp = 0UL, $"{modPart}{symName}", $"{modPart}{symName}+0x{disp:X}")
     End Function
 
-    ' Public: walk the given thread's call stack.  x64-only for now; returns
-    ' an empty list for wow64 targets (the debugger's UI only enables the
-    ' pane when _bitness = 64).  Safe to call while the debug session is
+    ' Public: walk the given thread's call stack.  Handles both native x64
+    ' and WoW64 (32-bit) targets — the arch is detected once per call from
+    ' the target's PEB via IsRemoteProcess32Bit so callers don't have to
+    ' track bitness themselves.  Safe to call while the debug session is
     ' stopped — threads are already suspended by the loop, the walker's
     ' additional Suspend/Resume is a defensive no-op in that state.
     Public Function WalkThreadStack(threadId As UInteger, Optional maxFrames As Integer = 64) As List(Of SymbolResolver.StackFrameInfo)
         If _symHandle = IntPtr.Zero OrElse _hProcess = IntPtr.Zero Then Return New List(Of SymbolResolver.StackFrameInfo)()
-        Dim frames = SymbolResolver.WalkThreadStack(_symHandle, _hProcess, threadId, maxFrames, AddressOf SymDiagLog)
+        Dim is32 As Boolean = False
+        Try
+            is32 = XExeAndXDll.IsRemoteProcess32Bit(CInt(Pid))
+        Catch
+        End Try
+        Dim frames = SymbolResolver.WalkThreadStack(_symHandle, _hProcess, threadId, maxFrames, AddressOf SymDiagLog, is32)
 
         ' Fallback: DbgHelp occasionally loses track of specific modules
         ' (observed with tightly-packed system stubs like davclnt.dll in the

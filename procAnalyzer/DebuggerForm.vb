@@ -568,7 +568,11 @@ Public Class DebuggerForm
                 If tid = exceptionTid Then
                     Dim regs = XExeAndXDll.GetThreadRegisters(tid, CInt(_pid), Nothing)
                     If regs IsNot Nothing AndAlso regs.Success Then
-                        ripStr = _session.FormatAddress(New IntPtr(CLng(regs.Rip)))
+                        If regs.Rip = 0UL Then
+                            ripStr = "(no context)"
+                        Else
+                            ripStr = _session.FormatAddress(New IntPtr(CLng(regs.Rip)))
+                        End If
                     Else
                         ripStr = "(unreadable)"
                     End If
@@ -617,13 +621,20 @@ Public Class DebuggerForm
                 If ct.IsCancellationRequested Then Return
                 Dim ripDisplay As String
                 If regs IsNot Nothing AndAlso regs.Success Then
-                    ' BitConverter reinterpret matches the pattern used in
-                    ' WalkThreadStack — a ULong with the high bit set would
-                    ' throw from CLng, and while user-mode RIPs shouldn't
-                    ' reach there, dead / exiting threads occasionally
-                    ' report garbage register state.
-                    Dim ripLong As Long = BitConverter.ToInt64(BitConverter.GetBytes(regs.Rip), 0)
-                    ripDisplay = _session.FormatAddress(New IntPtr(ripLong))
+                    If regs.Rip = 0UL Then
+                        ' Success but zero PC — thread caught pre-init or in a
+                        ' state where Get/Wow64Get returned no useful context.
+                        ' Better UX than "0x0", which reads like a real value.
+                        ripDisplay = "(no context)"
+                    Else
+                        ' BitConverter reinterpret matches the pattern used in
+                        ' WalkThreadStack — a ULong with the high bit set would
+                        ' throw from CLng, and while user-mode RIPs shouldn't
+                        ' reach there, dead / exiting threads occasionally
+                        ' report garbage register state.
+                        Dim ripLong As Long = BitConverter.ToInt64(BitConverter.GetBytes(regs.Rip), 0)
+                        ripDisplay = _session.FormatAddress(New IntPtr(ripLong))
+                    End If
                 ElseIf regs IsNot Nothing AndAlso regs.ErrorMessage IsNot Nothing AndAlso
                        regs.ErrorMessage.Contains("err 87") Then
                     ripDisplay = "(exited)"
@@ -739,7 +750,11 @@ Public Class DebuggerForm
             Dim rowTid As UInteger
             If UInteger.TryParse(row.Cells(0).Value?.ToString(), rowTid) AndAlso rowTid = _focusTid Then
                 If r IsNot Nothing AndAlso r.Success Then
-                    row.Cells(1).Value = _session.FormatAddress(New IntPtr(CLng(r.Rip)))
+                    If r.Rip = 0UL Then
+                        row.Cells(1).Value = "(no context)"
+                    Else
+                        row.Cells(1).Value = _session.FormatAddress(New IntPtr(CLng(r.Rip)))
+                    End If
                 ElseIf threadIsDead Then
                     row.Cells(1).Value = "(exited)"
                 Else
@@ -783,17 +798,13 @@ Public Class DebuggerForm
     End Sub
 
     ' Rebuild the Call Stack tab from _focusTid using the DebugSession's
-    ' persistent DbgHelp handle.  x64-only; on a wow64 target the walker
-    ' returns an empty list and we surface that as a single explanatory
-    ' row so the pane isn't just silently blank.
+    ' persistent DbgHelp handle.  Works for both native x64 and WoW64
+    ' targets — the session's WalkThreadStack detects arch from the target's
+    ' PEB and drives StackWalk64 with the matching machine type + context.
     Private Sub RefreshCallStack()
         If DgvCallStack Is Nothing Then Return
         DgvCallStack.Rows.Clear()
 
-        If _bitness <> 64 Then
-            DgvCallStack.Rows.Add("", "", "(x86 stack walk not yet supported)", "")
-            Return
-        End If
         If _focusTid = 0UI Then Return
 
         Dim frames = _session.WalkThreadStack(_focusTid)
