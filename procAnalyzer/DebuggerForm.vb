@@ -24,7 +24,7 @@ Public Class DebuggerForm
     Private WithEvents BtnStepOver As Button
     Private WithEvents BtnDetach As Button
     Private WithEvents BtnSetBp As Button
-    Private LblStatus As Label
+    Private WithEvents BtnUnpacker As Button
 
     Private TxtLog As TextBox        ' event log — appended in order
     Private TxtRegs As TextBox       ' register snapshot on stop
@@ -109,15 +109,13 @@ Public Class DebuggerForm
         BtnStepOver = New Button() With {.Text = "Step Over (F10)", .Left = 314, .Top = 6, .Width = 110, .Height = 28, .Enabled = False}
         BtnDetach = New Button() With {.Text = "Detach", .Left = 430, .Top = 6, .Width = 70, .Height = 28, .Enabled = False}
         BtnSetBp = New Button() With {.Text = "Set BP…", .Left = 506, .Top = 6, .Width = 80, .Height = 28, .Enabled = False}
+        ' Unpacker lives in the debugger toolbar because every useful
+        ' Unpacker action (arm/re-arm/filter/dump-while-suspended) needs
+        ' this session's DebugSession to be attached to make sense.
+        ' Enabled only after the initial attach breakpoint fires.
+        BtnUnpacker = New Button() With {.Text = "Unpacker…", .Left = 596, .Top = 6, .Width = 100, .Height = 28, .Enabled = False}
 
-        LblStatus = New Label() With {
-            .Text = "Attaching…",
-            .Left = 596, .Top = 12, .Width = 460, .Height = 20,
-            .Anchor = AnchorStyles.Left Or AnchorStyles.Right Or AnchorStyles.Top,
-            .ForeColor = Drawing.Color.DimGray, .AutoSize = False
-        }
-
-        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnDetach, BtnSetBp, LblStatus})
+        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnDetach, BtnSetBp, BtnUnpacker})
 
         ' ── Outer top/bottom split ───────────────────────────────────────────
         ' Orientation.Horizontal = a horizontal splitter bar = panels stacked
@@ -427,7 +425,8 @@ Public Class DebuggerForm
             Return
         End If
 
-        LblStatus.Text = $"[{state}]  {msg}"
+        ' Status is surfaced via the log line below — no separate status
+        ' label; the log is where users are already looking.
         AppendLog($"— {state}: {msg}")
 
         ' Launch mode: PID (and consequently bitness) aren't known until
@@ -451,6 +450,7 @@ Public Class DebuggerForm
                 BtnStepOver.Enabled = False
                 BtnDetach.Enabled = True
                 BtnSetBp.Enabled = True
+                BtnUnpacker.Enabled = True
                 SetPanesStale(True)
 
             Case DebugSession.SessionState.Stopped
@@ -460,6 +460,7 @@ Public Class DebuggerForm
                 BtnStepOver.Enabled = True
                 BtnDetach.Enabled = True
                 BtnSetBp.Enabled = True
+                BtnUnpacker.Enabled = True
                 SetPanesStale(False)
                 _lastSnap = snap
                 RefreshSnapshotPanes(snap)
@@ -476,6 +477,7 @@ Public Class DebuggerForm
                 BtnStepOver.Enabled = False
                 BtnDetach.Enabled = False
                 BtnSetBp.Enabled = False
+                BtnUnpacker.Enabled = False
                 ' Wipe the last-stop content so it isn't presented as
                 ' current state.  The DGV row highlight can still move on
                 ' click (it's just row selection), but the register /
@@ -1132,6 +1134,23 @@ Public Class DebuggerForm
 
     Private Sub BtnDetach_Click(sender As Object, e As EventArgs) Handles BtnDetach.Click
         _session.SendDetach()
+    End Sub
+
+    ' Runtime unpacker.  Opens as a modeless child of the debugger and
+    ' auto-attaches to this session's PID so the analyst doesn't have to
+    ' re-type it (or click Attach & Enumerate).  Closing the debugger
+    ' leaves the Unpacker window open but its arm/re-arm buttons will
+    ' fail-gracefully once the DebugSession registry entry goes away.
+    Private Sub BtnUnpacker_Click(sender As Object, e As EventArgs) Handles BtnUnpacker.Click
+        If _pid = 0UI Then
+            AppendLog("[Unpacker] Attach not complete yet — try again after the first stop.")
+            Return
+        End If
+        Dim f As New UnpackerForm(_pid) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Drawing.Point(Me.Left + 60, Me.Top + 60)
+        }
+        f.Show(Me)
     End Sub
 
     Private Sub BtnSetBp_Click(sender As Object, e As EventArgs) Handles BtnSetBp.Click

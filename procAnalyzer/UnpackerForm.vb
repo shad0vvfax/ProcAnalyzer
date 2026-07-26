@@ -70,7 +70,14 @@ Public Class UnpackerForm
         _btnAttach = New Button() With {.Text = "Attach && Enumerate", .Left = _txtPid.Right + 10, .Top = y - 2, .Width = 190}
         AddHandler _btnAttach.Click, AddressOf OnAttachClick
         Me.Controls.AddRange({lblPid, _txtPid, _btnAttach})
-        If presetPid <> 0UI Then _txtPid.Text = presetPid.ToString()
+        If presetPid <> 0UI Then
+            _txtPid.Text = presetPid.ToString()
+            ' Auto-attach: when opened from the debugger's Unpacker button
+            ' the PID is already known and re-typing it is friction.  Fire
+            ' after Shown so the form is fully painted before the (fast but
+            ' non-trivial) module enumeration runs.
+            AddHandler Me.Shown, Sub(sender, e) OnAttachClick(Nothing, Nothing)
+        End If
 
         y += RowH + P
 

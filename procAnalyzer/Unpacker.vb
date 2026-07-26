@@ -885,13 +885,15 @@ Public Module Unpacker
         Dim newFileSize As Integer = CInt(newSectionRaw + newSectionSize)
         ReDim Preserve image(newFileSize - 1)
 
-        ' Rewrite the descriptors' FirstThunk/OriginalFirstThunk RVAs now
-        ' that we know newSectionRva (offsets inside blob were emitted
-        ' relative to blob start).
-        RelocateBlobRvas(blob, image, newSectionRva)
-
-        ' Copy the blob into the new section's raw slot.
+        ' Copy the blob into the new section's raw slot FIRST, THEN relocate.
+        ' Doing the relocate first would read zeros from the freshly grown
+        ' (zero-filled) region and then have the subsequent copy overwrite
+        ' the relocated values with the pre-relocation blob bytes — leaving
+        ' every DllName/OFT RVA pointing at whatever tiny integer offset the
+        ' blob happened to record locally, which resolves back into the PE
+        ' header area as garbage.
         Buffer.BlockCopy(blob.Bytes, 0, image, CInt(newSectionRaw), blob.Bytes.Length)
+        RelocateBlobRvas(blob, image, newSectionRva)
 
         ' Emit the new section header.  Name ".idata2" (7 chars, fits in 8).
         Dim nameBytes = New Byte(7) {}
