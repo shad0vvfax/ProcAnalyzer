@@ -43,9 +43,8 @@ Public Module MitigationsProbe
 
     ' Per-policy struct sizes.  Most policies expose a single DWORD "Flags"
     ' union (size 4).  DEP has an extra BOOLEAN Permanent (aligned to 8).
-    ' PayloadRestriction carries three additional DWORDs after Flags (size
-    ' 16). Passing the wrong size returns ERROR_INSUFFICIENT_BUFFER — the
-    ' get_mitigations.cpp snippet uses the same table for the same reason.
+    ' Passing the wrong size returns ERROR_INVALID_PARAMETER (0x57) — the
+    ' kernel checks the length against a fixed expected size per policy id.
     Private Structure PolicyDef
         Public Id As Integer
         Public Size As Integer
@@ -69,7 +68,7 @@ Public Module MitigationsProbe
         New PolicyDef(9, 4, "FontDisablePolicy"),
         New PolicyDef(10, 4, "ImageLoadPolicy"),
         New PolicyDef(11, 4, "SystemCallFilterPolicy"),
-        New PolicyDef(12, 16, "PayloadRestrictionPolicy"),
+        New PolicyDef(12, 4, "PayloadRestrictionPolicy"),
         New PolicyDef(13, 4, "ChildProcessPolicy"),
         New PolicyDef(14, 4, "SideChannelIsolationPolicy"),
         New PolicyDef(15, 4, "UserShadowStackPolicy"),
