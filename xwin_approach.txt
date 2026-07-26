@@ -1,4 +1,0 @@
-xwin --accept-license --arch x86_64,x86 --variant desktop splat --output C:\xwin-out --disable-symlinks
-
-powershell -c "'{0:N0} MB' -f ((Get-ChildItem C:\xwin-out -Recurse -Force | Measure-Object Length -Sum).Sum / 1MB)"
-powershell -c "'{0:N0} MB' -f ((Get-ChildItem .\.xwin-cache -Recurse -Force | Measure-Object Length -Sum).Sum / 1MB)"
