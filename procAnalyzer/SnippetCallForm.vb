@@ -12,14 +12,15 @@ Public Class SnippetCallForm
     <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
     Public Property FunctionName As String
 
-    ' Non-zero triggers the target-pointer pipeline: the emitted snippet
-    ' exports RunTargetPtr(void*, void*) instead of Run(void*), and the host
-    ' passes this remote VA as the second argument.  Set this when the target
-    ' export can't be linked by name — most importantly, an export of a
-    ' manually-mapped DLL that isn't in the loader's module list.  Zero (the
-    ' default) keeps the classic by-name Run(void*) path unchanged.
+    ' True when the DllName above refers to a manually-mapped DLL (no PEB.Ldr
+    ' entry, no import lib).  Only affects TEMPLATE GENERATION: the emitted
+    ' Run() body calls SnippetResolveManualExport(DllName, FunctionName) to
+    ' locate the export at runtime by walking process memory, instead of the
+    ' linker-resolved direct call the loader-tracked path uses.  Once the
+    ' snippet source exists (generated OR hand-written OR loaded from disk),
+    ' this flag has no further effect — the source alone drives behavior.
     <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
-    Public Property TargetRemoteAddress As ULong
+    Public Property IsManualMapped As Boolean
 
     ' Optional. When provided (symbol resolve succeeded), Form3 builds a
     ' dynamic input row per parameter instead of using the generic struct tab.
@@ -258,7 +259,7 @@ Public Class SnippetCallForm
         If _hasTargetFunction AndAlso Not _editorDirty AndAlso _snippetEditor IsNot Nothing Then
             SetEditorTextProgrammatically(
                 SnippetTemplateBuilder.BuildTemplate(DllName, FunctionName, params, sig,
-                                                     useTargetPointer:=TargetRemoteAddress <> 0UL))
+                                                     isManualMapped:=IsManualMapped))
             _snippetSourceExt = ".cpp"
             _snippetSourceLabel = $"{DllName}!{FunctionName} (template)"
             UpdateFormTitle()
@@ -401,7 +402,7 @@ Public Class SnippetCallForm
                                            SetEditorTextProgrammatically(
                                                SnippetTemplateBuilder.BuildTemplate(
                                                    DllName, FunctionName, ResolvedParameters, ResolvedSignature,
-                                                   useTargetPointer:=TargetRemoteAddress <> 0UL))
+                                                   isManualMapped:=IsManualMapped))
                                            _snippetSourceExt = ".cpp"
                                            _snippetSourceLabel = $"{DllName}!{FunctionName} (template)"
                                            UpdateFormTitle()
@@ -426,7 +427,7 @@ Public Class SnippetCallForm
         ' snippet via PreloadSnippet() after the form is shown.
         Dim initialText As String = If(_hasTargetFunction,
             SnippetTemplateBuilder.BuildTemplate(DllName, FunctionName, ResolvedParameters, ResolvedSignature,
-                                                 useTargetPointer:=TargetRemoteAddress <> 0UL),
+                                                 isManualMapped:=IsManualMapped),
             "")
 
         _snippetEditor = New TextBox() With {
@@ -561,7 +562,7 @@ Public Class SnippetCallForm
             DebugLog($"  Compiling and injecting snippet into PID {ProcessId}...")
 
             Dim outputBytes As Byte() = Await Task.Run(
-                Function() CompileAndRun.CompileInjectAndRun(tempSource, ProcessId, debugAction, TargetRemoteAddress))
+                Function() CompileAndRun.CompileInjectAndRun(tempSource, ProcessId, debugAction))
 
             If outputBytes Is Nothing Then
                 DebugLog($"ERROR: {If(String.IsNullOrEmpty(_snippetSourceLabel), FunctionName, _snippetSourceLabel)}: compile, inject, or call did not complete — see log above.")

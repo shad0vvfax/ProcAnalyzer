@@ -52,7 +52,7 @@ Public Module SnippetTemplateBuilder
     Public Function BuildTemplate(dllName As String, functionName As String,
                                    parameters As List(Of SymbolResolver.ResolvedParameter),
                                    Optional resolvedSignature As String = Nothing,
-                                   Optional useTargetPointer As Boolean = False) As String
+                                   Optional isManualMapped As Boolean = False) As String
         Dim sb As New StringBuilder()
         Dim ordered = If(parameters, New List(Of SymbolResolver.ResolvedParameter)()).
                       OrderBy(Function(p) p.Ordinal).ToList()
@@ -73,16 +73,18 @@ Public Module SnippetTemplateBuilder
         sb.AppendLine(" * Declarations and default values below are a best guess from the")
         sb.AppendLine(" * resolved symbol info — check them, especially anything marked TODO,")
         sb.AppendLine(" * before relying on the result.")
-        If useTargetPointer Then
+        If isManualMapped Then
             sb.AppendLine(" *")
-            sb.AppendLine(" * TARGET-POINTER MODE: this snippet's target isn't declared in any header")
-            sb.AppendLine(" * or import lib we can link against — typically the export of a manually-")
-            sb.AppendLine(" * mapped DLL (XExeAndXDll.InjectDllManualMap).  The host resolves the")
-            sb.AppendLine(" * export's remote VA (remoteBase + exportRva) and passes it in as the")
-            sb.AppendLine(" * second Run() argument, which we cast to a typed function pointer.")
-            sb.AppendLine(" * If the resolved parameter list below is wrong for the target, edit the")
-            sb.AppendLine(" * PFN_TARGET typedef to match — MSVC's x64 ABI ignores the declared")
-            sb.AppendLine(" * calling convention, so getting parameter TYPES right is what matters.")
+            sb.AppendLine(" * MANUAL-MAPPED TARGET: the loader has no record of this DLL (no PEB.Ldr")
+            sb.AppendLine(" * entry, no import lib), so we resolve the export at runtime by walking")
+            sb.AppendLine(" * process memory — SnippetResolveManualExport() finds the MEM_PRIVATE MZ")
+            sb.AppendLine(" * region whose export directory Name matches, then looks up the export by")
+            sb.AppendLine(" * name.  The snippet is self-contained: DLL name and export name live in")
+            sb.AppendLine(" * the source, so calling this later gets the same behavior regardless of")
+            sb.AppendLine(" * what's currently highlighted in the functions list.  If the resolved")
+            sb.AppendLine(" * parameter list is wrong, edit the PFN_TARGET typedef — MSVC's x64 ABI")
+            sb.AppendLine(" * ignores the declared calling convention, so parameter TYPES are what")
+            sb.AppendLine(" * matter.")
         End If
         If noRet Then
             sb.AppendLine(" *")
@@ -94,6 +96,9 @@ Public Module SnippetTemplateBuilder
         sb.AppendLine("#include ""SnippetContract.h""")
         sb.AppendLine("#include <phnt_windows.h>")
         sb.AppendLine("#include <phnt.h>")
+        If isManualMapped Then
+            sb.AppendLine("#include ""SnippetManualMap.h""   /* SnippetResolveManualExport — must come after phnt_windows.h */")
+        End If
         sb.AppendLine()
 
         ' Emit the resolved signature as a ready-to-uncomment fallback declaration.
@@ -101,23 +106,23 @@ Public Module SnippetTemplateBuilder
         ' report it as undefined — the user just removes the leading // on the line.
         ' (If that then produces a redeclaration error it IS in phnt and the real
         ' problem is something else — a misspelling, wrong header, etc.)
-        ' Skip in target-pointer mode: there is no external declaration to fall
-        ' back on, we're calling through a pointer we get at runtime.
-        If Not useTargetPointer AndAlso Not String.IsNullOrWhiteSpace(resolvedSignature) Then
+        ' Skip for manual-mapped targets: there is no external declaration to fall
+        ' back on, we're calling through a pointer we resolve at runtime.
+        If Not isManualMapped AndAlso Not String.IsNullOrWhiteSpace(resolvedSignature) Then
             sb.AppendLine("/* If the compiler reports this function as undefined, uncomment:")
             sb.AppendLine($"// {resolvedSignature.Trim()};")
             sb.AppendLine("*/")
             sb.AppendLine()
         End If
 
-        ' ── Function pointer typedef (target-pointer mode only) ──────────
+        ' ── Function pointer typedef (manual-mapped only) ────────────────
         ' Constructed from the ordered plans so parameter types match the
         ' resolved signature.  If a parameter's TypeName didn't resolve,
         ' void* is used as a safe stand-in — on x64 that still passes the
         ' argument through the correct register (all types are 8 bytes wide
         ' in registers regardless of declared size).  Calling convention is
         ' intentionally omitted; MSVC collapses everything to the x64 ABI.
-        If useTargetPointer Then
+        If isManualMapped Then
             Dim pfnRet As String = If(voidRet, "void", "LONG")
             Dim pfnParams As String
             If ordered.Count = 0 Then
@@ -150,18 +155,24 @@ Public Module SnippetTemplateBuilder
             sb.AppendLine()
         End If
 
-        ' ── Run() / RunTargetPtr() ───────────────────────────────────────
-        If useTargetPointer Then
-            sb.AppendLine("SNIPPET_EXPORT void RunTargetPtr(void* outBuf, void* targetAddr) {")
-        Else
-            sb.AppendLine("SNIPPET_EXPORT void Run(void* outBuf) {")
-        End If
+        ' ── Run() ────────────────────────────────────────────────────────
+        sb.AppendLine("SNIPPET_EXPORT void Run(void* outBuf) {")
         If needsResultStruct Then
             sb.AppendLine("    Result* result = (Result*)outBuf;")
         Else
             sb.AppendLine("    (void)outBuf;")
         End If
         sb.AppendLine()
+
+        ' Manual-mapped: resolve the export by name at runtime, bail if the
+        ' module or export isn't present.  Ordinary loader-tracked path calls
+        ' the function directly and lets the linker find it via import lib.
+        If isManualMapped Then
+            sb.AppendLine($"    PFN_TARGET fn = (PFN_TARGET)SnippetResolveManualExport(""{dllName}"", ""{functionName}"");")
+            sb.AppendLine("    if (!fn) return;   /* module not mapped, or export not found */")
+            sb.AppendLine()
+        End If
+
         For Each plan In plans
             For Each line In plan.LocalDeclLines
                 sb.AppendLine("    " & line)
@@ -171,7 +182,7 @@ Public Module SnippetTemplateBuilder
 
         Dim argList = String.Join(", ", plans.Select(Function(p) p.CallArgExpr))
         Dim callExpr As String =
-            If(useTargetPointer, $"((PFN_TARGET)targetAddr)({argList})", $"{functionName}({argList})")
+            If(isManualMapped, $"fn({argList})", $"{functionName}({argList})")
         If voidRet Then
             sb.AppendLine($"    {callExpr};")
         Else

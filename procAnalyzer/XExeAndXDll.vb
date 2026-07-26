@@ -101,6 +101,21 @@ Public Module XExeAndXDll
     Private Function NtAlertThread(hThread As IntPtr) As Integer
     End Function
 
+    ' ThreadQuerySetWin32StartAddress (info class 9) returns the address the
+    ' thread was created at.  Used by the manual-map eject path to refuse
+    ' when the DLL owns any threads — freeing the image would unwind through
+    ' released pages the moment those threads exit.
+    <DllImport("ntdll.dll")>
+    Private Function NtQueryInformationThread(hThread As IntPtr,
+                                              ThreadInformationClass As Integer,
+                                              ThreadInformation As IntPtr,
+                                              ThreadInformationLength As UInteger,
+                                              ByRef ReturnLength As UInteger) As Integer
+    End Function
+
+    Private Const THREAD_QUERY_LIMITED_INFORMATION As UInteger = &H800UI
+    Private Const ThreadQuerySetWin32StartAddress As Integer = 9
+
     <DllImport("user32.dll", SetLastError:=True)>
     Private Function PostThreadMessage(idThread As UInteger, Msg As UInteger, wParam As IntPtr, lParam As IntPtr) As Boolean
     End Function
@@ -936,16 +951,37 @@ Public Module XExeAndXDll
 
         Try
             ' ── Reserve image space in the target ─────────────────────────────
-            ' Ask the system for any suitable base.  Retrying at hdr.ImageBase
-            ' first would avoid a relocation pass, but any modern DLL builds
-            ' with /DYNAMICBASE so relocations are already present — asking
-            ' for a fixed address just costs an extra failure round-trip.
-            remoteImageBase = VirtualAllocEx(hProcess, IntPtr.Zero, hdr.SizeOfImage,
-                                             MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
-            If remoteImageBase = IntPtr.Zero Then
-                Return InjectionResult.Fail(
-                    $"VirtualAllocEx failed for image ({hdr.SizeOfImage} bytes).",
-                    Marshal.GetLastWin32Error())
+            ' Two-stage strategy driven by whether the payload has a reloc
+            ' directory:
+            '   • No .reloc  → MUST land at hdr.ImageBase or the image is
+            '                  unloadable.  Ask for that address specifically
+            '                  and fail cleanly if it's taken.  DLLs linked
+            '                  without /DYNAMICBASE (or with /FIXED) fall here
+            '                  — rare on modern toolchains, common for hobby
+            '                  projects built with default MSBuild settings.
+            '   • Has .reloc → ask for any suitable base; the relocation pass
+            '                  below patches whatever delta the OS handed us.
+            Dim hasReloc As Boolean = hdr.BaseRelocRva <> 0UI AndAlso hdr.BaseRelocSize <> 0UI
+            If Not hasReloc Then
+                remoteImageBase = VirtualAllocEx(hProcess, New IntPtr(CLng(hdr.ImageBase)),
+                                                 hdr.SizeOfImage,
+                                                 MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
+                If remoteImageBase = IntPtr.Zero Then
+                    Return InjectionResult.Fail(
+                        $"VirtualAllocEx failed at preferred base 0x{hdr.ImageBase:X} " &
+                        $"({hdr.SizeOfImage} bytes) — the DLL has no relocation directory " &
+                        "so it can only load at its preferred base, which is already in use. " &
+                        "Rebuild the DLL with /DYNAMICBASE to make it relocatable.",
+                        Marshal.GetLastWin32Error())
+                End If
+            Else
+                remoteImageBase = VirtualAllocEx(hProcess, IntPtr.Zero, hdr.SizeOfImage,
+                                                 MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
+                If remoteImageBase = IntPtr.Zero Then
+                    Return InjectionResult.Fail(
+                        $"VirtualAllocEx failed for image ({hdr.SizeOfImage} bytes).",
+                        Marshal.GetLastWin32Error())
+                End If
             End If
             AppUtils.DebugLog($"ManualMap: remote image base = 0x{remoteImageBase.ToInt64():X}", debugAction)
 
@@ -1056,6 +1092,24 @@ Public Module XExeAndXDll
                         tlsCallbackArrayAddr = CLng(MMReadUInt64(image, CInt(hdr.TlsDirRva) + 24))
                     Else
                         tlsCallbackArrayAddr = CLng(MMReadUInt32(image, CInt(hdr.TlsDirRva) + 12))
+                    End If
+
+                    ' Diagnostic: sample the first callback pointer in the array
+                    ' AFTER reloc.  If it still equals `preferredBase + RVA` (i.e.
+                    ' the reloc didn't touch the .CRT$XLB slot), we'd fault on
+                    ' the first call — surface that here rather than at runtime.
+                    Dim arrayRva As Long = tlsCallbackArrayAddr - remoteImageBase.ToInt64()
+                    If arrayRva >= 0 AndAlso arrayRva + 8 <= CLng(hdr.SizeOfImage) Then
+                        Dim first As Long = 0
+                        If hdr.IsPe32Plus Then
+                            first = CLng(MMReadUInt64(image, CInt(arrayRva)))
+                        Else
+                            first = CLng(MMReadUInt32(image, CInt(arrayRva)))
+                        End If
+                        AppUtils.DebugLog(
+                            $"ManualMap: TLS callback array VA=0x{tlsCallbackArrayAddr:X} " &
+                            $"(RVA 0x{arrayRva:X}); first callback=0x{first:X}",
+                            debugAction)
                     End If
                 End If
             End If
@@ -1196,14 +1250,19 @@ Public Module XExeAndXDll
     '   3. Call DllMain(base, DLL_PROCESS_ATTACH, NULL), return its BOOL
     '
     ' rcx on entry points at MMParams (see InjectDllManualMap for layout).
-    ' Reserves 40h of shadow space and preserves rbx/rsi across the call.
+    ' Reserves 38h scratch (32 shadow + 24 slack) and preserves rbx/rsi.
+    ' The odd-looking 38h (not 40h) is deliberate: RSP % 16 == 8 at CreateRemoteThread
+    ' entry (return-address convention), 2 pushes bring it to 8, sub 38h (56, ≡ 8 mod 16)
+    ' cancels the offset — so RSP % 16 == 0 at the CALL sites below, per the Windows
+    ' x64 ABI.  With 40h we'd stay at 8 and any callee that spills XMM via `movaps`
+    ' would fault (as OnTls → WriteDiagLine → OutputDebugStringA does).
     ' Kept as a hex string + Convert.FromHexString because Option Strict On
     ' rejects the natural `New Byte() { &H53, &H56, ... }` initializer form
     ' (Integer→Byte narrowing).  Total = 93 bytes.
     Private ReadOnly ManualMapStubX64 As Byte() = Convert.FromHexString(
         "53" &                          ' push rbx
         "56" &                          ' push rsi
-        "4883EC40" &                    ' sub rsp, 40h
+        "4883EC38" &                    ' sub rsp, 38h   (ABI-align — see comment above)
         "488BD9" &                      ' mov rbx, rcx  (save params)
         "488B4310" &                    ' mov rax, [rbx+16]     ; params.pdataAddr
         "4885C0" &                      ' test rax, rax
@@ -1230,7 +1289,7 @@ Public Module XExeAndXDll
         "4D33C0" &                      ' xor r8, r8
         "488B4308" &                    ' mov rax, [rbx+8]      ; params.dllMainAddr
         "FFD0" &                        ' call rax              ; DllMain(base, 1, NULL)
-        "4883C440" &                    ' add rsp, 40h
+        "4883C438" &                    ' add rsp, 38h
         "5E" &                          ' pop rsi
         "5B" &                          ' pop rbx
         "C3")                           ' ret  (returns DllMain's BOOL in rax)
@@ -1819,6 +1878,14 @@ Public Module XExeAndXDll
     ' =========================================================================
     ' Ejection
     ' =========================================================================
+    ' Two paths:
+    '   EjectDll            — for loader-tracked modules (LoadLibrary / normal
+    '                         inject).  Runs FreeLibrary(HMODULE) in the target.
+    '   EjectDllManualMap   — for images placed by InjectDllManualMap.  Those
+    '                         have no PEB.Ldr entry, so FreeLibrary can't see
+    '                         them; instead we call DllMain / TLS callbacks
+    '                         with DLL_PROCESS_DETACH, unregister the .pdata
+    '                         (x64), and VirtualFreeEx the reservation.
 
     Public Function EjectDll(processId As Integer,
                              dllName As String,
@@ -1909,6 +1976,420 @@ Public Module XExeAndXDll
             CloseHandle(hProcess)
         End Try
     End Function
+
+    ' =========================================================================
+    ' Manual-map ejection
+    ' =========================================================================
+    ' Reverses InjectDllManualMap given only (pid, remoteImageBase).  All
+    ' state needed to unwind cleanly is recovered from the live image itself:
+    ' the PE headers are still resident at `remoteImageBase`, so re-parsing
+    ' them yields the same entry-point / TLS-array / .pdata addresses the
+    ' inject path used.  No cross-invocation state is carried between the
+    ' two functions.
+    '
+    ' Sequence in the target:
+    '   1. TLS callbacks with DLL_PROCESS_DETACH (reason=0)     — same order
+    '      as attach, matching ntdll's LdrShutdownProcess loop.
+    '   2. DllMain(base, DLL_PROCESS_DETACH, NULL).  Return value is
+    '      documented as ignored, so we do not gate on it.
+    '   3. RtlDeleteFunctionTable(pdata) — x64 only; unregisters the entry
+    '      InjectDllManualMap added via RtlAddFunctionTable.  Skipping this
+    '      would leave a table entry pointing at pages we're about to free,
+    '      which would crash the next unwind that walks that region.
+    '   4. VirtualFreeEx(base, MEM_RELEASE) releases the reservation.
+    '
+    ' Not covered:
+    '   • Static TLS (__declspec(thread)).  InjectDllManualMap does not wire
+    '     it up in the first place, so nothing extra to unwind here.
+    '   • Threads created by the DLL but currently running outside its
+    '     address range at the moment of the pre-check.  Best-effort only.
+    Public Function EjectDllManualMap(processId As Integer,
+                                      remoteImageBase As IntPtr,
+                                      Optional timeoutMs As UInteger = 5000UI,
+                                      Optional debugAction As Action(Of String) = Nothing
+                                      ) As InjectionResult
+
+        If remoteImageBase = IntPtr.Zero Then
+            Return InjectionResult.Fail("Manual-map eject: remoteImageBase is null.")
+        End If
+
+        ' Symmetry with the inject path — the same host/target bitness combo
+        ' that inject refuses can't run this stub either.
+        Dim targetIs32 As Boolean = IsRemoteProcess32Bit(processId)
+        If Not IsCurrentProcess64Bit() AndAlso Not targetIs32 Then
+            Return InjectionResult.Fail(
+                "32-bit host cannot eject a manual-map from a 64-bit target — use the x64 build of ProcAnalyzer.")
+        End If
+
+        Dim access As UInteger =
+            PROCESS_CREATE_THREAD Or
+            PROCESS_QUERY_LIMITED_INFORMATION Or
+            PROCESS_VM_OPERATION Or
+            PROCESS_VM_WRITE Or
+            PROCESS_VM_READ
+
+        Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
+            Return InjectionResult.Fail($"OpenProcess failed for PID {processId}.",
+                                        Marshal.GetLastWin32Error())
+        End If
+
+        Dim remoteStub As IntPtr = IntPtr.Zero
+        Dim remoteParams As IntPtr = IntPtr.Zero
+        Dim hThread As IntPtr = IntPtr.Zero
+
+        Try
+            ' ── Read headers, re-derive PE metadata ──────────────────────────
+            ' The image is loaded (sections at their VirtualAddresses), but the
+            ' headers region is a byte-for-byte copy of the file's headers, so
+            ' MMTryParseHeaders parses it unchanged.  4 KB is enough for DOS
+            ' header + PE header + section table on every realistic DLL.
+            Dim hdrBuf(4095) As Byte
+            Dim readCount As Integer = 0
+            If Not ReadProcessMemory(hProcess, remoteImageBase, hdrBuf,
+                                     hdrBuf.Length, readCount) OrElse readCount < 64 Then
+                Return InjectionResult.Fail(
+                    $"ReadProcessMemory failed at 0x{remoteImageBase.ToInt64():X} — " &
+                    "base does not point at a readable region.",
+                    Marshal.GetLastWin32Error())
+            End If
+
+            Dim hdr As MMHeaders = Nothing
+            Dim parseErr As String = Nothing
+            If Not MMTryParseHeaders(hdrBuf, hdr, parseErr) Then
+                Return InjectionResult.Fail(
+                    $"Region at 0x{remoteImageBase.ToInt64():X} is not a valid PE image: {parseErr}")
+            End If
+
+            ' Bitness of the mapped image must match the target — otherwise
+            ' it can't be one of ours (or something has corrupted the headers).
+            If hdr.IsPe32Plus = targetIs32 Then
+                Return InjectionResult.Fail(
+                    $"Image at 0x{remoteImageBase.ToInt64():X} is " &
+                    $"{If(hdr.IsPe32Plus, "PE32+ (x64)", "PE32 (x86)")} but target is " &
+                    $"{If(targetIs32, "WOW64 (x86)", "native (x64)")}.")
+            End If
+
+            ' ── Refuse if any thread's start address lives inside the image ──
+            ' A thread the DLL itself spawned will resume into freed memory
+            ' the moment we release the reservation.  This catches the common
+            ' case cheaply; a thread that entered the DLL after creation is
+            ' still a hazard but requires much more expensive analysis.
+            Dim guilty As UInteger = FindThreadStartedInsideImage(
+                processId, remoteImageBase, hdr.SizeOfImage, debugAction)
+            If guilty <> 0UI Then
+                Return InjectionResult.Fail(
+                    $"Refusing eject: TID {guilty} was started inside the DLL " &
+                    $"[0x{remoteImageBase.ToInt64():X}, +0x{hdr.SizeOfImage:X}). " &
+                    "Terminate or join that thread before ejecting.")
+            End If
+
+            ' ── Read TLS callback array VA if the image has a TLS directory ──
+            ' The IMAGE_TLS_DIRECTORY's AddressOfCallBacks is a VA that
+            ' relocations already patched at inject-time, so it points at the
+            ' correct remote array without any adjustment on our side.
+            Dim tlsCallbackArrayAddr As Long = 0
+            If hdr.TlsDirRva <> 0UI Then
+                Dim tlsMinSize As Integer = If(hdr.IsPe32Plus, 32, 16)
+                Dim tlsBuf(tlsMinSize - 1) As Byte
+                Dim tlsRead As Integer = 0
+                Dim tlsAddr As New IntPtr(remoteImageBase.ToInt64() + CLng(hdr.TlsDirRva))
+                If ReadProcessMemory(hProcess, tlsAddr, tlsBuf, tlsBuf.Length, tlsRead) _
+                        AndAlso tlsRead = tlsBuf.Length Then
+                    If hdr.IsPe32Plus Then
+                        tlsCallbackArrayAddr = CLng(MMReadUInt64(tlsBuf, 24))
+                    Else
+                        tlsCallbackArrayAddr = CLng(MMReadUInt32(tlsBuf, 12))
+                    End If
+                End If
+            End If
+
+            Dim dllMainVa As Long =
+                If(hdr.AddressOfEntryPoint = 0UI, 0L,
+                   remoteImageBase.ToInt64() + CLng(hdr.AddressOfEntryPoint))
+
+            ' ── Resolve RtlDeleteFunctionTable if we registered a .pdata ─────
+            ' Same guard as the inject-side RtlAddFunctionTable call: x64 only,
+            ' non-empty exception directory.  A missing ntdll export is not
+            ' fatal — the image can still be freed — but a subsequent unwind
+            ' that walks the stale table entry would fault.  We log and
+            ' proceed, which is the same tradeoff as inject.
+            Dim rtlDelFn As IntPtr = IntPtr.Zero
+            Dim pdataAddr As Long = 0
+            If hdr.IsPe32Plus AndAlso hdr.ExceptionDirRva <> 0UI AndAlso hdr.ExceptionDirSize >= 12UI Then
+                rtlDelFn = GetRemoteFunctionAddress(processId, "ntdll.dll",
+                                                    "RtlDeleteFunctionTable", debugAction)
+                If rtlDelFn = IntPtr.Zero Then
+                    AppUtils.DebugLog(
+                        "ManualMapEject: RtlDeleteFunctionTable unresolved in target ntdll; " &
+                        "leaving the pdata registration in place.  A future unwind through " &
+                        "the freed range could crash — accept as best-effort.", debugAction)
+                Else
+                    pdataAddr = remoteImageBase.ToInt64() + CLng(hdr.ExceptionDirRva)
+                End If
+            End If
+
+            AppUtils.DebugLog(
+                $"ManualMapEject: base=0x{remoteImageBase.ToInt64():X} " &
+                $"size=0x{hdr.SizeOfImage:X} entryVA=0x{dllMainVa:X} " &
+                $"pdata=0x{pdataAddr:X} tlsArray=0x{tlsCallbackArrayAddr:X}",
+                debugAction)
+
+            ' ── Write unload stub + params ───────────────────────────────────
+            Dim stubBytes As Byte() = If(hdr.IsPe32Plus, ManualMapUnloadStubX64, ManualMapUnloadStubX86)
+            remoteStub = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(stubBytes.Length),
+                                         MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
+            If remoteStub = IntPtr.Zero Then
+                Return InjectionResult.Fail("VirtualAllocEx failed for unload stub.",
+                                             Marshal.GetLastWin32Error())
+            End If
+            Dim written As UInteger = 0
+            If Not WriteProcessMemory(hProcess, remoteStub, stubBytes,
+                                       CUInt(stubBytes.Length), written) Then
+                Return InjectionResult.Fail("WriteProcessMemory failed for unload stub.",
+                                             Marshal.GetLastWin32Error())
+            End If
+            Dim stubOldProt As UInteger = 0
+            If Not VirtualProtectEx(hProcess, remoteStub, CUInt(stubBytes.Length),
+                                     PAGE_EXECUTE_READ, stubOldProt) Then
+                Return InjectionResult.Fail("VirtualProtectEx failed to mark unload stub executable.",
+                                             Marshal.GetLastWin32Error())
+            End If
+
+            ' Param blob — layout MUST match the offsets used by the stub.
+            ' Structurally identical to the inject blob so the same MMWrite
+            ' helpers apply; the +24 slot (pdataCount at inject-time) is
+            ' unused here — RtlDeleteFunctionTable only takes the table
+            ' pointer, not its size.
+            Dim paramBlob As Byte()
+            If hdr.IsPe32Plus Then
+                ReDim paramBlob(47)
+                MMWriteUInt64(paramBlob, 0, CULng(remoteImageBase.ToInt64()))   ' imageBase
+                MMWriteUInt64(paramBlob, 8, CULng(dllMainVa))                   ' dllMainVa (0 if none)
+                MMWriteUInt64(paramBlob, 16, CULng(pdataAddr))                  ' pdataAddr (0 if none)
+                MMWriteUInt32(paramBlob, 24, 0UI)                               ' unused (pdataCount at inject)
+                MMWriteUInt32(paramBlob, 28, 0UI)                               ' padding
+                MMWriteUInt64(paramBlob, 32, CULng(rtlDelFn.ToInt64()))         ' RtlDeleteFunctionTable
+                MMWriteUInt64(paramBlob, 40, CULng(tlsCallbackArrayAddr))       ' TLS callback array (or 0)
+            Else
+                ReDim paramBlob(15)
+                MMWriteUInt32(paramBlob, 0, CUInt(remoteImageBase.ToInt64() And &HFFFFFFFFL))
+                MMWriteUInt32(paramBlob, 4, CUInt(dllMainVa And &HFFFFFFFFL))
+                MMWriteUInt32(paramBlob, 8, CUInt(tlsCallbackArrayAddr And &HFFFFFFFFL))
+                MMWriteUInt32(paramBlob, 12, 0UI)
+            End If
+
+            remoteParams = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(paramBlob.Length),
+                                           MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
+            If remoteParams = IntPtr.Zero Then
+                Return InjectionResult.Fail("VirtualAllocEx failed for unload param blob.",
+                                             Marshal.GetLastWin32Error())
+            End If
+            If Not WriteProcessMemory(hProcess, remoteParams, paramBlob,
+                                       CUInt(paramBlob.Length), written) Then
+                Return InjectionResult.Fail("WriteProcessMemory failed for unload param blob.",
+                                             Marshal.GetLastWin32Error())
+            End If
+
+            ' ── Fire the stub ────────────────────────────────────────────────
+            Dim tid As UInteger = 0UI
+            hThread = CreateRemoteThread(hProcess, IntPtr.Zero, 0UI,
+                                          remoteStub, remoteParams, 0UI, tid)
+            If hThread = IntPtr.Zero Then
+                Return InjectionResult.Fail("CreateRemoteThread failed for unload stub.",
+                                             Marshal.GetLastWin32Error())
+            End If
+
+            Dim waitMs As UInteger = If(timeoutMs = 0UI, INFINITE, timeoutMs)
+            Dim waitResult As UInteger = WaitForSingleObject(hThread, waitMs)
+            Select Case waitResult
+                Case WAIT_TIMEOUT
+                    ' Leave the image mapped — a stuck detach means a callback
+                    ' may still be executing.  Freeing now would fault whatever
+                    ' thread is inside the DLL.  Better to leak the mapping.
+                    TerminateThread(hThread, 0UI)
+                    Return InjectionResult.Fail(
+                        $"Unload stub timed out after {timeoutMs} ms — image left mapped. " &
+                        "DllMain(DETACH) or a TLS callback is likely blocked.")
+                Case WAIT_FAILED
+                    Return InjectionResult.Fail("WaitForSingleObject failed on unload stub.",
+                                                 Marshal.GetLastWin32Error())
+            End Select
+
+            ' DllMain's return for DLL_PROCESS_DETACH is documented as ignored
+            ' by the loader (the stub always returns 0), so we don't inspect
+            ' the exit code here — the completion itself is what matters.
+
+            ' ── Release the image ────────────────────────────────────────────
+            If Not VirtualFreeEx(hProcess, remoteImageBase, 0UI, MEM_RELEASE) Then
+                Return InjectionResult.Fail(
+                    $"Detach ran but VirtualFreeEx failed on image at 0x{remoteImageBase.ToInt64():X}.",
+                    Marshal.GetLastWin32Error())
+            End If
+
+            AppUtils.DebugLog(
+                $"ManualMapEject: success — image at 0x{remoteImageBase.ToInt64():X} released.",
+                debugAction)
+            Return InjectionResult.Ok(0UL)
+
+        Finally
+            If hThread <> IntPtr.Zero Then CloseHandle(hThread)
+            If remoteStub <> IntPtr.Zero Then
+                VirtualFreeEx(hProcess, remoteStub, 0UI, MEM_RELEASE)
+            End If
+            If remoteParams <> IntPtr.Zero Then
+                VirtualFreeEx(hProcess, remoteParams, 0UI, MEM_RELEASE)
+            End If
+            CloseHandle(hProcess)
+        End Try
+    End Function
+
+    ' Enumerates threads in `processId` and returns the TID of the first one
+    ' whose Win32 start address lands inside [base, base+size).  Zero means
+    ' no such thread was found.  Uses NtQueryInformationThread rather than
+    ' walking each thread's RIP because the start address is stable (the RIP
+    ' is a moving target and can be inside a syscall at query time).
+    Private Function FindThreadStartedInsideImage(processId As Integer,
+                                                   base As IntPtr,
+                                                   size As UInteger,
+                                                   debugAction As Action(Of String)) As UInteger
+        Dim rangeLo As Long = base.ToInt64()
+        Dim rangeHi As Long = rangeLo + CLng(size)
+
+        Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
+        If snap = New IntPtr(-1) Then Return 0UI
+
+        Dim addrBuf As IntPtr = Marshal.AllocHGlobal(IntPtr.Size)
+        Try
+            Dim te As New THREADENTRY32()
+            te.dwSize = CUInt(Marshal.SizeOf(te))
+            If Not Thread32First(snap, te) Then Return 0UI
+
+            Do
+                If te.th32OwnerProcessID = CUInt(processId) Then
+                    Dim h As IntPtr = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, False, te.th32ThreadID)
+                    If h <> IntPtr.Zero Then
+                        Try
+                            Dim ret As UInteger = 0
+                            Dim st As Integer = NtQueryInformationThread(
+                                h, ThreadQuerySetWin32StartAddress,
+                                addrBuf, CUInt(IntPtr.Size), ret)
+                            If st = 0 Then
+                                Dim startVa As Long =
+                                    If(IntPtr.Size = 8,
+                                       Marshal.ReadInt64(addrBuf),
+                                       CLng(Marshal.ReadInt32(addrBuf)) And &HFFFFFFFFL)
+                                If startVa >= rangeLo AndAlso startVa < rangeHi Then
+                                    AppUtils.DebugLog(
+                                        $"ManualMapEject: TID {te.th32ThreadID} started at " &
+                                        $"0x{startVa:X}, inside DLL range.", debugAction)
+                                    Return te.th32ThreadID
+                                End If
+                            End If
+                        Finally
+                            CloseHandle(h)
+                        End Try
+                    End If
+                End If
+            Loop While Thread32Next(snap, te)
+        Finally
+            Marshal.FreeHGlobal(addrBuf)
+            CloseHandle(snap)
+        End Try
+        Return 0UI
+    End Function
+
+    ' ── x64 manual-map unload stub ───────────────────────────────────────────
+    ' rcx on entry points at the eject param blob (same shape as the inject
+    ' blob; the +24 pdataCount slot is unused here).
+    '
+    '   1. Iterate NULL-terminated TLS callback array when tlsArray != 0,
+    '      calling each as (base, DLL_PROCESS_DETACH, NULL).
+    '   2. Call DllMain(base, DLL_PROCESS_DETACH, NULL) if entry != 0.
+    '   3. RtlDeleteFunctionTable(pdata) if pdata != 0 and the ntdll import
+    '      resolved.
+    '   4. xor eax, eax / ret — the return value is ignored by the caller.
+    '
+    ' 2 pushes + sub rsp, 38h keeps RSP % 16 == 0 at every CALL site — see
+    ' the ManualMapStubX64 comment for the arithmetic.  0x38 = 56 = 32 shadow
+    ' + 24 slack; nothing here needs stack args beyond that.  Total = 96 bytes.
+    Private ReadOnly ManualMapUnloadStubX64 As Byte() = Convert.FromHexString(
+        "53" &                          ' push rbx
+        "56" &                          ' push rsi
+        "4883EC38" &                    ' sub rsp, 38h  (ABI-align)
+        "488BD9" &                      ' mov rbx, rcx
+        "488B7328" &                    ' mov rsi, [rbx+40]  ; tlsCallbackArrayAddr
+        "4885F6" &                      ' test rsi, rsi
+        "741B" &                        ' jz skip_tls (+27)
+        "488B06" &                      ' tls_loop: mov rax, [rsi]
+        "4885C0" &                      ' test rax, rax
+        "7413" &                        ' jz skip_tls (+19)
+        "488B0B" &                      ' mov rcx, [rbx]     ; base
+        "BA00000000" &                  ' mov edx, 0         ; DLL_PROCESS_DETACH
+        "4D33C0" &                      ' xor r8, r8         ; NULL
+        "FFD0" &                        ' call rax
+        "4883C608" &                    ' add rsi, 8
+        "EBE5" &                        ' jmp tls_loop (-27)
+        "488B0B" &                      ' skip_tls: mov rcx, [rbx]
+        "BA00000000" &                  ' mov edx, 0
+        "4D33C0" &                      ' xor r8, r8
+        "488B4308" &                    ' mov rax, [rbx+8]   ; dllMainVa
+        "4885C0" &                      ' test rax, rax
+        "7402" &                        ' jz +2 (skip call)
+        "FFD0" &                        ' call rax
+        "488B4B10" &                    ' mov rcx, [rbx+16]  ; pdataAddr
+        "4885C9" &                      ' test rcx, rcx
+        "740B" &                        ' jz done (+11)
+        "488B4320" &                    ' mov rax, [rbx+32]  ; RtlDeleteFunctionTable
+        "4885C0" &                      ' test rax, rax
+        "7402" &                        ' jz done (+2)
+        "FFD0" &                        ' call rax
+        "33C0" &                        ' done: xor eax, eax
+        "4883C438" &                    ' add rsp, 38h
+        "5E" &                          ' pop rsi
+        "5B" &                          ' pop rbx
+        "C3")                           ' ret
+
+    ' ── x86 manual-map unload stub ───────────────────────────────────────────
+    ' __stdcall entry: params pointer at [esp+16] after 3 pushes.  No pdata
+    ' block — x86 SEH uses the FS:0 chain, so there's nothing to unregister.
+    '
+    '   1. Iterate NULL-terminated TLS callback array when tlsArray != 0,
+    '      calling each as __stdcall(base, DLL_PROCESS_DETACH, NULL).
+    '   2. Call DllMain(base, DLL_PROCESS_DETACH, NULL) __stdcall if entry != 0.
+    '   3. xor eax, eax / ret 4 — return value ignored, __stdcall pops.
+    '
+    ' Total = 56 bytes.
+    Private ReadOnly ManualMapUnloadStubX86 As Byte() = Convert.FromHexString(
+        "53" &                          ' push ebx
+        "56" &                          ' push esi
+        "57" &                          ' push edi
+        "8B5C2410" &                    ' mov ebx, [esp+16]  ; params
+        "8B33" &                        ' mov esi, [ebx]     ; imageBase
+        "8B7B04" &                      ' mov edi, [ebx+4]   ; dllMainAddr
+        "8B4B08" &                      ' mov ecx, [ebx+8]   ; tlsCallbackArray
+        "85C9" &                        ' test ecx, ecx
+        "7412" &                        ' jz dllmain (+18)
+        "8B01" &                        ' tls_loop: mov eax, [ecx]
+        "85C0" &                        ' test eax, eax
+        "740C" &                        ' jz dllmain (+12)
+        "6A00" &                        ' push 0             ; lpReserved
+        "6A00" &                        ' push 0             ; DLL_PROCESS_DETACH
+        "56" &                          ' push esi           ; base
+        "FFD0" &                        ' call eax
+        "83C104" &                      ' add ecx, 4
+        "EBEE" &                        ' jmp tls_loop (-18)
+        "85FF" &                        ' dllmain: test edi, edi
+        "7407" &                        ' jz done (+7)
+        "6A00" &                        ' push 0
+        "6A00" &                        ' push 0
+        "56" &                          ' push esi
+        "FFD7" &                        ' call edi
+        "33C0" &                        ' done: xor eax, eax
+        "5F" &                          ' pop edi
+        "5E" &                          ' pop esi
+        "5B" &                          ' pop ebx
+        "C20400")                       ' ret 4
 
     ' =========================================================================
     ' EXE spawn via CreateProcessW called inside the target process

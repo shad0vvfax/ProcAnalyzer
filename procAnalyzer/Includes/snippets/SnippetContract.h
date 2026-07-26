@@ -1,24 +1,18 @@
 // SnippetContract.h
 //
 // Every snippet compiled by SnippetCallForm's "write real C/C++" tier must
-// #include this header and implement exactly one of these exported functions:
+// #include this header and implement:
 //
 //     SNIPPET_EXPORT void Run(void* outBuf);
-//     SNIPPET_EXPORT void RunTargetPtr(void* outBuf, void* targetAddr);
 //
-// Use Run when the code you want to execute is spelled out in C source —
-// SDK/phnt APIs, direct syscalls, arbitrary logic. This is the default; the
-// template builder emits it whenever the target export is present in the
-// loader's module list (import lib and header both available at compile
-// time).
-//
-// Use RunTargetPtr when the function you want to call has no import lib —
-// most importantly, exports of a manually-mapped DLL
-// which the loader has no record of. The host resolves the
-// export's remote VA (remoteBase + exportRva) and passes it as targetAddr;
-// the snippet casts it to a typed function pointer and calls it. Nothing
-// about outBuf changes — Result still sits at offset 0 — so read-back is
-// identical to the Run() path.
+// The snippet is self-contained by contract: the host does not pass any
+// per-selection state at runtime, so behavior follows the source alone and
+// a loaded snippet does the same thing regardless of what's highlighted in
+// the functions list.  When Run needs the address of an export the loader
+// can't find by name — typically a manually-mapped DLL's export —
+// #include "SnippetManualMap.h" and call SnippetResolveManualExport(dll,
+// name); it walks the target's own memory to find the module and its export
+// table.
 //
 // outBuf points to a fixed SNIPPET_OUTBUF_SIZE-byte scratch buffer that the
 // host allocates in the target process and zero-fills before calling Run().

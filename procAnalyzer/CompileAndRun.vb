@@ -451,16 +451,15 @@ Public Module CompileAndRun
     ' EjectDll runs regardless of whether the call itself succeeded.
     Public Function RunCompiledSnippet(processId As Integer, dllPath As String,
                                         Optional is32Bit As Boolean = False,
-                                        Optional debugAction As Action(Of String) = Nothing,
-                                        Optional targetAddr As ULong = 0UL) As Byte()
+                                        Optional debugAction As Action(Of String) = Nothing) As Byte()
         Const OutBufSize As UInteger = 65536UI   ' must match SNIPPET_OUTBUF_SIZE in SnippetContract.h
 
-        ' Target-pointer mode: the snippet exports RunTargetPtr(void*, void*)
-        ' instead of Run(void*), and the second argument is the pre-resolved
-        ' remote VA of some function the loader can't find by name (typically
-        ' a manual-mapped DLL's export).  See SnippetContract.h.
-        Dim useTargetPtr As Boolean = targetAddr <> 0UL
-        Dim exportName As String = If(useTargetPtr, "RunTargetPtr", "Run")
+        ' Every snippet has the same entry point: Run(void* outBuf).  Manual-
+        ' mapped export resolution is the snippet's own job now (via
+        ' SnippetManualMap.h) — the host no longer passes runtime state that
+        ' depends on the caller's UI selection, so a loaded snippet behaves
+        ' identically regardless of what's highlighted in the functions list.
+        Const exportName As String = "Run"
 
         Dim dllFileName As String = Path.GetFileName(dllPath)
 
@@ -498,14 +497,9 @@ Public Module CompileAndRun
 
                     Dim gleAddr As IntPtr = XExeAndXDll.GetRemoteFunctionAddr(processId, "kernel32.dll", "GetLastError", debugAction)
 
-                    Dim callArgs As Long() =
-                        If(useTargetPtr,
-                           New Long() {outBuf.ToInt64(), CLng(targetAddr)},
-                           New Long() {outBuf.ToInt64()})
-
                     Dim callResult = XExeAndXDll.CallRemoteFunctionMultiArg(
                         hProcess, funcAddr,
-                        callArgs,
+                        New Long() {outBuf.ToInt64()},
                         gleAddr,
                         is32Bit,
                         debugAction,
@@ -539,13 +533,11 @@ Public Module CompileAndRun
     End Function
 
     ' End to end: compile, inject, run, read back, clean up the temp DLL.
-    ' Set targetAddr non-zero to route through the RunTargetPtr(void*, void*)
-    ' export path — for snippets that call into a manually-mapped DLL whose
-    ' export the compiler can't link against by name.  Zero (the default)
-    ' keeps the classic Run(void*) path unchanged.
+    ' Every snippet uses the same Run(void* outBuf) contract — no per-call
+    ' runtime state from the host.  Manual-mapped export lookup is on the
+    ' snippet (SnippetManualMap.h) so behavior follows source, not selection.
     Public Function CompileInjectAndRun(sourcePath As String, processId As Integer,
-                                         Optional debugAction As Action(Of String) = Nothing,
-                                         Optional targetAddr As ULong = 0UL) As Byte()
+                                         Optional debugAction As Action(Of String) = Nothing) As Byte()
         Dim is32Bit As Boolean = XExeAndXDll.IsRemoteProcess32Bit(processId)
         Dim ptrSize As Integer = If(is32Bit, 4, 8)
 
@@ -556,7 +548,7 @@ Public Module CompileAndRun
         End If
 
         Try
-            Return RunCompiledSnippet(processId, compiled.OutputDllPath, is32Bit, debugAction, targetAddr)
+            Return RunCompiledSnippet(processId, compiled.OutputDllPath, is32Bit, debugAction)
         Finally
             ' /LD leaves an import lib (.lib/.exp) next to the .dll, and cl.exe
             ' leaves a .obj next to the source — none of these are used again

@@ -858,6 +858,15 @@ Public Class DisplayForm
     Private Sub EjectDllFromDgv(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
+        ' Manual-mapped rows carry no on-disk FileName — the eject path is
+        ' completely different (no PEB.Ldr entry to FreeLibrary), so branch
+        ' before VerifyIsDll (which reads Path.GetExtension on an empty string).
+        Dim mi = TryCast(Dgv2.CurrentRow.Tag, HandleEnumerator.ModuleInfo)
+        If mi IsNot Nothing AndAlso mi.IsManualMapped Then
+            EjectManualMappedFromDgv(mi)
+            Return
+        End If
+
         Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
 
         If Not VerifyIsDll(modulePath) Then Return
@@ -880,6 +889,46 @@ Public Class DisplayForm
                 Return
 
         End Select
+    End Sub
+
+    Private Sub EjectManualMappedFromDgv(mi As HandleEnumerator.ModuleInfo)
+        Dim baseHex As String = mi.BaseAddress
+        If String.IsNullOrEmpty(baseHex) Then
+            AppUtils.Log("Manual-map eject: row has no BaseAddress.")
+            Return
+        End If
+
+        Dim baseVal As Long
+        If Not Long.TryParse(baseHex.TrimStart("0"c).TrimStart("x"c, "X"c),
+                              Globalization.NumberStyles.HexNumber,
+                              Globalization.CultureInfo.InvariantCulture, baseVal) Then
+            AppUtils.Log($"Manual-map eject: could not parse base '{baseHex}'.")
+            Return
+        End If
+
+        Dim displayName As String = If(String.IsNullOrEmpty(mi.Name), "<manual-mapped>", mi.Name)
+        Dim prompt As String =
+            $"Eject manually mapped DLL '{displayName}' at 0x{baseVal:X} from PID {CurrentProcessId}?" &
+            Environment.NewLine & Environment.NewLine &
+            "This will call DllMain(DLL_PROCESS_DETACH), unregister exception data, " &
+            "and free the image. Any thread still running inside the DLL will crash."
+
+        If MessageBox.Show(Me, prompt, "Confirm Manual-Map Ejection",
+                           MessageBoxButtons.YesNo, MessageBoxIcon.Warning) <> DialogResult.Yes Then
+            AppUtils.Log("Manual-map ejection cancelled by user.")
+            Return
+        End If
+
+        Dim result = XExeAndXDll.EjectDllManualMap(CurrentProcessId, New IntPtr(baseVal),
+                                                    debugAction:=_log)
+        If result.Succeeded Then
+            AppUtils.Log($"Successfully ejected manual-mapped '{displayName}' at 0x{baseVal:X} " &
+                         $"from PID {CurrentProcessId}.")
+            Dgv2.Rows.Remove(Dgv2.CurrentRow)
+        Else
+            AppUtils.Log($"Failed to eject manual-mapped '{displayName}' at 0x{baseVal:X} " &
+                         $"from PID {CurrentProcessId}. {result.Message}")
+        End If
     End Sub
 
     Public Sub ViewAsHex(sender As Object, e As EventArgs)
@@ -2652,27 +2701,14 @@ Public Class DisplayForm
                 ' cache and would block the UI 30-60s.
             End If
 
-            ' Manual-mapped rows need remoteBase + exportRva computed here so the
-            ' snippet form can hand the pipeline a resolved target address; the
-            ' RVA came in via cell 1 as "0xRRRRRRRR".
-            Dim targetRemote As ULong = 0UL
-            Dim dllLabel As String
-            If isManualMapped Then
-                Dim rvaText As String = Dgv2.CurrentRow.Cells(1).Value?.ToString()
-                Dim rva As ULong = 0UL
-                If Not String.IsNullOrEmpty(rvaText) Then
-                    Dim trimmed = rvaText.TrimStart("0"c).TrimStart("x"c, "X"c)
-                    ULong.TryParse(trimmed, Globalization.NumberStyles.HexNumber, Nothing, rva)
-                End If
-                If rva = 0UL Then
-                    AppUtils.Log($"Could not parse export RVA '{rvaText}' for {functionName}.")
-                    Return
-                End If
-                targetRemote = _manualMapBase + rva
-                dllLabel = If(String.IsNullOrEmpty(_manualMapName), "<manual-mapped>", _manualMapName)
-            Else
-                dllLabel = Path.GetFileName(CurrentModulePath)
-            End If
+            ' Manual-mapped rows only need to tell the snippet form THAT they're
+            ' manual-mapped; the emitted template resolves the export at runtime
+            ' from process memory via SnippetResolveManualExport(dll, fn), so no
+            ' pre-baked address needs to travel with the selection.
+            Dim dllLabel As String =
+                If(isManualMapped,
+                   If(String.IsNullOrEmpty(_manualMapName), "<manual-mapped>", _manualMapName),
+                   Path.GetFileName(CurrentModulePath))
 
             Dim form3 = New SnippetCallForm With {
                 .ProcessId = CurrentProcessId,
@@ -2680,7 +2716,7 @@ Public Class DisplayForm
                 .FunctionName = functionName,
                 .ResolvedParameters = resolvedParams,
                 .ResolvedSignature = resolvedSig,
-                .TargetRemoteAddress = targetRemote
+                .IsManualMapped = isManualMapped
             }
             form3.Show()
 

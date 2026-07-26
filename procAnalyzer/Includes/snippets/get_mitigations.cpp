@@ -8,8 +8,8 @@
  * Use case: when snippet injection fails ("LoadLibraryW returned NULL" or
  * similar), run this on a target that DOES accept injection but has similar
  * mitigations turned on, or on the specific target once you've gotten a
- * snippet in through some other path (manual map, RunTargetPtr, thread
- * hijack).  The output identifies which mitigation is likely responsible:
+ * snippet in through some other path (manual map, thread hijack).  The
+ * output identifies which mitigation is likely responsible:
  *   - ProcessSignaturePolicy.MicrosoftSignedOnly (bit 0)   → CIG blocks unsigned DLLs
  *   - ProcessDynamicCodePolicy.ProhibitDynamicCode (bit 0) → ACG blocks non-image RWX
  *   - ProcessImageLoadPolicy.NoRemoteImages (bit 0)        → blocks DLLs on non-local paths
