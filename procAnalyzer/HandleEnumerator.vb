@@ -4468,78 +4468,14 @@ Public Module HandleEnumerator
                             Continue Do
                         End If
 
-                        Dim checkSize As Integer = CInt(Math.Min(textSec.SizeOfRawData, CUInt(65536)))
-                        Dim diskBytes(checkSize - 1) As Byte
-                        System.Buffer.BlockCopy(pe.FileBytes, CInt(textSec.PointerToRawData), diskBytes, 0, checkSize)
+                        Dim cmp = CompareModuleTextSection(pe, textSec, modEnt.modBaseAddr.ToInt64(), hProcess)
 
-                        Dim liveBytes(checkSize - 1) As Byte
-                        Dim read As Integer = 0
-                        Dim secRemote As New IntPtr(modEnt.modBaseAddr.ToInt64() + CLng(textSec.VirtualAddress))
-                        ReadProcessMemory_HE(hProcess, secRemote, liveBytes, checkSize, read)
-
-                        If read < checkSize Then checkSize = read
-
-                        ' Apply base relocations to diskBytes so ASLR/rebase doesn't cause false positives.
-                        Dim delta As Long = modEnt.modBaseAddr.ToInt64() - CLng(pe.OptionalHeader.ImageBase)
-                        Dim relocsApplied As Integer = 0
-                        Dim relocsSkipped As Integer = 0
-                        If delta <> 0L AndAlso pe.BaseRelocations IsNot Nothing Then
-                            Dim secStart As UInteger = textSec.VirtualAddress
-                            Dim secEnd As UInteger = secStart + CUInt(checkSize)
-                            For Each block In pe.BaseRelocations
-                                If block.PageRva + 4096UI <= secStart Then Continue For
-                                If block.PageRva >= secEnd Then Continue For
-                                For Each entry As UShort In block.Entries
-                                    Dim relocType As Integer = (CInt(entry) >> 12) And &HF
-                                    Dim relocOffInPage As Integer = CInt(entry) And &HFFF
-                                    Dim rva As UInteger = block.PageRva + CUInt(relocOffInPage)
-                                    If rva < secStart OrElse rva >= secEnd Then Continue For
-                                    Dim off As Integer = CInt(rva - secStart)
-                                    Select Case relocType
-                                        Case 0 ' IMAGE_REL_BASED_ABSOLUTE - padding, skip
-                                        Case 3 ' IMAGE_REL_BASED_HIGHLOW (x86 32-bit)
-                                            If off + 4 > checkSize Then
-                                                relocsSkipped += 1
-                                            Else
-                                                Dim v32 As UInteger = BitConverter.ToUInt32(diskBytes, off)
-                                                v32 = CUInt((CLng(v32) + delta) And &HFFFFFFFFL)
-                                                Dim b32 = BitConverter.GetBytes(v32)
-                                                System.Buffer.BlockCopy(b32, 0, diskBytes, off, 4)
-                                                relocsApplied += 1
-                                            End If
-                                        Case 10 ' IMAGE_REL_BASED_DIR64 (x64 64-bit)
-                                            If off + 8 > checkSize Then
-                                                relocsSkipped += 1
-                                            Else
-                                                Dim v64 As ULong = BitConverter.ToUInt64(diskBytes, off)
-                                                v64 = CULng(CLng(v64) + delta)
-                                                Dim b64 = BitConverter.GetBytes(v64)
-                                                System.Buffer.BlockCopy(b64, 0, diskBytes, off, 8)
-                                                relocsApplied += 1
-                                            End If
-                                        Case Else
-                                            ' HIGH/LOW/HIGHADJ/ARM_MOV32/THUMB_MOV32 etc. - not handled here
-                                            relocsSkipped += 1
-                                    End Select
-                                Next
-                            Next
-                        End If
-
-                        Dim mismatches As Integer = 0
-                        For i As Integer = 0 To checkSize - 1
-                            If diskBytes(i) <> liveBytes(i) Then mismatches += 1
-                        Next
-
-                        modResult.BytesChecked = checkSize
-                        modResult.BytesMismatch = mismatches
-                        Dim relocNote As String = ""
-                        If relocsApplied > 0 OrElse relocsSkipped > 0 Then
-                            relocNote = $" [reloc: {relocsApplied} applied, {relocsSkipped} skipped, delta=0x{delta:X}]"
-                        End If
-                        modResult.IsTampered = mismatches > 0
-                        modResult.Note = If(mismatches > 0,
-                            $"{mismatches} byte(s) differ in .text ({textSec.Name}){relocNote}",
-                            $"Clean{relocNote}")
+                        modResult.BytesChecked = cmp.CheckSize
+                        modResult.BytesMismatch = cmp.ChosenMismatches
+                        modResult.IsTampered = cmp.ChosenMismatches > 0
+                        modResult.Note = If(cmp.ChosenMismatches > 0,
+                            $"{cmp.ChosenMismatches} byte(s) differ in .text ({textSec.Name}){cmp.NoteSuffix}",
+                            $"Clean{cmp.NoteSuffix}")
                     Catch ex As Exception
                         modResult.Note = $"Error: {ex.Message}"
                     End Try
@@ -4633,6 +4569,134 @@ Public Module HandleEnumerator
         Return (size, mismatches, note)
     End Function
 
+    ' Holds both raw and reloc-applied disk copies plus their mismatch counts
+    ' vs. live memory. Callers pick whichever comparison better reflects
+    ' reality — some modules (managed .NET assemblies mapped by the CLR,
+    ' manually-mapped modules) have the OS loader skip base relocations
+    ' entirely, in which case the raw comparison is the correct one and
+    ' applying relocs invents false-positive mismatches.
+    Private Class TextSectionCompareResult
+        Public Property CheckSize As Integer
+        Public Property DiskBytesRaw As Byte()
+        Public Property DiskBytesReloc As Byte()
+        Public Property LiveBytes As Byte()
+        Public Property Delta As Long
+        Public Property RelocsApplied As Integer
+        Public Property RelocsSkipped As Integer
+        Public Property RawMismatches As Integer
+        Public Property RelocMismatches As Integer
+        Public Property UseReloc As Boolean
+
+        Public ReadOnly Property ChosenMismatches As Integer
+            Get
+                Return If(UseReloc, RelocMismatches, RawMismatches)
+            End Get
+        End Property
+
+        Public ReadOnly Property ChosenDiskBytes As Byte()
+            Get
+                Return If(UseReloc, DiskBytesReloc, DiskBytesRaw)
+            End Get
+        End Property
+
+        Public ReadOnly Property NoteSuffix As String
+            Get
+                If RelocsApplied = 0 AndAlso RelocsSkipped = 0 Then Return ""
+                If UseReloc Then
+                    Return $" [reloc: {RelocsApplied} applied, {RelocsSkipped} skipped, delta=0x{Delta:X}]"
+                End If
+                Return $" [reloc: {RelocsApplied} applied but raw disk matched better (loader did not apply relocs?), delta=0x{Delta:X}]"
+            End Get
+        End Property
+    End Class
+
+    Private Function CompareModuleTextSection(pe As PeInspector.PeFileInfo,
+                                               textSec As PeInspector.SectionHeader,
+                                               modBaseAddr As Long,
+                                               hProcess As IntPtr) As TextSectionCompareResult
+        Dim result As New TextSectionCompareResult()
+
+        Dim checkSize As Integer = CInt(Math.Min(textSec.SizeOfRawData, CUInt(65536)))
+        Dim diskRaw(checkSize - 1) As Byte
+        System.Buffer.BlockCopy(pe.FileBytes, CInt(textSec.PointerToRawData), diskRaw, 0, checkSize)
+
+        Dim liveBytes(checkSize - 1) As Byte
+        Dim read As Integer = 0
+        Dim secRemote As New IntPtr(modBaseAddr + CLng(textSec.VirtualAddress))
+        ReadProcessMemory_HE(hProcess, secRemote, liveBytes, checkSize, read)
+        If read < checkSize Then checkSize = read
+
+        Dim diskReloc(diskRaw.Length - 1) As Byte
+        System.Buffer.BlockCopy(diskRaw, 0, diskReloc, 0, diskRaw.Length)
+
+        Dim delta As Long = modBaseAddr - CLng(pe.OptionalHeader.ImageBase)
+        Dim relocsApplied As Integer = 0
+        Dim relocsSkipped As Integer = 0
+        If delta <> 0L AndAlso pe.BaseRelocations IsNot Nothing Then
+            Dim secStart As UInteger = textSec.VirtualAddress
+            Dim secEnd As UInteger = secStart + CUInt(checkSize)
+            For Each block In pe.BaseRelocations
+                If block.PageRva + 4096UI <= secStart Then Continue For
+                If block.PageRva >= secEnd Then Continue For
+                For Each entry As UShort In block.Entries
+                    Dim relocType As Integer = (CInt(entry) >> 12) And &HF
+                    Dim relocOffInPage As Integer = CInt(entry) And &HFFF
+                    Dim rva As UInteger = block.PageRva + CUInt(relocOffInPage)
+                    If rva < secStart OrElse rva >= secEnd Then Continue For
+                    Dim off As Integer = CInt(rva - secStart)
+                    Select Case relocType
+                        Case 0 ' IMAGE_REL_BASED_ABSOLUTE - padding, skip
+                        Case 3 ' IMAGE_REL_BASED_HIGHLOW (x86 32-bit)
+                            If off + 4 > checkSize Then
+                                relocsSkipped += 1
+                            Else
+                                Dim v32 As UInteger = BitConverter.ToUInt32(diskReloc, off)
+                                v32 = CUInt((CLng(v32) + delta) And &HFFFFFFFFL)
+                                Dim b32 = BitConverter.GetBytes(v32)
+                                System.Buffer.BlockCopy(b32, 0, diskReloc, off, 4)
+                                relocsApplied += 1
+                            End If
+                        Case 10 ' IMAGE_REL_BASED_DIR64 (x64 64-bit)
+                            If off + 8 > checkSize Then
+                                relocsSkipped += 1
+                            Else
+                                Dim v64 As ULong = BitConverter.ToUInt64(diskReloc, off)
+                                v64 = CULng(CLng(v64) + delta)
+                                Dim b64 = BitConverter.GetBytes(v64)
+                                System.Buffer.BlockCopy(b64, 0, diskReloc, off, 8)
+                                relocsApplied += 1
+                            End If
+                        Case Else
+                            ' HIGH/LOW/HIGHADJ/ARM_MOV32/THUMB_MOV32 etc. - not handled here
+                            relocsSkipped += 1
+                    End Select
+                Next
+            Next
+        End If
+
+        Dim rawMismatches As Integer = 0
+        Dim relocMismatches As Integer = 0
+        For i As Integer = 0 To checkSize - 1
+            If diskRaw(i) <> liveBytes(i) Then rawMismatches += 1
+            If diskReloc(i) <> liveBytes(i) Then relocMismatches += 1
+        Next
+
+        result.CheckSize = checkSize
+        result.DiskBytesRaw = diskRaw
+        result.DiskBytesReloc = diskReloc
+        result.LiveBytes = liveBytes
+        result.Delta = delta
+        result.RelocsApplied = relocsApplied
+        result.RelocsSkipped = relocsSkipped
+        result.RawMismatches = rawMismatches
+        result.RelocMismatches = relocMismatches
+        ' Prefer the reloc'd comparison only when it strictly beats raw; on a
+        ' tie we pick raw because that's the case where the loader clearly
+        ' did not apply relocs (all reloc'd bytes already matched raw disk).
+        result.UseReloc = (relocsApplied > 0) AndAlso (relocMismatches < rawMismatches)
+        Return result
+    End Function
+
     Private Function ReadRemoteAsciiString(hProcess As IntPtr, remote As IntPtr, maxLen As Integer) As String
         Dim buf(maxLen - 1) As Byte
         Dim read As Integer = 0
@@ -4710,19 +4774,12 @@ Public Module HandleEnumerator
 
             result.SectionName = textSec.Name
 
-            Dim checkSize = CInt(Math.Min(textSec.SizeOfRawData, CUInt(65536)))
-            Dim diskBytes(checkSize - 1) As Byte
-            System.Buffer.BlockCopy(pe.FileBytes, CInt(textSec.PointerToRawData), diskBytes, 0, checkSize)
+            Dim cmp = CompareModuleTextSection(pe, textSec, modBase, hProcess)
+            Dim diskBytes = cmp.ChosenDiskBytes
+            Dim liveBytes = cmp.LiveBytes
+            result.TotalChecked = cmp.CheckSize
 
-            Dim liveBytes(checkSize - 1) As Byte
-            Dim bytesRead As Integer = 0
-            Dim secRemote As New IntPtr(modBase + CLng(textSec.VirtualAddress))
-            ReadProcessMemory_HE(hProcess, secRemote, liveBytes, checkSize, bytesRead)
-
-            If bytesRead < checkSize Then checkSize = bytesRead
-            result.TotalChecked = checkSize
-
-            For i As Integer = 0 To checkSize - 1
+            For i As Integer = 0 To cmp.CheckSize - 1
                 If diskBytes(i) <> liveBytes(i) Then
                     result.TotalDiffs += 1
                     If result.Diffs.Count < maxDiffs Then
