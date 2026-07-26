@@ -423,18 +423,32 @@ Public Class DebugSession
     ' process handle; before that the DebuggerForm's BP toolbar buttons
     ' should be disabled.
     Private _bpMgr As BreakpointManager = Nothing
+    ' Hardware BP manager — DR0-DR3 based, per-thread.  Nothing until attach.
+    Private _hwBpMgr As HardwareBreakpointManager = Nothing
     ' TIDs that hit one of OUR breakpoints on the current stop.  On the
     ' next Continue/StepInto the loop sets TF on each of these threads so
     ' the target single-steps through the original instruction we restored;
     ' the resulting EXCEPTION_SINGLE_STEP is silently consumed by the BP
     ' manager which re-writes the 0xCC.
     Private ReadOnly _pendingBpResume As New HashSet(Of UInteger)()
+    ' TIDs that hit an EXECUTE hardware BP on the current stop.  On resume
+    ' we set the RF (resume flag) so the CPU doesn't immediately re-trigger
+    ' the same DR fault on the very instruction we're about to run.  Data
+    ' BPs fire after the access retires (RIP already past the offender) so
+    ' they don't need RF.
+    Private ReadOnly _pendingHwBpResume As New HashSet(Of UInteger)()
 
     ' Exposed so DebuggerForm can Set/Clear breakpoints.  Nothing until the
     ' loop has attached and opened its process handle.
     Public ReadOnly Property Breakpoints As BreakpointManager
         Get
             Return _bpMgr
+        End Get
+    End Property
+
+    Public ReadOnly Property HwBreakpoints As HardwareBreakpointManager
+        Get
+            Return _hwBpMgr
         End Get
     End Property
 
@@ -596,6 +610,9 @@ Public Class DebugSession
         ' The BP manager needs our process handle for its Read/Write/Protect
         ' calls, so instantiate here rather than at construction.
         _bpMgr = New BreakpointManager(_hProcess)
+        ' HW BP manager needs PID (not handle) — its writes go through
+        ' Get/SetThreadContext which opens per-thread handles on demand.
+        _hwBpMgr = New HardwareBreakpointManager(CInt(Pid))
 
         ' Open the DbgHelp session now — modules get registered as their
         ' LOAD_DLL events arrive (initial CREATE_PROCESS included).  With
@@ -646,15 +663,26 @@ Public Class DebugSession
                         Dim fUnicode = Marshal.ReadInt16(buf, OFF_EVENT_UNION + 64) <> 0
                         Dim name = ResolveImageName(hFile, namePtrPtr, fUnicode)
                         RegisterModule(baseAddr, name)
+                        ' Initial thread — register with the HW BP manager so
+                        ' it inherits any BPs set later.  Every subsequent
+                        ' thread registers via CREATE_THREAD_DEBUG_EVENT.
+                        If _hwBpMgr IsNot Nothing Then _hwBpMgr.RegisterThread(evtTid)
                         RaiseEvent EventLogged($"[CREATE_PROCESS] {ShortName(name)}  base=0x{baseAddr.ToInt64():X}  entry={FormatAddr(startAddr)}  tid={evtTid}")
                         If hFile <> IntPtr.Zero Then CloseHandle(hFile)
 
                     Case CREATE_THREAD_DEBUG_EVENT
                         Dim startAddr = Marshal.ReadIntPtr(buf, OFF_EVENT_UNION + 16)
+                        ' Push current DR state onto the newly-created thread so
+                        ' every armed hw BP catches it too.  The thread is
+                        ' currently suspended by the debug loop (we're between
+                        ' Wait and Continue), which is exactly the safe window
+                        ' for a Set/GetThreadContext.
+                        If _hwBpMgr IsNot Nothing Then _hwBpMgr.RegisterThread(evtTid)
                         RaiseEvent EventLogged($"[CREATE_THREAD] tid={evtTid}  start={FormatAddr(startAddr)}")
 
                     Case EXIT_THREAD_DEBUG_EVENT
                         Dim exitCode = ReadU32(buf, OFF_EVENT_UNION)
+                        If _hwBpMgr IsNot Nothing Then _hwBpMgr.UnregisterThread(evtTid)
                         RaiseEvent EventLogged($"[EXIT_THREAD] tid={evtTid}  exitCode=0x{exitCode:X}")
 
                     Case LOAD_DLL_DEBUG_EVENT
@@ -724,14 +752,34 @@ Public Class DebugSession
                         Dim exAddr = Marshal.ReadIntPtr(buf, OFF_EVENT_UNION + 16)
                         Dim firstChance As Boolean = Marshal.ReadInt32(buf, OFF_EVENT_UNION + 152) <> 0
 
+                        ' ── HW BP hit (also SINGLE_STEP) ──────────────────────
+                        ' DR-based BPs raise EXCEPTION_SINGLE_STEP with a Bx
+                        ' bit set in DR6.  Check this BEFORE the software-BP
+                        ' re-arm path, because a software BP's re-arm single-
+                        ' step never touches DR6, and skipping this check would
+                        ' misroute a real hw-BP hit into the silent re-arm path.
+                        Dim hwHit As HardwareBreakpointManager.HitInfo = Nothing
+                        If exCode = EXCEPTION_SINGLE_STEP AndAlso _hwBpMgr IsNot Nothing Then
+                            hwHit = _hwBpMgr.OnHit(evtTid)
+                            If hwHit IsNot Nothing AndAlso hwHit.BpType = HardwareBreakpointManager.HwBpType.Execute Then
+                                ' Execute BP: RIP is AT the offending instruction.
+                                ' On resume we must set RF to prevent an
+                                ' immediate re-fire on the same instruction.
+                                _pendingHwBpResume.Add(evtTid)
+                            End If
+                            ' Data BPs need no RF — RIP is already past the
+                            ' access that triggered them.
+                        End If
+
                         ' ── Step-over-BP tail: silent re-arm ─────────────────
                         ' If this thread was just single-stepped past a BP we
                         ' hit, EXCEPTION_SINGLE_STEP is the trap-flag firing.
                         ' The BP manager re-writes the 0xCC and we resume
                         ' without ever telling the UI, so the user doesn't
                         ' see a spurious "stopped" between a Continue and
-                        ' the next real event.
-                        If exCode = EXCEPTION_SINGLE_STEP AndAlso _bpMgr IsNot Nothing AndAlso _bpMgr.OnSingleStep(evtTid) Then
+                        ' the next real event.  Skip this suppression if it
+                        ' was actually a hw BP hit (we still want to stop).
+                        If hwHit Is Nothing AndAlso exCode = EXCEPTION_SINGLE_STEP AndAlso _bpMgr IsNot Nothing AndAlso _bpMgr.OnSingleStep(evtTid) Then
                             continueStatus = DBG_CONTINUE
                             Exit Select
                         End If
@@ -799,11 +847,30 @@ Public Class DebugSession
 
                         Dim label As String = DescribeException(exCode)
                         Dim bpTag As String = If(ourBp IsNot Nothing, $"  [BP {If(String.IsNullOrEmpty(ourBp.Label), "user", ourBp.Label)}]", "")
-                        RaiseEvent EventLogged($"[EXCEPTION] {label}{bpTag}  tid={evtTid}  addr={FormatAddr(exAddr)}  {If(firstChance, "first-chance", "second-chance")}")
+                        Dim hwTag As String = ""
+                        If hwHit IsNot Nothing Then
+                            Dim kindStr As String
+                            Select Case hwHit.BpType
+                                Case HardwareBreakpointManager.HwBpType.Execute : kindStr = "exec"
+                                Case HardwareBreakpointManager.HwBpType.Write : kindStr = "write"
+                                Case HardwareBreakpointManager.HwBpType.ReadWrite : kindStr = "r/w"
+                                Case Else : kindStr = "?"
+                            End Select
+                            hwTag = $"  [HW BP#{hwHit.Slot} {kindStr} {If(String.IsNullOrEmpty(hwHit.Label), $"0x{hwHit.Address.ToInt64():X}", hwHit.Label)}]"
+                        End If
+                        RaiseEvent EventLogged($"[EXCEPTION] {label}{bpTag}{hwTag}  tid={evtTid}  addr={FormatAddr(exAddr)}  {If(firstChance, "first-chance", "second-chance")}")
 
                         _stopSnapshot = snap
                         _State = SessionState.Stopped
-                        RaiseEvent StateChanged(_State, snap, If(ourBp IsNot Nothing, "Stopped on breakpoint.", "Stopped on exception."))
+                        Dim stopMsg As String
+                        If hwHit IsNot Nothing Then
+                            stopMsg = "Stopped on hardware breakpoint."
+                        ElseIf ourBp IsNot Nothing Then
+                            stopMsg = "Stopped on breakpoint."
+                        Else
+                            stopMsg = "Stopped on exception."
+                        End If
+                        RaiseEvent StateChanged(_State, snap, stopMsg)
 
                         ' Block until UI sends a command.
                         Dim cmd = _cmds.Take()
@@ -814,6 +881,10 @@ Public Class DebugSession
                         ' consume it with DBG_CONTINUE regardless of the
                         ' user's chosen command.
                         Dim needsTrapFlag As Boolean = _pendingBpResume.Contains(evtTid)
+                        ' Execute hw-BP hit: set RF (resume flag) so the CPU
+                        ' skips the DR match on the next instruction — otherwise
+                        ' it re-fires immediately on the same address, forever.
+                        Dim needsResumeFlag As Boolean = _pendingHwBpResume.Contains(evtTid)
 
                         ' Which exceptions are OUR doing (must resume with
                         ' DBG_CONTINUE) vs the target's (pass through with
@@ -830,6 +901,7 @@ Public Class DebugSession
                         '     we accept that for now.)
                         Dim ourException As Boolean = snap.IsAttachBreakpoint OrElse
                                                        ourBp IsNot Nothing OrElse
+                                                       hwHit IsNot Nothing OrElse
                                                        exCode = EXCEPTION_SINGLE_STEP OrElse
                                                        exCode = EXCEPTION_GUARD_PAGE OrElse
                                                        exCode = STATUS_WX86_BREAKPOINT OrElse
@@ -839,6 +911,7 @@ Public Class DebugSession
                         Select Case cmd
                             Case Command.Continue
                                 If needsTrapFlag Then SetTrapFlag(evtTid)
+                                If needsResumeFlag Then XExeAndXDll.SetThreadResumeFlag(evtTid, CInt(Pid))
                                 continueStatus = status
                                 _State = SessionState.Running
                                 RaiseEvent StateChanged(_State, Nothing, "Continued.")
@@ -853,12 +926,14 @@ Public Class DebugSession
                                 ' next stop will be after the BP'd instruction
                                 ' runs — which is the user's expectation).
                                 SetTrapFlag(evtTid)
+                                If needsResumeFlag Then XExeAndXDll.SetThreadResumeFlag(evtTid, CInt(Pid))
                                 continueStatus = status
                                 _State = SessionState.Running
                                 RaiseEvent StateChanged(_State, Nothing, "Step-into armed.")
 
                             Case Command.Detach
                                 If needsTrapFlag Then SetTrapFlag(evtTid)
+                                If needsResumeFlag Then XExeAndXDll.SetThreadResumeFlag(evtTid, CInt(Pid))
                                 continueStatus = status
                                 ContinueDebugEvent(evtPid, evtTid, continueStatus)
                                 exitLoop = True
@@ -866,11 +941,13 @@ Public Class DebugSession
                             Case Command.Break
                                 ' No-op — we're already stopped.  Just Continue.
                                 If needsTrapFlag Then SetTrapFlag(evtTid)
+                                If needsResumeFlag Then XExeAndXDll.SetThreadResumeFlag(evtTid, CInt(Pid))
                                 continueStatus = status
                                 _State = SessionState.Running
                                 RaiseEvent StateChanged(_State, Nothing, "Already stopped — continuing.")
                         End Select
                         _pendingBpResume.Remove(evtTid)
+                        _pendingHwBpResume.Remove(evtTid)
                 End Select
 
                 If exitLoop Then Exit Do

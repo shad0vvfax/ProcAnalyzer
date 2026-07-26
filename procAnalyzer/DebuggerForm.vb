@@ -322,16 +322,29 @@ Public Class DebuggerForm
     End Sub
 
     Private Sub RemoveSelectedBreakpoint(sender As Object, e As EventArgs)
-        Dim bpMgr = _session.Breakpoints
-        If bpMgr Is Nothing OrElse DgvBreakpoints.CurrentRow Is Nothing Then Return
+        If DgvBreakpoints.CurrentRow Is Nothing Then Return
         Dim addrText = DgvBreakpoints.CurrentRow.Cells(0).Value?.ToString()
+        Dim flagsText = If(DgvBreakpoints.CurrentRow.Cells(2).Value?.ToString(), "")
         Dim raw = If(addrText, "").Trim()
         If raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then raw = raw.Substring(2)
         Dim v As ULong = 0UL
         If Not ULong.TryParse(raw, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, v) Then Return
         Dim addr As New IntPtr(CLng(v))
-        Dim err = bpMgr.Clear(addr)
-        AppendLog($"[BP] Removed 0x{v:X}" & If(err = "", "", $" — {err}"))
+
+        ' The Flags column starts with "HW" for hardware BPs, "SW" for
+        ' software.  Fall back to the software mgr if we can't tell.
+        If flagsText.StartsWith("HW", StringComparison.Ordinal) Then
+            Dim hwMgr = _session.HwBreakpoints
+            If hwMgr Is Nothing Then Return
+            Dim err = hwMgr.Clear(addr)
+            AppendLog($"[HW BP] Removed 0x{v:X}" & If(err = "", "", $" — {err}"))
+        Else
+            Dim bpMgr = _session.Breakpoints
+            If bpMgr Is Nothing Then Return
+            Dim err = bpMgr.Clear(addr)
+            AppendLog($"[BP] Removed 0x{v:X}" & If(err = "", "", $" — {err}"))
+        End If
+
         RefreshBreakpointsPane()
         If _lastSnap IsNot Nothing AndAlso BtnContinue.Enabled Then RefreshDisasm(_lastSnap)
     End Sub
@@ -339,12 +352,36 @@ Public Class DebuggerForm
     Private Sub RefreshBreakpointsPane()
         DgvBreakpoints.Rows.Clear()
         Dim bpMgr = _session.Breakpoints
-        If bpMgr Is Nothing Then Return
-        For Each bp In bpMgr.Breakpoints
-            Dim addrText = $"0x{bp.Address.ToInt64():X}"
-            Dim flags As String = If(bp.OneShot, "one-shot ", "") & If(bp.Enabled, "enabled", "disabled")
-            DgvBreakpoints.Rows.Add(addrText, bp.Label, flags.Trim())
-        Next
+        If bpMgr IsNot Nothing Then
+            For Each bp In bpMgr.Breakpoints
+                Dim addrText = $"0x{bp.Address.ToInt64():X}"
+                Dim flags As String = "SW " & If(bp.OneShot, "one-shot ", "") & If(bp.Enabled, "enabled", "disabled")
+                DgvBreakpoints.Rows.Add(addrText, bp.Label, flags.Trim())
+            Next
+        End If
+        Dim hwMgr = _session.HwBreakpoints
+        If hwMgr IsNot Nothing Then
+            For Each bp In hwMgr.Breakpoints
+                Dim addrText = $"0x{bp.Address.ToInt64():X}"
+                Dim kind As String
+                Select Case bp.BpType
+                    Case HardwareBreakpointManager.HwBpType.Execute : kind = "exec"
+                    Case HardwareBreakpointManager.HwBpType.Write : kind = "write"
+                    Case HardwareBreakpointManager.HwBpType.ReadWrite : kind = "r/w"
+                    Case Else : kind = "?"
+                End Select
+                Dim widthBytes As Integer
+                Select Case bp.BpLen
+                    Case HardwareBreakpointManager.HwBpLen.Byte1 : widthBytes = 1
+                    Case HardwareBreakpointManager.HwBpLen.Byte2 : widthBytes = 2
+                    Case HardwareBreakpointManager.HwBpLen.Byte4 : widthBytes = 4
+                    Case HardwareBreakpointManager.HwBpLen.Byte8 : widthBytes = 8
+                    Case Else : widthBytes = 1
+                End Select
+                Dim flags = $"HW#{bp.Slot} {kind} len={widthBytes}"
+                DgvBreakpoints.Rows.Add(addrText, bp.Label, flags)
+            Next
+        End If
     End Sub
 
     Private Sub DgvDisasm_MouseDown(sender As Object, e As MouseEventArgs)
@@ -1158,14 +1195,12 @@ Public Class DebuggerForm
             AppendLog("[BP] Not attached yet.")
             Return
         End If
-        ' InputBox is enough for MVP — one line, three formats documented
-        ' in the prompt.  A richer dialog can come later.
-        Dim prompt As String = "Address, module!symbol, or module+offset" & vbCrLf & vbCrLf &
-                               "Examples:" & vbCrLf &
-                               "  0x7FFB3A9C1C0A" & vbCrLf &
-                               "  ntdll!NtCreateFile" & vbCrLf &
-                               "  kernel32+0x1234"
-        Dim input = Microsoft.VisualBasic.Interaction.InputBox(prompt, "Set Breakpoint", "")
+
+        Dim input As String = ""
+        Dim useHw As Boolean = False
+        Dim hwType As HardwareBreakpointManager.HwBpType = HardwareBreakpointManager.HwBpType.Execute
+        Dim hwLen As HardwareBreakpointManager.HwBpLen = HardwareBreakpointManager.HwBpLen.Byte1
+        If Not ShowSetBpDialog(input, useHw, hwType, hwLen) Then Return
         If String.IsNullOrWhiteSpace(input) Then Return
 
         Dim addr As IntPtr = IntPtr.Zero
@@ -1175,16 +1210,101 @@ Public Class DebuggerForm
             AppendLog($"[BP] Could not set: {resolveErr}")
             Return
         End If
-        Dim setErr = _session.Breakpoints.Set(addr, label)
-        If setErr <> "" Then
-            AppendLog($"[BP] Set failed: {setErr}")
-            Return
+
+        If useHw Then
+            Dim hwMgr = _session.HwBreakpoints
+            If hwMgr Is Nothing Then
+                AppendLog("[HW BP] Manager not ready — try again after the first stop.")
+                Return
+            End If
+            Dim setErr = hwMgr.Set(addr, hwType, hwLen, label)
+            If setErr <> "" Then
+                AppendLog($"[HW BP] Set failed: {setErr}")
+                Return
+            End If
+            AppendLog($"[HW BP] Set at 0x{addr.ToInt64():X} — {label}")
+        Else
+            Dim setErr = _session.Breakpoints.Set(addr, label)
+            If setErr <> "" Then
+                AppendLog($"[BP] Set failed: {setErr}")
+                Return
+            End If
+            AppendLog($"[BP] Set at 0x{addr.ToInt64():X} — {label}")
         End If
-        AppendLog($"[BP] Set at 0x{addr.ToInt64():X} — {label}")
         RefreshBreakpointsPane()
         ' Repaint disasm so BP tint on any visible rows updates.
         If _lastSnap IsNot Nothing AndAlso BtnContinue.Enabled Then RefreshDisasm(_lastSnap)
     End Sub
+
+    ' Small dialog that captures the address string, plus HW vs SW and (for
+    ' HW) the type + length.  Kept inline rather than pulled out into its own
+    ' file — the whole thing is one screen of controls with no reuse elsewhere.
+    Private Function ShowSetBpDialog(ByRef input As String,
+                                      ByRef useHw As Boolean,
+                                      ByRef hwType As HardwareBreakpointManager.HwBpType,
+                                      ByRef hwLen As HardwareBreakpointManager.HwBpLen) As Boolean
+        Using dlg As New Form()
+            dlg.Text = "Set Breakpoint"
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog
+            dlg.StartPosition = FormStartPosition.CenterParent
+            dlg.MinimizeBox = False : dlg.MaximizeBox = False
+            dlg.ClientSize = New Drawing.Size(440, 260)
+
+            Dim lbl As New Label() With {
+                .Left = 12, .Top = 10, .Width = 416, .Height = 60,
+                .Text = "Address, module!symbol, or module+offset" & vbCrLf &
+                        "e.g.  0x7FFB3A9C1C0A   |   ntdll!NtCreateFile   |   kernel32+0x1234"
+            }
+            Dim txt As New TextBox() With {.Left = 12, .Top = 72, .Width = 416}
+
+            Dim grpKind As New GroupBox() With {.Left = 12, .Top = 106, .Width = 416, .Height = 108, .Text = "Type"}
+            Dim rbSw As New RadioButton() With {.Left = 12, .Top = 22, .Width = 180, .Text = "Software (INT3, unlimited)", .Checked = True}
+            Dim rbHwX As New RadioButton() With {.Left = 12, .Top = 46, .Width = 180, .Text = "Hardware execute"}
+            Dim rbHwW As New RadioButton() With {.Left = 12, .Top = 70, .Width = 180, .Text = "Hardware write"}
+            Dim rbHwRw As New RadioButton() With {.Left = 200, .Top = 46, .Width = 180, .Text = "Hardware read/write"}
+            Dim lblLen As New Label() With {.Left = 200, .Top = 74, .Width = 40, .Text = "Len:"}
+            Dim cmbLen As New ComboBox() With {.Left = 240, .Top = 70, .Width = 60, .DropDownStyle = ComboBoxStyle.DropDownList}
+            cmbLen.Items.AddRange(New Object() {"1", "2", "4", "8"})
+            cmbLen.SelectedIndex = 0
+            cmbLen.Enabled = False
+            AddHandler rbSw.CheckedChanged, Sub() cmbLen.Enabled = Not rbSw.Checked AndAlso Not rbHwX.Checked
+            AddHandler rbHwX.CheckedChanged, Sub() cmbLen.Enabled = Not rbSw.Checked AndAlso Not rbHwX.Checked
+            AddHandler rbHwW.CheckedChanged, Sub() cmbLen.Enabled = Not rbSw.Checked AndAlso Not rbHwX.Checked
+            AddHandler rbHwRw.CheckedChanged, Sub() cmbLen.Enabled = Not rbSw.Checked AndAlso Not rbHwX.Checked
+            grpKind.Controls.AddRange({rbSw, rbHwX, rbHwW, rbHwRw, lblLen, cmbLen})
+
+            Dim btnOk As New Button() With {.Text = "OK", .Left = 260, .Top = 224, .Width = 80, .DialogResult = DialogResult.OK}
+            Dim btnCancel As New Button() With {.Text = "Cancel", .Left = 348, .Top = 224, .Width = 80, .DialogResult = DialogResult.Cancel}
+            dlg.AcceptButton = btnOk
+            dlg.CancelButton = btnCancel
+
+            dlg.Controls.AddRange({lbl, txt, grpKind, btnOk, btnCancel})
+
+            If dlg.ShowDialog(Me) <> DialogResult.OK Then Return False
+
+            input = txt.Text
+            If rbSw.Checked Then
+                useHw = False
+                Return True
+            End If
+
+            useHw = True
+            If rbHwX.Checked Then
+                hwType = HardwareBreakpointManager.HwBpType.Execute
+                hwLen = HardwareBreakpointManager.HwBpLen.Byte1
+            Else
+                hwType = If(rbHwW.Checked, HardwareBreakpointManager.HwBpType.Write, HardwareBreakpointManager.HwBpType.ReadWrite)
+                Select Case cmbLen.SelectedItem?.ToString()
+                    Case "1" : hwLen = HardwareBreakpointManager.HwBpLen.Byte1
+                    Case "2" : hwLen = HardwareBreakpointManager.HwBpLen.Byte2
+                    Case "4" : hwLen = HardwareBreakpointManager.HwBpLen.Byte4
+                    Case "8" : hwLen = HardwareBreakpointManager.HwBpLen.Byte8
+                    Case Else : hwLen = HardwareBreakpointManager.HwBpLen.Byte1
+                End Select
+            End If
+            Return True
+        End Using
+    End Function
 
     Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
         ' Fire-and-forget detach if the user closes the window mid-session.

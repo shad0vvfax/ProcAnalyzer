@@ -5026,6 +5026,178 @@ Public Module XExeAndXDll
         End Try
     End Function
 
+    ' Writes DR0-DR3 (per-address hw breakpoint slots) and DR7 (enable +
+    ' RW/LEN config) on the given thread.  Caller has already encoded DR7 —
+    ' see HardwareBreakpointManager.  All four slot values are always written
+    ' so the caller doesn't have to read-modify-write for the ones it isn't
+    ' changing; a zero DR0-DR3 with matching L0-L3=0 in DR7 disables the slot.
+    ' Uses CONTEXT_DEBUG_REGISTERS (=0x100010 on x64, 0x10010 on i386) — GetContext
+    ' with just that flag still returns the full sub-struct but skips filling
+    ' the integer regs, which is what we want.  On WoW64 the DR registers live
+    ' in the 32-bit CONTEXT via Wow64Get/SetThreadContext; the x64 CONTEXT for
+    ' a WoW64 thread has its own DRs but the CPU actually enforces the 32-bit
+    ' side's, so writing there would be a no-op.  Returns "" on success.
+    Public Function SetThreadDebugRegisters(threadId As UInteger, processId As Integer,
+                                             dr0 As ULong, dr1 As ULong, dr2 As ULong, dr3 As ULong,
+                                             dr7 As ULong) As String
+        Dim is32 As Boolean = IsRemoteProcess32Bit(processId)
+        Dim hThread As IntPtr = OpenThread(THREAD_GET_CONTEXT Or THREAD_SET_CONTEXT, False, threadId)
+        If hThread = IntPtr.Zero Then Return $"OpenThread({threadId}) failed (err {Marshal.GetLastWin32Error()})"
+
+        Try
+            If is32 Then
+                ' WOW64_CONTEXT: DR0 at 0x4, DR1 0x8, DR2 0xC, DR3 0x10, DR6 0x14, DR7 0x18
+                Const WOW64_CTX_DR0_OFF As Integer = &H4
+                Const WOW64_CTX_DR1_OFF As Integer = &H8
+                Const WOW64_CTX_DR2_OFF As Integer = &HC
+                Const WOW64_CTX_DR3_OFF As Integer = &H10
+                Const WOW64_CTX_DR7_OFF As Integer = &H18
+                Const WOW64_CONTEXT_DEBUG_REGISTERS As UInteger = &H10010UI
+                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(WOW64_CONTEXT_SIZE + 16)
+                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i As Integer = 0 To WOW64_CONTEXT_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    Marshal.WriteInt32(aligned, 0, CInt(WOW64_CONTEXT_DEBUG_REGISTERS))
+                    If Not Wow64GetThreadContext(hThread, aligned) Then Return $"Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                    Marshal.WriteInt32(aligned, WOW64_CTX_DR0_OFF, CInt(dr0 And &HFFFFFFFFUL))
+                    Marshal.WriteInt32(aligned, WOW64_CTX_DR1_OFF, CInt(dr1 And &HFFFFFFFFUL))
+                    Marshal.WriteInt32(aligned, WOW64_CTX_DR2_OFF, CInt(dr2 And &HFFFFFFFFUL))
+                    Marshal.WriteInt32(aligned, WOW64_CTX_DR3_OFF, CInt(dr3 And &HFFFFFFFFUL))
+                    Marshal.WriteInt32(aligned, WOW64_CTX_DR7_OFF, CInt(dr7 And &HFFFFFFFFUL))
+                    ' Re-assert the flag before SetContext — some kernels
+                    ' clear ContextFlags after GetContext returns.
+                    Marshal.WriteInt32(aligned, 0, CInt(WOW64_CONTEXT_DEBUG_REGISTERS))
+                    If Not Wow64SetThreadContext(hThread, aligned) Then Return $"Wow64SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            Else
+                Const CTX_DR0_OFF As Integer = &H48
+                Const CTX_DR1_OFF As Integer = &H50
+                Const CTX_DR2_OFF As Integer = &H58
+                Const CTX_DR3_OFF As Integer = &H60
+                Const CTX_DR7_OFF As Integer = &H70
+                Const CONTEXT_DEBUG_REGISTERS As UInteger = &H100010UI
+                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CONTEXT64_SIZE + 16)
+                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i As Integer = 0 To CONTEXT64_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_DEBUG_REGISTERS))
+                    If Not GetThreadContext(hThread, aligned) Then Return $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                    Marshal.WriteInt64(aligned, CTX_DR0_OFF, BitConverter.ToInt64(BitConverter.GetBytes(dr0), 0))
+                    Marshal.WriteInt64(aligned, CTX_DR1_OFF, BitConverter.ToInt64(BitConverter.GetBytes(dr1), 0))
+                    Marshal.WriteInt64(aligned, CTX_DR2_OFF, BitConverter.ToInt64(BitConverter.GetBytes(dr2), 0))
+                    Marshal.WriteInt64(aligned, CTX_DR3_OFF, BitConverter.ToInt64(BitConverter.GetBytes(dr3), 0))
+                    Marshal.WriteInt64(aligned, CTX_DR7_OFF, BitConverter.ToInt64(BitConverter.GetBytes(dr7), 0))
+                    Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_DEBUG_REGISTERS))
+                    If Not SetThreadContext(hThread, aligned) Then Return $"SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            End If
+            Return ""
+        Finally
+            CloseHandle(hThread)
+        End Try
+    End Function
+
+    ' Reads the DR6 status register on a thread so the caller can determine
+    ' which of DR0-DR3 fired (bits B0-B3) plus whether it was a hw-BP hit
+    ' (any Bx set) vs a plain trap-flag / task-switch step (BS bit).  Also
+    ' zeroes DR6 back to 0 after reading — DR6 is sticky, Windows does NOT
+    ' auto-clear it, and a stale Bx bit on the next hit would misidentify
+    ' the slot.  Returns "" on success; hitBits is 0 on failure.
+    Public Function ReadAndClearDr6(threadId As UInteger, processId As Integer,
+                                     ByRef dr6 As ULong) As String
+        dr6 = 0UL
+        Dim is32 As Boolean = IsRemoteProcess32Bit(processId)
+        Dim hThread As IntPtr = OpenThread(THREAD_GET_CONTEXT Or THREAD_SET_CONTEXT, False, threadId)
+        If hThread = IntPtr.Zero Then Return $"OpenThread({threadId}) failed (err {Marshal.GetLastWin32Error()})"
+
+        Try
+            If is32 Then
+                Const WOW64_CTX_DR6_OFF As Integer = &H14
+                Const WOW64_CONTEXT_DEBUG_REGISTERS As UInteger = &H10010UI
+                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(WOW64_CONTEXT_SIZE + 16)
+                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i As Integer = 0 To WOW64_CONTEXT_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    Marshal.WriteInt32(aligned, 0, CInt(WOW64_CONTEXT_DEBUG_REGISTERS))
+                    If Not Wow64GetThreadContext(hThread, aligned) Then Return $"Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                    dr6 = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_DR6_OFF) And &HFFFFFFFFL)
+                    Marshal.WriteInt32(aligned, WOW64_CTX_DR6_OFF, 0)
+                    Marshal.WriteInt32(aligned, 0, CInt(WOW64_CONTEXT_DEBUG_REGISTERS))
+                    If Not Wow64SetThreadContext(hThread, aligned) Then Return $"Wow64SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            Else
+                Const CTX_DR6_OFF As Integer = &H68
+                Const CONTEXT_DEBUG_REGISTERS As UInteger = &H100010UI
+                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CONTEXT64_SIZE + 16)
+                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i As Integer = 0 To CONTEXT64_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_DEBUG_REGISTERS))
+                    If Not GetThreadContext(hThread, aligned) Then Return $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                    dr6 = BitConverter.ToUInt64(BitConverter.GetBytes(Marshal.ReadInt64(aligned, CTX_DR6_OFF)), 0)
+                    Marshal.WriteInt64(aligned, CTX_DR6_OFF, 0L)
+                    Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_DEBUG_REGISTERS))
+                    If Not SetThreadContext(hThread, aligned) Then Return $"SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            End If
+            Return ""
+        Finally
+            CloseHandle(hThread)
+        End Try
+    End Function
+
+    ' Sets the RF (resume flag, EFlags bit 16) on a thread.  Needed on the
+    ' resume after a hw-BP execute hit: without RF, the CPU immediately
+    ' re-triggers the same DR-driven fault on the very same instruction
+    ' before it retires, causing an infinite loop.  RF is auto-cleared by
+    ' the CPU after the next instruction retires successfully.
+    Public Function SetThreadResumeFlag(threadId As UInteger, processId As Integer) As String
+        Dim is32 As Boolean = IsRemoteProcess32Bit(processId)
+        Dim hThread As IntPtr = OpenThread(THREAD_GET_CONTEXT Or THREAD_SET_CONTEXT, False, threadId)
+        If hThread = IntPtr.Zero Then Return $"OpenThread failed (err {Marshal.GetLastWin32Error()})"
+        Try
+            If is32 Then
+                Const WOW64_CTX_EFLAGS_OFF As Integer = &HC0
+                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(WOW64_CONTEXT_SIZE + 16)
+                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i As Integer = 0 To WOW64_CONTEXT_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    Marshal.WriteInt32(aligned, 0, CInt(WOW64_CONTEXT_FULL))
+                    If Not Wow64GetThreadContext(hThread, aligned) Then Return $"Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                    Dim flags As Integer = Marshal.ReadInt32(aligned, WOW64_CTX_EFLAGS_OFF)
+                    Marshal.WriteInt32(aligned, WOW64_CTX_EFLAGS_OFF, flags Or &H10000)
+                    If Not Wow64SetThreadContext(hThread, aligned) Then Return $"Wow64SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            Else
+                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CONTEXT64_SIZE + 16)
+                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i As Integer = 0 To CONTEXT64_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_FULL))
+                    If Not GetThreadContext(hThread, aligned) Then Return $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                    Dim flags As Integer = Marshal.ReadInt32(aligned, CTX_EFLAGS_OFF)
+                    Marshal.WriteInt32(aligned, CTX_EFLAGS_OFF, flags Or &H10000)
+                    If Not SetThreadContext(hThread, aligned) Then Return $"SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            End If
+            Return ""
+        Finally
+            CloseHandle(hThread)
+        End Try
+    End Function
+
     ' Adds delta to the given thread's RIP/EIP.  Used by the debugger's
     ' step-over-BP protocol: after INT3 fires, Windows has already advanced
     ' RIP past the 0xCC byte, so we roll back by -1 to point at the real
