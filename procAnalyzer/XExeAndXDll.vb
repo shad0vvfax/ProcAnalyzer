@@ -6359,6 +6359,15 @@ Public Module XExeAndXDll
         Dim forwarderSkipped As Integer = 0
         Dim dataExportSkipped As Integer = 0
 
+        ' Resolved once so the completion log identifies the target even when
+        ' the caller didn't stash the PID → name mapping.  Tolerate failure —
+        ' the process may exit between snapshot and completion.
+        Dim procName As String = "?"
+        Try
+            procName = Process.GetProcessById(processId).ProcessName
+        Catch
+        End Try
+
         Try
             Dim modEntry As New MODULEENTRY32()
             modEntry.dwSize = CUInt(Marshal.SizeOf(modEntry))
@@ -6376,6 +6385,21 @@ Public Module XExeAndXDll
                     If pe.ExportDirectory.Functions.Count = 0 Then Continue Do
 
                     Dim is64 As Boolean = pe.IsPe32Plus
+
+                    ' Rebase delta: bytes patched by the loader when the module
+                    ' didn't land at its preferred ImageBase (i.e. always, with
+                    ' ASLR).  Any absolute pointer in the first few instructions
+                    ' of a function (very common in x86 API-set forwarder stubs
+                    ' — FF 25 abs32, 68 abs32, A1 abs32, etc.) will read
+                    ' differently from disk unless we replay the same fixups the
+                    ' loader applied.  Without this, an x86 scan flags virtually
+                    ' every function in every rebased system DLL.
+                    Dim baseDelta As Long = remoteBase - CLng(pe.OptionalHeader.ImageBase)
+                    Dim relocRvas() As UInteger = Nothing
+                    Dim relocKinds() As Byte = Nothing
+                    If baseDelta <> 0L AndAlso pe.BaseRelocations IsNot Nothing Then
+                        BuildRelocIndex(pe, relocRvas, relocKinds)
+                    End If
 
                     ' One RPM per executable section, reused for every export in it (#5).
                     Dim execSections = pe.Sections.
@@ -6433,12 +6457,32 @@ Public Module XExeAndXDll
                         Dim liveBytes(liveLen - 1) As Byte
                         System.Buffer.BlockCopy(liveBuf, offInSec, liveBytes, 0, liveLen)
 
-                        ' Slice matching disk bytes from the parsed file.
+                        ' Slice matching disk bytes from the parsed file, plus a
+                        ' small tail pad so a HIGHLOW/DIR64 fixup that STARTS
+                        ' inside the compared window but whose 4 / 8 pointer
+                        ' bytes SPILL past the window can still be patched
+                        ' arithmetically.  Only the first cmpLen bytes are
+                        ' actually diffed against live; the pad exists purely
+                        ' to make the reloc math complete.  Without this, every
+                        ' back-to-back ILT thunk in x86 GDI32 / KERNELBASE
+                        ' fires a false positive (the FF 15 or B8 imm32 that
+                        ' begins around byte 12 spans past byte 15).
                         Dim diskOff As Integer = pe.RvaToOffset(rva)
                         If diskOff < 0 OrElse diskOff >= pe.FileBytes.Length Then Continue For
                         Dim cmpLen As Integer = Math.Min(liveLen, pe.FileBytes.Length - diskOff)
-                        Dim diskBytes(cmpLen - 1) As Byte
-                        System.Buffer.BlockCopy(pe.FileBytes, diskOff, diskBytes, 0, cmpLen)
+                        Const RELOC_TAIL_PAD As Integer = 7  ' enough for a DIR64 fixup at cmpLen-1
+                        Dim extLen As Integer = Math.Min(cmpLen + RELOC_TAIL_PAD,
+                                                         pe.FileBytes.Length - diskOff)
+                        Dim diskBytes(extLen - 1) As Byte
+                        System.Buffer.BlockCopy(pe.FileBytes, diskOff, diskBytes, 0, extLen)
+
+                        ' Apply base relocations whose fixup site starts inside
+                        ' the compared window.  Skipped when the module landed
+                        ' at its preferred base (baseDelta = 0).
+                        If relocRvas IsNot Nothing Then
+                            ApplyRelocsToWindow(diskBytes, rva, cmpLen, extLen,
+                                                relocRvas, relocKinds, baseDelta)
+                        End If
 
                         ' #1: only flag when live differs from disk.
                         Dim differs As Boolean = False
@@ -6452,7 +6496,17 @@ Public Module XExeAndXDll
                         Dim hookType As String
                         If differs Then
                             hookType = DetectHookType(liveBytes, liveLen, is64)
-                            If hookType = "Clean" Then hookType = "Inline-Modified"
+                            If hookType = "Clean" Then
+                                hookType = "Inline-Modified"
+                            ElseIf IsIntraModuleJump(hookType, liveBytes, liveLen, funcVa,
+                                                     hProcess, remoteBase,
+                                                     CLng(modEntry.modBaseSize), is64) Then
+                                ' CPU-dispatch thunk (e.g. ntdll!memset SSE2/AVX
+                                ' variant, ucrtbase math resolvers). Live JMP
+                                ' target lands inside the same module, so it's
+                                ' not an injected trampoline.
+                                hookType = "Clean"
+                            End If
                         Else
                             hookType = "Clean"
                         End If
@@ -6476,7 +6530,8 @@ Public Module XExeAndXDll
             CloseHandle(hProcess)
         End Try
 
-        AppUtils.DebugLog($"Hook scan complete: {results.Count} rows, " &
+        AppUtils.DebugLog($"Hook scan complete [{procName} PID {processId}]: " &
+                          $"{results.Count} rows, " &
                           $"{results.Where(Function(r) r.IsHooked).Count()} hooked; " &
                           $"{totalExports} exports enumerated, " &
                           $"{forwarderSkipped} forwarders / {dataExportSkipped} data-exports skipped", debugAction)
@@ -6507,6 +6562,15 @@ Public Module XExeAndXDll
             ' MOV RAX, imm64; JMP RAX  — 48 B8 xx xx xx xx xx xx xx xx  FF E0
             If count >= 12 AndAlso bytes(0) = &H48 AndAlso bytes(1) = &HB8 AndAlso
                bytes(10) = &HFF AndAlso bytes(11) = &HE0 Then Return "Inline-MOVABS-JMP"
+
+            ' MOV R11, imm64; JMP R11  — 49 BB xx xx xx xx xx xx xx xx  41 FF E3
+            ' 13-byte absolute trampoline used by MinHook, most Detours-style
+            ' engines, and a lot of EDR / autofill hook libraries.  R11 is
+            ' preferred over RAX because RAX carries return values across the
+            ' hooked call and using it would clobber the callee's convention.
+            If count >= 13 AndAlso bytes(0) = &H49 AndAlso bytes(1) = &HBB AndAlso
+               bytes(10) = &H41 AndAlso bytes(11) = &HFF AndAlso bytes(12) = &HE3 Then _
+                Return "Inline-MOVABS-R11-JMP"
         Else
             ' MOV EAX, imm32; JMP EAX  — B8 xx xx xx xx  FF E0
             If count >= 7 AndAlso bytes(0) = &HB8 AndAlso
@@ -6520,6 +6584,139 @@ Public Module XExeAndXDll
         If bytes(0) = &HCC Then Return "Inline-INT3"
 
         Return "Clean"
+    End Function
+
+    ' Flattens pe.BaseRelocations into two parallel sorted arrays (RVA + kind)
+    ' so a per-export scan of "which fixups fall inside [rva, rva+16)" is a
+    ' single binary search plus a short forward walk.  Only HIGHLOW (32-bit
+    ' absolute) and DIR64 (64-bit absolute) fixups matter for our diff — other
+    ' kinds (ABSOLUTE padding, HIGH/LOW/HIGHADJ for 16-bit hosts) don't
+    ' rewrite bytes at load time in a way that affects a code prologue.
+    Private Sub BuildRelocIndex(pe As PeInspector.PeFileInfo,
+                                ByRef rvas() As UInteger,
+                                ByRef kinds() As Byte)
+        Dim tmp As New List(Of UInteger)(4096)
+        Dim tmpK As New List(Of Byte)(4096)
+        For Each blk In pe.BaseRelocations
+            For Each ent In blk.Entries
+                Dim kind As Byte = CByte((CInt(ent) >> 12) And &HF)
+                If kind = 3 OrElse kind = 10 Then
+                    tmp.Add(blk.PageRva + (CUInt(ent) And &HFFFUI))
+                    tmpK.Add(kind)
+                End If
+            Next
+        Next
+        ' Reloc blocks are already page-ordered on disk and entries within a
+        ' block are page-offset ordered, so the concatenated list is already
+        ' monotonically non-decreasing by RVA — no sort needed.
+        rvas = tmp.ToArray()
+        kinds = tmpK.ToArray()
+    End Sub
+
+    ' Rewrites the disk-side byte window in place, applying every base
+    ' relocation whose fixup site STARTS inside [rva, rva+windowLen).  A
+    ' HIGHLOW fixup rewrites 4 bytes; a DIR64 rewrites 8.  Callers pass a
+    ' buffer that's a few bytes longer than the compared window (bufLen ≥
+    ' windowLen) so a fixup whose bytes extend past windowLen can still be
+    ' patched arithmetically — only the leading windowLen bytes are diffed
+    ' against live memory.
+    Private Sub ApplyRelocsToWindow(diskBytes() As Byte,
+                                    rva As UInteger,
+                                    windowLen As Integer,
+                                    bufLen As Integer,
+                                    relocRvas() As UInteger,
+                                    relocKinds() As Byte,
+                                    baseDelta As Long)
+        If relocRvas.Length = 0 Then Return
+        Dim windowEnd As UInteger = rva + CUInt(windowLen)
+
+        Dim idx As Integer = Array.BinarySearch(relocRvas, rva)
+        If idx < 0 Then idx = Not idx
+
+        For i As Integer = idx To relocRvas.Length - 1
+            Dim rRva As UInteger = relocRvas(i)
+            If rRva >= windowEnd Then Exit For
+            Dim off As Integer = CInt(rRva - rva)
+            Select Case relocKinds(i)
+                Case 3  ' HIGHLOW — 32-bit absolute
+                    If off + 4 > bufLen Then Continue For
+                    Dim orig As UInteger = BitConverter.ToUInt32(diskBytes, off)
+                    Dim sum As Long = CLng(orig) + baseDelta
+                    Dim patched As UInteger = CUInt(sum And &HFFFFFFFFL)
+                    Dim pb() As Byte = BitConverter.GetBytes(patched)
+                    diskBytes(off) = pb(0)
+                    diskBytes(off + 1) = pb(1)
+                    diskBytes(off + 2) = pb(2)
+                    diskBytes(off + 3) = pb(3)
+
+                Case 10 ' DIR64 — 64-bit absolute
+                    If off + 8 > bufLen Then Continue For
+                    Dim orig64 As Long = BitConverter.ToInt64(diskBytes, off)
+                    Dim patched64 As Long = orig64 + baseDelta   ' wraps in unchecked mode
+                    Dim pb8() As Byte = BitConverter.GetBytes(patched64)
+                    Buffer.BlockCopy(pb8, 0, diskBytes, off, 8)
+            End Select
+        Next
+    End Sub
+
+    ' Filters the biggest remaining false-positive class in the hook scan:
+    ' CPU-dispatch thunks. ntdll!memset, msvcrt!memset, and the ucrtbase math
+    ' family (ceil/floor/trunc/rint/nearbyint variants) are patched at load
+    ' time to jump to whichever SSE2/AVX/AVX2 variant matches the running CPU.
+    ' The disk copy is a resolver stub, the live copy is a JMP into the same
+    ' module — DetectHookType flags it as Inline-JMP32 even though nothing
+    ' external touched the process.  An injected trampoline lives in
+    ' allocated memory outside every loaded image, so a JMP whose target
+    ' lands inside the module's own base..base+size range is almost
+    ' certainly legitimate.
+    Private Function IsIntraModuleJump(hookType As String,
+                                       bytes() As Byte,
+                                       count As Integer,
+                                       funcVa As Long,
+                                       hProcess As IntPtr,
+                                       modBase As Long,
+                                       modSize As Long,
+                                       is64 As Boolean) As Boolean
+        Dim target As Long
+        Select Case hookType
+            Case "Inline-JMP32"
+                If count < 5 Then Return False
+                Dim rel As Integer = BitConverter.ToInt32(bytes, 1)
+                target = funcVa + 5 + CLng(rel)
+
+            Case "Inline-JMP8"
+                If count < 2 Then Return False
+                Dim rel As Integer = CInt(CSByte(bytes(1)))  ' sign-extend
+                target = funcVa + 2 + CLng(rel)
+
+            Case "Inline-JMP-Indirect"
+                ' FF 25 disp32 — x64: jmp qword [rip+disp32]; x86: jmp dword [disp32].
+                ' The disp identifies where the pointer LIVES; we have to
+                ' RPM that location to see what the pointer points AT.
+                If count < 6 Then Return False
+                Dim disp As Integer = BitConverter.ToInt32(bytes, 2)
+                Dim ptrLoc As Long
+                If is64 Then
+                    ptrLoc = funcVa + 6 + CLng(disp)
+                Else
+                    ptrLoc = CLng(CUInt(disp))  ' x86: absolute address
+                End If
+                Dim ptrSize As Integer = If(is64, 8, 4)
+                Dim ptrBytes(ptrSize - 1) As Byte
+                Dim rd As Integer = 0
+                If Not ReadProcessMemory(hProcess, New IntPtr(ptrLoc),
+                                         ptrBytes, ptrSize, rd) OrElse rd < ptrSize Then
+                    Return False
+                End If
+                target = If(is64,
+                            BitConverter.ToInt64(ptrBytes, 0),
+                            CLng(BitConverter.ToUInt32(ptrBytes, 0)))
+
+            Case Else
+                Return False
+        End Select
+
+        Return target >= modBase AndAlso target < modBase + modSize
     End Function
 
     ' =========================================================================
