@@ -833,6 +833,15 @@ Public Class MainAppForm
         AppUtils.Log("YARA rule cache dropped — the next malware scan will re-compile from disk.")
     End Sub
 
+    ' Verbose per-file rule-load logging is off by default (~570 lines every
+    ' reload on the public rule pack). Flip on to pinpoint which specific
+    ' .yar file provokes a native libyara crash: the last add_fd line before
+    ' the process dies is the offender.
+    Private Sub ToolStripMenuItemYaraDebug_CheckedChanged(sender As Object, e As EventArgs) Handles ToolStripMenuItemYaraDebug.CheckedChanged
+        YaraEngine.VerboseRuleLoading = ToolStripMenuItemYaraDebug.Checked
+        AppUtils.Log($"YARA per-file loading log is now {If(ToolStripMenuItemYaraDebug.Checked, "ON", "off")}.")
+    End Sub
+
     ' Full Packet Capture lives in More... rather than the per-process
     ' context menu because pktmon can't filter by PID — packets don't
     ' carry that mapping — so the tool captures whatever is on the wire,

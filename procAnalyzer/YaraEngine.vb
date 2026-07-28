@@ -87,6 +87,12 @@ Public Module YaraEngine
     Private Function yr_compiler_get_rules(compiler As IntPtr, ByRef rules As IntPtr) As Integer
     End Function
 
+    ' UnmanagedFunctionPointer forces cdecl marshalling — a delegate without
+    ' this attribute defaults to StdCall on Windows, which is a stack-corrupting
+    ' mismatch with libyara's cdecl callbacks on x86. On x64 both conventions
+    ' compile to the same Microsoft x64 ABI, so this is defensive there, but
+    ' making it explicit avoids the pitfall if a 32-bit build ever ships.
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Sub YrCompilerCallback(errorLevel As Integer, fileName As IntPtr,
                                              lineNumber As Integer, rule As IntPtr,
                                              message As IntPtr, userData As IntPtr)
@@ -99,6 +105,7 @@ Public Module YaraEngine
     Private Sub yr_rules_destroy(rules As IntPtr)
     End Sub
 
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function YrScanCallback(context As IntPtr, message As Integer,
                                               messageData As IntPtr, userData As IntPtr) As Integer
 
@@ -179,6 +186,13 @@ Public Module YaraEngine
     Private _initialized As Boolean
     Private _initLock As New Object()
     Private _dllLoaded As Boolean
+
+    ' When true, LoadRulesFromDirectory emits one log line per rule file
+    ' it hands to libyara (plus the post-compile / get_rules step markers).
+    ' Off by default because on the full public rule pack it's ~570 log
+    ' lines every reload; on when a native libyara crash needs pinpointing
+    ' to the exact file that provoked it.
+    Public Property VerboseRuleLoading As Boolean = False
 
     ' The compiler callback is stored in a module-level field for the
     ' duration of a compile so the GC can't collect the delegate while
@@ -278,8 +292,15 @@ Public Module YaraEngine
     End Function
 
     ' Lazy-compile the on-disk rule set on first call, then cache. Returns
-    ' Nothing when YARA is unavailable or the rule directory is missing
-    ' (both non-fatal — callers just skip the YARA pass).
+    ' Nothing when YARA is unavailable, the rule directory is missing, or
+    ' a .disabled marker file exists in the rule directory (all non-fatal
+    ' — callers just skip the YARA pass).
+    '
+    ' The .disabled marker is a kill-switch for bisecting a native libyara
+    ' crash without editing code: touch Includes\yara_rules\.disabled to
+    ' turn YARA off, delete it (and click Reload YARA Rules) to turn it
+    ' back on. Handy when a specific rule is fastfail-ing the process and
+    ' you need scans working while you narrow down the offender.
     Public Function GetDefaultRules() As LoadedRules
         If _defaultRules IsNot Nothing Then Return _defaultRules
         SyncLock _defaultRulesLock
@@ -288,6 +309,11 @@ Public Module YaraEngine
             Dim dir = DefaultRulesDirectory()
             If String.IsNullOrEmpty(dir) OrElse Not Directory.Exists(dir) Then
                 AppUtils.Log($"[YARA] No rule directory at {dir}; YARA scan pass will be skipped.")
+                Return Nothing
+            End If
+            Dim killSwitch = Path.Combine(dir, ".disabled")
+            If File.Exists(killSwitch) Then
+                AppUtils.Log($"[YARA] Kill-switch present ({killSwitch}); YARA scan pass will be skipped. Delete the file and reload rules to re-enable.")
                 Return Nothing
             End If
             Dim rules = LoadRulesFromDirectory(dir)
@@ -350,11 +376,15 @@ Public Module YaraEngine
                               End Function).
                         ToList()
 
-            AppUtils.DebugLog($"[YARA] Compiling {files.Count} rule file(s) from {dir}", debugAction)
+            ' Summary line always logs. Per-file / step-marker logs below
+            ' are gated behind VerboseRuleLoading — see the property comment
+            ' on why. Toggled from MainAppForm's "Debug .yar Loading" menu.
+            AppUtils.Log($"[YARA] Compiling {files.Count} rule file(s) from {dir}")
 
             For Each f In files
                 Dim hFile As IntPtr = INVALID_HANDLE_VALUE
                 Try
+                    If VerboseRuleLoading Then AppUtils.Log($"[YARA] add_fd: {f}")
                     hFile = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ, IntPtr.Zero,
                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero)
                     If hFile = INVALID_HANDLE_VALUE Then
@@ -385,8 +415,10 @@ Public Module YaraEngine
                 End Try
             Next
 
+            If VerboseRuleLoading Then AppUtils.Log($"[YARA] compilation phase done; calling yr_compiler_get_rules...")
             Dim rulesPtr As IntPtr
             Dim getRc = yr_compiler_get_rules(compilerPtr, rulesPtr)
+            If VerboseRuleLoading Then AppUtils.Log($"[YARA] yr_compiler_get_rules returned {getRc}")
             If getRc <> ERROR_SUCCESS Then
                 messages.Add($"yr_compiler_get_rules failed: {getRc}")
             Else
@@ -481,6 +513,16 @@ Public Module YaraEngine
             End If
         Catch ex As Exception
             AppUtils.Log($"[YARA] ScanBytes failed: {ex.Message}")
+        Finally
+            ' Load-bearing GC.KeepAlive: the JIT can consider a Dim'd delegate
+            ' dead as soon as the P/Invoke starts, and under scan-loop GC
+            ' pressure the callback thunk gets collected while YARA still
+            ' holds its function pointer. When it fires next, CFG kicks in
+            ' and the process __fastfails with STATUS_STACK_BUFFER_OVERRUN
+            ' (0xC0000409) — uncatchable, VS just sees the exit code, JIT
+            ' debugger picks up the corpse. Keeping the delegate reachable
+            ' past the call is the fix.
+            GC.KeepAlive(callback)
         End Try
 
         Return matches
@@ -568,6 +610,8 @@ Public Module YaraEngine
             Dim probe As Byte() = New Byte(0) {}
             yr_rules_scan_mem(rulesPtr, probe, New UIntPtr(1UI), 0, callback, IntPtr.Zero, 5)
         Catch
+        Finally
+            GC.KeepAlive(callback)
         End Try
         Return count
     End Function

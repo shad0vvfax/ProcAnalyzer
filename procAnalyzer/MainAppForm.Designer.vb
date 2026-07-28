@@ -49,6 +49,7 @@ Partial Class MainAppForm
         ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripButtonAsAdmin = New ToolStripMenuItem()
         ToolStripMenuItemReloadYaraRules = New ToolStripMenuItem()
+        ToolStripMenuItemYaraDebug = New ToolStripMenuItem()
         ToolStripMenuItemClrSymbols = New ToolStripMenuItem()
         ToolStripMenuItemAbout = New ToolStripMenuItem()
         TextBox1 = New TextBox()
@@ -204,7 +205,7 @@ Partial Class MainAppForm
         ' ToolStripDropDownButtonMore
         ' 
         ToolStripDropDownButtonMore.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemDiffFiles, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
+        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemDiffFiles, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
         ToolStripDropDownButtonMore.Image = CType(resources.GetObject("ToolStripDropDownButtonMore.Image"), Image)
         ToolStripDropDownButtonMore.ImageTransparentColor = Color.Magenta
         ToolStripDropDownButtonMore.Name = "ToolStripDropDownButtonMore"
@@ -251,6 +252,13 @@ Partial Class MainAppForm
         ToolStripMenuItemReloadYaraRules.Name = "ToolStripMenuItemReloadYaraRules"
         ToolStripMenuItemReloadYaraRules.Size = New Size(341, 34)
         ToolStripMenuItemReloadYaraRules.Text = "Reload YARA Rules"
+        '
+        ' ToolStripMenuItemYaraDebug
+        '
+        ToolStripMenuItemYaraDebug.Name = "ToolStripMenuItemYaraDebug"
+        ToolStripMenuItemYaraDebug.Size = New Size(341, 34)
+        ToolStripMenuItemYaraDebug.Text = "Debug .yar Loading"
+        ToolStripMenuItemYaraDebug.CheckOnClick = True
         ' 
         ' ToolStripMenuItemClrSymbols
         ' 
@@ -368,6 +376,7 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemPktMonCapture As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemBatchScan As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemReloadYaraRules As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemYaraDebug As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemAbout As ToolStripMenuItem
     Friend WithEvents ToolStripButtonDebug As ToolStripButton
     Friend WithEvents ToolStripSeparator4 As ToolStripSeparator
