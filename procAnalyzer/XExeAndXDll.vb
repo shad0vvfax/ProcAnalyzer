@@ -924,6 +924,67 @@ Public Module XExeAndXDll
             Return InjectionResult.Fail("PE file is not marked as a DLL (IMAGE_FILE_DLL not set).")
         End If
 
+        ' ── Warn on possible static TLS ──────────────────────────────────────
+        ' Static TLS (__declspec(thread) / thread_local) requires the loader
+        ' to hand out a TLS slot index, patch _tls_index, and allocate a
+        ' per-thread block on every existing AND future thread.  We don't do
+        ' any of that, so real static-TLS accesses would fault on first read.
+        ' Hard to distinguish from harmless linker bookends at parse time:
+        ' MSVC-style CRT-less TLS-callback setups (like DllMsgBox itself)
+        ' declare 1-byte `_tls_start`/`_tls_end` chars purely to bound the
+        ' .tls section so the linker will emit a TLS directory at all — no
+        ' code ever reads those bytes.  A raw size of 1 with no zero-fill
+        ' is that pattern; anything larger is more likely real per-thread
+        ' data.  We warn on both and proceed — a real static-TLS DLL will
+        ' produce a clean AV at first access, which is attributable back to
+        ' this warning line.  Threshold is deliberately loose; recalibrate
+        ' if you see false negatives in the wild.
+        If hdr.TlsDirRva <> 0UI Then
+            Dim tlsFileOff As Integer = -1
+            For Each sec In hdr.Sections
+                Dim secSize As UInteger = Math.Max(sec.VirtualSize, sec.SizeOfRawData)
+                If hdr.TlsDirRva >= sec.VirtualAddress AndAlso
+                   hdr.TlsDirRva < sec.VirtualAddress + secSize Then
+                    tlsFileOff = CInt(sec.PointerToRawData + (hdr.TlsDirRva - sec.VirtualAddress))
+                    Exit For
+                End If
+            Next
+            Dim tlsHdrSize As Integer = If(hdr.IsPe32Plus, 40, 24)
+            If tlsFileOff >= 0 AndAlso tlsFileOff + tlsHdrSize <= fileBytes.Length Then
+                Dim startRaw, endRaw As ULong
+                Dim zeroFill As UInteger
+                If hdr.IsPe32Plus Then
+                    startRaw = MMReadUInt64(fileBytes, tlsFileOff)
+                    endRaw = MMReadUInt64(fileBytes, tlsFileOff + 8)
+                    zeroFill = MMReadUInt32(fileBytes, tlsFileOff + 32)
+                Else
+                    startRaw = CULng(MMReadUInt32(fileBytes, tlsFileOff))
+                    endRaw = CULng(MMReadUInt32(fileBytes, tlsFileOff + 4))
+                    zeroFill = MMReadUInt32(fileBytes, tlsFileOff + 16)
+                End If
+                Dim rawSize As ULong = endRaw - startRaw
+                If rawSize > 0UL OrElse zeroFill > 0UI Then
+                    Dim likelyBookend As Boolean = (rawSize <= 1UL AndAlso zeroFill = 0UI)
+                    If likelyBookend Then
+                        AppUtils.DebugLog(
+                            $"ManualMap: TLS directory present with 1-byte template " &
+                            $"(zero-fill=0x{zeroFill:X}) — looks like a linker bookend for " &
+                            "TLS callbacks; proceeding.", debugAction)
+                    Else
+                        AppUtils.DebugLog(
+                            "ManualMap: WARNING — TLS directory has non-trivial per-thread " &
+                            $"data (raw=0x{rawSize:X}, zero-fill=0x{zeroFill:X}).  Manual " &
+                            "mapping does not allocate per-thread TLS slots; if this DLL " &
+                            "reads a __declspec(thread) / thread_local variable, first " &
+                            "access will fault.  Common cause: DLL was built against the " &
+                            "MSVC CRT (/MT or /MD) which uses static TLS internally.  If " &
+                            "you see an AV shortly after this line, that is why.",
+                            debugAction)
+                    End If
+                End If
+            End If
+        End If
+
         AppUtils.DebugLog(
             $"ManualMap: parsed PE '{dllPath}' — SizeOfImage=0x{hdr.SizeOfImage:X}, " &
             $"PreferredBase=0x{hdr.ImageBase:X}, EntryPointRVA=0x{hdr.AddressOfEntryPoint:X}, " &
