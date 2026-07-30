@@ -1,3 +1,4 @@
+Imports System.Collections.Concurrent
 Imports System.ComponentModel
 Imports System.Linq
 Imports System.Net
@@ -4282,24 +4283,24 @@ Public Module HandleEnumerator
         Dim results As New List(Of ProcessWindowInfo)()
 
         Dim callback As EnumWindowsProc = Function(hWnd As IntPtr, lParam As IntPtr) As Boolean
-            Dim pid As UInteger = 0
-            GetWindowThreadProcessId(hWnd, pid)
-            If CInt(pid) <> processId Then Return True
+                                              Dim pid As UInteger = 0
+                                              GetWindowThreadProcessId(hWnd, pid)
+                                              If CInt(pid) <> processId Then Return True
 
-            Dim titleSb As New System.Text.StringBuilder(512)
-            Dim classSb As New System.Text.StringBuilder(256)
-            GetWindowTextW(hWnd, titleSb, 512)
-            GetClassNameW(hWnd, classSb, 256)
+                                              Dim titleSb As New System.Text.StringBuilder(512)
+                                              Dim classSb As New System.Text.StringBuilder(256)
+                                              GetWindowTextW(hWnd, titleSb, 512)
+                                              GetClassNameW(hWnd, classSb, 256)
 
-            Dim rc As WINDOW_RECT
-            GetWindowRect(hWnd, rc)
+                                              Dim rc As WINDOW_RECT
+                                              GetWindowRect(hWnd, rc)
 
-            Dim GWL_STYLE As Integer = -16
-            Dim GWL_EXSTYLE As Integer = -20
-            Dim style As IntPtr = GetWindowLongPtrW(hWnd, GWL_STYLE)
-            Dim exStyle As IntPtr = GetWindowLongPtrW(hWnd, GWL_EXSTYLE)
+                                              Dim GWL_STYLE As Integer = -16
+                                              Dim GWL_EXSTYLE As Integer = -20
+                                              Dim style As IntPtr = GetWindowLongPtrW(hWnd, GWL_STYLE)
+                                              Dim exStyle As IntPtr = GetWindowLongPtrW(hWnd, GWL_EXSTYLE)
 
-            results.Add(New ProcessWindowInfo With {
+                                              results.Add(New ProcessWindowInfo With {
                 .Handle = $"0x{hWnd.ToInt64():X}",
                 .Title = titleSb.ToString(),
                 .ClassName = classSb.ToString(),
@@ -4311,8 +4312,8 @@ Public Module HandleEnumerator
                 .Style = $"0x{style.ToInt64():X8}",
                 .ExStyle = $"0x{exStyle.ToInt64():X8}"
             })
-            Return True
-        End Function
+                                              Return True
+                                          End Function
 
         EnumWindows(callback, IntPtr.Zero)
         AppUtils.DebugLog($"EnumerateProcessWindows: {results.Count} window(s) for PID {processId}", debugAction)
@@ -4381,7 +4382,7 @@ Public Module HandleEnumerator
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────────
-    ' Module integrity check — compare live .text vs disk bytes
+    ' Module integrity check — compare live executable sections vs disk bytes
     ' ─────────────────────────────────────────────────────────────────────────
     <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory")>
     Private Function ReadProcessMemory_HE(hProcess As IntPtr,
@@ -4391,6 +4392,27 @@ Public Module HandleEnumerator
                                            ByRef lpNumberOfBytesRead As Integer) As Boolean
     End Function
 
+    Private Const IMAGE_SCN_CNT_CODE As UInteger = &H20UI
+    Private Const IMAGE_SCN_MEM_EXECUTE As UInteger = &H20000000UI
+
+    Private Function IsExecutableSection(s As PeInspector.SectionHeader) As Boolean
+        Return (s.Characteristics And (IMAGE_SCN_CNT_CODE Or IMAGE_SCN_MEM_EXECUTE)) <> 0UI
+    End Function
+
+    ' Executable sections that the Windows loader legitimately rewrites at
+    ' load time — retpoline / import-optimization / hot-patch thunks. Bytes
+    ' inside these sections will always differ from disk on modern Windows,
+    ' and are not evidence of tampering.
+    '   fothk : Feature Override Thunks (ntdll, kernel32, ucrtbase, …)
+    '   RT    : Retpoline Trampolines
+    Private ReadOnly LoaderManagedExecSections As HashSet(Of String) =
+        New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {"fothk", "RT"}
+
+    Private Function IsLoaderManagedSection(s As PeInspector.SectionHeader) As Boolean
+        Dim n = If(s.Name, "").Trim(ChrW(0), " "c)
+        Return LoaderManagedExecSections.Contains(n)
+    End Function
+
     Public Class ModuleIntegrityResult
         Public Property ModuleName As String = ""
         Public Property ModulePath As String = ""
@@ -4398,6 +4420,7 @@ Public Module HandleEnumerator
         Public Property IsTampered As Boolean
         Public Property BytesMismatch As Integer
         Public Property BytesChecked As Integer
+        Public Property LoaderPatchedBytes As Integer
         Public Property Note As String = ""
     End Class
 
@@ -4407,89 +4430,145 @@ Public Module HandleEnumerator
 
         Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(processId))
         If snap = New IntPtr(-1) Then
-            AppUtils.DebugLog($"CheckModuleIntegrity: snapshot failed", debugAction)
+            AppUtils.DebugLog($"CheckModuleIntegrity: CreateToolhelp32Snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
             Return results
         End If
 
         Dim hProcess As IntPtr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(processId))
         If hProcess = IntPtr.Zero Then
+            Dim gle = Marshal.GetLastWin32Error()
             CloseHandle(snap)
-            AppUtils.DebugLog($"CheckModuleIntegrity: OpenProcess failed", debugAction)
+            AppUtils.DebugLog($"CheckModuleIntegrity: OpenProcess failed (err {gle})", debugAction)
             Return results
         End If
 
+        ' Enumerate modules up-front (snapshot struct is not thread-safe to
+        ' iterate), then check them in parallel — PE parsing does disk I/O and
+        ' ReadProcessMemory is per-syscall, so parallelism helps on processes
+        ' with hundreds of modules.
+        Dim modules As New List(Of MODULEENTRY32W)()
         Try
             Dim modEnt As New MODULEENTRY32W()
             modEnt.dwSize = CUInt(Marshal.SizeOf(modEnt))
-
             If Module32FirstW(snap, modEnt) Then
                 Do
-                    Dim modResult As New ModuleIntegrityResult With {
-                        .ModuleName = IO.Path.GetFileName(modEnt.szModule),
-                        .ModulePath = modEnt.szExePath,
-                        .BaseAddress = $"0x{modEnt.modBaseAddr.ToInt64():X}"
-                    }
-
-                    If Not IO.File.Exists(modEnt.szExePath) Then
-                        modResult.Note = "File not found on disk (manual-mapped?)"
-                        modResult.IsTampered = True
-                        results.Add(modResult)
-                        Continue Do
-                    End If
-
-                    Try
-                        Dim pe = PeInspector.ParsePe(modEnt.szExePath)
-                        If Not pe.IsValidPe Then
-                            modResult.Note = "PE parse failed"
-                            results.Add(modResult)
-                            Continue Do
-                        End If
-
-                        ' Find the first executable section. Match either
-                        ' IMAGE_SCN_CNT_CODE (0x20) or IMAGE_SCN_MEM_EXECUTE
-                        ' (0x20000000) — some sections carry only the latter.
-                        Dim textSec = pe.Sections.FirstOrDefault(Function(s)
-                                                                     Const IMAGE_SCN_CNT_CODE As UInteger = &H20UI
-                                                                     Const IMAGE_SCN_MEM_EXECUTE As UInteger = &H20000000UI
-                                                                     Return (s.Characteristics And (IMAGE_SCN_CNT_CODE Or IMAGE_SCN_MEM_EXECUTE)) <> 0UI
-                                                                 End Function)
-
-                        If textSec Is Nothing Then
-                            ' No .text — fall back to comparing the export directory
-                            ' so forwarder DLLs (sfc.dll, etc.) still get an integrity
-                            ' check. The primary tamper vector for a forwarder is
-                            ' rewriting the export forwarder strings.
-                            Dim fb = CheckExportDirectoryIntegrity(pe, modEnt.modBaseAddr, hProcess)
-                            modResult.BytesChecked = fb.Checked
-                            modResult.BytesMismatch = fb.Mismatch
-                            modResult.IsTampered = fb.Mismatch > 0
-                            modResult.Note = fb.Note
-                            results.Add(modResult)
-                            Continue Do
-                        End If
-
-                        Dim cmp = CompareModuleTextSection(pe, textSec, modEnt.modBaseAddr.ToInt64(), hProcess)
-
-                        modResult.BytesChecked = cmp.CheckSize
-                        modResult.BytesMismatch = cmp.ChosenMismatches
-                        modResult.IsTampered = cmp.ChosenMismatches > 0
-                        modResult.Note = If(cmp.ChosenMismatches > 0,
-                            $"{cmp.ChosenMismatches} byte(s) differ in .text ({textSec.Name}){cmp.NoteSuffix}",
-                            $"Clean{cmp.NoteSuffix}")
-                    Catch ex As Exception
-                        modResult.Note = $"Error: {ex.Message}"
-                    End Try
-
-                    results.Add(modResult)
+                    modules.Add(modEnt)
                 Loop While Module32NextW(snap, modEnt)
             End If
         Finally
             CloseHandle(snap)
+        End Try
+
+        Try
+            Dim bag As New ConcurrentBag(Of ModuleIntegrityResult)()
+            Dim opts As New ParallelOptions With {
+                .MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount)
+            }
+            Parallel.ForEach(modules, opts,
+                Sub(m) bag.Add(CheckOneModule(m, hProcess)))
+            results.AddRange(bag)
+        Finally
             CloseHandle(hProcess)
         End Try
 
         AppUtils.DebugLog($"CheckModuleIntegrity: {results.Count} module(s) checked", debugAction)
         Return results
+    End Function
+
+    Private Function CheckOneModule(modEnt As MODULEENTRY32W, hProcess As IntPtr) As ModuleIntegrityResult
+        Dim modResult As New ModuleIntegrityResult With {
+            .ModuleName = IO.Path.GetFileName(modEnt.szModule),
+            .ModulePath = modEnt.szExePath,
+            .BaseAddress = $"0x{modEnt.modBaseAddr.ToInt64():X}"
+        }
+
+        If Not IO.File.Exists(modEnt.szExePath) Then
+            modResult.Note = "File not found on disk (manual-mapped?)"
+            modResult.IsTampered = True
+            Return modResult
+        End If
+
+        Try
+            Dim pe = PeInspector.ParsePe(modEnt.szExePath)
+            If Not pe.IsValidPe Then
+                modResult.Note = "PE parse failed"
+                Return modResult
+            End If
+
+            ' Find every executable section — modules can carry more than one
+            ' (.text + .code + hot-patch stubs) and tampering in any of them
+            ' should surface.
+            Dim execSecs = pe.Sections.Where(AddressOf IsExecutableSection).ToList()
+
+            If execSecs.Count = 0 Then
+                ' No code section — fall back to comparing the export directory
+                ' so forwarder DLLs (sfc.dll, etc.) still get an integrity
+                ' check. The primary tamper vector for a forwarder is
+                ' rewriting the export forwarder strings.
+                Dim fb = CheckExportDirectoryIntegrity(pe, modEnt.modBaseAddr, hProcess)
+                modResult.BytesChecked = fb.Checked
+                modResult.BytesMismatch = fb.Mismatch
+                modResult.IsTampered = fb.Mismatch > 0
+                modResult.Note = fb.Note
+                Return modResult
+            End If
+
+            Dim totalChecked As Integer = 0
+            Dim realMismatch As Integer = 0
+            Dim loaderPatched As Integer = 0
+            Dim dirtyNotes As New List(Of String)()
+            Dim loaderNotes As New List(Of String)()
+            Dim noteSuffix As String = ""
+            Dim anyLiveReadFailed As Boolean = False
+
+            For Each sec In execSecs
+                Dim cmp = CompareModuleTextSection(pe, sec, modEnt.modBaseAddr.ToInt64(), hProcess)
+                totalChecked += cmp.CheckSize
+                If Not cmp.LiveReadOk Then anyLiveReadFailed = True
+                ' Reloc annotation from the first section is representative —
+                ' delta and reloc coverage are module-wide, not per-section.
+                If String.IsNullOrEmpty(noteSuffix) Then noteSuffix = cmp.NoteSuffix
+
+                If IsLoaderManagedSection(sec) Then
+                    loaderPatched += cmp.ChosenMismatches
+                    If cmp.ChosenMismatches > 0 Then
+                        loaderNotes.Add($"{cmp.ChosenMismatches} in {sec.Name}")
+                    End If
+                Else
+                    realMismatch += cmp.ChosenMismatches
+                    If cmp.ChosenMismatches > 0 Then
+                        dirtyNotes.Add($"{cmp.ChosenMismatches} in {sec.Name}")
+                    End If
+                End If
+            Next
+
+            modResult.BytesChecked = totalChecked
+            modResult.BytesMismatch = realMismatch
+            modResult.LoaderPatchedBytes = loaderPatched
+            ' Only flag as tampered when a non-loader-managed code section
+            ' differs from disk. fothk/RT are always modified at load time
+            ' and would otherwise produce a false positive on every system DLL.
+            modResult.IsTampered = realMismatch > 0
+
+            Dim loaderSuffix As String = ""
+            If loaderPatched > 0 Then
+                loaderSuffix = $" [+{loaderPatched} loader-patched: {String.Join(", ", loaderNotes)}]"
+            End If
+
+            If totalChecked = 0 AndAlso anyLiveReadFailed Then
+                modResult.Note = $"Live memory unreadable{noteSuffix}"
+            ElseIf realMismatch > 0 Then
+                modResult.Note = $"{realMismatch} byte(s) differ ({String.Join(", ", dirtyNotes)}){loaderSuffix}{noteSuffix}"
+            ElseIf loaderPatched > 0 Then
+                modResult.Note = $"Clean (loader-patched){loaderSuffix}{noteSuffix}"
+            Else
+                modResult.Note = $"Clean{noteSuffix}"
+            End If
+        Catch ex As Exception
+            modResult.Note = $"Error: {ex.Message}"
+        End Try
+
+        Return modResult
     End Function
 
     ' Fallback for modules with no code section (typically forwarder DLLs like
@@ -4586,6 +4665,7 @@ Public Module HandleEnumerator
         Public Property RawMismatches As Integer
         Public Property RelocMismatches As Integer
         Public Property UseReloc As Boolean
+        Public Property LiveReadOk As Boolean
 
         Public ReadOnly Property ChosenMismatches As Integer
             Get
@@ -4616,14 +4696,25 @@ Public Module HandleEnumerator
                                                hProcess As IntPtr) As TextSectionCompareResult
         Dim result As New TextSectionCompareResult()
 
-        Dim checkSize As Integer = CInt(Math.Min(textSec.SizeOfRawData, CUInt(65536)))
+        ' Compare the whole raw section — no artificial cap. The disk copy is
+        ' already in memory (PeInspector loaded FileBytes) and a single
+        ' ReadProcessMemory of a few MB is a cheap syscall. Guard against a
+        ' malformed PE whose PointerToRawData/SizeOfRawData walks off the file.
+        Dim rawPtr As Long = CLng(textSec.PointerToRawData)
+        Dim rawSize As Long = CLng(textSec.SizeOfRawData)
+        If rawPtr < 0 OrElse rawSize <= 0 OrElse rawPtr + rawSize > pe.FileBytes.LongLength Then
+            Return result
+        End If
+
+        Dim checkSize As Integer = CInt(Math.Min(rawSize, CLng(Integer.MaxValue)))
         Dim diskRaw(checkSize - 1) As Byte
-        System.Buffer.BlockCopy(pe.FileBytes, CInt(textSec.PointerToRawData), diskRaw, 0, checkSize)
+        System.Buffer.BlockCopy(pe.FileBytes, CInt(rawPtr), diskRaw, 0, checkSize)
 
         Dim liveBytes(checkSize - 1) As Byte
         Dim read As Integer = 0
         Dim secRemote As New IntPtr(modBaseAddr + CLng(textSec.VirtualAddress))
-        ReadProcessMemory_HE(hProcess, secRemote, liveBytes, checkSize, read)
+        Dim rpmOk As Boolean = ReadProcessMemory_HE(hProcess, secRemote, liveBytes, checkSize, read)
+        result.LiveReadOk = rpmOk AndAlso read > 0
         If read < checkSize Then checkSize = read
 
         Dim diskReloc(diskRaw.Length - 1) As Byte
@@ -4761,25 +4852,41 @@ Public Module HandleEnumerator
                 Return result
             End If
 
-            Dim textSec = pe.Sections.FirstOrDefault(Function(s)
-                                                         Const IMAGE_SCN_CNT_CODE As UInteger = &H20UI
-                                                         Const IMAGE_SCN_MEM_EXECUTE As UInteger = &H20000000UI
-                                                         Return (s.Characteristics And (IMAGE_SCN_CNT_CODE Or IMAGE_SCN_MEM_EXECUTE)) <> 0UI
-                                                     End Function)
-
-            If textSec Is Nothing Then
+            Dim execSecs = pe.Sections.Where(AddressOf IsExecutableSection).ToList()
+            If execSecs.Count = 0 Then
                 result.ErrorMessage = "No executable section found."
                 Return result
             End If
 
-            result.SectionName = textSec.Name
+            ' Compare every executable section and show the diff for the first
+            ' one that has any mismatches. If none differ, fall back to the
+            ' first section so the caller still gets a well-formed result.
+            Dim chosenSec As PeInspector.SectionHeader = Nothing
+            Dim chosenCmp As TextSectionCompareResult = Nothing
+            Dim firstSec As PeInspector.SectionHeader = execSecs(0)
+            Dim firstCmp As TextSectionCompareResult = Nothing
 
-            Dim cmp = CompareModuleTextSection(pe, textSec, modBase, hProcess)
-            Dim diskBytes = cmp.ChosenDiskBytes
-            Dim liveBytes = cmp.LiveBytes
-            result.TotalChecked = cmp.CheckSize
+            For Each sec In execSecs
+                Dim cmp = CompareModuleTextSection(pe, sec, modBase, hProcess)
+                If firstCmp Is Nothing Then firstCmp = cmp
+                If cmp.ChosenMismatches > 0 Then
+                    chosenSec = sec
+                    chosenCmp = cmp
+                    Exit For
+                End If
+            Next
 
-            For i As Integer = 0 To cmp.CheckSize - 1
+            If chosenSec Is Nothing Then
+                chosenSec = firstSec
+                chosenCmp = firstCmp
+            End If
+
+            result.SectionName = chosenSec.Name
+            Dim diskBytes = chosenCmp.ChosenDiskBytes
+            Dim liveBytes = chosenCmp.LiveBytes
+            result.TotalChecked = chosenCmp.CheckSize
+
+            For i As Integer = 0 To chosenCmp.CheckSize - 1
                 If diskBytes(i) <> liveBytes(i) Then
                     result.TotalDiffs += 1
                     If result.Diffs.Count < maxDiffs Then

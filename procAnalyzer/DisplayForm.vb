@@ -4458,9 +4458,10 @@ Public Class DisplayForm
         Me.Dgv2.Rows.Clear()
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colModule", .HeaderText = "Module", .Width = 160})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBase", .HeaderText = "Base", .Width = 140})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 110})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colChecked", .HeaderText = "Bytes Checked", .Width = 120})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMismatch", .HeaderText = "Mismatches", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLoader", .HeaderText = "Loader-Patched", .Width = 110})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNote", .HeaderText = "Note", .Width = 320})
 
         Me.Cursor = Cursors.WaitCursor
@@ -4468,21 +4469,32 @@ Public Class DisplayForm
             Dim results = Await Task.Run(Function() HandleEnumerator.CheckModuleIntegrity(pid, _log))
             _integrityResults = results
 
-            Dim sorted = results.OrderByDescending(Function(r) r.IsTampered).ThenBy(Function(r) r.ModuleName).ToList()
+            Dim sorted = results.
+                OrderByDescending(Function(r) r.IsTampered).
+                ThenByDescending(Function(r) r.LoaderPatchedBytes > 0).
+                ThenBy(Function(r) r.ModuleName).
+                ToList()
 
             Dim rowList As New List(Of DataGridViewRow)
             For Each m In sorted
+                Dim status As String =
+                    If(m.IsTampered, "TAMPERED",
+                       If(m.LoaderPatchedBytes > 0, "Loader-Patched", "Clean"))
+
                 Dim r As New DataGridViewRow()
                 r.CreateCells(Dgv2,
                     m.ModuleName,
                     m.BaseAddress,
-                    If(m.IsTampered, "TAMPERED", "Clean"),
+                    status,
                     If(m.BytesChecked > 0, m.BytesChecked.ToString(), "—"),
                     If(m.BytesMismatch > 0, m.BytesMismatch.ToString(), "0"),
+                    If(m.LoaderPatchedBytes > 0, m.LoaderPatchedBytes.ToString(), "0"),
                     m.Note)
                 If m.IsTampered Then
                     r.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
                     r.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+                ElseIf m.LoaderPatchedBytes > 0 Then
+                    r.DefaultCellStyle.ForeColor = Drawing.Color.DimGray
                 End If
                 rowList.Add(r)
             Next
