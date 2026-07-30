@@ -778,10 +778,6 @@ Public Class MainAppForm
         MyBase.OnFormClosing(e)
     End Sub
 
-    Private Sub ToolStripButtonAsAdmin_Click_1(sender As Object, e As EventArgs) Handles ToolStripButtonAsAdmin.Click
-        RestartAsAdmin()
-    End Sub
-
     Private Sub ToolStripMenuItemClrSymbols_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemClrSymbols.Click
         Dim cachePath = SymbolResolver.SymbolCachePath
         Dim bytes = SymbolResolver.GetSymbolCacheSize()
