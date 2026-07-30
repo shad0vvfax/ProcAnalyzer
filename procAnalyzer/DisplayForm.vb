@@ -11,7 +11,23 @@ Public Class DisplayForm
 
     <Browsable(False)>
     <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
-    Public Property CurrentViewMode As String = "" 'Handle, Module, Function, PEInfo, MemRegion, Thread, Network, Token, HookScan, Heap, ModuleIntegrity, SystemPipes, Windows, Veh, SehTable, SehChain
+    Public Property CurrentViewMode As String
+        Get
+            Return _currentViewMode
+        End Get
+        Set(value As String)
+            Dim previous = _currentViewMode
+            _currentViewMode = value
+            ' Heap and ModuleIntegrity both put Dgv2 into VirtualMode with their
+            ' own CellValueNeeded / CellFormatting handlers; every other view
+            ' populates Rows directly, which throws if VirtualMode is still on.
+            ' Detach on any transition between distinct views so callers don't
+            ' have to know about the mode switch.
+            Dim wasVirtual = (previous = "Heap" OrElse previous = "ModuleIntegrity")
+            If wasVirtual AndAlso previous <> value Then LeaveAnyVirtualMode()
+        End Set
+    End Property
+    Private _currentViewMode As String = "" 'Handle, Module, Function, PEInfo, MemRegion, Thread, Network, Token, HookScan, Heap, ModuleIntegrity, SystemPipes, Windows, Veh, SehTable, SehChain
 
     <Browsable(False)>
     <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
@@ -69,6 +85,19 @@ Public Class DisplayForm
     ' Cached result list from the last ViewModuleIntegrity run — lets context menu
     ' handlers look up ModulePath (not stored in the grid) by module name.
     Private _integrityResults As List(Of HandleEnumerator.ModuleIntegrityResult) = Nothing
+
+    ' Backing store for the Heap view. Dgv2 runs in VirtualMode while Heap is
+    ' active so we don't materialize 50k DataGridViewRow objects up-front —
+    ' cells come from _heapBlocks via CellValueNeeded. _heapIdStringCache
+    ' memoizes the "0x…" HeapId formatting (there are only a handful of
+    ' distinct heap IDs, but they'd otherwise be re-formatted on every scroll).
+    Private _heapBlocks As List(Of HandleEnumerator.HeapBlockInfo) = Nothing
+    Private ReadOnly _heapIdStringCache As New Dictionary(Of ULong, String)()
+
+    ' Bold font used to highlight tampered rows in the ModuleIntegrity view.
+    ' Cached because CellFormatting fires per painted cell and building a Font
+    ' object on every callback would churn GDI handles.
+    Private _integrityBoldFont As Drawing.Font = Nothing
 
     Private dgvContextMenu As New ContextMenuStrip()
 
@@ -4381,6 +4410,9 @@ Public Class DisplayForm
 
         Me.Text = $"Heap Blocks for PID: {pid}  [enumerating...]"
         Me.CurrentProcessId = pid
+        ' A Heap→Heap re-entry doesn't fire the leave hook (the setter only
+        ' reacts to a mode change), so reset explicitly.
+        LeaveAnyVirtualMode()
         Me.CurrentViewMode = "Heap"
 
         Me.Dgv2.Columns.Clear()
@@ -4407,42 +4439,95 @@ Public Class DisplayForm
                     End Try
                 End Sub
 
-            ' Row materialization (CreateCells + string formatting for up to 50k rows)
-            ' moved into the same Task.Run as the enumeration itself — for a large heap
-            ' this loop is real CPU work, and running it after the Await would put it
-            ' back on the UI thread with nothing to keep the message pump alive. This
-            ' is safe because Dgv2's Columns are set up synchronously above, before
-            ' Task.Run starts, and nothing else touches Dgv2 until AddRange below.
-            Dim scanResult = Await Task.Run(
+            Dim blocks = Await Task.Run(
                 Function()
-                    Dim blocksInner = HandleEnumerator.EnumerateHeapBlocks(
+                    Return HandleEnumerator.EnumerateHeapBlocks(
                         pid, maxBlocks:=50000, debugAction:=_log, onProgress:=onProgress)
-                    Dim rows As New List(Of DataGridViewRow)
-                    For Each b In blocksInner
-                        Dim r As New DataGridViewRow()
-                        r.CreateCells(Dgv2,
-                            $"0x{b.HeapId:X}",
-                            $"0x{b.Address:X}",
-                            b.BlockSize.ToString(),
-                            b.FlagsText)
-                        rows.Add(r)
-                    Next
-                    Return (count:=blocksInner.Count, rows:=rows)
                 End Function)
 
-            Me.Dgv2.SuspendLayout()
-            Try
-                If scanResult.rows.Count > 0 Then Me.Dgv2.Rows.AddRange(scanResult.rows.ToArray())
-            Finally
-                Me.Dgv2.ResumeLayout()
-            End Try
-            Me.Text = $"Heap Blocks — PID {pid}  |  {scanResult.count} blocks{If(scanResult.count >= 50000, " (capped at 50k)", "")}"
+            ' VirtualMode: no per-row CreateCells, no 50k DataGridViewRow allocations.
+            ' The grid asks us for values only for cells it actually paints — a few
+            ' dozen at any time — via Dgv2_HeapCellValueNeeded, backed by _heapBlocks.
+            _heapBlocks = blocks
+            _heapIdStringCache.Clear()
+            AddHandler Me.Dgv2.CellValueNeeded, AddressOf Dgv2_HeapCellValueNeeded
+            Me.Dgv2.VirtualMode = True
+            Me.Dgv2.RowCount = blocks.Count
+
+            Me.Text = $"Heap Blocks — PID {pid}  |  {blocks.Count} blocks{If(blocks.Count >= 50000, " (capped at 50k)", "")}"
         Catch ex As Exception
             AppUtils.Log($"ViewHeap error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
     End Function
+
+    Private Sub Dgv2_HeapCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
+        If _heapBlocks Is Nothing Then Return
+        If e.RowIndex < 0 OrElse e.RowIndex >= _heapBlocks.Count Then Return
+        Dim b = _heapBlocks(e.RowIndex)
+        Select Case e.ColumnIndex
+            Case 0
+                Dim s As String = Nothing
+                If Not _heapIdStringCache.TryGetValue(b.HeapId, s) Then
+                    s = $"0x{b.HeapId:X}"
+                    _heapIdStringCache(b.HeapId) = s
+                End If
+                e.Value = s
+            Case 1
+                e.Value = $"0x{b.Address:X}"
+            Case 2
+                e.Value = b.BlockSize.ToString()
+            Case 3
+                e.Value = b.FlagsText
+        End Select
+    End Sub
+
+    Private Sub LeaveAnyVirtualMode()
+        If Dgv2.VirtualMode Then
+            RemoveHandler Dgv2.CellValueNeeded, AddressOf Dgv2_HeapCellValueNeeded
+            RemoveHandler Dgv2.CellValueNeeded, AddressOf Dgv2_IntegrityCellValueNeeded
+            RemoveHandler Dgv2.CellFormatting, AddressOf Dgv2_IntegrityCellFormatting
+            Dgv2.VirtualMode = False
+            Dgv2.RowCount = 0
+        End If
+        _heapBlocks = Nothing
+        _heapIdStringCache.Clear()
+        ' _integrityResults intentionally kept — context-menu handlers still
+        ' look up ModulePath by name after the user drills into a row.
+    End Sub
+
+    Private Sub Dgv2_IntegrityCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
+        If _integrityResults Is Nothing Then Return
+        If e.RowIndex < 0 OrElse e.RowIndex >= _integrityResults.Count Then Return
+        Dim m = _integrityResults(e.RowIndex)
+        Select Case e.ColumnIndex
+            Case 0 : e.Value = m.ModuleName
+            Case 1 : e.Value = m.BaseAddress
+            Case 2
+                e.Value = If(m.IsTampered, "TAMPERED",
+                             If(m.LoaderPatchedBytes > 0, "Loader-Patched", "Clean"))
+            Case 3 : e.Value = If(m.BytesChecked > 0, m.BytesChecked.ToString(), "—")
+            Case 4 : e.Value = If(m.BytesMismatch > 0, m.BytesMismatch.ToString(), "0")
+            Case 5 : e.Value = If(m.LoaderPatchedBytes > 0, m.LoaderPatchedBytes.ToString(), "0")
+            Case 6 : e.Value = m.Note
+        End Select
+    End Sub
+
+    Private Sub Dgv2_IntegrityCellFormatting(sender As Object, e As DataGridViewCellFormattingEventArgs)
+        If _integrityResults Is Nothing Then Return
+        If e.RowIndex < 0 OrElse e.RowIndex >= _integrityResults.Count Then Return
+        Dim m = _integrityResults(e.RowIndex)
+        If m.IsTampered Then
+            e.CellStyle.ForeColor = Drawing.Color.Firebrick
+            If _integrityBoldFont Is Nothing Then
+                _integrityBoldFont = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            End If
+            e.CellStyle.Font = _integrityBoldFont
+        ElseIf m.LoaderPatchedBytes > 0 Then
+            e.CellStyle.ForeColor = Drawing.Color.DimGray
+        End If
+    End Sub
 
     ' =========================================================================
     ' Module integrity check view (#13)
@@ -4452,6 +4537,9 @@ Public Class DisplayForm
 
         Me.Text = $"Module Integrity — PID {pid}  [checking...]"
         Me.CurrentProcessId = pid
+        ' A ModuleIntegrity→ModuleIntegrity re-entry doesn't fire the leave hook
+        ' (the setter only reacts to a mode change), so reset explicitly.
+        LeaveAnyVirtualMode()
         Me.CurrentViewMode = "ModuleIntegrity"
 
         Me.Dgv2.Columns.Clear()
@@ -4467,47 +4555,22 @@ Public Class DisplayForm
         Me.Cursor = Cursors.WaitCursor
         Try
             Dim results = Await Task.Run(Function() HandleEnumerator.CheckModuleIntegrity(pid, _log))
-            _integrityResults = results
 
-            Dim sorted = results.
+            ' Store the sorted list — context-menu handlers look up by
+            ' ModuleName so order doesn't matter for them.
+            _integrityResults = results.
                 OrderByDescending(Function(r) r.IsTampered).
                 ThenByDescending(Function(r) r.LoaderPatchedBytes > 0).
                 ThenBy(Function(r) r.ModuleName).
                 ToList()
 
-            Dim rowList As New List(Of DataGridViewRow)
-            For Each m In sorted
-                Dim status As String =
-                    If(m.IsTampered, "TAMPERED",
-                       If(m.LoaderPatchedBytes > 0, "Loader-Patched", "Clean"))
+            AddHandler Me.Dgv2.CellValueNeeded, AddressOf Dgv2_IntegrityCellValueNeeded
+            AddHandler Me.Dgv2.CellFormatting, AddressOf Dgv2_IntegrityCellFormatting
+            Me.Dgv2.VirtualMode = True
+            Me.Dgv2.RowCount = _integrityResults.Count
 
-                Dim r As New DataGridViewRow()
-                r.CreateCells(Dgv2,
-                    m.ModuleName,
-                    m.BaseAddress,
-                    status,
-                    If(m.BytesChecked > 0, m.BytesChecked.ToString(), "—"),
-                    If(m.BytesMismatch > 0, m.BytesMismatch.ToString(), "0"),
-                    If(m.LoaderPatchedBytes > 0, m.LoaderPatchedBytes.ToString(), "0"),
-                    m.Note)
-                If m.IsTampered Then
-                    r.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    r.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
-                ElseIf m.LoaderPatchedBytes > 0 Then
-                    r.DefaultCellStyle.ForeColor = Drawing.Color.DimGray
-                End If
-                rowList.Add(r)
-            Next
-
-            Me.Dgv2.SuspendLayout()
-            Try
-                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
-            Finally
-                Me.Dgv2.ResumeLayout()
-            End Try
-
-            Dim tampered = results.Where(Function(r) r.IsTampered).Count()
-            Me.Text = $"Module Integrity — PID {pid}  |  {tampered} tampered / {results.Count} modules"
+            Dim tampered = _integrityResults.Where(Function(r) r.IsTampered).Count()
+            Me.Text = $"Module Integrity — PID {pid}  |  {tampered} tampered / {_integrityResults.Count} modules"
         Catch ex As Exception
             AppUtils.Log($"ViewModuleIntegrity error: {ex.Message}")
         Finally
