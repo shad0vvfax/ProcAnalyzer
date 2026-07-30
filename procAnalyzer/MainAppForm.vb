@@ -824,6 +824,54 @@ Public Class MainAppForm
         frm.Show()
     End Sub
 
+    ' Rolls any number of JSON exports (network traces, api traces, syscall
+    ' grids, string dumps, etc.) into one browsable HTML file. The malware
+    ' scanner has its own dedicated HTML export and shouldn't route through
+    ' here, but we still parse unknown JSON shapes as a raw dump so nothing
+    ' errors out if the user picks one anyway.
+    Private Sub ToolStripMenuItemJsonToHtml_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemJsonToHtml.Click
+        Dim files As String()
+        Using ofd As New OpenFileDialog() With {
+            .Title = "Select one or more JSON files to combine into an HTML report",
+            .Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*",
+            .Multiselect = True
+        }
+            If ofd.ShowDialog(Me) <> DialogResult.OK Then Return
+            files = ofd.FileNames
+        End Using
+        If files Is Nothing OrElse files.Length = 0 Then Return
+
+        Dim outPath As String
+        Using sfd As New SaveFileDialog() With {
+            .Title = "Save combined HTML report",
+            .Filter = "HTML files (*.html)|*.html|All files (*.*)|*.*",
+            .DefaultExt = "html",
+            .AddExtension = True,
+            .FileName = $"procanalyzer_report_{DateTime.Now:yyyyMMdd_HHmmss}.html",
+            .OverwritePrompt = True
+        }
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            outPath = sfd.FileName
+        End Using
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim ok = JsonReportBuilder.BuildCombinedHtmlReport(files, outPath)
+        Me.Cursor = Cursors.Default
+
+        If Not ok Then
+            MessageBox.Show(Me, "Failed to build the HTML report. See log for details.",
+                            "HTML report", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            Return
+        End If
+
+        AppUtils.Log($"Combined HTML report written: {outPath}")
+        Try
+            Process.Start(New ProcessStartInfo(outPath) With {.UseShellExecute = True})
+        Catch ex As Exception
+            AppUtils.Log($"Could not open the report in the default browser: {ex.Message}")
+        End Try
+    End Sub
+
     Private Sub ToolStripMenuItemReloadYaraRules_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemReloadYaraRules.Click
         YaraEngine.ReloadDefaultRules()
         AppUtils.Log("YARA rule cache dropped — the next malware scan will re-compile from disk.")
