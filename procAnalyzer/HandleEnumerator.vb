@@ -3944,7 +3944,7 @@ Public Module HandleEnumerator
     ' single block — that would just move the bottleneck to whatever the callback
     ' does) so a caller can show the scan is still moving rather than looking hung.
     Public Function EnumerateHeapBlocks(processId As Integer,
-                                         Optional maxBlocks As Integer = 50000,
+                                         Optional maxBlocks As Integer = 500000,
                                          Optional debugAction As Action(Of String) = Nothing,
                                          Optional onProgress As Action(Of Integer) = Nothing) As List(Of HeapBlockInfo)
         Dim results As New List(Of HeapBlockInfo)()
@@ -3993,6 +3993,195 @@ Public Module HandleEnumerator
         If truncated Then summary &= $" (truncated at {maxBlocks} — process has more)"
         AppUtils.DebugLog(summary, debugAction)
         Return results
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Fast heap enumeration via RtlQueryProcessDebugInformation
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Heap32First/Next wraps this same ntdll call but re-drives it per heap and
+    ' hides an iterator on top. Calling it directly with PDI_HEAPS|PDI_HEAP_BLOCKS
+    ' captures every heap and every block in a single snapshot — the target is
+    ' frozen once instead of once-per-heap, and there's no per-block API round-
+    ' trip. Returns Nothing on failure so ViewHeap can fall back to the slower
+    ' Toolhelp32 path (some sandboxed / protected targets refuse the debug
+    ' snapshot with STATUS_ACCESS_DENIED).
+    <DllImport("ntdll.dll")>
+    Private Function RtlCreateQueryDebugBuffer(Size As UInteger, EventPairClient As Boolean) As IntPtr
+    End Function
+
+    <DllImport("ntdll.dll")>
+    Private Function RtlDestroyQueryDebugBuffer(DebugBuffer As IntPtr) As Integer
+    End Function
+
+    <DllImport("ntdll.dll")>
+    Private Function RtlQueryProcessDebugInformation(UniqueProcessId As UInteger,
+                                                     Flags As UInteger,
+                                                     DebugBuffer As IntPtr) As Integer
+    End Function
+
+    Private Const PDI_HEAPS As UInteger = &H4UI
+    Private Const PDI_HEAP_BLOCKS As UInteger = &H10UI
+    Private Const RTL_HEAP_BUSY As UShort = &H1US
+    Private Const RTL_HEAP_SEGMENT As UShort = &H2US
+    Private Const RTL_HEAP_UNCOMMITTED_RANGE As UShort = &H100US
+
+    ' Byte offsets into DEBUG_BUFFER for the HeapInformation pointer. This
+    ' struct is documented only via reversed ntdll layouts; stable across all
+    ' shipping Win10/Win11 builds but treat as fragile if a future OS drift
+    ' shifts fields. If ntdll ever moves this, the sanity check on
+    ' NumberOfHeaps below will catch it before we walk garbage.
+    Private ReadOnly DebugBufferHeapInfoOffset As Integer = If(IntPtr.Size = 8, &H70, &H38)
+
+    ' Layout offsets inside RTL_HEAP_INFORMATION.
+    ' Win10 RS3 (2017) added a trailing HeapTag field, growing the aligned
+    ' sizeof from 0x58 → 0x60 on x64. Since we don't ship on anything older
+    ' than Win10, use the V2 stride. If the OS ever drifts further, the
+    ' per-heap sanity check in EnumerateHeapBlocksFast bails cleanly.
+    Private ReadOnly RtlHeapInfoSize As Integer = If(IntPtr.Size = 8, &H60, &H40)
+    Private ReadOnly RtlHeapInfoNumEntriesOff As Integer = If(IntPtr.Size = 8, &H24, &H18)
+    Private ReadOnly RtlHeapInfoEntriesOff As Integer = If(IntPtr.Size = 8, &H50, &H3C)
+
+    ' Layout offsets inside RTL_HEAP_ENTRY (x64 sizeof = 0x20, x86 = 0x10)
+    Private ReadOnly RtlHeapEntrySize As Integer = If(IntPtr.Size = 8, &H20, &H10)
+    Private ReadOnly RtlHeapEntryFlagsOff As Integer = If(IntPtr.Size = 8, 8, 4)
+    Private ReadOnly RtlHeapEntryFirstBlockOff As Integer = If(IntPtr.Size = 8, &H18, &HC)
+
+    ' Pre-sized DEBUG_BUFFER. The default kernel-picked size (a few MB) is
+    ' enough for normal targets but returns STATUS_NO_MEMORY on genuinely
+    ' heap-heavy processes (browsers, big server apps). 32 MB comfortably
+    ' fits several hundred thousand heap entries and costs nothing extra
+    ' when the target's actual footprint is small — the kernel only maps
+    ' what it fills in.
+    Private Const DebugBufferSize As UInteger = &H2000000UI  ' 32 MB
+
+    Public Function EnumerateHeapBlocksFast(processId As Integer,
+                                             Optional maxBlocks As Integer = 500000,
+                                             Optional debugAction As Action(Of String) = Nothing,
+                                             Optional onProgress As Action(Of Integer) = Nothing) As List(Of HeapBlockInfo)
+        Const progressInterval As Integer = 5000
+
+        Dim bufferPtr As IntPtr = RtlCreateQueryDebugBuffer(DebugBufferSize, False)
+        If bufferPtr = IntPtr.Zero Then
+            AppUtils.DebugLog("EnumerateHeapBlocksFast: RtlCreateQueryDebugBuffer failed", debugAction)
+            Return Nothing
+        End If
+
+        Try
+            Dim status As Integer = RtlQueryProcessDebugInformation(
+                CUInt(processId), PDI_HEAPS Or PDI_HEAP_BLOCKS, bufferPtr)
+            If status < 0 Then
+                AppUtils.DebugLog($"EnumerateHeapBlocksFast: RtlQueryProcessDebugInformation status 0x{status:X8}", debugAction)
+                Return Nothing
+            End If
+
+            Dim bufStart As Long = bufferPtr.ToInt64()
+            Dim bufEnd As Long = bufStart + CLng(DebugBufferSize)
+
+            Dim heapsPtr As IntPtr = Marshal.ReadIntPtr(bufferPtr, DebugBufferHeapInfoOffset)
+            Dim heapsPtrVal As Long = heapsPtr.ToInt64()
+            If heapsPtr = IntPtr.Zero OrElse heapsPtrVal < bufStart OrElse heapsPtrVal + 8L > bufEnd Then
+                AppUtils.DebugLog("EnumerateHeapBlocksFast: HeapInformation pointer outside debug buffer (layout drift?)", debugAction)
+                Return Nothing
+            End If
+
+            ' RTL_PROCESS_HEAPS: NumberOfHeaps (ULONG) followed by an array of
+            ' RTL_HEAP_INFORMATION starting at the next pointer-aligned offset.
+            Dim numHeaps As UInteger = CUInt(Marshal.ReadInt32(heapsPtr))
+            If numHeaps = 0UI OrElse numHeaps > 4096UI Then
+                ' Sanity check — a real process has fewer than a few dozen heaps.
+                ' If we're way outside that range the DEBUG_BUFFER layout has
+                ' drifted and we're reading garbage.
+                AppUtils.DebugLog($"EnumerateHeapBlocksFast: NumberOfHeaps={numHeaps} looks wrong, bailing", debugAction)
+                Return Nothing
+            End If
+            Dim heapArrayBase As Long = heapsPtrVal + CLng(IntPtr.Size)
+
+            Dim results As New List(Of HeapBlockInfo)()
+            Dim truncated As Boolean = False
+
+            For i As UInteger = 0 To numHeaps - 1UI
+                If truncated Then Exit For
+                Dim heapPtrLong As Long = heapArrayBase + CLng(i) * RtlHeapInfoSize
+                ' Every field we'll read from this heap descriptor must fit
+                ' inside our debug buffer. If it doesn't, RTL_HEAP_INFORMATION
+                ' has drifted and we'd AV walking further.
+                If heapPtrLong + RtlHeapInfoSize > bufEnd Then
+                    AppUtils.DebugLog($"EnumerateHeapBlocksFast: heap[{i}] descriptor overruns buffer — stopping", debugAction)
+                    Exit For
+                End If
+                Dim heapPtr As IntPtr = New IntPtr(heapPtrLong)
+
+                Dim baseAddr As IntPtr = Marshal.ReadIntPtr(heapPtr, 0)
+                Dim baseVal As Long = baseAddr.ToInt64()
+                ' Heap BaseAddress lives in the *target* process. On x64 that's
+                ' the low 128 TB of user space (< 0x00007FFF_FFFFFFFF). A value
+                ' above that (or negative) means we're reading garbage from a
+                ' misaligned stride and further reads would AV.
+                If baseVal <= 0L OrElse (IntPtr.Size = 8 AndAlso baseVal >= &H800000000000L) Then
+                    AppUtils.DebugLog($"EnumerateHeapBlocksFast: heap[{i}] BaseAddress 0x{baseVal:X} implausible — stopping", debugAction)
+                    Exit For
+                End If
+
+                Dim numEntries As UInteger = CUInt(Marshal.ReadInt32(heapPtr, RtlHeapInfoNumEntriesOff))
+                Dim entriesPtr As IntPtr = Marshal.ReadIntPtr(heapPtr, RtlHeapInfoEntriesOff)
+                If entriesPtr = IntPtr.Zero OrElse numEntries = 0UI Then Continue For
+
+                Dim entriesStart As Long = entriesPtr.ToInt64()
+                ' Entries table also lives inside the debug buffer (captured
+                ' data). If it doesn't, layout is wrong — skip this heap.
+                If entriesStart < bufStart OrElse entriesStart >= bufEnd Then
+                    AppUtils.DebugLog($"EnumerateHeapBlocksFast: heap[{i}] Entries pointer outside buffer — skipping heap", debugAction)
+                    Continue For
+                End If
+                ' Cap numEntries by what fits in the buffer so a drifted count
+                ' can't walk us off the edge.
+                Dim maxEntriesFit As Long = (bufEnd - entriesStart) \ CLng(RtlHeapEntrySize)
+                If CLng(numEntries) > maxEntriesFit Then numEntries = CUInt(maxEntriesFit)
+                If numEntries = 0UI Then Continue For
+
+                ' Each RTL_HEAP_ENTRY has no address field — the address is
+                ' derived by seeding from a SEGMENT entry's FirstBlock and
+                ' accumulating Size across successive block entries.
+                Dim curAddr As ULong = 0UL
+                For j As UInteger = 0 To numEntries - 1UI
+                    Dim entryPtr As IntPtr = New IntPtr(entriesStart + CLng(j) * RtlHeapEntrySize)
+                    Dim size As ULong = If(IntPtr.Size = 8,
+                                           CULng(Marshal.ReadInt64(entryPtr, 0)),
+                                           CULng(CUInt(Marshal.ReadInt32(entryPtr, 0))))
+                    Dim flags As UShort = CUShort(Marshal.ReadInt16(entryPtr, RtlHeapEntryFlagsOff) And &HFFFF)
+
+                    If (flags And RTL_HEAP_SEGMENT) <> 0US Then
+                        Dim firstBlock As IntPtr = Marshal.ReadIntPtr(entryPtr, RtlHeapEntryFirstBlockOff)
+                        curAddr = CULng(firstBlock.ToInt64())
+                    ElseIf (flags And RTL_HEAP_UNCOMMITTED_RANGE) <> 0US Then
+                        ' Uncommitted gap inside a segment — advance the cursor
+                        ' but don't emit a row (Heap32Next hides these too).
+                        curAddr += size
+                    Else
+                        Dim mappedFlags As UInteger = If((flags And RTL_HEAP_BUSY) <> 0US, LF32_FIXED, LF32_FREE)
+                        results.Add(New HeapBlockInfo With {
+                            .HeapId = CULng(baseAddr.ToInt64()),
+                            .Address = curAddr,
+                            .BlockSize = size,
+                            .Flags = mappedFlags
+                        })
+                        curAddr += size
+                        If results.Count Mod progressInterval = 0 Then onProgress?.Invoke(results.Count)
+                        If results.Count >= maxBlocks Then
+                            truncated = True
+                            Exit For
+                        End If
+                    End If
+                Next
+            Next
+
+            Dim summary = $"EnumerateHeapBlocksFast: {results.Count} blocks in PID {processId}"
+            If truncated Then summary &= $" (truncated at {maxBlocks} — process has more)"
+            AppUtils.DebugLog(summary, debugAction)
+            Return results
+        Finally
+            RtlDestroyQueryDebugBuffer(bufferPtr)
+        End Try
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────────

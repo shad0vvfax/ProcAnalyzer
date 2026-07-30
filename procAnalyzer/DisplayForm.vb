@@ -4441,6 +4441,14 @@ Public Class DisplayForm
 
             Dim blocks = Await Task.Run(
                 Function()
+                    ' Fast path uses RtlQueryProcessDebugInformation — one snapshot,
+                    ' one target-freeze. Falls back to Heap32First/Next (much slower,
+                    ' but works on some sandboxed targets that refuse the debug
+                    ' snapshot with STATUS_ACCESS_DENIED).
+                    Dim fast = HandleEnumerator.EnumerateHeapBlocksFast(
+                        pid, maxBlocks:=500000, debugAction:=_log, onProgress:=onProgress)
+                    If fast IsNot Nothing Then Return fast
+                    AppUtils.Log("[!] Fast heap enumeration failed — falling back to Heap32Next.")
                     Return HandleEnumerator.EnumerateHeapBlocks(
                         pid, maxBlocks:=50000, debugAction:=_log, onProgress:=onProgress)
                 End Function)
@@ -4454,7 +4462,7 @@ Public Class DisplayForm
             Me.Dgv2.VirtualMode = True
             Me.Dgv2.RowCount = blocks.Count
 
-            Me.Text = $"Heap Blocks — PID {pid}  |  {blocks.Count} blocks{If(blocks.Count >= 50000, " (capped at 50k)", "")}"
+            Me.Text = $"Heap Blocks — PID {pid}  |  {blocks.Count:N0} blocks{If(blocks.Count >= 500000, " (capped at 500k)", "")}"
         Catch ex As Exception
             AppUtils.Log($"ViewHeap error: {ex.Message}")
         Finally
