@@ -26,11 +26,8 @@ Partial Class SnippetCallForm
         ButtonFlagsRef = New Button()
         TabPageResolved = New TabPage()
         PanelResolvedParams = New Panel()
-        TabPage1 = New TabPage()
-        RtfHelpFile = New RichTextBox()
         TabControlArgs = New TabControl()
         TabPageResolved.SuspendLayout()
-        TabPage1.SuspendLayout()
         TabControlArgs.SuspendLayout()
         SuspendLayout()
         ' 
@@ -138,33 +135,9 @@ Partial Class SnippetCallForm
         PanelResolvedParams.Size = New Size(1152, 550)
         PanelResolvedParams.TabIndex = 0
         ' 
-        ' TabPage1
-        ' 
-        TabPage1.Controls.Add(RtfHelpFile)
-        TabPage1.Location = New Point(4, 34)
-        TabPage1.Margin = New Padding(3, 4, 3, 4)
-        TabPage1.Name = "TabPage1"
-        TabPage1.Size = New Size(1158, 558)
-        TabPage1.TabIndex = 3
-        TabPage1.Text = "Help"
-        TabPage1.UseVisualStyleBackColor = True
-        ' 
-        ' RtfHelpFile
-        ' 
-        RtfHelpFile.Anchor = AnchorStyles.Top Or AnchorStyles.Bottom Or AnchorStyles.Left Or AnchorStyles.Right
-        RtfHelpFile.Font = New Font("Courier New", 9F, FontStyle.Regular, GraphicsUnit.Point, CByte(0))
-        RtfHelpFile.Location = New Point(3, 4)
-        RtfHelpFile.Margin = New Padding(3, 4, 3, 4)
-        RtfHelpFile.Name = "RtfHelpFile"
-        RtfHelpFile.ReadOnly = True
-        RtfHelpFile.Size = New Size(1152, 550)
-        RtfHelpFile.TabIndex = 0
-        RtfHelpFile.Text = ""
-        ' 
         ' TabControlArgs
         ' 
         TabControlArgs.Anchor = AnchorStyles.Top Or AnchorStyles.Bottom Or AnchorStyles.Left Or AnchorStyles.Right
-        TabControlArgs.Controls.Add(TabPage1)
         TabControlArgs.Controls.Add(TabPageResolved)
         TabControlArgs.Location = New Point(10, 58)
         TabControlArgs.Margin = New Padding(3, 4, 3, 4)
@@ -192,7 +165,6 @@ Partial Class SnippetCallForm
         StartPosition = FormStartPosition.CenterScreen
         Text = "Snippet Call Form"
         TabPageResolved.ResumeLayout(False)
-        TabPage1.ResumeLayout(False)
         TabControlArgs.ResumeLayout(False)
         ResumeLayout(False)
         PerformLayout()
@@ -207,7 +179,5 @@ Partial Class SnippetCallForm
     Friend WithEvents ButtonFlagsRef As Button
     Friend WithEvents TabPageResolved As TabPage
     Friend WithEvents PanelResolvedParams As Panel
-    Friend WithEvents TabPage1 As TabPage
-    Friend WithEvents RtfHelpFile As RichTextBox
     Friend WithEvents TabControlArgs As TabControl
 End Class

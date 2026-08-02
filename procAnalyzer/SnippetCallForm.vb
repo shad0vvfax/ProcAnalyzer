@@ -217,16 +217,6 @@ Public Class SnippetCallForm
         End Try
     End Sub
 
-    Private Sub LoadHelpFile(filepath As String)
-        If Not System.IO.File.Exists(filepath) Then
-            DebugLog($"File not found: {filepath}")
-            Return
-        End If
-
-        Dim sHelp As String = System.IO.File.ReadAllText(filepath)
-        RtfHelpFile.Text = sHelp
-    End Sub
-
     ' ── Public entry points for callers ───────────────────────────────────────
 
     ' Called by DisplayForm when an async parameter resolve finishes after
@@ -335,7 +325,6 @@ Public Class SnippetCallForm
 
         DebugLog("")
         UpdateModeHint()
-        LoadHelpFile(Application.StartupPath & "\Includes\SnippetGuide.md")
 
         ' Detect target bitness — used by CallWithSnippetAsync / CompileAndRun.
         Try
