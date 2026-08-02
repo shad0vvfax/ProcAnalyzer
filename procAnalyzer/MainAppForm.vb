@@ -924,13 +924,9 @@ Public Class MainAppForm
     End Sub
 
     Private Sub ToolStripMenuItemAbout_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemAbout.Click
-        Dim aboutText = "ProcAnalyzer v1.0" & vbCrLf &
-                              "A featured packed Process and PE utility." & vbCrLf &
-                              "Built using Visual Studio 2026." & vbCrLf &
-                              "Coded in VB.NET using .NET 10.0" & vbCrLf &
-                              "By: Anthony Pallone. With some help from Claude.AI." & vbCrLf &
-                              "NuGet Packages: Iced v1.21.0, WinForms.DataVisualization v1.10.2"
-        MessageBox.Show(Me, aboutText, "About ProcAnalyzer", MessageBoxButtons.OK, MessageBoxIcon.Information)
+        Using dlg As New AboutForm()
+            dlg.ShowDialog(Me)
+        End Using
     End Sub
 
     Private Sub ToolStripButtonDebug_Click(sender As Object, e As EventArgs) Handles ToolStripButtonDebug.Click
