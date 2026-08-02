@@ -465,6 +465,7 @@ Public Class MainAppForm
         End If
 
         menu.Items.Add("Monitor Selected (Live)", Nothing, AddressOf Dgv1Menu_MonitorSelected)
+        menu.Items.Add("View Process Tree", Nothing, AddressOf Dgv1Menu_ViewProcessTree)
         menu.Items.Add(New ToolStripSeparator())
         menu.Items.Add("View Token Info", Nothing, AddressOf Dgv1Menu_ViewToken)
         menu.Items.Add("View Windows", Nothing, AddressOf Dgv1Menu_ViewWindows)
@@ -529,6 +530,12 @@ Public Class MainAppForm
         If pids.Count = 0 Then Return
         Dim f = ProcessMonitorForm.ShowOrReuse(Me)
         f.AddPids(pids)
+    End Sub
+
+    Private Sub Dgv1Menu_ViewProcessTree(sender As Object, e As EventArgs)
+        Dim pid = GetDgv1Pid()
+        If pid = -1 Then Return
+        ProcessActions.ShowProcessTree(pid, Me)
     End Sub
 
     Private Sub Dgv1Menu_ViewToken(sender As Object, e As EventArgs)

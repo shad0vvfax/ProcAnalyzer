@@ -243,6 +243,18 @@ Friend Module ProcessActions
         f.Show(owner)
     End Sub
 
+    Friend Sub ShowProcessTree(pid As Integer, owner As Form)
+        If pid <= 0 Then
+            AppUtils.Log("No process selected.")
+            Return
+        End If
+        Dim f As New ProcessTreeForm(pid) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(owner.Left + 60, owner.Top - 100)
+        }
+        f.Show()
+    End Sub
+
     ' API hash resolver — three call shapes for the three entry points:
     '   • standalone (owner only)          → top-level Tools/MainAppForm launch
     '   • module-scoped (modulePath)       → right-click on Modules grid row

@@ -134,6 +134,7 @@ Public Class DisplayForm
             .ToolTipText = "More actions... (current process)"
         }
 
+        tsdd.DropDownItems.Add("View Process Tree", Nothing, AddressOf ProcMenu_ViewProcessTree)
         tsdd.DropDownItems.Add("View Token Info", Nothing, AddressOf ProcMenu_ViewToken)
         tsdd.DropDownItems.Add("View Windows", Nothing, AddressOf ProcMenu_ViewWindows)
         tsdd.DropDownItems.Add("View Heap Blocks", Nothing, AddressOf ProcMenu_ViewHeap)
@@ -5099,6 +5100,11 @@ Public Class DisplayForm
                               End If
                               ShowValuePreviewPopup($"Tampered Bytes — {diff.ModuleName}", sb.ToString())
                           End Sub, TaskScheduler.FromCurrentSynchronizationContext())
+    End Sub
+
+    Private Sub ProcMenu_ViewProcessTree(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        ProcessActions.ShowProcessTree(CurrentProcessId, Me)
     End Sub
 
     Private Sub ProcMenu_ViewToken(sender As Object, e As EventArgs)
