@@ -216,67 +216,67 @@ Partial Class MainAppForm
         ' ToolStripMenuItemApiHash
         ' 
         ToolStripMenuItemApiHash.Name = "ToolStripMenuItemApiHash"
-        ToolStripMenuItemApiHash.Size = New Size(341, 34)
+        ToolStripMenuItemApiHash.Size = New Size(349, 34)
         ToolStripMenuItemApiHash.Text = "Reverse API Hash"
         ' 
         ' ToolStripMenuItemDiffFiles
         ' 
         ToolStripMenuItemDiffFiles.Name = "ToolStripMenuItemDiffFiles"
-        ToolStripMenuItemDiffFiles.Size = New Size(341, 34)
-        ToolStripMenuItemDiffFiles.Text = "Diff Files..."
+        ToolStripMenuItemDiffFiles.Size = New Size(349, 34)
+        ToolStripMenuItemDiffFiles.Text = "Diff Files"
         ' 
         ' ToolStripMenuItemPktMonCapture
         ' 
         ToolStripMenuItemPktMonCapture.Name = "ToolStripMenuItemPktMonCapture"
-        ToolStripMenuItemPktMonCapture.Size = New Size(341, 34)
+        ToolStripMenuItemPktMonCapture.Size = New Size(349, 34)
         ToolStripMenuItemPktMonCapture.Text = "Full Packet Capture (pktmon)"
         ' 
         ' ToolStripMenuItemBatchScan
         ' 
         ToolStripMenuItemBatchScan.Name = "ToolStripMenuItemBatchScan"
-        ToolStripMenuItemBatchScan.Size = New Size(341, 34)
-        ToolStripMenuItemBatchScan.Text = "Batch Malware Scan.."
-        '
+        ToolStripMenuItemBatchScan.Size = New Size(349, 34)
+        ToolStripMenuItemBatchScan.Text = "Batch Malware Scan"
+        ' 
         ' ToolStripMenuItemJsonToHtml
-        '
+        ' 
         ToolStripMenuItemJsonToHtml.Name = "ToolStripMenuItemJsonToHtml"
-        ToolStripMenuItemJsonToHtml.Size = New Size(341, 34)
-        ToolStripMenuItemJsonToHtml.Text = "HTML Report from JSON Files..."
-        '
+        ToolStripMenuItemJsonToHtml.Size = New Size(349, 34)
+        ToolStripMenuItemJsonToHtml.Text = "HTML Report from JSON Files"
+        ' 
         ' ToolStripSeparator4
-        '
+        ' 
         ToolStripSeparator4.Name = "ToolStripSeparator4"
-        ToolStripSeparator4.Size = New Size(338, 6)
+        ToolStripSeparator4.Size = New Size(346, 6)
         ' 
         ' ToolStripButtonAsAdmin
         ' 
         ToolStripButtonAsAdmin.Name = "ToolStripButtonAsAdmin"
-        ToolStripButtonAsAdmin.Size = New Size(341, 34)
+        ToolStripButtonAsAdmin.Size = New Size(349, 34)
         ToolStripButtonAsAdmin.Text = "Restart (Admin)"
         ' 
         ' ToolStripMenuItemReloadYaraRules
         ' 
         ToolStripMenuItemReloadYaraRules.Name = "ToolStripMenuItemReloadYaraRules"
-        ToolStripMenuItemReloadYaraRules.Size = New Size(341, 34)
+        ToolStripMenuItemReloadYaraRules.Size = New Size(349, 34)
         ToolStripMenuItemReloadYaraRules.Text = "Reload YARA Rules"
-        '
+        ' 
         ' ToolStripMenuItemYaraDebug
-        '
-        ToolStripMenuItemYaraDebug.Name = "ToolStripMenuItemYaraDebug"
-        ToolStripMenuItemYaraDebug.Size = New Size(341, 34)
-        ToolStripMenuItemYaraDebug.Text = "Debug .yar Loading"
+        ' 
         ToolStripMenuItemYaraDebug.CheckOnClick = True
+        ToolStripMenuItemYaraDebug.Name = "ToolStripMenuItemYaraDebug"
+        ToolStripMenuItemYaraDebug.Size = New Size(349, 34)
+        ToolStripMenuItemYaraDebug.Text = "Debug .yar Loading"
         ' 
         ' ToolStripMenuItemClrSymbols
         ' 
         ToolStripMenuItemClrSymbols.Name = "ToolStripMenuItemClrSymbols"
-        ToolStripMenuItemClrSymbols.Size = New Size(341, 34)
+        ToolStripMenuItemClrSymbols.Size = New Size(349, 34)
         ToolStripMenuItemClrSymbols.Text = "Clear Symbols Cache"
         ' 
         ' ToolStripMenuItemAbout
         ' 
         ToolStripMenuItemAbout.Name = "ToolStripMenuItemAbout"
-        ToolStripMenuItemAbout.Size = New Size(341, 34)
+        ToolStripMenuItemAbout.Size = New Size(349, 34)
         ToolStripMenuItemAbout.Text = "About"
         ' 
         ' TextBox1

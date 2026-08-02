@@ -343,7 +343,7 @@ Public Class DisplayForm
                 menu.Items.Add("Open In Hex Editor", Nothing, AddressOf ViewPeAsHex)
                 menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromPe)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Open a PE File", Nothing, AddressOf OpenPeFileFromMenu)
+                menu.Items.Add("Open a PE File...", Nothing, AddressOf OpenPeFileFromMenu)
 
             Case "Handle"
                 menu.Items.Add("Decode Access Flags", Nothing, AddressOf DecodeAccessFlagsFromDgv)
