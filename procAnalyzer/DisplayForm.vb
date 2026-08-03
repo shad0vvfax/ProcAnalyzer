@@ -528,6 +528,15 @@ Public Class DisplayForm
                     End If
                 End If
 
+            Case "Authenticode"
+                ' Offline check is what ViewAuthenticode already ran; the
+                ' online CRL/OCSP pass costs a network round-trip and is
+                ' opt-in per the same policy the Malware Scanner uses.
+                menu.Items.Add("Check Revocation (Online)", Nothing, AddressOf AuthenticodeMenu_CheckRevocation)
+
+            Case "Environment"
+                menu.Items.Add("Copy All to Clipboard", Nothing, AddressOf EnvironmentMenu_CopyAll)
+
             Case "Token"
                 Dim tokenRow = Dgv2.CurrentRow
                 If tokenRow IsNot Nothing Then
@@ -3709,6 +3718,161 @@ Public Class DisplayForm
     ' known injection-blocker (CIG.MicrosoftSignedOnly, ACG.ProhibitDynamicCode,
     ' ImageLoad.NoRemoteImages/NoLowMandatoryLabelImages, etc.) render
     ' Firebrick + bold, same convention as ScanForHooks.
+    ' Cached Authenticode / signer-details result so the "Check
+    ' Revocation (Online)" context-menu item can re-verify without
+    ' re-running the full signer parse.  Cleared whenever the view mode
+    ' changes away from "Authenticode".
+    Private _authenticodeResult As MalwareScanner.ScanResult = Nothing
+
+    ' Cached Environment Block entries so the "Copy All to Clipboard"
+    ' context-menu item can dump the full env even after the user has
+    ' typed in the toolbar's grid filter (which only hides rows, it
+    ' doesn't drop them from the data source).
+    Private _environmentEntries As List(Of ProcessEnvironmentReader.EnvironmentEntry) = Nothing
+
+    ' Populate Dgv2 with the target process's environment block.
+    ' Reads PEB → ProcessParameters → Environment via
+    ' ProcessEnvironmentReader (x64 native only — WOW64 targets get an
+    ' actionable "not supported" title).  Filtering is via the toolbar
+    ' grid-search button; the copy-all shortcut lives on the Dgv2
+    ' context menu.
+    Public Async Function ViewEnvironmentBlock(pid As Integer, procName As String) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Environment Block — PID {pid}  [reading...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "Environment"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .Width = 260})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r = Await Task.Run(Function() ProcessEnvironmentReader.Read(pid))
+            If Not r.Succeeded Then
+                Me.Text = $"Environment Block — PID {pid} ({procName})  |  {r.Message}"
+                _environmentEntries = Nothing
+                AppUtils.Log($"[Environment] PID {pid}: {r.Message}")
+                Return
+            End If
+
+            _environmentEntries = r.Entries
+            Dim rows As New List(Of DataGridViewRow)
+            For Each e In r.Entries.OrderBy(Function(x) x.Name, StringComparer.OrdinalIgnoreCase)
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2, e.Name, e.Value)
+                rows.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rows.Count > 0 Then Me.Dgv2.Rows.AddRange(rows.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Me.Text = $"Environment Block — PID {pid} ({procName})  |  {r.Entries.Count} variables"
+        Catch ex As Exception
+            AppUtils.Log($"ViewEnvironmentBlock error: {ex.Message}")
+            Me.Text = $"Environment Block — PID {pid} ({procName})  |  {ex.Message}"
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' Runs the offline WinVerifyTrust + certificate parse on a PE file
+    ' and displays the results as a Dgv2 key/value grid.  Follows the
+    ' same shape as ViewSecurityInfo — the on-demand online revocation
+    ' check is exposed via the Dgv2 right-click menu when this view
+    ' mode is active, not as a form button.
+    Public Async Function ViewAuthenticode(path As String, procName As String) As Task
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("Verify Signature: no executable path available.")
+            Return
+        End If
+
+        Me.Text = $"Authenticode — {IO.Path.GetFileName(path)}  [checking...]"
+        Me.CurrentViewMode = "Authenticode"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colField", .HeaderText = "Field", .Width = 200})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            _authenticodeResult = Await Task.Run(Function() MalwareScanner.CheckAuthenticode(path, _log))
+            PopulateAuthenticodeGrid(_authenticodeResult, procName)
+        Catch ex As Exception
+            AppUtils.Log($"ViewAuthenticode error: {ex.Message}")
+            Me.Text = $"Authenticode — {IO.Path.GetFileName(path)}  |  {ex.Message}"
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' Rebuilds Dgv2 from the current ScanResult.  Called from
+    ' ViewAuthenticode after the initial check and from
+    ' AuthenticodeMenu_CheckRevocation after the on-demand online pass.
+    ' Bolded / Firebrick'd rows: any signature status that isn't a clean
+    ' Valid; anything explicitly "Revoked".
+    Private Sub PopulateAuthenticodeGrid(r As MalwareScanner.ScanResult, procName As String)
+        If r Is Nothing Then Return
+
+        Me.Dgv2.Rows.Clear()
+
+        Dim rows As New List(Of DataGridViewRow)
+        Dim add As Action(Of String, String) =
+            Sub(f, v)
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2, f, v)
+                rows.Add(row)
+            End Sub
+
+        add("File", r.FilePath)
+        If Not String.IsNullOrEmpty(procName) Then add("Process", procName)
+        add("Status", r.SignatureStatus)
+        add("Signer Subject", If(String.IsNullOrEmpty(r.SignerSubject), "—", r.SignerSubject))
+        add("Signer Issuer", If(String.IsNullOrEmpty(r.SignerIssuer), "—", r.SignerIssuer))
+        add("Thumbprint (SHA-1)", If(String.IsNullOrEmpty(r.SignerThumbprint), "—", r.SignerThumbprint))
+        If r.SignerNotBefore <> Nothing Then add("Cert Valid From", r.SignerNotBefore.ToString("yyyy-MM-dd HH:mm:ss"))
+        If r.SignerNotAfter <> Nothing Then add("Cert Valid To", r.SignerNotAfter.ToString("yyyy-MM-dd HH:mm:ss"))
+        add("Countersign Time", If(String.IsNullOrEmpty(r.SignerCounterSignerTime), "—", r.SignerCounterSignerTime))
+        add("Self-Signed", If(r.SignerIsSelfSigned, "Yes", "No"))
+
+        Dim explanation As New Text.StringBuilder()
+        For Each f In r.Findings
+            If f.Category = "Signature" OrElse f.Category = "Revocation" Then
+                If explanation.Length > 0 Then explanation.AppendLine()
+                explanation.Append("• ").Append(f.Description)
+            End If
+        Next
+        If explanation.Length > 0 Then add("Notes", explanation.ToString())
+
+        Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+        For Each row In rows
+            Dim field = row.Cells(0).Value?.ToString()
+            Dim val = If(row.Cells(1).Value?.ToString(), "")
+            Dim risky = (field = "Status" AndAlso val <> "Valid") OrElse
+                        (field = "Self-Signed" AndAlso val = "Yes")
+            If risky Then
+                row.DefaultCellStyle.Font = boldFont
+                row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+            End If
+        Next
+
+        Me.Dgv2.SuspendLayout()
+        Try
+            Me.Dgv2.Rows.AddRange(rows.ToArray())
+        Finally
+            Me.Dgv2.ResumeLayout()
+        End Try
+
+        Me.Text = $"Authenticode — {IO.Path.GetFileName(r.FilePath)}  |  {r.SignatureStatus}"
+    End Sub
+
     ' Same shape as ViewMitigations — populate Dgv2 with the target's
     ' security-relevant properties (PPL / job membership / UWP package /
     ' critical-process flag) instead of popping a modal.  Reuses
@@ -5317,6 +5481,56 @@ Public Class DisplayForm
         f.Show()
         f.LoadFiles(modulePath, tempPath)
         AppUtils.Log($"Diff Live vs Disk: comparing {modulePath} against live snapshot ({bytes.Length:N0} bytes).")
+    End Sub
+
+    ' Environment view: dumps every parsed NAME=VALUE pair to the
+    ' clipboard.  Uses the cached _environmentEntries snapshot rather
+    ' than reading rows out of Dgv2 so a currently-typed grid filter
+    ' doesn't silently drop entries from the copy.
+    Private Sub EnvironmentMenu_CopyAll(sender As Object, e As EventArgs)
+        If _environmentEntries Is Nothing OrElse _environmentEntries.Count = 0 Then
+            AppUtils.Log("[Environment] Nothing to copy.")
+            Return
+        End If
+        Dim sb As New Text.StringBuilder()
+        For Each entry In _environmentEntries.OrderBy(Function(x) x.Name, StringComparer.OrdinalIgnoreCase)
+            sb.Append(entry.Name).Append("="c).AppendLine(entry.Value)
+        Next
+        Try
+            Clipboard.SetText(sb.ToString())
+            AppUtils.Log($"[Environment] Copied {_environmentEntries.Count} entries to clipboard.")
+        Catch ex As Exception
+            AppUtils.Log($"[Environment] Clipboard set failed: {ex.Message}")
+        End Try
+    End Sub
+
+    ' Authenticode view: runs an online CRL/OCSP revocation check on
+    ' the cached ScanResult from the initial offline pass, then
+    ' repopulates the grid so the caller sees the new Status + a fresh
+    ' "Revocation" note among the findings.
+    Private Sub AuthenticodeMenu_CheckRevocation(sender As Object, e As EventArgs)
+        If _authenticodeResult Is Nothing Then
+            AppUtils.Log("Check Revocation: no Authenticode result loaded.")
+            Return
+        End If
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            MalwareScanner.CheckCertificateRevocationForResult(_authenticodeResult, AddressOf AppUtils.Log)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        ' The revocation-check result's Findings now contain a
+        ' Revocation category entry that the grid rebuilder will
+        ' surface in the Notes row.  Preserve the "Process" cell we
+        ' populated earlier by extracting it before the rebuild.
+        Dim procName As String = ""
+        For Each row As DataGridViewRow In Dgv2.Rows
+            If String.Equals(TryCast(row.Cells(0).Value, String), "Process", StringComparison.Ordinal) Then
+                procName = If(row.Cells(1).Value?.ToString(), "")
+                Exit For
+            End If
+        Next
+        PopulateAuthenticodeGrid(_authenticodeResult, procName)
     End Sub
 
     ' MemRegion view: reads the selected region and scans for a user-

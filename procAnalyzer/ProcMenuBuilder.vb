@@ -268,7 +268,7 @@ Friend Class ProcMenuBuilder
     Private Sub OnViewEnvironment(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ProcessActions.ShowEnvironmentBlock(pid, ResolveProcName(), Owner)
+        ObtainDisplayForm().ViewEnvironmentBlock(pid, ResolveProcName()).FireAndForget()
     End Sub
 
     Private Sub OnViewSecurity(sender As Object, e As EventArgs)
@@ -326,7 +326,7 @@ Friend Class ProcMenuBuilder
             AppUtils.Log("No executable path available for the selected process.")
             Return
         End If
-        ProcessActions.ShowAuthenticodeInfo(path, ResolveProcName(), Owner)
+        ObtainDisplayForm().ViewAuthenticode(path, ResolveProcName()).FireAndForget()
     End Sub
 
     Private Async Sub OnScanMalware(sender As Object, e As EventArgs)
