@@ -5325,7 +5325,7 @@ Public Class DisplayForm
     Private Sub MemRegMenu_ScanRegionForPattern(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing OrElse CurrentProcessId <= 0 Then Return
         Dim baseText = If(Dgv2.CurrentRow.Cells("colBase").Value?.ToString(), "").Trim()
-        Dim sizeText = If(Dgv2.CurrentRow.Cells("colSize").Value?.ToString(), "").Trim()
+        Dim rawSize = If(Dgv2.CurrentRow.Cells("colSize").Value?.ToString(), "").Trim()
         If baseText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then baseText = baseText.Substring(2)
 
         Dim baseAddr As ULong = 0UL
@@ -5333,17 +5333,15 @@ Public Class DisplayForm
             AppUtils.Log($"Scan Region: could not parse base '{baseText}'.")
             Return
         End If
-        Dim size As Integer = 0
-        Integer.TryParse(sizeText.Replace(",", ""), size)
-        If size <= 0 Then
-            Dim sClean = sizeText
-            If sClean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then sClean = sClean.Substring(2)
-            Integer.TryParse(sClean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, size)
-        End If
-        If size <= 0 Then
-            AppUtils.Log($"Scan Region: could not parse size '{sizeText}'.")
+        ' colSize is formatted "0x1000 (4 KB)" — GetMemRegionSizeBytes
+        ' already parses that exact shape (takes the hex token before
+        ' the first space).
+        Dim sizeLong = GetMemRegionSizeBytes()
+        If sizeLong <= 0L OrElse sizeLong > Integer.MaxValue Then
+            AppUtils.Log($"Scan Region: could not parse size '{rawSize}'.")
             Return
         End If
+        Dim size As Integer = CInt(sizeLong)
 
         Dim pattern = Microsoft.VisualBasic.Interaction.InputBox(
             "Pattern to scan for." & vbCrLf & vbCrLf &
@@ -5456,12 +5454,17 @@ Public Class DisplayForm
 
                 Dim baseText = If(row.Cells("colBase").Value?.ToString(), "").Trim()
                 If baseText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then baseText = baseText.Substring(2)
-                Dim sizeText = If(row.Cells("colSize").Value?.ToString(), "").Trim().Replace(",", "")
                 Dim baseAddr As ULong
-                Dim size As Integer
                 If Not ULong.TryParse(baseText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr) Then Continue For
-                If Not Integer.TryParse(sizeText, size) Then Continue For
-                If size <= 0 Then Continue For
+
+                ' colSize is "0x1000 (4 KB)" — grab the hex token
+                ' before the first space, matching GetMemRegionSizeBytes.
+                Dim sizeRaw = If(row.Cells("colSize").Value?.ToString(), "").Trim()
+                Dim sizeHex = sizeRaw.Split(" "c)(0).TrimStart("0"c).TrimStart("x"c, "X"c)
+                Dim sizeLong As Long = 0
+                If Not Long.TryParse(sizeHex, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, sizeLong) Then Continue For
+                If sizeLong <= 0L OrElse sizeLong > Integer.MaxValue Then Continue For
+                Dim size = CInt(sizeLong)
                 If size > 8 * 1024 * 1024 Then Continue For
 
                 Dim bytes = HandleEnumerator.ReadModuleImage(CUInt(CurrentProcessId), baseAddr, CUInt(size))

@@ -490,8 +490,11 @@ Friend Module ProcessActions
         btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
         btnRow.RowStyles.Add(New RowStyle(SizeType.AutoSize))
 
+        ' Uniform Margin on both — an unset Margin defaults to
+        ' Padding(3,3,3,3) which sank the Close button ~3px below Copy
+        ' inside the AutoSize row and looked staggered.
         Dim btnCopy As New Button() With {.Text = "Copy All to Clipboard", .AutoSize = True, .Margin = New Padding(0, 0, 6, 0)}
-        Dim btnClose As New Button() With {.Text = "Close", .AutoSize = True, .DialogResult = DialogResult.OK}
+        Dim btnClose As New Button() With {.Text = "Close", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(0, 0, 0, 0)}
         AddHandler btnCopy.Click, Sub()
                                       Dim sb As New StringBuilder()
                                       For Each e In r.Entries.OrderBy(Function(x) x.Name, StringComparer.OrdinalIgnoreCase)
