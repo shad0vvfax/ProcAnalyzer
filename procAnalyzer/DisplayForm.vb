@@ -358,14 +358,6 @@ Public Class DisplayForm
                 If hRow IsNot Nothing Then
                     Dim hType = If(hRow.Cells(1)?.Value?.ToString(), "")
                     Dim hName = If(hRow.Cells(3)?.Value?.ToString(), "")
-                    ' Offer "Resolve Object Name" only when Name is blank
-                    ' — no point re-querying for a row that already has
-                    ' one — and skip Process/Thread rows (their name is
-                    ' either always empty by design or already filled).
-                    If String.IsNullOrWhiteSpace(hName) AndAlso
-                       hType <> "" AndAlso hType <> "Process" AndAlso hType <> "Thread" Then
-                        menu.Items.Add("Resolve Object Name", Nothing, AddressOf HandleMenu_ResolveName)
-                    End If
                     If hType = "File" AndAlso Not String.IsNullOrWhiteSpace(hName) Then
                         menu.Items.Add(New ToolStripSeparator())
                         menu.Items.Add("Open In Explorer", Nothing, AddressOf HandleMenu_OpenInExplorer)
@@ -3717,6 +3709,78 @@ Public Class DisplayForm
     ' known injection-blocker (CIG.MicrosoftSignedOnly, ACG.ProhibitDynamicCode,
     ' ImageLoad.NoRemoteImages/NoLowMandatoryLabelImages, etc.) render
     ' Firebrick + bold, same convention as ScanForHooks.
+    ' Same shape as ViewMitigations — populate Dgv2 with the target's
+    ' security-relevant properties (PPL / job membership / UWP package /
+    ' critical-process flag) instead of popping a modal.  Reuses
+    ' ProcessSecurityInfo.Query for the actual native probes.
+    Public Async Function ViewSecurityInfo(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Security / Containment — PID {pid}  [querying...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "SecurityInfo"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colField", .HeaderText = "Field", .Width = 240})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r = Await Task.Run(Function() ProcessSecurityInfo.Query(pid))
+            If Not r.Succeeded Then
+                Me.Text = $"Security / Containment — PID {pid}  |  query failed: {r.Message}"
+                Return
+            End If
+
+            Dim rows As New List(Of DataGridViewRow)
+            Dim add As Action(Of String, String) =
+                Sub(f, v)
+                    Dim row As New DataGridViewRow()
+                    row.CreateCells(Dgv2, f, v)
+                    rows.Add(row)
+                End Sub
+
+            add("Protection Type", r.ProtectionTypeName)
+            add("Protection Signer", If(String.IsNullOrEmpty(r.ProtectionSignerName), "—", r.ProtectionSignerName))
+            If r.ProtectionAudit Then add("Protection Audit Bit", "Yes")
+            add("Critical (bugcheck on terminate)", If(r.IsCritical, "Yes", "No"))
+            add("In Job Object", If(r.IsInJob, "Yes (limits not queryable from outside)", "No"))
+            add("Package Full Name", If(String.IsNullOrEmpty(r.PackageFullName), "—", r.PackageFullName))
+            add("Package Family Name", If(String.IsNullOrEmpty(r.PackageFamilyName), "—", r.PackageFamilyName))
+            add("AppUserModel ID", If(String.IsNullOrEmpty(r.AppUserModelId), "—", r.AppUserModelId))
+
+            ' Bold rows that are almost always noteworthy for a hunter:
+            ' active PPL / critical flag / any package identity at all.
+            For Each row In rows
+                Dim field = row.Cells(0).Value?.ToString()
+                Dim val = row.Cells(1).Value?.ToString()
+                Dim highlight = (field = "Protection Type" AndAlso val <> "None") OrElse
+                                (field = "Critical (bugcheck on terminate)" AndAlso val = "Yes")
+                If highlight Then
+                    row.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                End If
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                Me.Dgv2.Rows.AddRange(rows.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Dim protSuffix = If(r.ProtectionTypeName = "None", "", $"  |  {r.ProtectionTypeName}/{r.ProtectionSignerName}")
+            Dim critSuffix = If(r.IsCritical, "  |  CRITICAL", "")
+            Dim pkgSuffix = If(String.IsNullOrEmpty(r.PackageFullName), "", "  |  packaged")
+            Me.Text = $"Security / Containment — PID {pid}{protSuffix}{critSuffix}{pkgSuffix}"
+        Catch ex As Exception
+            AppUtils.Log($"ViewSecurityInfo error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
     Public Async Function ViewMitigations(pid As Integer) As Task
         If Not VerifyProcExists(pid) Then Return
 
@@ -5253,31 +5317,6 @@ Public Class DisplayForm
         f.Show()
         f.LoadFiles(modulePath, tempPath)
         AppUtils.Log($"Diff Live vs Disk: comparing {modulePath} against live snapshot ({bytes.Length:N0} bytes).")
-    End Sub
-
-    ' Handle view: for a row with a blank Name cell, duplicate the source
-    ' handle and query ObjectNameInformation to fill it in.  Does not
-    ' modify the row on failure (some object types simply can't be named).
-    Private Sub HandleMenu_ResolveName(sender As Object, e As EventArgs)
-        If Dgv2.CurrentRow Is Nothing OrElse CurrentProcessId <= 0 Then Return
-        Dim hStr = If(Dgv2.CurrentRow.Cells(0)?.Value?.ToString(), "").Trim()
-        If hStr.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then hStr = hStr.Substring(2)
-        Dim hVal As Long
-        If Not Long.TryParse(hStr, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, hVal) Then
-            AppUtils.Log($"Resolve Object Name: could not parse handle '{hStr}'.")
-            Return
-        End If
-
-        Me.Cursor = Cursors.WaitCursor
-        Dim name = HandleEnumerator.QueryHandleName(CUInt(CurrentProcessId), hVal)
-        Me.Cursor = Cursors.Default
-
-        If String.IsNullOrWhiteSpace(name) Then
-            AppUtils.Log($"Resolve Object Name: no name available for handle 0x{hVal:X} in PID {CurrentProcessId}.")
-            Return
-        End If
-        Dgv2.CurrentRow.Cells(3).Value = name
-        AppUtils.Log($"Resolved handle 0x{hVal:X} → {name}")
     End Sub
 
     ' MemRegion view: reads the selected region and scans for a user-

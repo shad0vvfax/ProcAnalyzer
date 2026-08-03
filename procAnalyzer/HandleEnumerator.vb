@@ -2856,37 +2856,6 @@ Public Module HandleEnumerator
         End Try
     End Function
 
-    ' One-shot handle name resolver: duplicates the source handle into
-    ' the caller's process, queries ObjectNameInformation, closes the
-    ' duplicate.  Does NOT touch the stolen-handles cache — this is a
-    ' side-effect-free query, not a steal.  Returns "" when the name
-    ' can't be resolved (kernel-only object, hung file/pipe, source
-    ' process is protected, etc).
-    Public Function QueryHandleName(sourcePid As UInteger, sourceHandle As Long) As String
-        If sourceHandle = 0 OrElse sourceHandle = -1 Then Return ""
-
-        Dim hSource As IntPtr = OpenProcess(
-            PROCESS_DUP_HANDLE Or PROCESS_QUERY_LIMITED_INFORMATION,
-            False, sourcePid)
-        If hSource = IntPtr.Zero Then Return ""
-
-        Dim dup As IntPtr = IntPtr.Zero
-        Try
-            If Not DuplicateHandle(hSource, New IntPtr(sourceHandle),
-                                   GetCurrentProcess(), dup,
-                                   0UI, False, DUPLICATE_SAME_ACCESS) OrElse dup = IntPtr.Zero Then
-                Return ""
-            End If
-            Dim s = NtQueryObjectStringNonOwning(dup, CUInt(ObjectNameInformation))
-            Return If(s, "")
-        Catch
-            Return ""
-        Finally
-            If dup <> IntPtr.Zero Then CloseHandle(dup)
-            CloseHandle(hSource)
-        End Try
-    End Function
-
     ' Reads a module's live image bytes from a target process.  Used by
     ' the "Diff Live vs On-Disk" viewer to snapshot memory next to the
     ' file so HexDiffViewerForm can render the differences.  Returns

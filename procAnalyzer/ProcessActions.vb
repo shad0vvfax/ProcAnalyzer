@@ -381,95 +381,6 @@ Friend Module ProcessActions
         dlg.ShowDialog(owner)
     End Sub
 
-    ' Job / Container / PPL viewer.  One dialog summarising the security-
-    ' relevant "shape" of a process: PPL class, job membership, UWP
-    ' packaging, critical-process flag.  All read with PROCESS_QUERY_LIMITED
-    ' access so it works against protected targets.
-    Friend Sub ShowSecurityInfo(pid As Integer, procName As String, owner As Form)
-        If pid <= 0 Then Return
-
-        Dim r = ProcessSecurityInfo.Query(pid)
-        If Not r.Succeeded Then
-            AppUtils.Log($"[Security] PID {pid}: {r.Message}")
-            MessageBox.Show(owner, r.Message, "Security Info Failed",
-                            MessageBoxButtons.OK, MessageBoxIcon.Warning)
-            Return
-        End If
-
-        Dim dpiScale As Single = owner.DeviceDpi / 96.0!
-        Dim dlgW = CInt(Math.Round(560 * dpiScale))
-        Dim dlgH = CInt(Math.Round(360 * dpiScale))
-
-        Dim dlg As New Form() With {
-            .Text = $"Security / Containment — PID {pid} ({procName})",
-            .Size = New Size(dlgW, dlgH),
-            .MinimumSize = New Size(CInt(400 * dpiScale), CInt(300 * dpiScale)),
-            .StartPosition = FormStartPosition.CenterParent,
-            .FormBorderStyle = FormBorderStyle.Sizable,
-            .MaximizeBox = True,
-            .MinimizeBox = False
-        }
-
-        Dim tbl As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 1,
-            .RowCount = 2,
-            .Padding = New Padding(8)
-        }
-        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
-        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-        dlg.Controls.Add(tbl)
-
-        Dim dgv As New DataGridView() With {
-            .Dock = DockStyle.Fill,
-            .ReadOnly = True,
-            .AllowUserToAddRows = False,
-            .AllowUserToDeleteRows = False,
-            .AllowUserToResizeRows = False,
-            .MultiSelect = False,
-            .SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-            .RowHeadersVisible = False,
-            .AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
-            .Font = New Font("Segoe UI", 9.0!),
-            .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText
-        }
-        AppUtils.EnableDoubleBuffering(dgv)
-        dgv.Columns.Add(New DataGridViewTextBoxColumn() With {
-            .Name = "colField",
-            .HeaderText = "Field",
-            .Width = CInt(200 * dpiScale)
-        })
-        dgv.Columns.Add(New DataGridViewTextBoxColumn() With {
-            .Name = "colValue",
-            .HeaderText = "Value",
-            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
-        })
-        tbl.Controls.Add(dgv, 0, 0)
-
-        dgv.Rows.Add("Protection Type", r.ProtectionTypeName)
-        dgv.Rows.Add("Protection Signer", If(String.IsNullOrEmpty(r.ProtectionSignerName), "—", r.ProtectionSignerName))
-        If r.ProtectionAudit Then dgv.Rows.Add("Protection Audit Bit", "Yes")
-        dgv.Rows.Add("Critical (bugcheck on terminate)", If(r.IsCritical, "Yes", "No"))
-        dgv.Rows.Add("In Job Object", If(r.IsInJob, "Yes (limits not queryable from outside)", "No"))
-        dgv.Rows.Add("Package Full Name", If(String.IsNullOrEmpty(r.PackageFullName), "—", r.PackageFullName))
-        dgv.Rows.Add("Package Family Name", If(String.IsNullOrEmpty(r.PackageFamilyName), "—", r.PackageFamilyName))
-        dgv.Rows.Add("AppUserModel ID", If(String.IsNullOrEmpty(r.AppUserModelId), "—", r.AppUserModelId))
-
-        Dim btnRow As New FlowLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .FlowDirection = FlowDirection.RightToLeft,
-            .AutoSize = True,
-            .Margin = New Padding(0, 6, 0, 0)
-        }
-        Dim btnClose As New Button() With {.Text = "Close", .AutoSize = True, .DialogResult = DialogResult.OK}
-        btnRow.Controls.Add(btnClose)
-        tbl.Controls.Add(btnRow, 0, 1)
-
-        dlg.AcceptButton = btnClose
-        dlg.ShowDialog(owner)
-    End Sub
-
     ' Environment Block viewer.  Reads the target's PEB-anchored
     ' environment and shows it in a searchable two-column grid; a copy
     ' button dumps the raw NAME=VALUE list to the log.  WOW64 targets
@@ -490,7 +401,7 @@ Friend Module ProcessActions
         Dim dlgH = CInt(Math.Round(520 * dpiScale))
 
         Dim dlg As New Form() With {
-            .Text = $"Environment Block — PID {pid} ({procName}) — {r.Entries.Count} vars, {r.RawBytes:N0} bytes",
+            .Text = $"Environment Block — PID {pid} ({procName}) — {r.Entries.Count} variables",
             .Size = New Size(dlgW, dlgH),
             .MinimumSize = New Size(CInt(400 * dpiScale), CInt(300 * dpiScale)),
             .StartPosition = FormStartPosition.CenterParent,
@@ -563,14 +474,24 @@ Friend Module ProcessActions
         AddHandler txtFilter.TextChanged, Sub() populate(txtFilter.Text)
         populate("")
 
-        Dim btnRow As New FlowLayoutPanel() With {
+        ' TableLayoutPanel with a stretcher first cell keeps the buttons
+        ' anchored to the right edge without the AutoSize/FlowLayoutPanel
+        ' interaction that clipped them off-screen in the earlier build.
+        Dim btnRow As New TableLayoutPanel() With {
             .Dock = DockStyle.Fill,
-            .FlowDirection = FlowDirection.RightToLeft,
+            .ColumnCount = 3,
+            .RowCount = 1,
             .AutoSize = True,
+            .Height = CInt(36 * dpiScale),
             .Margin = New Padding(0, 6, 0, 0)
         }
-        Dim btnClose As New Button() With {.Text = "Close", .AutoSize = True, .DialogResult = DialogResult.OK}
+        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        btnRow.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+
         Dim btnCopy As New Button() With {.Text = "Copy All to Clipboard", .AutoSize = True, .Margin = New Padding(0, 0, 6, 0)}
+        Dim btnClose As New Button() With {.Text = "Close", .AutoSize = True, .DialogResult = DialogResult.OK}
         AddHandler btnCopy.Click, Sub()
                                       Dim sb As New StringBuilder()
                                       For Each e In r.Entries.OrderBy(Function(x) x.Name, StringComparer.OrdinalIgnoreCase)
@@ -583,8 +504,9 @@ Friend Module ProcessActions
                                           AppUtils.Log($"[Environment] Clipboard set failed: {ex.Message}")
                                       End Try
                                   End Sub
-        btnRow.Controls.Add(btnClose)
-        btnRow.Controls.Add(btnCopy)
+        btnRow.Controls.Add(New Label(), 0, 0)   ' spacer takes the 100%-percent column
+        btnRow.Controls.Add(btnCopy, 1, 0)
+        btnRow.Controls.Add(btnClose, 2, 0)
         tbl.Controls.Add(btnRow, 0, 2)
 
         dlg.AcceptButton = btnClose

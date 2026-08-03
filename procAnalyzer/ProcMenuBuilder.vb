@@ -274,7 +274,7 @@ Friend Class ProcMenuBuilder
     Private Sub OnViewSecurity(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ProcessActions.ShowSecurityInfo(pid, ResolveProcName(), Owner)
+        ObtainDisplayForm().ViewSecurityInfo(pid).FireAndForget()
     End Sub
 
     Private Sub OnViewMitigations(sender As Object, e As EventArgs)
