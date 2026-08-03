@@ -841,7 +841,10 @@ Public Class DisplayForm
             AppUtils.Log("Invalid PE file.")
             Return
         End If
-        Await ProcessActions.ScanMalwareAtPath(_peInfoPath, Me, _log)
+        ' Pass the live PID (0 when the PE was opened from disk without a
+        ' running process behind it) so the scanner's process-context pass
+        ' can walk the ancestor chain and check for suspicious lineage.
+        Await ProcessActions.ScanMalwareAtPath(_peInfoPath, Me, _log, CurrentProcessId)
     End Sub
 
     Private Async Sub ScanForMalwareFromModule(sender As Object, e As EventArgs)
@@ -851,7 +854,10 @@ Public Class DisplayForm
             AppUtils.Log("No valid module path in selected row.")
             Return
         End If
-        Await ProcessActions.ScanMalwareAtPath(modulePath, Me, _log)
+        ' Even when the "module" is a DLL loaded into the process rather
+        ' than the main image, the process context of interest is the
+        ' hosting process — so pass CurrentProcessId either way.
+        Await ProcessActions.ScanMalwareAtPath(modulePath, Me, _log, CurrentProcessId)
     End Sub
 
     ' Opens the API hash resolver with this DLL preselected as the scope.

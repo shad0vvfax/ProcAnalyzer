@@ -653,12 +653,20 @@ Friend Module ProcessActions
         form.PreloadSnippet(sampleText, sampleLabel, ".cpp")
     End Sub
 
-    Friend Async Function ScanMalwareAtPath(path As String, owner As Form, debugAction As Action(Of String)) As Task
+    ' processId is the live PID when the scan was invoked from a process
+    ' context (e.g. right-click in the process view). Zero for file-only
+    ' entry points — MalwareScanner.ScanPeFile treats 0 as "no process
+    ' context" and skips the process-lineage / command-line pass.
+    Friend Async Function ScanMalwareAtPath(path As String, owner As Form,
+                                             debugAction As Action(Of String),
+                                             Optional processId As Integer = 0) As Task
         owner.Cursor = Cursors.WaitCursor
         Dim result As MalwareScanner.ScanResult = Nothing
         Try
             AppUtils.Log($"Scanning '{IO.Path.GetFileName(path)}' for malware indicators...")
-            result = Await Task.Run(Function() MalwareScanner.ScanPeFile(path, debugAction))
+            Dim capturedPid = processId
+            result = Await Task.Run(Function() MalwareScanner.ScanPeFile(path, debugAction,
+                                                                          Nothing, 0, capturedPid))
         Catch ex As Exception
             AppUtils.Log($"Malware scan failed: {ex.Message}")
             Return
