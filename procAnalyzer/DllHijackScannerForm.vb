@@ -3,42 +3,65 @@ Option Infer On
 
 Imports System.IO
 Imports System.Linq
+Imports System.Security.AccessControl
+Imports System.Security.Principal
 Imports System.Text
 Imports System.Threading.Tasks
 
 ' DLL search-order hijack scanner.  Given a picked EXE, replays the
 ' LoadLibrary search order Windows would use for each of its imported
 ' DLLs, and flags any directory in the search path that is writable
-' by the current user AND doesn't already contain the resolved DLL.
-' Those are the slots where a malicious file dropped in ahead of the
-' real DLL would be loaded first.
+' AND doesn't already contain the resolved DLL.  Those are the slots
+' where a malicious file dropped in ahead of the real DLL would be
+' loaded first.
 '
 ' Simulates SafeDllSearchMode = 1 (the default on all supported
 ' Windows versions): application dir → system dir → 16-bit system dir
-' → Windows dir → current dir → PATH.  Doesn't (yet) simulate:
-'   • Activation contexts / SxS redirects
-'   • Api-set schema (api-ms-win-*.dll → real host)
-'   • KnownDlls redirect (which pre-empts search order entirely — we
-'     mark KnownDlls hits explicitly so the user knows they're not
-'     hijackable via search-order alone)
+' → Windows dir → current dir → PATH.
+'
+' Loader shortcuts we DO simulate:
+'   • Api-set schema: any api-ms-win-* / ext-ms-* import is resolved
+'     via the schema to a real host DLL (ucrtbase, kernelbase, …)
+'     BEFORE any filesystem search.  A file with the api-set name
+'     sitting somewhere on PATH is never touched.
+'   • KnownDlls: a small set of Windows-critical DLLs (ntdll, kernel32,
+'     …) are pre-mapped from \KnownDlls at process start; search order
+'     never runs for them.
+'   • Target bitness (from the PE Machine field): a 64-bit target
+'     ignores SysWOW64, a 32-bit target's "System dir" IS SysWOW64
+'     (the loader redirects there for WOW64 processes).
+'
+' Not simulated:
+'   • Activation contexts / SxS redirects (WinSxS DLL redirection)
+'   • DLL redirection via .local files or manifests
+'   • SetDefaultDllDirectories / LOAD_LIBRARY_SEARCH_* flags — those
+'     only matter when the loading process opts in explicitly.
 Public Class DllHijackScannerForm
     Inherits Form
 
     Private ReadOnly _txtExe As TextBox
     Private ReadOnly _btnBrowse As Button
     Private ReadOnly _btnScan As Button
+    Private ReadOnly _chkNonAdminOnly As CheckBox
     Private ReadOnly _dgv As DataGridView
     Private ReadOnly _lblStatus As Label
 
     Private Shared ReadOnly _knownDlls As HashSet(Of String) = LoadKnownDlls()
+
+    ' Machine values from IMAGE_FILE_HEADER — same constants
+    ' PeInspector decodes into .CoffHeader.Machine.
+    Private Const IMAGE_FILE_MACHINE_I386 As UShort = &H14C
+    Private Const IMAGE_FILE_MACHINE_AMD64 As UShort = &H8664
+    Private Const IMAGE_FILE_MACHINE_ARM64 As UShort = &HAA64
 
     Public Sub New()
         Me.Text = "DLL Hijack Scanner"
         Me.Size = New Drawing.Size(1100, 620)
         Me.MinimumSize = New Drawing.Size(700, 400)
 
-        Dim tbl As New TableLayoutPanel() With {.Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 3, .Padding = New Padding(6)}
+        Dim tbl As New TableLayoutPanel() With {.Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 4, .Padding = New Padding(6)}
         tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
         tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
         tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
         tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
@@ -59,6 +82,19 @@ Public Class DllHijackScannerForm
         top.Controls.Add(_btnScan, 2, 0)
         tbl.Controls.Add(top, 0, 0)
 
+        ' Non-admin-writable toggle: default on because for auditing
+        ' installers / services / Program Files apps it's the only
+        ' answer that matters.  Off = probe with the current token
+        ' (which for a per-user install of a user-owned app produces
+        ' the noisy "everything is hijackable" report we saw before).
+        _chkNonAdminOnly = New CheckBox() With {
+            .Text = "Only flag directories writable by a non-admin (Users / Everyone / Authenticated Users)",
+            .AutoSize = True,
+            .Checked = True,
+            .Margin = New Padding(0, 0, 0, 6)
+        }
+        tbl.Controls.Add(_chkNonAdminOnly, 0, 1)
+
         _dgv = New DataGridView() With {
             .Dock = DockStyle.Fill,
             .ReadOnly = True,
@@ -77,10 +113,10 @@ Public Class DllHijackScannerForm
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVerdict", .HeaderText = "Verdict", .Width = 220})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHijackDir", .HeaderText = "Hijack Directory", .Width = 320})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colResolved", .HeaderText = "Actually Loaded From", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
-        tbl.Controls.Add(_dgv, 0, 1)
+        tbl.Controls.Add(_dgv, 0, 2)
 
         _lblStatus = New Label() With {.Dock = DockStyle.Fill, .AutoEllipsis = True, .Text = "Pick an EXE to begin."}
-        tbl.Controls.Add(_lblStatus, 0, 2)
+        tbl.Controls.Add(_lblStatus, 0, 3)
     End Sub
 
     Private Sub OnBrowse(sender As Object, e As EventArgs)
@@ -104,9 +140,19 @@ Public Class DllHijackScannerForm
         _dgv.Rows.Clear()
         _lblStatus.Text = "Parsing imports…"
 
+        ' Snapshot the checkbox on the UI thread — the analysis runs
+        ' on a Task pool thread that must not touch controls.
+        Dim nonAdminOnly = _chkNonAdminOnly.Checked
+
+        ' The writability cache is keyed off (dir, mode) so we can
+        ' switch back and forth between probe and DACL modes in the
+        ' same session without stale cache poisoning results.  A fresh
+        ' scan gets a fresh cache.
+        Dim writeCache As New Dictionary(Of String, Boolean)(StringComparer.OrdinalIgnoreCase)
+
         Dim rows As List(Of (Dll As String, Verdict As String, HijackDir As String, Resolved As String)) = Nothing
         Try
-            rows = Await Task.Run(Function() Analyse(exe))
+            rows = Await Task.Run(Function() Analyse(exe, nonAdminOnly, writeCache))
         Catch ex As Exception
             _lblStatus.Text = $"Failed: {ex.Message}"
             Me.Cursor = Cursors.Default
@@ -125,13 +171,15 @@ Public Class DllHijackScannerForm
 
         Dim hijackables = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("HIJACKABLE", StringComparison.Ordinal))
         Dim missing = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("MISSING", StringComparison.Ordinal))
-        _lblStatus.Text = $"{rows.Count} imported DLLs analysed.  Hijackable: {hijackables}   Missing: {missing}   Green rows are safe."
+        Dim modeSuffix = If(nonAdminOnly, "non-admin-writable only", "any writable dir (current-user probe)")
+        _lblStatus.Text = $"{rows.Count} imported DLLs analysed.  Hijackable: {hijackables}   Missing: {missing}   Mode: {modeSuffix}"
 
         Me.Cursor = Cursors.Default
         _btnScan.Enabled = True
     End Function
 
-    Private Function Analyse(exe As String) As List(Of (String, String, String, String))
+    Private Function Analyse(exe As String, nonAdminOnly As Boolean,
+                              writeCache As Dictionary(Of String, Boolean)) As List(Of (String, String, String, String))
         Dim rows As New List(Of (String, String, String, String))
 
         Dim pe = PeInspector.ParsePe(exe)
@@ -156,7 +204,8 @@ Public Class DllHijackScannerForm
             Return rows
         End If
 
-        Dim searchPath = BuildSearchPath(exe)
+        Dim machine = pe.CoffHeader.Machine
+        Dim searchPath = BuildSearchPath(exe, machine)
 
         For Each dll In importNames.Distinct(StringComparer.OrdinalIgnoreCase).
                                      OrderBy(Function(s) s, StringComparer.OrdinalIgnoreCase)
@@ -164,9 +213,21 @@ Public Class DllHijackScannerForm
             Dim hijackDir As String = ""
             Dim resolved As String = ""
 
-            ' KnownDlls short-circuits search order entirely for the
-            ' handful of Windows-critical DLLs.  Not hijackable.
-            If _knownDlls.Contains(Path.GetFileNameWithoutExtension(dll).ToLowerInvariant()) Then
+            ' Loader-level shortcuts run BEFORE any filesystem search:
+            '
+            ' 1. Api-set schema — any api-ms-win-* / ext-ms-* import
+            '    is redirected via HKLM\SYSTEM\CurrentControlSet\Control\
+            '    Session Manager\ApiSet to a real host DLL.  We do not
+            '    even look at disk for these — a physical stub sitting
+            '    somewhere on PATH is a red herring.
+            ' 2. KnownDlls — a small set of Windows-critical DLLs is
+            '    pre-mapped from \KnownDlls\ into every process at
+            '    creation; search order never runs.
+            If dll.StartsWith("api-ms-win-", StringComparison.OrdinalIgnoreCase) OrElse
+               dll.StartsWith("ext-ms-", StringComparison.OrdinalIgnoreCase) Then
+                verdict = "OK (api-set forward)"
+                resolved = $"(loader-resolved via api-set schema)"
+            ElseIf _knownDlls.Contains(Path.GetFileNameWithoutExtension(dll).ToLowerInvariant()) Then
                 verdict = "OK (KnownDlls)"
                 resolved = $"KnownDlls\{dll}"
             Else
@@ -177,7 +238,7 @@ Public Class DllHijackScannerForm
                     If File.Exists(candidate) Then
                         firstHit = candidate
                         Exit For
-                    ElseIf String.IsNullOrEmpty(writableEarlier) AndAlso IsDirWritable(dir_) Then
+                    ElseIf String.IsNullOrEmpty(writableEarlier) AndAlso IsDirWritable(dir_, nonAdminOnly, writeCache) Then
                         ' First writable directory *before* the DLL is
                         ' found is the actionable hijack slot.
                         writableEarlier = dir_
@@ -185,17 +246,7 @@ Public Class DllHijackScannerForm
                 Next
 
                 If String.IsNullOrEmpty(firstHit) Then
-                    ' Import that doesn't resolve on-disk is either an
-                    ' api-set (api-ms-win-* → forwarded host) or a
-                    ' delay-loaded / genuine miss.  We don't currently
-                    ' resolve api-sets — flag as UNRESOLVED and let the
-                    ' user judge.
-                    If dll.StartsWith("api-ms-win-", StringComparison.OrdinalIgnoreCase) OrElse
-                       dll.StartsWith("ext-ms-", StringComparison.OrdinalIgnoreCase) Then
-                        verdict = "OK (api-set forward)"
-                    Else
-                        verdict = "MISSING (not on search path)"
-                    End If
+                    verdict = "MISSING (not on search path)"
                 Else
                     resolved = firstHit
                     If Not String.IsNullOrEmpty(writableEarlier) Then
@@ -213,48 +264,133 @@ Public Class DllHijackScannerForm
         Return rows
     End Function
 
-    ' SafeDllSearchMode default order.  Doesn't attempt to simulate
-    ' UserDllPath restrictions or LOAD_LIBRARY_SEARCH_* flags — those
-    ' only matter when the loading process opts in via SetDefaultDllDirectories,
-    ' which is uncommon in the EXEs typical operators are analysing.
-    Private Shared Function BuildSearchPath(exePath As String) As List(Of String)
+    ' SafeDllSearchMode default order, adjusted for target bitness.
+    '
+    ' Windows loader redirects "System32" to "SysWOW64" for a 32-bit
+    ' process — that IS its system dir; the native System32 is
+    ' invisible.  Conversely, a 64-bit process never sees SysWOW64
+    ' as part of the loader search.  We omit the non-applicable dir
+    ' entirely rather than leaving it in and hoping the file-exists
+    ' check does the right thing (which it wouldn't for 64-bit
+    ' targets — some DLLs exist in both dirs and we'd pick the wrong
+    ' one).
+    Private Shared Function BuildSearchPath(exePath As String, machine As UShort) As List(Of String)
         Dim list As New List(Of String)
-        list.Add(Path.GetDirectoryName(exePath))                                              ' 1. app dir
-        list.Add(Environment.GetFolderPath(Environment.SpecialFolder.SystemX86))              ' (32-bit) system dir — harmless overlap on x64
-        list.Add(Environment.GetFolderPath(Environment.SpecialFolder.System))                 ' 2. system dir
         Dim windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
-        list.Add(Path.Combine(windir, "System"))                                              ' 3. 16-bit system dir
-        list.Add(windir)                                                                       ' 4. Windows dir
-        list.Add(Environment.CurrentDirectory)                                                ' 5. cwd
-        For Each p In (Environment.GetEnvironmentVariable("PATH")?.Split(";"c)?.
-                       Where(Function(s) Not String.IsNullOrWhiteSpace(s))) ' 6. PATH
-            If p IsNot Nothing Then list.Add(p)
-        Next
-        ' Deduplicate case-insensitively while preserving order.
+
+        ' The paths returned by Environment.GetFolderPath are always
+        ' from the *host* process's perspective (this app is x64, so
+        ' SpecialFolder.System = C:\Windows\System32).  We don't call
+        ' the alias — we build the two candidates explicitly and pick
+        ' based on the TARGET's Machine field.
+        Dim sysNative = Path.Combine(windir, "System32")
+        Dim sysWow64 = Path.Combine(windir, "SysWOW64")
+
+        list.Add(Path.GetDirectoryName(exePath))                                 ' 1. app dir
+        If machine = IMAGE_FILE_MACHINE_I386 Then
+            list.Add(sysWow64)                                                    ' 2. system dir (32-bit)
+        Else
+            ' AMD64 / ARM64 / anything else — use the native System32
+            list.Add(sysNative)                                                   ' 2. system dir (native)
+        End If
+        list.Add(Path.Combine(windir, "System"))                                 ' 3. 16-bit system dir
+        list.Add(windir)                                                          ' 4. Windows dir
+        list.Add(Environment.CurrentDirectory)                                   ' 5. cwd
+        Dim envPath = Environment.GetEnvironmentVariable("PATH")
+        If Not String.IsNullOrEmpty(envPath) Then
+            For Each p In envPath.Split(";"c)
+                If Not String.IsNullOrWhiteSpace(p) Then list.Add(p)             ' 6. PATH
+            Next
+        End If
+
         Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
         Return list.Where(Function(d) Not String.IsNullOrWhiteSpace(d) AndAlso seen.Add(d)).ToList()
     End Function
 
-    ' Writability probe: create-and-delete a randomly named temp file
-    ' in the directory.  Cheaper than reading the DACL and doesn't
-    ' require SeSecurityPrivilege for locked-down dirs.  Cached per
-    ' directory so repeated imports don't re-probe the same slot.
-    Private Shared ReadOnly _writeCache As New Dictionary(Of String, Boolean)(StringComparer.OrdinalIgnoreCase)
-
-    Private Shared Function IsDirWritable(dir_ As String) As Boolean
+    ' Two writability modes:
+    '
+    ' nonAdminOnly = True (default): read the directory's DACL and
+    ' check whether any well-known low-privilege identity — BUILTIN\
+    ' Users, Everyone, Authenticated Users, or INTERACTIVE — has a
+    ' filesystem write right (WriteData / AppendData / Modify /
+    ' CreateFiles / GenericWrite).  This is what "attacker-writable"
+    ' actually means: a normal user can drop a file here.  It is NOT
+    ' the same as "the current process can write" — an admin-run
+    ' scanner would trivially over-report the second, and a
+    ' non-admin scanner would under-report against admin-restricted
+    ' dirs.
+    '
+    ' nonAdminOnly = False: create-and-delete a temp file.  Answers
+    ' "can the current token write" — noisy for per-user installs
+    ' (everything is writable to their owner), but useful when
+    ' running as SYSTEM or an admin service account to see what THAT
+    ' principal could plant.
+    Private Shared Function IsDirWritable(dir_ As String, nonAdminOnly As Boolean,
+                                          cache As Dictionary(Of String, Boolean)) As Boolean
         If String.IsNullOrWhiteSpace(dir_) OrElse Not Directory.Exists(dir_) Then Return False
         Dim ok As Boolean
-        If _writeCache.TryGetValue(dir_, ok) Then Return ok
+        If cache.TryGetValue(dir_, ok) Then Return ok
+
         Try
-            Dim probe = Path.Combine(dir_, "$hijackprobe_" & Guid.NewGuid().ToString("N") & ".tmp")
-            Using File.Create(probe, 8, FileOptions.DeleteOnClose)
-            End Using
-            ok = True
+            If nonAdminOnly Then
+                ok = IsDirNonAdminWritable(dir_)
+            Else
+                Dim probe = Path.Combine(dir_, "$hijackprobe_" & Guid.NewGuid().ToString("N") & ".tmp")
+                Using File.Create(probe, 8, FileOptions.DeleteOnClose)
+                End Using
+                ok = True
+            End If
         Catch
             ok = False
         End Try
-        _writeCache(dir_) = ok
+        cache(dir_) = ok
         Return ok
+    End Function
+
+    ' Well-known non-admin SIDs the DACL check looks for.
+    Private Shared ReadOnly _lowPrivSids As SecurityIdentifier() = {
+        New SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, Nothing),          ' S-1-5-32-545
+        New SecurityIdentifier(WellKnownSidType.WorldSid, Nothing),                 ' S-1-1-0   (Everyone)
+        New SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, Nothing),     ' S-1-5-11
+        New SecurityIdentifier(WellKnownSidType.InteractiveSid, Nothing)            ' S-1-5-4
+    }
+
+    ' Any filesystem right that would let an attacker plant a fake
+    ' DLL: literal write rights, or the composite "Modify".
+    Private Const WritingRightsMask As FileSystemRights =
+        FileSystemRights.Write Or
+        FileSystemRights.WriteData Or
+        FileSystemRights.AppendData Or
+        FileSystemRights.Modify Or
+        FileSystemRights.CreateFiles Or
+        FileSystemRights.FullControl
+
+    Private Shared Function IsDirNonAdminWritable(dir_ As String) As Boolean
+        Try
+            Dim sec = New DirectoryInfo(dir_).GetAccessControl(AccessControlSections.Access)
+            Dim rules = sec.GetAccessRules(includeExplicit:=True, includeInherited:=True,
+                                            targetType:=GetType(SecurityIdentifier))
+
+            ' Walk allow-rules for any low-privilege SID with a write
+            ' right.  Deny rules are not checked here — an explicit
+            ' deny for one low-priv SID doesn't nullify write for
+            ' another (say, Deny Users but Allow Everyone Write).
+            For Each rule As FileSystemAccessRule In rules
+                If rule.AccessControlType <> AccessControlType.Allow Then Continue For
+                If (rule.FileSystemRights And WritingRightsMask) = 0 Then Continue For
+
+                Dim sid = TryCast(rule.IdentityReference, SecurityIdentifier)
+                If sid Is Nothing Then Continue For
+                For Each lp In _lowPrivSids
+                    If sid.Equals(lp) Then Return True
+                Next
+            Next
+            Return False
+        Catch
+            ' UnauthorizedAccessException on a system dir whose ACL we
+            ' can't even read → treat as not-writable (conservative).
+            Return False
+        End Try
     End Function
 
     ' KnownDlls list — read once at type load.  Bail silently if the
