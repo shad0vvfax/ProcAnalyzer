@@ -1,0 +1,423 @@
+Option Strict Off
+Option Infer On
+
+Imports System.IO
+
+' Builds the categorised per-process action menu used by both the process
+' grid's right-click ContextMenuStrip on MainAppForm and the "More..."
+' ToolStripDropDownButton on DisplayForm.  The two call sites differ only
+' in how they source a PID / process name / DisplayForm host — the layout
+' and per-item action logic are identical, so we keep them in one place.
+'
+' Configure via the properties (which providers to use for context) and
+' then call Build(menu.Items) on the target ToolStripItemCollection.
+Friend Class ProcMenuBuilder
+
+    ' Owner form used for MessageBox parents, WaitCursor changes, and
+    ' Location math when a new DisplayForm has to be spawned.
+    Public Property Owner As Form
+
+    ' Debug-log delegate passed through to the injection / snippet helpers
+    ' that stream their own progress.  Defaults to AppUtils.Log if unset.
+    Public Property DebugLog As Action(Of String)
+
+    ' Returns the currently-selected PID or <= 0 when there is no target.
+    Public Property PidProvider As Func(Of Integer)
+
+    ' Returns the process image name for confirmation dialogs / logs.
+    Public Property ProcNameProvider As Func(Of String)
+
+    ' Returns a DisplayForm to host child views.  MainAppForm spawns a
+    ' fresh one per invocation via a callback that also positions it;
+    ' DisplayForm returns Me so it reuses itself.  When Nothing, Build
+    ' allocates a new DisplayForm and shows it near Owner.
+    Public Property DisplayFormProvider As Func(Of DisplayForm)
+
+    ' Returns the on-disk PE path for the current target.  Used only by
+    ' "Scan For Malware Indicators" (which needs a file, not a PID).
+    ' Return "" to have the item be surfaced but log an actionable
+    ' message when clicked without a valid path.
+    Public Property ExecutablePathProvider As Func(Of String)
+
+    ' Optional site-specific items to insert at the top of the root
+    ' menu, before the "Process ▸" submenu.  MainAppForm uses this to
+    ' inject "Monitor Selected (Live)" (which needs multi-row context
+    ' the builder doesn't know about) and "View Process Tree".
+    Public Property PrependItems As Action(Of ToolStripItemCollection)
+
+    Public Sub Build(items As ToolStripItemCollection)
+        If PrependItems IsNot Nothing Then PrependItems.Invoke(items)
+
+        items.Add(BuildProcessMenu())
+        items.Add(New ToolStripSeparator())
+        items.Add(BuildInspectMenu())
+        items.Add(BuildModulesMemoryMenu())
+        items.Add(BuildAnalyzeMenu())
+        items.Add(BuildCaptureTraceMenu())
+        items.Add(New ToolStripSeparator())
+        items.Add(BuildInjectMenu())
+        items.Add(New ToolStripSeparator())
+        items.Add("Stolen Handles", Nothing, AddressOf OnStolenHandles)
+    End Sub
+
+    ' ── Submenu builders ─────────────────────────────────────────────
+
+    Private Function BuildProcessMenu() As ToolStripMenuItem
+        Dim m As New ToolStripMenuItem("Process")
+        m.DropDownItems.Add("Suspend Process", Nothing, AddressOf OnSuspend)
+        m.DropDownItems.Add("Resume Process", Nothing, AddressOf OnResume)
+        m.DropDownItems.Add("Terminate Process", Nothing, AddressOf OnTerminate)
+        m.DropDownItems.Add(New ToolStripSeparator())
+
+        Dim priMenu As New ToolStripMenuItem("Set Priority")
+        For Each entry In New(String, UInteger)() {
+            ("Realtime", ProcessControl.REALTIME_PRIORITY_CLASS),
+            ("High", ProcessControl.HIGH_PRIORITY_CLASS),
+            ("Above Normal", ProcessControl.ABOVE_NORMAL_PRIORITY_CLASS),
+            ("Normal", ProcessControl.NORMAL_PRIORITY_CLASS),
+            ("Below Normal", ProcessControl.BELOW_NORMAL_PRIORITY_CLASS),
+            ("Idle", ProcessControl.IDLE_PRIORITY_CLASS)
+        }
+            Dim label = entry.Item1
+            Dim flag = entry.Item2
+            Dim mi As New ToolStripMenuItem(label)
+            AddHandler mi.Click, Sub(s, e) OnSetPriority(flag, label)
+            priMenu.DropDownItems.Add(mi)
+        Next
+        m.DropDownItems.Add(priMenu)
+
+        Dim ioMenu As New ToolStripMenuItem("Set I/O Priority")
+        For Each entry In New(String, Integer)() {
+            ("High", ProcessControl.IO_PRIORITY_HIGH),
+            ("Normal", ProcessControl.IO_PRIORITY_NORMAL),
+            ("Low", ProcessControl.IO_PRIORITY_LOW),
+            ("Very Low", ProcessControl.IO_PRIORITY_VERY_LOW)
+        }
+            Dim label = entry.Item1
+            Dim val = entry.Item2
+            Dim mi As New ToolStripMenuItem(label)
+            AddHandler mi.Click, Sub(s, e) OnSetIoPriority(val, label)
+            ioMenu.DropDownItems.Add(mi)
+        Next
+        m.DropDownItems.Add(ioMenu)
+
+        m.DropDownItems.Add("Set Processor Affinity…", Nothing, AddressOf OnSetAffinity)
+        Return m
+    End Function
+
+    Private Function BuildInspectMenu() As ToolStripMenuItem
+        Dim m As New ToolStripMenuItem("Inspect")
+        m.DropDownItems.Add("Token Info", Nothing, AddressOf OnViewToken)
+        m.DropDownItems.Add("Windows", Nothing, AddressOf OnViewWindows)
+        m.DropDownItems.Add("Heap Blocks", Nothing, AddressOf OnViewHeap)
+        m.DropDownItems.Add("Named Pipes (system)", Nothing, AddressOf OnViewSystemPipes)
+        m.DropDownItems.Add("Environment Block", Nothing, AddressOf OnViewEnvironment)
+        m.DropDownItems.Add("Job / Container / PPL", Nothing, AddressOf OnViewSecurity)
+        m.DropDownItems.Add("Process Mitigations", Nothing, AddressOf OnViewMitigations)
+        m.DropDownItems.Add(New ToolStripSeparator())
+        m.DropDownItems.Add("Vectored Exception Handlers", Nothing, AddressOf OnVeh)
+        m.DropDownItems.Add("SEH Function Tables", Nothing, AddressOf OnSehTables)
+        m.DropDownItems.Add("Syscalls (SSN Table)", Nothing, AddressOf OnViewSyscalls)
+        Return m
+    End Function
+
+    Private Function BuildModulesMemoryMenu() As ToolStripMenuItem
+        Dim m As New ToolStripMenuItem("Modules && Memory")
+        m.DropDownItems.Add("Module Integrity Check", Nothing, AddressOf OnModuleIntegrity)
+        m.DropDownItems.Add("Dump Process (MiniDump)…", Nothing, AddressOf OnMiniDump)
+        Return m
+    End Function
+
+    Private Function BuildAnalyzeMenu() As ToolStripMenuItem
+        Dim m As New ToolStripMenuItem("Analyze")
+        m.DropDownItems.Add("Scan for Hooks (IAT / Inline)", Nothing, AddressOf OnScanHooks)
+        m.DropDownItems.Add("Scan For Malware Indicators", Nothing, AddressOf OnScanMalware)
+        m.DropDownItems.Add("Verify Signature (Authenticode)", Nothing, AddressOf OnVerifySignature)
+        m.DropDownItems.Add("Build Call Snippet", Nothing, AddressOf OnRunSnippet)
+        Return m
+    End Function
+
+    Private Function BuildCaptureTraceMenu() As ToolStripMenuItem
+        Dim m As New ToolStripMenuItem("Capture && Trace")
+        m.DropDownItems.Add("Debug Strings (OutputDebugString)", Nothing, AddressOf OnDebugStrings)
+        m.DropDownItems.Add("Live Network Trace (ETW)", Nothing, AddressOf OnLivePacketCapture)
+        m.DropDownItems.Add("Live API Tracer", Nothing, AddressOf OnLiveApiTracer)
+        m.DropDownItems.Add("Attach Debugger", Nothing, AddressOf OnAttachDebugger)
+        Return m
+    End Function
+
+    Private Function BuildInjectMenu() As ToolStripMenuItem
+        ' Arch tags reflect the target-process bitness each path currently
+        ' supports (assumes an x64 injector, which every practical build
+        ' of this tool is).  See the original comment in
+        ' Dgv1ContextMenu_Opening for the full breakdown.
+        Dim m As New ToolStripMenuItem("Inject")
+        m.DropDownItems.Add("Inject DLL (x86/x64 target)", Nothing, AddressOf OnInjectDll)
+        m.DropDownItems.Add("Inject DLL (Manual Map, x86/x64 target)", Nothing, AddressOf OnInjectDllManualMap)
+        m.DropDownItems.Add("Inject EXE (Spawn via target, x86/x64 target)", Nothing, AddressOf OnInjectExe)
+        m.DropDownItems.Add("Inject EXE (Parent spoof, x86/x64 target)", Nothing, AddressOf OnInjectExeParentSpoof)
+        m.DropDownItems.Add("Inject EXE (Thread hijack, x86/x64 target)", Nothing, AddressOf OnInjectExeThreadHijack)
+        m.DropDownItems.Add("Inject Shellcode (x86/x64 target)", Nothing, AddressOf OnInjectShellcode)
+        m.DropDownItems.Add("Process Hollowing (x86/x64 payload)", Nothing, AddressOf OnHollowProcess)
+        Return m
+    End Function
+
+    ' ── Common helpers ───────────────────────────────────────────────
+
+    Private Function ResolvePid() As Integer
+        If PidProvider Is Nothing Then Return -1
+        Dim pid = PidProvider.Invoke()
+        If pid <= 0 Then
+            AppUtils.Log("No process selected.")
+            Return -1
+        End If
+        Return pid
+    End Function
+
+    Private Function ResolveProcName() As String
+        If ProcNameProvider Is Nothing Then Return "Unknown"
+        Dim s = ProcNameProvider.Invoke()
+        Return If(String.IsNullOrWhiteSpace(s), "Unknown", s)
+    End Function
+
+    Private Function ResolveDebugLog() As Action(Of String)
+        Return If(DebugLog, AddressOf AppUtils.Log)
+    End Function
+
+    ' Reuse the caller's DisplayForm when it supplied one (DisplayForm's
+    ' own More... menu passes Me); otherwise spawn a fresh one positioned
+    ' relative to Owner.  This matches the pre-refactor behaviour: the
+    ' grid right-click opened a new form per action, DisplayForm's More
+    ' menu re-used the same window.
+    Private Function ObtainDisplayForm() As DisplayForm
+        If DisplayFormProvider IsNot Nothing Then
+            Dim f = DisplayFormProvider.Invoke()
+            If f IsNot Nothing Then Return f
+        End If
+
+        Dim nf As New DisplayForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Owner.Left + 60, Owner.Top - 100)
+        }
+        nf.Show()
+        Return nf
+    End Function
+
+    ' ── Handlers ─────────────────────────────────────────────────────
+
+    Private Sub OnSuspend(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.SuspendProcess(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnResume(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ResumeProcess(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnTerminate(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.TerminateProcess(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnSetPriority(priorityClass As UInteger, label As String)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.SetProcessPriority(pid, ResolveProcName(), priorityClass, label, Owner)
+    End Sub
+
+    Private Sub OnSetIoPriority(ioPriority As Integer, label As String)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.SetProcessIoPriority(pid, ResolveProcName(), ioPriority, label, Owner)
+    End Sub
+
+    Private Sub OnSetAffinity(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowAffinityDialog(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnViewToken(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewTokenInfo(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnViewWindows(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewWindowList(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnViewHeap(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewHeap(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnViewSystemPipes(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewSystemNamedPipes(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnViewEnvironment(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowEnvironmentBlock(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnViewSecurity(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowSecurityInfo(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnViewMitigations(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewMitigations(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnVeh(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().VectoredHandlersToDgv3(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnSehTables(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().SehTablesToDgv3(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnViewSyscalls(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowSyscallViewer(pid, Owner)
+    End Sub
+
+    Private Sub OnModuleIntegrity(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewModuleIntegrity(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnMiniDump(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowMiniDumpDialog(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnScanHooks(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewHookScan(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnVerifySignature(sender As Object, e As EventArgs)
+        Dim path As String = ""
+        If ExecutablePathProvider IsNot Nothing Then path = ExecutablePathProvider.Invoke()
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("No executable path available for the selected process.")
+            Return
+        End If
+        ProcessActions.ShowAuthenticodeInfo(path, ResolveProcName(), Owner)
+    End Sub
+
+    Private Async Sub OnScanMalware(sender As Object, e As EventArgs)
+        Dim path As String = ""
+        If ExecutablePathProvider IsNot Nothing Then path = ExecutablePathProvider.Invoke()
+
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
+            AppUtils.Log("No executable path available for the selected process.")
+            Return
+        End If
+
+        Await ProcessActions.ScanMalwareAtPath(path, Owner, ResolveDebugLog())
+    End Sub
+
+    Private Sub OnRunSnippet(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.RunSnippet(pid, Owner)
+    End Sub
+
+    Private Sub OnDebugStrings(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowDebugStringCapture(pid)
+    End Sub
+
+    Private Sub OnLivePacketCapture(sender As Object, e As EventArgs)
+        ' Live packet capture accepts PID 0 (system-wide) as a fallback,
+        ' but the menu always targets a specific process.
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowLivePacketCapture(pid, Owner)
+    End Sub
+
+    Private Sub OnLiveApiTracer(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowLiveApiTracer(pid, Owner)
+    End Sub
+
+    Private Sub OnAttachDebugger(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.AttachDebugger(pid, Owner)
+    End Sub
+
+    Private Sub OnInjectDll(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectDll(pid, ResolveProcName(), Owner, ResolveDebugLog())
+    End Sub
+
+    Private Sub OnInjectDllManualMap(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectDllManualMap(pid, ResolveProcName(), Owner, ResolveDebugLog())
+    End Sub
+
+    Private Sub OnInjectExe(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectExe(pid, ResolveProcName(), Owner, ResolveDebugLog())
+    End Sub
+
+    Private Sub OnInjectExeParentSpoof(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectExeParentSpoof(pid, ResolveProcName(), Owner, ResolveDebugLog())
+    End Sub
+
+    Private Sub OnInjectExeThreadHijack(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectExeThreadHijack(pid, ResolveProcName(), Owner, ResolveDebugLog())
+    End Sub
+
+    Private Sub OnInjectShellcode(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectShellcode(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnHollowProcess(sender As Object, e As EventArgs)
+        ' Hollowing spawns a new host from a picked EXE; PID is irrelevant.
+        ProcessActions.HollowProcess(Owner, ResolveDebugLog())
+    End Sub
+
+    Private Sub OnStolenHandles(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowStolenHandles(pid, Owner)
+    End Sub
+
+End Class

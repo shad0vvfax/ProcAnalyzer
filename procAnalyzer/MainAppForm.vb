@@ -34,24 +34,6 @@ Public Class MainAppForm
         End Try
     End Function
 
-    Private Sub TermProc(iProcId As Integer)
-        If Not VerifyProcExists(iProcId) Then
-            AppUtils.Log($"Process {iProcId} no longer exists")
-            Return
-        End If
-
-        Try
-            Using pProc As Process = Process.GetProcessById(iProcId)
-                pProc.Kill()
-                Dgv1.Rows.Remove(Dgv1.CurrentRow)
-                AppUtils.Log($"Process {iProcId} terminated successfully")
-            End Using
-        Catch ex As Exception
-            AppUtils.Log($"ERROR terminating process {iProcId}: {ex.Message}")
-
-        End Try
-    End Sub
-
     Private Async Sub EnumProcs()
 
         AppUtils.Log("=== EnumProcs START ===")
@@ -217,39 +199,12 @@ Public Class MainAppForm
         End Try
     End Sub
 
-    Private Sub Button3_Click(sender As Object, e As EventArgs) Handles ToolStripButtonTerminate.Click
-        Dim pid = CheckDgv1PidSelection()
-
-        If pid = -1 Then Return
-
-        Dim procName As String = Dgv1.CurrentRow.Cells(2).Value.ToString
-        Dim rResult As DialogResult = MessageBox.Show(Me, $"Terminate process:{vbCrLf}{vbCrLf}PID: {pid}{vbCrLf}Name: {procName}",
-                                                      "Confirm Process Termination", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
-        Select Case rResult
-            Case DialogResult.Yes
-                TermProc(pid)
-            Case Else
-                Exit Sub
-        End Select
-    End Sub
-
     Private Sub Button4_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFind.Click
         Dim sRet As String = AppUtils.FindInDgv(Dgv1)
         If Not String.IsNullOrEmpty(sRet) Then
             AppUtils.Log(sRet)
         End If
     End Sub
-
-    Private Function VerifyProcExists(pid As Integer) As Boolean
-        Try
-            Using testProc As Process = Process.GetProcessById(pid)
-                Return True
-            End Using
-        Catch
-            AppUtils.Log($"Process {pid} no longer exists")
-            Return False
-        End Try
-    End Function
 
     Public Sub DebugLog(msg As String)
         Try
@@ -407,6 +362,44 @@ Public Class MainAppForm
 
         AppUtils.Log("Right-click the process grid or child-form grids for more features.")
 
+        ' Extend the More... dropdown with the system-wide analysis
+        ' tools.  Inserting from code rather than editing the Designer
+        ' file so the ordering stays visible next to the click handlers
+        ' below and future additions don't require touching two files.
+        Dim moreIdx = ToolStripDropDownButtonMore.DropDownItems.IndexOf(ToolStripMenuItemJsonToHtml)
+        If moreIdx < 0 Then moreIdx = ToolStripDropDownButtonMore.DropDownItems.Count - 1
+
+        Dim sep As New ToolStripSeparator()
+        Dim miDrivers = New ToolStripMenuItem("Loaded Drivers")
+        AddHandler miDrivers.Click, Sub()
+                                        Dim f As New LoadedDriversForm() With {
+                                            .StartPosition = FormStartPosition.Manual,
+                                            .Location = New Point(Me.Left + 60, Me.Top - 100)
+                                        }
+                                        f.Show()
+                                    End Sub
+        Dim miAutoruns = New ToolStripMenuItem("Autoruns")
+        AddHandler miAutoruns.Click, Sub()
+                                         Dim f As New AutorunsForm() With {
+                                             .StartPosition = FormStartPosition.Manual,
+                                             .Location = New Point(Me.Left + 60, Me.Top - 100)
+                                         }
+                                         f.Show()
+                                     End Sub
+        Dim miHijack = New ToolStripMenuItem("DLL Hijack Scanner")
+        AddHandler miHijack.Click, Sub()
+                                       Dim f As New DllHijackScannerForm() With {
+                                           .StartPosition = FormStartPosition.Manual,
+                                           .Location = New Point(Me.Left + 60, Me.Top - 100)
+                                       }
+                                       f.Show()
+                                   End Sub
+
+        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 1, sep)
+        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 2, miDrivers)
+        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 3, miAutoruns)
+        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 4, miHijack)
+
         LogToolchainStatus()
 
     End Sub
@@ -464,51 +457,19 @@ Public Class MainAppForm
             Return
         End If
 
-        menu.Items.Add("Monitor Selected (Live)", Nothing, AddressOf Dgv1Menu_MonitorSelected)
-        menu.Items.Add("View Process Tree", Nothing, AddressOf Dgv1Menu_ViewProcessTree)
-        menu.Items.Add(New ToolStripSeparator())
-        menu.Items.Add("View Token Info", Nothing, AddressOf Dgv1Menu_ViewToken)
-        menu.Items.Add("View Windows", Nothing, AddressOf Dgv1Menu_ViewWindows)
-        menu.Items.Add("View Heap Blocks", Nothing, AddressOf Dgv1Menu_ViewHeap)
-        menu.Items.Add("View All Named Pipes (system)", Nothing, AddressOf Dgv1Menu_ViewSystemNamedPipes)
-        menu.Items.Add("Vectored Exception Handlers", Nothing, AddressOf Dgv1Menu_VehViewer)
-        menu.Items.Add("SEH Function Tables", Nothing, AddressOf Dgv1Menu_SehTables)
-        menu.Items.Add("Scan for Hooks (IAT / Inline)", Nothing, AddressOf Dgv1Menu_ScanHooks)
-        menu.Items.Add("View Syscalls (SSN Table)", Nothing, AddressOf Dgv1Menu_ViewSyscalls)
-        menu.Items.Add("Module Integrity Check", Nothing, AddressOf Dgv1Menu_ViewModuleIntegrity)
-        menu.Items.Add("View Process Mitigations", Nothing, AddressOf Dgv1Menu_ViewMitigations)
-        menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf Dgv1Menu_ScanMalware)
-        menu.Items.Add("Build Call Snippet", Nothing, AddressOf Dgv1Menu_RunSnippet)
-        menu.Items.Add(New ToolStripSeparator())
-        menu.Items.Add("Capture Debug Strings (OutputDebugString)", Nothing, AddressOf Dgv1Menu_DebugStrings)
-        menu.Items.Add("Live Network Trace (ETW)", Nothing, AddressOf Dgv1Menu_LivePacketCapture)
-        menu.Items.Add("Live API Tracer", Nothing, AddressOf Dgv1Menu_LiveApiTracer)
-        menu.Items.Add("Attach Debugger", Nothing, AddressOf Dgv1Menu_AttachDebugger)
-        menu.Items.Add(New ToolStripSeparator())
-        Dim injectMenu As New ToolStripMenuItem("Inject...")
-        ' Arch tags reflect the target-process bitness each path currently
-        ' supports (assumes an x64 injector, which every practical build of
-        ' this tool is):
-        '   (x64 target)     — path requires the target to be 64-bit.
-        '                       InjectDllEx uses ArchitecturesMatch, which
-        '                       ties to the injector's bitness.  Manual-map
-        '                       is unconditionally x64 (loader stub is x64
-        '                       only per InjectDllManualMap's guard).
-        '   (x86/x64 target) — path adapts to target bitness (WOW64 handled
-        '                       either via a separate 32-bit shellcode
-        '                       stub, differently-sized STARTUPINFO struct,
-        '                       or a local CreateProcess with no remote
-        '                       execution at all).
-        injectMenu.DropDownItems.Add("Inject DLL (x86/x64 target)", Nothing, AddressOf Dgv1Menu_InjectDll)
-        injectMenu.DropDownItems.Add("Inject DLL (Manual Map, x86/x64 target)", Nothing, AddressOf Dgv1Menu_InjectDllManualMap)
-        injectMenu.DropDownItems.Add("Inject EXE (Spawn via target, x86/x64 target)", Nothing, AddressOf Dgv1Menu_InjectExe)
-        injectMenu.DropDownItems.Add("Inject EXE (Parent spoof, x86/x64 target)", Nothing, AddressOf Dgv1Menu_InjectExeParentSpoof)
-        injectMenu.DropDownItems.Add("Inject EXE (Thread hijack, x86/x64 target)", Nothing, AddressOf Dgv1Menu_InjectExeThreadHijack)
-        injectMenu.DropDownItems.Add("Inject Shellcode (x86/x64 target)", Nothing, AddressOf Dgv1Menu_InjectShellcode)
-        injectMenu.DropDownItems.Add("Process Hollowing (x86/x64 payload)", Nothing, AddressOf Dgv1Menu_HollowProcess)
-        menu.Items.Add(injectMenu)
-        menu.Items.Add(New ToolStripSeparator())
-        menu.Items.Add("Stolen Handles", Nothing, AddressOf Dgv1Menu_StolenHandles)
+        Dim builder As New ProcMenuBuilder() With {
+            .Owner = Me,
+            .DebugLog = AddressOf DebugLog,
+            .PidProvider = AddressOf GetDgv1Pid,
+            .ProcNameProvider = Function() If(Dgv1.CurrentRow?.Cells(2)?.Value?.ToString(), "Unknown"),
+            .ExecutablePathProvider = Function() If(Dgv1.CurrentRow?.Cells(3)?.Value?.ToString(), ""),
+            .PrependItems = Sub(coll)
+                                coll.Add("Monitor Selected (Live)", Nothing, AddressOf Dgv1Menu_MonitorSelected)
+                                coll.Add("View Process Tree", Nothing, AddressOf Dgv1Menu_ViewProcessTree)
+                                coll.Add(New ToolStripSeparator())
+                            End Sub
+        }
+        builder.Build(menu.Items)
     End Sub
 
     Private Function GetDgv1Pid() As Integer
@@ -536,176 +497,6 @@ Public Class MainAppForm
         Dim pid = GetDgv1Pid()
         If pid = -1 Then Return
         ProcessActions.ShowProcessTree(pid, Me)
-    End Sub
-
-    Private Sub Dgv1Menu_ViewToken(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.ViewTokenInfo(pid).FireAndForget()
-    End Sub
-
-    Private Sub Dgv1Menu_ViewWindows(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.ViewWindowList(pid).FireAndForget()
-    End Sub
-
-    Private Sub Dgv1Menu_ViewHeap(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.ViewHeap(pid).FireAndForget()
-    End Sub
-
-    Private Sub Dgv1Menu_ViewSystemNamedPipes(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.ViewSystemNamedPipes(pid).FireAndForget()
-    End Sub
-
-    Private Sub Dgv1Menu_LivePacketCapture(sender As Object, e As EventArgs)
-        ProcessActions.ShowLivePacketCapture(GetDgv1Pid(), Me)
-    End Sub
-
-    Private Sub Dgv1Menu_PktMonCapture(sender As Object, e As EventArgs)
-        ProcessActions.ShowPktMonCapture(GetDgv1Pid(), Me)
-    End Sub
-
-    Private Sub Dgv1Menu_LiveApiTracer(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.ShowLiveApiTracer(pid, Me)
-    End Sub
-
-    Private Sub Dgv1Menu_VehViewer(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.VectoredHandlersToDgv3(pid).FireAndForget()
-    End Sub
-
-    Private Sub Dgv1Menu_SehTables(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.SehTablesToDgv3(pid).FireAndForget()
-    End Sub
-
-    Private Sub Dgv1Menu_ScanHooks(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.ViewHookScan(pid).FireAndForget()
-    End Sub
-
-    Private Sub Dgv1Menu_ViewSyscalls(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.ShowSyscallViewer(pid, Me)
-    End Sub
-
-    Private Sub Dgv1Menu_ViewModuleIntegrity(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.ViewModuleIntegrity(pid).FireAndForget()
-    End Sub
-
-    Private Sub Dgv1Menu_ViewMitigations(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        Dim f As New DisplayForm()
-        ShowChildForm(f)
-        f.ViewMitigations(pid).FireAndForget()
-    End Sub
-
-    ' The Stolen Handles dialog snapshots this PID as the plant destination
-    ' at open time (title bar shows it explicitly).  No DisplayForm is
-    ' spawned — the dialog stands alone with the process grid still active
-    ' behind it, so the analyst can keep picking new destinations.
-    Private Sub Dgv1Menu_StolenHandles(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.ShowStolenHandles(pid, Me)
-    End Sub
-
-    Private Sub Dgv1Menu_InjectShellcode(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.InjectShellcode(pid, If(Dgv1.CurrentRow.Cells(2).Value?.ToString(), "Unknown"), Me)
-    End Sub
-
-    Private Sub Dgv1Menu_AttachDebugger(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.AttachDebugger(pid, Me)
-    End Sub
-
-    Private Sub Dgv1Menu_DebugStrings(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.ShowDebugStringCapture(pid)
-    End Sub
-
-    Private Sub Dgv1Menu_RunSnippet(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.RunSnippet(pid, Me)
-    End Sub
-
-    Private Async Sub Dgv1Menu_ScanMalware(sender As Object, e As EventArgs)
-        If Dgv1.CurrentRow Is Nothing Then Return
-        Dim exePath = Dgv1.CurrentRow.Cells(3).Value?.ToString()
-        If String.IsNullOrWhiteSpace(exePath) OrElse Not System.IO.File.Exists(exePath) Then
-            AppUtils.Log("No executable path available for selected process.")
-            Return
-        End If
-        Await ProcessActions.ScanMalwareAtPath(exePath, Me, AddressOf DebugLog)
-    End Sub
-
-    Private Sub Dgv1Menu_InjectDll(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.InjectDll(pid, If(Dgv1.CurrentRow.Cells(2).Value?.ToString(), "Unknown"), Me, AddressOf DebugLog)
-    End Sub
-
-    Private Sub Dgv1Menu_InjectDllManualMap(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.InjectDllManualMap(pid, If(Dgv1.CurrentRow.Cells(2).Value?.ToString(), "Unknown"), Me, AddressOf DebugLog)
-    End Sub
-
-    Private Sub Dgv1Menu_InjectExe(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.InjectExe(pid, If(Dgv1.CurrentRow.Cells(2).Value?.ToString(), "Unknown"), Me, AddressOf DebugLog)
-    End Sub
-
-    Private Sub Dgv1Menu_InjectExeParentSpoof(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.InjectExeParentSpoof(pid, If(Dgv1.CurrentRow.Cells(2).Value?.ToString(), "Unknown"), Me, AddressOf DebugLog)
-    End Sub
-
-    Private Sub Dgv1Menu_InjectExeThreadHijack(sender As Object, e As EventArgs)
-        Dim pid = GetDgv1Pid()
-        If pid = -1 Then Return
-        ProcessActions.InjectExeThreadHijack(pid, If(Dgv1.CurrentRow.Cells(2).Value?.ToString(), "Unknown"), Me, AddressOf DebugLog)
-    End Sub
-
-    Private Sub Dgv1Menu_HollowProcess(sender As Object, e As EventArgs)
-        ProcessActions.HollowProcess(Me, AddressOf DebugLog)
     End Sub
 
     Private Sub ToolStripButtonPEInfo_Click(sender As Object, e As EventArgs) Handles ToolStripButtonPEInfo.Click

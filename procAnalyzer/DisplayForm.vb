@@ -134,40 +134,44 @@ Public Class DisplayForm
             .ToolTipText = "More actions... (current process)"
         }
 
-        tsdd.DropDownItems.Add("View Process Tree", Nothing, AddressOf ProcMenu_ViewProcessTree)
-        tsdd.DropDownItems.Add("View Token Info", Nothing, AddressOf ProcMenu_ViewToken)
-        tsdd.DropDownItems.Add("View Windows", Nothing, AddressOf ProcMenu_ViewWindows)
-        tsdd.DropDownItems.Add("View Heap Blocks", Nothing, AddressOf ProcMenu_ViewHeap)
-        tsdd.DropDownItems.Add("View All Named Pipes (system)", Nothing, AddressOf ProcMenu_ViewSystemNamedPipes)
-        tsdd.DropDownItems.Add("Vectored Exception Handlers", Nothing, AddressOf ProcMenu_VehViewer)
-        tsdd.DropDownItems.Add("SEH Function Tables", Nothing, AddressOf ProcMenu_SehTables)
-        tsdd.DropDownItems.Add("Scan for Hooks (IAT / Inline)", Nothing, AddressOf ProcMenu_ScanHooks)
-        tsdd.DropDownItems.Add("View Syscalls (SSN Table)", Nothing, AddressOf ProcMenu_ViewSyscalls)
-        tsdd.DropDownItems.Add("Module Integrity Check", Nothing, AddressOf ProcMenu_ModuleIntegrity)
-        tsdd.DropDownItems.Add("View Process Mitigations", Nothing, AddressOf ProcMenu_ViewMitigations)
-        tsdd.DropDownItems.Add("Scan For Malware Indicators", Nothing, AddressOf ProcMenu_ScanMalware)
-        tsdd.DropDownItems.Add("Build Call Snippet", Nothing, AddressOf ProcMenu_RunSnippet)
-        tsdd.DropDownItems.Add(New ToolStripSeparator())
-        tsdd.DropDownItems.Add("Capture Debug Strings (OutputDebugString)", Nothing, AddressOf ProcMenu_DebugStrings)
-        tsdd.DropDownItems.Add("Live Network Trace (ETW)", Nothing, AddressOf ProcMenu_LivePacketCapture)
-        tsdd.DropDownItems.Add("Live API Tracer", Nothing, AddressOf ProcMenu_LiveApiTracer)
-        tsdd.DropDownItems.Add("Attach Debugger", Nothing, AddressOf ProcMenu_AttachDebugger)
-        tsdd.DropDownItems.Add(New ToolStripSeparator())
-        Dim injectSubMenu As New ToolStripMenuItem("Inject...")
-        injectSubMenu.DropDownItems.Add("Inject DLL", Nothing, AddressOf ProcMenu_InjectDll)
-        injectSubMenu.DropDownItems.Add("Inject DLL (Manual Map)", Nothing, AddressOf ProcMenu_InjectDllManualMap)
-        injectSubMenu.DropDownItems.Add("Inject EXE (Spawn via target)", Nothing, AddressOf ProcMenu_InjectExe)
-        injectSubMenu.DropDownItems.Add("Inject EXE (Parent spoof)", Nothing, AddressOf ProcMenu_InjectExeParentSpoof)
-        injectSubMenu.DropDownItems.Add("Inject EXE (Thread hijack)", Nothing, AddressOf ProcMenu_InjectExeThreadHijack)
-        injectSubMenu.DropDownItems.Add("Inject Shellcode", Nothing, AddressOf ProcMenu_InjectShellcode)
-        injectSubMenu.DropDownItems.Add("Process Hollowing", Nothing, AddressOf ProcMenu_HollowProcess)
-        tsdd.DropDownItems.Add(injectSubMenu)
-        tsdd.DropDownItems.Add(New ToolStripSeparator())
-        tsdd.DropDownItems.Add("Stolen Handles", Nothing, AddressOf ProcMenu_StolenHandles)
+        Dim builder As New ProcMenuBuilder() With {
+            .Owner = Me,
+            .DebugLog = _log,
+            .PidProvider = Function() CurrentProcessId,
+            .ProcNameProvider = AddressOf GetCurrentProcName,
+            .DisplayFormProvider = Function() Me,
+            .ExecutablePathProvider = AddressOf ResolveScanTargetPath,
+            .PrependItems = Sub(coll)
+                                coll.Add("View Process Tree", Nothing, AddressOf ProcMenu_ViewProcessTree)
+                                coll.Add(New ToolStripSeparator())
+                            End Sub
+        }
+        builder.Build(tsdd.DropDownItems)
 
         Dim sepIdx As Integer = ToolStrip1.Items.IndexOf(ToolStripSeparator3)
         ToolStrip1.Items.Insert(sepIdx, tsdd)
     End Sub
+
+    ' Resolves the on-disk executable path the "Scan For Malware Indicators"
+    ' menu item should scan.  Prefers a currently-loaded PE file (the
+    ' operator's active investigation focus), falling back to the current
+    ' process's main module.  Returns "" when neither is available so the
+    ' builder can surface an actionable message.
+    Private Function ResolveScanTargetPath() As String
+        If Not String.IsNullOrEmpty(_peInfoPath) AndAlso IO.File.Exists(_peInfoPath) Then
+            Return _peInfoPath
+        End If
+        If CurrentProcessId > 0 Then
+            Try
+                Using proc = Process.GetProcessById(CurrentProcessId)
+                    Return If(proc.MainModule?.FileName, "")
+                End Using
+            Catch ex As Exception
+                AppUtils.Log($"Could not get executable path for PID {CurrentProcessId}: {ex.Message}")
+            End Try
+        End If
+        Return ""
+    End Function
 
     Private Sub Dgv2_MouseDown(sender As Object, e As MouseEventArgs)
         If e.Button = MouseButtons.Right Then
@@ -300,9 +304,11 @@ Public Class DisplayForm
             Case "Module"
                 menu.Items.Add("View Exported Functions", Nothing, AddressOf ViewExportedFunctionsFromDgv)
                 menu.Items.Add("View PE Info", Nothing, AddressOf ViewPeInfoFromDgv)
+                menu.Items.Add("Show TLS Callbacks", Nothing, AddressOf ModuleMenu_ShowTlsCallbacks)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Disassemble .text Section", Nothing, AddressOf DisassembleDotTextFromDgv)
                 menu.Items.Add("Open in Hex Editor", Nothing, AddressOf ViewAsHex)
+                menu.Items.Add("Diff Live vs On-Disk", Nothing, AddressOf ModuleMenu_DiffLiveVsDisk)
                 menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromModule)
                 menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ResolveApiHashForModuleFromDgv)
                 menu.Items.Add(New ToolStripSeparator())
@@ -352,6 +358,14 @@ Public Class DisplayForm
                 If hRow IsNot Nothing Then
                     Dim hType = If(hRow.Cells(1)?.Value?.ToString(), "")
                     Dim hName = If(hRow.Cells(3)?.Value?.ToString(), "")
+                    ' Offer "Resolve Object Name" only when Name is blank
+                    ' — no point re-querying for a row that already has
+                    ' one — and skip Process/Thread rows (their name is
+                    ' either always empty by design or already filled).
+                    If String.IsNullOrWhiteSpace(hName) AndAlso
+                       hType <> "" AndAlso hType <> "Process" AndAlso hType <> "Thread" Then
+                        menu.Items.Add("Resolve Object Name", Nothing, AddressOf HandleMenu_ResolveName)
+                    End If
                     If hType = "File" AndAlso Not String.IsNullOrWhiteSpace(hName) Then
                         menu.Items.Add(New ToolStripSeparator())
                         menu.Items.Add("Open In Explorer", Nothing, AddressOf HandleMenu_OpenInExplorer)
@@ -370,6 +384,8 @@ Public Class DisplayForm
                 menu.Items.Add("Highlight Anomalous RX Regions", Nothing, AddressOf MemRegMenu_HighlightAnomalousRx)
                 menu.Items.Add("Open Region In Hex Editor", Nothing, AddressOf ViewMemRegionAsHex)
                 menu.Items.Add("Dump Region To File", Nothing, AddressOf MemRegMenu_DumpToFile)
+                menu.Items.Add("Scan Region For Pattern…", Nothing, AddressOf MemRegMenu_ScanRegionForPattern)
+                menu.Items.Add("Scan All Executable Regions For Shellcode Prologues", Nothing, AddressOf MemRegMenu_ScanAllExecForShellcode)
                 Dim memRow = Dgv2.CurrentRow
                 If memRow IsNot Nothing Then
                     Dim prot = If(memRow.Cells("colProt").Value?.ToString(), "")
@@ -402,6 +418,7 @@ Public Class DisplayForm
                 menu.Items.Add("Resolve Start Address", Nothing, AddressOf ThreadMenu_ResolveStartAddr)
                 menu.Items.Add("Show Wait Chain", Nothing, AddressOf ThreadMenu_ShowWaitChain)
                 menu.Items.Add("Show SEH Chain", Nothing, AddressOf ThreadMenu_ShowSehChain)
+                menu.Items.Add("Dump Stack (Unwind)", Nothing, AddressOf ThreadMenu_DumpStack)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Suspend Thread", Nothing, AddressOf ThreadMenu_Suspend)
                 menu.Items.Add("Resume Thread", Nothing, AddressOf ThreadMenu_Resume)
@@ -418,7 +435,9 @@ Public Class DisplayForm
                     End If
                 End If
                 menu.Items.Add("Resolve Remote Host", Nothing, AddressOf ResolveRemoteHostFromDgv)
+                menu.Items.Add("Reverse DNS Lookup", Nothing, AddressOf NetworkMenu_ReverseDns)
                 menu.Items.Add("Lookup ISP / Location (ip-api.com)", Nothing, AddressOf LookupIpInfoFromDgv)
+                menu.Items.Add("Trace Route (tracert)", Nothing, AddressOf NetworkMenu_TraceRoute)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Close Connection", Nothing, AddressOf CloseAConnection)
 
@@ -5107,11 +5126,6 @@ Public Class DisplayForm
         ProcessActions.ShowProcessTree(CurrentProcessId, Me)
     End Sub
 
-    Private Sub ProcMenu_ViewToken(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ViewTokenInfo(CurrentProcessId).FireAndForget()
-    End Sub
-
     Private Sub TokenMenu_EnablePrivilege(sender As Object, e As EventArgs)
         TokenAdjustPrivilege(True)
     End Sub
@@ -5136,138 +5150,476 @@ Public Class DisplayForm
         End If
     End Sub
 
-    Private Sub ProcMenu_ViewWindows(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ViewWindowList(CurrentProcessId).FireAndForget()
-    End Sub
+    ' =========================================================================
+    ' Phase-8 view-specific handlers
+    ' =========================================================================
 
-    Private Sub ProcMenu_ViewHeap(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ViewHeap(CurrentProcessId).FireAndForget()
-    End Sub
-
-    Private Sub ProcMenu_ViewSystemNamedPipes(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ViewSystemNamedPipes(CurrentProcessId).FireAndForget()
-    End Sub
-
-    Private Sub ProcMenu_LivePacketCapture(sender As Object, e As EventArgs)
-        ProcessActions.ShowLivePacketCapture(CurrentProcessId, Me)
-    End Sub
-
-    Private Sub ProcMenu_PktMonCapture(sender As Object, e As EventArgs)
-        ProcessActions.ShowPktMonCapture(CurrentProcessId, Me)
-    End Sub
-
-    Private Sub ProcMenu_LiveApiTracer(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.ShowLiveApiTracer(CurrentProcessId, Me)
-    End Sub
-
-    Private Sub ProcMenu_VehViewer(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        VectoredHandlersToDgv3(CurrentProcessId).FireAndForget()
-    End Sub
-
-    Private Sub ProcMenu_SehTables(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        SehTablesToDgv3(CurrentProcessId).FireAndForget()
-    End Sub
-
-    Private Sub ProcMenu_ScanHooks(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ViewHookScan(CurrentProcessId).FireAndForget()
-    End Sub
-
-    Private Sub ProcMenu_ViewSyscalls(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.ShowSyscallViewer(CurrentProcessId, Me)
-    End Sub
-
-    Private Sub ProcMenu_ModuleIntegrity(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ViewModuleIntegrity(CurrentProcessId).FireAndForget()
-    End Sub
-
-    Private Sub ProcMenu_ViewMitigations(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ViewMitigations(CurrentProcessId).FireAndForget()
-    End Sub
-
-    ' The Stolen Handles dialog snapshots the DisplayForm's CurrentProcessId
-    ' at open time as the *plant destination*.  Opens even when we've stolen
-    ' nothing yet — the dialog just shows an empty grid, which itself is a
-    ' useful diagnostic ("did I actually steal that handle earlier?").
-    Private Sub ProcMenu_StolenHandles(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.ShowStolenHandles(CurrentProcessId, Me)
-    End Sub
-
-    Private Sub ProcMenu_AttachDebugger(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.AttachDebugger(CurrentProcessId, Me)
-    End Sub
-
-    Private Sub ProcMenu_DebugStrings(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.ShowDebugStringCapture(CurrentProcessId)
-    End Sub
-
-    Private Sub ProcMenu_RunSnippet(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.RunSnippet(CurrentProcessId, Me)
-    End Sub
-
-    Private Async Sub ProcMenu_ScanMalware(sender As Object, e As EventArgs)
-        Dim path As String = _peInfoPath
-        If String.IsNullOrEmpty(path) AndAlso CurrentProcessId > 0 Then
-            Try
-                Using proc = Process.GetProcessById(CurrentProcessId)
-                    path = proc.MainModule?.FileName
-                End Using
-            Catch ex As Exception
-                AppUtils.Log($"Could not get executable path for PID {CurrentProcessId}: {ex.Message}")
-            End Try
-        End If
-        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("No PE file available — open a process view or PE Info first.")
+    ' Module view: shows TLS directory callback RVAs (relative to module
+    ' base).  Malware regularly hides pre-EntryPoint execution here — a
+    ' non-empty list warrants attention.  Uses PeInspector.ParsePe against
+    ' the on-disk image; live-image TLS pointers can differ if a loader
+    ' rewrote them, but that's an edge case worth surfacing separately.
+    Private Sub ModuleMenu_ShowTlsCallbacks(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim modulePath = If(Dgv2.CurrentRow.Cells(1)?.Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
+            AppUtils.Log("TLS Callbacks: module path unavailable.")
             Return
         End If
-        Await ProcessActions.ScanMalwareAtPath(path, Me, _log)
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim pe As PeInspector.PeFileInfo = Nothing
+        Try
+            pe = PeInspector.ParsePe(modulePath)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Module: {modulePath}")
+        If pe Is Nothing OrElse Not pe.IsValidPe Then
+            sb.AppendLine("(Not a valid PE — nothing to report.)")
+        ElseIf pe.TlsDirectory Is Nothing Then
+            sb.AppendLine("(No TLS directory present.)")
+        ElseIf pe.TlsDirectory.CallbackRvas Is Nothing OrElse pe.TlsDirectory.CallbackRvas.Count = 0 Then
+            sb.AppendLine("(TLS directory present but no callback RVAs listed.)")
+        Else
+            sb.AppendLine($"TLS callback count: {pe.TlsDirectory.CallbackRvas.Count}")
+            sb.AppendLine()
+            For Each rva In pe.TlsDirectory.CallbackRvas
+                sb.AppendLine($"  0x{rva:X8}")
+            Next
+        End If
+
+        ShowValuePreviewPopup($"TLS Callbacks — {IO.Path.GetFileName(modulePath)}", sb.ToString())
     End Sub
 
-    Private Sub ProcMenu_InjectDll(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.InjectDll(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    ' Module view: dumps the module's live image bytes to a temp file
+    ' and opens both sides in HexDiffViewerForm.  Highlights inline
+    ' hooks and image-relocation drift.  The live read uses
+    ' PROCESS_VM_READ; unreadable pages inside the image produce a
+    ' shorter live snapshot but the diff still runs against what
+    ' landed.
+    Private Sub ModuleMenu_DiffLiveVsDisk(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim modulePath = If(Dgv2.CurrentRow.Cells(1)?.Value?.ToString(), "")
+        Dim baseText = If(Dgv2.CurrentRow.Cells(2)?.Value?.ToString(), "")
+        Dim sizeText = If(Dgv2.CurrentRow.Cells(3)?.Value?.ToString(), "")
+
+        If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
+            AppUtils.Log("Diff Live vs Disk: on-disk module path unavailable.")
+            Return
+        End If
+
+        Dim baseAddr As ULong = 0UL
+        Dim size As UInteger = 0UI
+        Dim baseClean = baseText.Trim()
+        If baseClean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then baseClean = baseClean.Substring(2)
+        If Not ULong.TryParse(baseClean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr) Then
+            AppUtils.Log($"Diff Live vs Disk: could not parse base address '{baseText}'.")
+            Return
+        End If
+        If Not UInteger.TryParse(sizeText, size) Then
+            AppUtils.Log($"Diff Live vs Disk: could not parse module size '{sizeText}'.")
+            Return
+        End If
+        If CurrentProcessId <= 0 Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim bytes As Byte()
+        Try
+            bytes = HandleEnumerator.ReadModuleImage(CUInt(CurrentProcessId), baseAddr, size)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        If bytes Is Nothing OrElse bytes.Length = 0 Then
+            AppUtils.Log($"Diff Live vs Disk: could not read module image at 0x{baseAddr:X} for PID {CurrentProcessId}.")
+            Return
+        End If
+
+        Dim tempPath = IO.Path.Combine(IO.Path.GetTempPath(),
+            $"{IO.Path.GetFileNameWithoutExtension(modulePath)}.live.{CurrentProcessId}.{DateTime.Now:HHmmss}.bin")
+        Try
+            IO.File.WriteAllBytes(tempPath, bytes)
+        Catch ex As Exception
+            AppUtils.Log($"Diff Live vs Disk: failed to write temp snapshot: {ex.Message}")
+            Return
+        End Try
+
+        Dim f As New HexDiffViewerForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadFiles(modulePath, tempPath)
+        AppUtils.Log($"Diff Live vs Disk: comparing {modulePath} against live snapshot ({bytes.Length:N0} bytes).")
     End Sub
 
-    Private Sub ProcMenu_InjectDllManualMap(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.InjectDllManualMap(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    ' Handle view: for a row with a blank Name cell, duplicate the source
+    ' handle and query ObjectNameInformation to fill it in.  Does not
+    ' modify the row on failure (some object types simply can't be named).
+    Private Sub HandleMenu_ResolveName(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing OrElse CurrentProcessId <= 0 Then Return
+        Dim hStr = If(Dgv2.CurrentRow.Cells(0)?.Value?.ToString(), "").Trim()
+        If hStr.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then hStr = hStr.Substring(2)
+        Dim hVal As Long
+        If Not Long.TryParse(hStr, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, hVal) Then
+            AppUtils.Log($"Resolve Object Name: could not parse handle '{hStr}'.")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim name = HandleEnumerator.QueryHandleName(CUInt(CurrentProcessId), hVal)
+        Me.Cursor = Cursors.Default
+
+        If String.IsNullOrWhiteSpace(name) Then
+            AppUtils.Log($"Resolve Object Name: no name available for handle 0x{hVal:X} in PID {CurrentProcessId}.")
+            Return
+        End If
+        Dgv2.CurrentRow.Cells(3).Value = name
+        AppUtils.Log($"Resolved handle 0x{hVal:X} → {name}")
     End Sub
 
-    Private Sub ProcMenu_InjectExe(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.InjectExe(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    ' MemRegion view: reads the selected region and scans for a user-
+    ' entered pattern (hex bytes with optional '??' wildcards, or ASCII
+    ' when quoted).  Matches are shown with their absolute VA.
+    Private Sub MemRegMenu_ScanRegionForPattern(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing OrElse CurrentProcessId <= 0 Then Return
+        Dim baseText = If(Dgv2.CurrentRow.Cells("colBase").Value?.ToString(), "").Trim()
+        Dim sizeText = If(Dgv2.CurrentRow.Cells("colSize").Value?.ToString(), "").Trim()
+        If baseText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then baseText = baseText.Substring(2)
+
+        Dim baseAddr As ULong = 0UL
+        If Not ULong.TryParse(baseText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr) Then
+            AppUtils.Log($"Scan Region: could not parse base '{baseText}'.")
+            Return
+        End If
+        Dim size As Integer = 0
+        Integer.TryParse(sizeText.Replace(",", ""), size)
+        If size <= 0 Then
+            Dim sClean = sizeText
+            If sClean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then sClean = sClean.Substring(2)
+            Integer.TryParse(sClean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, size)
+        End If
+        If size <= 0 Then
+            AppUtils.Log($"Scan Region: could not parse size '{sizeText}'.")
+            Return
+        End If
+
+        Dim pattern = Microsoft.VisualBasic.Interaction.InputBox(
+            "Pattern to scan for." & vbCrLf & vbCrLf &
+            "  • Hex bytes: 48 8B ?? 24  (?? = wildcard)" & vbCrLf &
+            "  • ASCII: enclose in double quotes:  ""kernel32""",
+            "Scan Region For Pattern", "")
+        If String.IsNullOrWhiteSpace(pattern) Then Return
+
+        Dim needle As Byte() = Nothing
+        Dim mask As Boolean() = Nothing
+        If Not ParseScanPattern(pattern, needle, mask) Then
+            AppUtils.Log("Scan Region: pattern parse failed.")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim regionBytes = HandleEnumerator.ReadModuleImage(CUInt(CurrentProcessId), baseAddr, CUInt(size))
+        Me.Cursor = Cursors.Default
+        If regionBytes Is Nothing OrElse regionBytes.Length = 0 Then
+            AppUtils.Log($"Scan Region: could not read {size:N0} bytes at 0x{baseAddr:X}.")
+            Return
+        End If
+
+        Dim matches As New List(Of Integer)
+        For i As Integer = 0 To regionBytes.Length - needle.Length
+            Dim ok = True
+            For j As Integer = 0 To needle.Length - 1
+                If mask(j) AndAlso regionBytes(i + j) <> needle(j) Then
+                    ok = False
+                    Exit For
+                End If
+            Next
+            If ok Then matches.Add(i)
+        Next
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Region base : 0x{baseAddr:X}")
+        sb.AppendLine($"Region size : {regionBytes.Length:N0} bytes")
+        sb.AppendLine($"Pattern     : {pattern}")
+        sb.AppendLine($"Matches     : {matches.Count}")
+        sb.AppendLine()
+        For Each off In matches.Take(500)
+            sb.AppendLine($"  VA 0x{baseAddr + CULng(off):X}   (offset +0x{off:X})")
+        Next
+        If matches.Count > 500 Then sb.AppendLine($"  ... and {matches.Count - 500} more.")
+        ShowValuePreviewPopup("Scan Region — Matches", sb.ToString())
     End Sub
 
-    Private Sub ProcMenu_InjectExeParentSpoof(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.InjectExeParentSpoof(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    Private Function ParseScanPattern(pattern As String, ByRef bytes As Byte(), ByRef mask As Boolean()) As Boolean
+        pattern = pattern.Trim()
+        If pattern.StartsWith("""") AndAlso pattern.EndsWith("""") AndAlso pattern.Length >= 2 Then
+            Dim s = pattern.Substring(1, pattern.Length - 2)
+            bytes = System.Text.Encoding.ASCII.GetBytes(s)
+            mask = Enumerable.Repeat(True, bytes.Length).ToArray()
+            Return bytes.Length > 0
+        End If
+        Dim toks = pattern.Split(New Char() {" "c, ","c, "-"c}, StringSplitOptions.RemoveEmptyEntries)
+        If toks.Length = 0 Then Return False
+        Dim bl As New List(Of Byte)
+        Dim ml As New List(Of Boolean)
+        For Each t In toks
+            If t = "??" OrElse t = "?" Then
+                bl.Add(0)
+                ml.Add(False)
+            Else
+                Dim b As Byte
+                If Not Byte.TryParse(t, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, b) Then
+                    Return False
+                End If
+                bl.Add(b)
+                ml.Add(True)
+            End If
+        Next
+        bytes = bl.ToArray()
+        mask = ml.ToArray()
+        Return True
+    End Function
+
+    ' MemRegion view: scans every currently-listed EXECUTE region for a
+    ' small library of well-known shellcode prologues.  Not exhaustive —
+    ' the goal is a low-false-positive hint at where handcrafted stubs
+    ' live, not a full YARA pass (which the Malware Scanner covers).
+    Private Sub MemRegMenu_ScanAllExecForShellcode(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then Return
+
+        Dim sigs = New(Label As String, Bytes As Byte(), Mask As Boolean())() {
+            ("MSFVenom stub (fc 48 83 e4 f0)",
+                New Byte() {&HFC, &H48, &H83, &HE4, &HF0},
+                New Boolean() {True, True, True, True, True}),
+            ("x64 std prologue (48 89 5C 24 ?? 48 83 EC ??)",
+                New Byte() {&H48, &H89, &H5C, &H24, 0, &H48, &H83, &HEC, 0},
+                New Boolean() {True, True, True, True, False, True, True, True, False}),
+            ("x64 alt prologue (4C 8B DC 48 83 EC)",
+                New Byte() {&H4C, &H8B, &HDC, &H48, &H83, &HEC},
+                New Boolean() {True, True, True, True, True, True}),
+            ("Syscall stub (4C 8B D1 B8 ?? ?? ?? ??)",
+                New Byte() {&H4C, &H8B, &HD1, &HB8, 0, 0, 0, 0},
+                New Boolean() {True, True, True, True, False, False, False, False}),
+            ("Direct-syscall stub (0F 05 C3)",
+                New Byte() {&HF, &H5, &HC3},
+                New Boolean() {True, True, True})
+        }
+
+        Dim hits As New List(Of String)
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            For Each row As DataGridViewRow In Dgv2.Rows
+                Dim prot = If(row.Cells("colProt").Value?.ToString(), "")
+                If Not prot.Contains("EXECUTE") Then Continue For
+
+                Dim baseText = If(row.Cells("colBase").Value?.ToString(), "").Trim()
+                If baseText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then baseText = baseText.Substring(2)
+                Dim sizeText = If(row.Cells("colSize").Value?.ToString(), "").Trim().Replace(",", "")
+                Dim baseAddr As ULong
+                Dim size As Integer
+                If Not ULong.TryParse(baseText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr) Then Continue For
+                If Not Integer.TryParse(sizeText, size) Then Continue For
+                If size <= 0 Then Continue For
+                If size > 8 * 1024 * 1024 Then Continue For
+
+                Dim bytes = HandleEnumerator.ReadModuleImage(CUInt(CurrentProcessId), baseAddr, CUInt(size))
+                If bytes Is Nothing OrElse bytes.Length = 0 Then Continue For
+
+                For Each sig In sigs
+                    For i As Integer = 0 To bytes.Length - sig.Bytes.Length
+                        Dim ok = True
+                        For j = 0 To sig.Bytes.Length - 1
+                            If sig.Mask(j) AndAlso bytes(i + j) <> sig.Bytes(j) Then
+                                ok = False
+                                Exit For
+                            End If
+                        Next
+                        If ok Then
+                            hits.Add($"  VA 0x{baseAddr + CULng(i):X}  ({sig.Label})")
+                            Exit For
+                        End If
+                    Next
+                Next
+            Next
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Scanned executable regions for {sigs.Length} shellcode signatures.")
+        sb.AppendLine($"Hits: {hits.Count}")
+        sb.AppendLine()
+        For Each h In hits.Take(500)
+            sb.AppendLine(h)
+        Next
+        If hits.Count > 500 Then sb.AppendLine($"  ... and {hits.Count - 500} more.")
+        ShowValuePreviewPopup("Shellcode Prologue Scan", sb.ToString())
     End Sub
 
-    Private Sub ProcMenu_InjectExeThreadHijack(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.InjectExeThreadHijack(CurrentProcessId, GetCurrentProcName(), Me, _log)
+    ' Network view: reverse DNS resolves an IP → hostname via the OS
+    ' resolver.  Runs async so the UI doesn't stall on unreachable DNS.
+    Private Sub NetworkMenu_ReverseDns(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr")?.Value?.ToString(), "").Trim()
+        If String.IsNullOrWhiteSpace(ip) OrElse ip = "—" Then
+            AppUtils.Log("Reverse DNS: no remote address.")
+            Return
+        End If
+        Dim ipOnly = ip
+        Dim colonIdx = ipOnly.LastIndexOf(":"c)
+        If colonIdx > 0 AndAlso ipOnly.IndexOf(":"c) = colonIdx Then
+            ipOnly = ipOnly.Substring(0, colonIdx)
+        End If
+
+        AppUtils.Log($"[DNS] Reverse-resolving {ipOnly}…")
+        Task.Run(Async Function()
+                     Try
+                         Dim entry = Await System.Net.Dns.GetHostEntryAsync(ipOnly)
+                         AppUtils.Log($"[DNS] {ipOnly} → {entry.HostName}")
+                     Catch ex As Exception
+                         AppUtils.Log($"[DNS] {ipOnly} → resolution failed ({ex.Message})")
+                     End Try
+                 End Function).FireAndForget()
     End Sub
 
-    Private Sub ProcMenu_InjectShellcode(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
-        ProcessActions.InjectShellcode(CurrentProcessId, GetCurrentProcName(), Me)
+    ' Network view: spawns tracert.exe against the remote IP and streams
+    ' its stdout to the log window.  Capped at -h 20 hops.
+    Private Sub NetworkMenu_TraceRoute(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr")?.Value?.ToString(), "").Trim()
+        If String.IsNullOrWhiteSpace(ip) OrElse ip = "—" Then
+            AppUtils.Log("Trace Route: no remote address.")
+            Return
+        End If
+        Dim ipOnly = ip
+        Dim colonIdx = ipOnly.LastIndexOf(":"c)
+        If colonIdx > 0 AndAlso ipOnly.IndexOf(":"c) = colonIdx Then
+            ipOnly = ipOnly.Substring(0, colonIdx)
+        End If
+
+        AppUtils.Log($"[TraceRoute] tracert -d -h 20 {ipOnly}")
+        Task.Run(Sub()
+                     Try
+                         Dim psi As New ProcessStartInfo("tracert.exe", $"-d -h 20 {ipOnly}") With {
+                             .UseShellExecute = False,
+                             .RedirectStandardOutput = True,
+                             .RedirectStandardError = True,
+                             .CreateNoWindow = True
+                         }
+                         Using p = Process.Start(psi)
+                             While Not p.StandardOutput.EndOfStream
+                                 Dim line = p.StandardOutput.ReadLine()
+                                 If Not String.IsNullOrEmpty(line) Then AppUtils.Log($"[TR] {line}")
+                             End While
+                             p.WaitForExit()
+                         End Using
+                     Catch ex As Exception
+                         AppUtils.Log($"[TraceRoute] failed: {ex.Message}")
+                     End Try
+                 End Sub).FireAndForget()
     End Sub
 
-    Private Sub ProcMenu_HollowProcess(sender As Object, e As EventArgs)
-        ProcessActions.HollowProcess(Me, _log)
+    ' Thread view: unwinds a target thread's stack via DbgHelp.
+    ' Opens a symbol session against the parent process, registers all
+    ' modules, and walks the thread's call stack.  Cleaner than the
+    ' debugger's Call Stack pane for a not-attached PID — pop it open,
+    ' see what a thread is doing, close it.
+    Private Sub ThreadMenu_DumpStack(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing OrElse CurrentProcessId <= 0 Then Return
+        Dim tidText = If(Dgv2.CurrentRow.Cells("colTID")?.Value?.ToString(), "").Trim()
+        Dim tid As UInteger
+        If Not UInteger.TryParse(tidText, tid) Then
+            AppUtils.Log($"Dump Stack: bad TID '{tidText}'.")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim frames As List(Of SymbolResolver.StackFrameInfo) = Nothing
+        Dim errMsg As String = ""
+        Try
+            Dim hProc As IntPtr = StackDump_OpenProcess(CurrentProcessId)
+            If hProc = IntPtr.Zero Then
+                errMsg = $"OpenProcess failed (Win32 err {Runtime.InteropServices.Marshal.GetLastWin32Error()})."
+            Else
+                Try
+                    Dim hSym = SymbolResolver.OpenSymbolSessionAndRegisterAll(hProc, CurrentProcessId, AddressOf AppUtils.Log)
+                    If hSym = IntPtr.Zero Then
+                        errMsg = "OpenSymbolSessionAndRegisterAll failed."
+                    Else
+                        Try
+                            Dim is32 As Boolean = StackDump_IsWow64(hProc)
+                            frames = SymbolResolver.WalkThreadStack(hSym, hProc, tid,
+                                                                    debugAction:=AddressOf AppUtils.Log,
+                                                                    is32:=is32)
+                        Finally
+                            SymbolResolver.CloseSymbolSession(hSym)
+                        End Try
+                    End If
+                Finally
+                    StackDump_CloseHandle(hProc)
+                End Try
+            End If
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Thread {tid} in PID {CurrentProcessId}")
+        sb.AppendLine()
+        If Not String.IsNullOrEmpty(errMsg) Then
+            sb.AppendLine($"(Walk failed: {errMsg})")
+        ElseIf frames Is Nothing OrElse frames.Count = 0 Then
+            sb.AppendLine("(No frames returned — thread may have unwound off the stack, or debug symbols were unavailable.)")
+        Else
+            For Each f In frames
+                Dim symText As String
+                If Not String.IsNullOrEmpty(f.SymbolName) Then
+                    symText = $"{f.SymbolName}+0x{f.SymbolDisplacement:X}"
+                ElseIf Not String.IsNullOrEmpty(f.ModuleShortName) Then
+                    symText = $"{f.ModuleShortName}+0x{(f.AddrPc - f.ModuleBase):X}"
+                Else
+                    symText = "?"
+                End If
+                sb.AppendLine($"  #{f.FrameIndex,2}  0x{f.AddrPc:X16}  {symText}")
+            Next
+        End If
+
+        ShowValuePreviewPopup($"Call Stack — TID {tid} (PID {CurrentProcessId})", sb.ToString())
     End Sub
+
+    Private Shared Function StackDump_OpenProcess(pid As Integer) As IntPtr
+        ' SymbolResolver's walker needs PROCESS_VM_READ (SymFunctionTableAccess64
+        ' reads unwind data from module .pdata) plus QUERY_INFORMATION for
+        ' module enumeration.  SUSPEND_RESUME isn't required — WalkThreadStack
+        ' calls OpenThread/SuspendThread separately.
+        Const PROCESS_QUERY_INFORMATION As UInteger = &H400UI
+        Const PROCESS_VM_READ_C As UInteger = &H10UI
+        Return StackDump_OpenProcessNative(PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ_C, False, CUInt(pid))
+    End Function
+
+    Private Shared Function StackDump_IsWow64(hProc As IntPtr) As Boolean
+        Dim w As Boolean = False
+        StackDump_IsWow64Native(hProc, w)
+        Return w
+    End Function
+
+    Private Shared Sub StackDump_CloseHandle(h As IntPtr)
+        If h <> IntPtr.Zero Then StackDump_CloseHandleNative(h)
+    End Sub
+
+    <Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint:="OpenProcess", SetLastError:=True)>
+    Private Shared Function StackDump_OpenProcessNative(access As UInteger, inherit As Boolean, pid As UInteger) As IntPtr
+    End Function
+
+    <Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint:="CloseHandle")>
+    Private Shared Function StackDump_CloseHandleNative(h As IntPtr) As Boolean
+    End Function
+
+    <Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint:="IsWow64Process", SetLastError:=True)>
+    Private Shared Function StackDump_IsWow64Native(hProc As IntPtr, ByRef isWow As Boolean) As Boolean
+    End Function
 
 End Class

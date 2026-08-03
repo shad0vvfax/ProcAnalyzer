@@ -2856,6 +2856,74 @@ Public Module HandleEnumerator
         End Try
     End Function
 
+    ' One-shot handle name resolver: duplicates the source handle into
+    ' the caller's process, queries ObjectNameInformation, closes the
+    ' duplicate.  Does NOT touch the stolen-handles cache — this is a
+    ' side-effect-free query, not a steal.  Returns "" when the name
+    ' can't be resolved (kernel-only object, hung file/pipe, source
+    ' process is protected, etc).
+    Public Function QueryHandleName(sourcePid As UInteger, sourceHandle As Long) As String
+        If sourceHandle = 0 OrElse sourceHandle = -1 Then Return ""
+
+        Dim hSource As IntPtr = OpenProcess(
+            PROCESS_DUP_HANDLE Or PROCESS_QUERY_LIMITED_INFORMATION,
+            False, sourcePid)
+        If hSource = IntPtr.Zero Then Return ""
+
+        Dim dup As IntPtr = IntPtr.Zero
+        Try
+            If Not DuplicateHandle(hSource, New IntPtr(sourceHandle),
+                                   GetCurrentProcess(), dup,
+                                   0UI, False, DUPLICATE_SAME_ACCESS) OrElse dup = IntPtr.Zero Then
+                Return ""
+            End If
+            Dim s = NtQueryObjectStringNonOwning(dup, CUInt(ObjectNameInformation))
+            Return If(s, "")
+        Catch
+            Return ""
+        Finally
+            If dup <> IntPtr.Zero Then CloseHandle(dup)
+            CloseHandle(hSource)
+        End Try
+    End Function
+
+    ' Reads a module's live image bytes from a target process.  Used by
+    ' the "Diff Live vs On-Disk" viewer to snapshot memory next to the
+    ' file so HexDiffViewerForm can render the differences.  Returns
+    ' Nothing on failure — the caller should already have the on-disk
+    ' size to know what to expect.
+    Public Function ReadModuleImage(pid As UInteger, baseAddress As ULong, size As UInteger) As Byte()
+        If size = 0UI Then Return Nothing
+        Dim h As IntPtr = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION,
+                                       False, pid)
+        If h = IntPtr.Zero Then Return Nothing
+        Try
+            Dim buf(CInt(size) - 1) As Byte
+            Dim got As IntPtr = IntPtr.Zero
+            ' ERROR_PARTIAL_COPY is acceptable — some pages inside a
+            ' module (unmapped debug section, discardable data) may not
+            ' be readable but the caller can still diff whatever landed.
+            ReadProcessMemory(h, New IntPtr(CLng(baseAddress)), buf, New IntPtr(CInt(size)), got)
+            If got.ToInt64() = 0 Then Return Nothing
+            If got.ToInt64() < size Then
+                Dim trimmed(CInt(got.ToInt64()) - 1) As Byte
+                Array.Copy(buf, trimmed, trimmed.Length)
+                Return trimmed
+            End If
+            Return buf
+        Finally
+            CloseHandle(h)
+        End Try
+    End Function
+
+    Private Const PROCESS_VM_READ As UInteger = &H10UI
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function ReadProcessMemory(hProc As IntPtr, baseAddr As IntPtr,
+                                       buffer As Byte(), size As IntPtr,
+                                       ByRef bytesRead As IntPtr) As Boolean
+    End Function
+
     ' ─────────────────────────────────────────────────────────────────────────
     ' Helper: synchronous NtQueryObject string query (NON-OWNING)
     ' Caller retains ownership of hObject and must close it later if needed.

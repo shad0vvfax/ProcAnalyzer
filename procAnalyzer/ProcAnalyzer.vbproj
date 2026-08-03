@@ -32,6 +32,7 @@
   <ItemGroup>
     <PackageReference Include="Iced" Version="1.21.0" />
     <PackageReference Include="WinForms.DataVisualization" Version="1.10.2" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="9.0.0" />
   </ItemGroup>
   <ItemGroup>
     <Import Include="Microsoft.VisualBasic" />
@@ -101,6 +102,14 @@
     <Compile Include="VehViewer.vb" />
     <Compile Include="SehViewer.vb" />
     <Compile Include="ProcessActions.vb" />
+    <Compile Include="ProcessControl.vb" />
+    <Compile Include="ProcessDumper.vb" />
+    <Compile Include="ProcessEnvironmentReader.vb" />
+    <Compile Include="ProcessSecurityInfo.vb" />
+    <Compile Include="LoadedDriversForm.vb" />
+    <Compile Include="AutorunsForm.vb" />
+    <Compile Include="DllHijackScannerForm.vb" />
+    <Compile Include="ProcMenuBuilder.vb" />
     <Compile Include="ProcessMonitorForm.vb" />
     <Compile Include="ProcessTreeForm.vb" />
     <Compile Include="XExeAndXDll.vb" />

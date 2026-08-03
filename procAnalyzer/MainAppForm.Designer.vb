@@ -34,7 +34,6 @@ Partial Class MainAppForm
         ToolStripButtonPEInfo = New ToolStripButton()
         ToolStripButtonHexView = New ToolStripButton()
         ToolStripSeparator2 = New ToolStripSeparator()
-        ToolStripButtonTerminate = New ToolStripButton()
         ToolStripButtonLaunch = New ToolStripButton()
         ToolStripButtonDebug = New ToolStripButton()
         ToolStripSeparator6 = New ToolStripSeparator()
@@ -64,7 +63,7 @@ Partial Class MainAppForm
         ' ToolStrip1
         ' 
         ToolStrip1.ImageScalingSize = New Size(24, 24)
-        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonEnumProcs, ToolStripSeparator1, ToolStripButtonShowModules, ToolStripButtonShowHandles, ToolStripButtonThreads, ToolStripButtonMemRegions, ToolStripButtonNetwork, ToolStripButtonPEInfo, ToolStripButtonHexView, ToolStripSeparator2, ToolStripButtonTerminate, ToolStripButtonLaunch, ToolStripButtonDebug, ToolStripSeparator6, ToolStripButtonFind, ToolStripButtonExportGrid, ToolStripSeparator3, ToolStripDropDownButtonMore})
+        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonEnumProcs, ToolStripSeparator1, ToolStripButtonShowModules, ToolStripButtonShowHandles, ToolStripButtonThreads, ToolStripButtonMemRegions, ToolStripButtonNetwork, ToolStripButtonPEInfo, ToolStripButtonHexView, ToolStripSeparator2, ToolStripButtonLaunch, ToolStripButtonDebug, ToolStripSeparator6, ToolStripButtonFind, ToolStripButtonExportGrid, ToolStripSeparator3, ToolStripDropDownButtonMore})
         ToolStrip1.Location = New Point(0, 0)
         ToolStrip1.Name = "ToolStrip1"
         ToolStrip1.Size = New Size(1511, 34)
@@ -150,15 +149,7 @@ Partial Class MainAppForm
         ' 
         ToolStripSeparator2.Name = "ToolStripSeparator2"
         ToolStripSeparator2.Size = New Size(6, 34)
-        ' 
-        ' ToolStripButtonTerminate
-        ' 
-        ToolStripButtonTerminate.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripButtonTerminate.ImageTransparentColor = Color.Magenta
-        ToolStripButtonTerminate.Name = "ToolStripButtonTerminate"
-        ToolStripButtonTerminate.Size = New Size(92, 29)
-        ToolStripButtonTerminate.Text = "Terminate"
-        ' 
+        '
         ' ToolStripButtonLaunch
         ' 
         ToolStripButtonLaunch.DisplayStyle = ToolStripItemDisplayStyle.Text
@@ -360,7 +351,6 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripButtonLaunch As ToolStripButton
     Friend WithEvents ToolStripButtonFind As ToolStripButton
     Friend WithEvents ToolStripSeparator2 As ToolStripSeparator
-    Friend WithEvents ToolStripButtonTerminate As ToolStripButton
     Friend WithEvents ToolStripSeparator3 As ToolStripSeparator
     Friend WithEvents TextBox1 As TextBox
     Friend WithEvents Dgv1 As DataGridView
