@@ -109,6 +109,8 @@
     <Compile Include="LoadedDriversForm.vb" />
     <Compile Include="AutorunsForm.vb" />
     <Compile Include="DllHijackScannerForm.vb" />
+    <Compile Include="EtwManifestSession.vb" />
+    <Compile Include="EtwProviderExplorerForm.vb" />
     <Compile Include="ProcMenuBuilder.vb" />
     <Compile Include="ProcessMonitorForm.vb" />
     <Compile Include="ProcessTreeForm.vb" />

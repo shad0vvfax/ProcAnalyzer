@@ -394,11 +394,20 @@ Public Class MainAppForm
                                        }
                                        f.Show()
                                    End Sub
+        Dim miEtw = New ToolStripMenuItem("ETW Provider Explorer")
+        AddHandler miEtw.Click, Sub()
+                                    Dim f As New EtwProviderExplorerForm() With {
+                                        .StartPosition = FormStartPosition.Manual,
+                                        .Location = New Point(Me.Left + 60, Me.Top - 100)
+                                    }
+                                    f.Show()
+                                End Sub
 
         ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 1, sep)
         ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 2, miDrivers)
         ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 3, miAutoruns)
         ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 4, miHijack)
+        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 5, miEtw)
 
         LogToolchainStatus()
 
