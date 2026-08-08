@@ -330,15 +330,28 @@ Friend Module ProcessActions
         flow.Controls.Add(cbIgnoreInaccessible)
         tbl.Controls.Add(flow, 0, 1)
 
-        Dim btnRow As New FlowLayoutPanel() With {
+        ' TableLayoutPanel with a stretcher first cell keeps the buttons
+        ' anchored to the right edge without the FlowLayoutPanel
+        ' AutoSize quirk that shifted them off-baseline in the earlier
+        ' build.  Uniform Margin on both buttons — an unset Margin
+        ' defaults to Padding(3,3,3,3) and would drop one button ~3px.
+        Dim btnRow As New TableLayoutPanel() With {
             .Dock = DockStyle.Fill,
-            .FlowDirection = FlowDirection.RightToLeft,
-            .AutoSize = True
+            .ColumnCount = 3,
+            .RowCount = 1,
+            .AutoSize = True,
+            .Margin = New Padding(0, 6, 0, 0)
         }
-        Dim btnOk As New Button() With {.Text = "Dump", .AutoSize = True, .DialogResult = DialogResult.OK}
-        Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(6, 0, 0, 0)}
-        btnRow.Controls.Add(btnCancel)
-        btnRow.Controls.Add(btnOk)
+        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        btnRow.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+
+        Dim btnOk As New Button() With {.Text = "Dump", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(0, 0, 6, 0)}
+        Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
+        btnRow.Controls.Add(New Label(), 0, 0)   ' spacer takes the 100%-percent column
+        btnRow.Controls.Add(btnOk, 1, 0)
+        btnRow.Controls.Add(btnCancel, 2, 0)
         tbl.Controls.Add(btnRow, 0, 2)
 
         dlg.AcceptButton = btnOk
