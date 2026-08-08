@@ -106,6 +106,7 @@
     <Compile Include="ProcessDumper.vb" />
     <Compile Include="ProcessEnvironmentReader.vb" />
     <Compile Include="ProcessSecurityInfo.vb" />
+    <Compile Include="SandboxLauncher.vb" />
     <Compile Include="LoadedDriversForm.vb" />
     <Compile Include="AutorunsForm.vb" />
     <Compile Include="DllHijackScannerForm.vb" />

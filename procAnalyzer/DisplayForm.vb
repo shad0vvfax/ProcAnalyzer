@@ -703,7 +703,7 @@ Public Class DisplayForm
         dgv.Columns.Add(New DataGridViewTextBoxColumn() With {
         .Name = "colValue",
         .HeaderText = "String",
-        .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+        .Width = 500,
         .SortMode = DataGridViewColumnSortMode.Programmatic
     })
         tbl.Controls.Add(dgv, 0, 1)
@@ -1274,7 +1274,7 @@ Public Class DisplayForm
         Dim colHandle As New DataGridViewTextBoxColumn With {.HeaderText = "Handle", .ReadOnly = True, .Width = 125}
         Dim colType As New DataGridViewTextBoxColumn With {.HeaderText = "Type", .ReadOnly = True, .Width = 175}
         Dim colAccess As New DataGridViewTextBoxColumn With {.HeaderText = "Access", .ReadOnly = True, .Width = 100}
-        Dim colName As New DataGridViewTextBoxColumn With {.HeaderText = "Name", .ReadOnly = True, .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill}
+        Dim colName As New DataGridViewTextBoxColumn With {.HeaderText = "Name", .ReadOnly = True, .Width = 500}
 
         Me.Dgv2.Columns.AddRange(New DataGridViewColumn() {colHandle, colType, colAccess, colName})
 
@@ -1623,7 +1623,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
             .Name = "colValue",
             .HeaderText = "Value",
-            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+            .Width = 500,
             .ReadOnly = True
         })
 
@@ -1730,7 +1730,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
             .Name = "colData",
             .HeaderText = $"Data ({memPrevDataType})",
-            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+            .Width = 500,
             .ReadOnly = True
         })
 
@@ -2536,7 +2536,7 @@ Public Class DisplayForm
         Dim colFunc = New DataGridViewTextBoxColumn With {
                 .HeaderText = "Function Name",
                 .ReadOnly = True,
-                .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+                .Width = 500
             }
 
         Dim colRVA = New DataGridViewTextBoxColumn With {
@@ -2640,7 +2640,7 @@ Public Class DisplayForm
         Dim colFunc = New DataGridViewTextBoxColumn With {
                 .HeaderText = "Function Name",
                 .ReadOnly = True,
-                .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+                .Width = 500
             }
         Dim colRVA = New DataGridViewTextBoxColumn With {
                 .HeaderText = "RVA",
@@ -3440,7 +3440,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
             .Name = "colNote", .HeaderText = "Note",
             .MinimumWidth = 200,
-            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+            .Width = 500})
 
         Me.Cursor = Cursors.WaitCursor
         Try
@@ -3752,7 +3752,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Clear()
         Me.Dgv2.Rows.Clear()
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .Width = 260})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .Width = 500})
 
         Me.Cursor = Cursors.WaitCursor
         Try
@@ -3805,7 +3805,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Clear()
         Me.Dgv2.Rows.Clear()
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colField", .HeaderText = "Field", .Width = 200})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .Width = 500})
 
         Me.Cursor = Cursors.WaitCursor
         Try
@@ -3893,7 +3893,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Clear()
         Me.Dgv2.Rows.Clear()
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colField", .HeaderText = "Field", .Width = 240})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .Width = 500})
 
         Me.Cursor = Cursors.WaitCursor
         Try
@@ -3963,7 +3963,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPolicy", .HeaderText = "Policy", .Width = 220})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colRaw", .HeaderText = "Raw Flags", .Width = 100})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDecoded", .HeaderText = "Decoded", .Width = 320})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNotes", .HeaderText = "Notes", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNotes", .HeaderText = "Notes", .Width = 500})
 
         Me.Cursor = Cursors.WaitCursor
         Try
@@ -4032,7 +4032,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNode", .HeaderText = "Node VA", .Width = 150})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colEnc", .HeaderText = "Encoded", .Width = 150})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDec", .HeaderText = "Decoded Handler", .Width = 150})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colWhere", .HeaderText = "Location", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colWhere", .HeaderText = "Location", .Width = 500})
 
         Me.Cursor = Cursors.WaitCursor
         Try
@@ -4128,7 +4128,7 @@ Public Class DisplayForm
             .Name = "colWhere",
             .HeaderText = "Backing",
             .MinimumWidth = 320,
-            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+            .Width = 500
         })
 
         Me.Cursor = Cursors.WaitCursor

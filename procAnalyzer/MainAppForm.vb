@@ -3,6 +3,11 @@ Imports System.Threading.Tasks
 
 Public Class MainAppForm
 
+    ' Sandbox launch controls — added to ToolStrip1 at runtime rather than in
+    ' the Designer so ordering stays visible next to the launch handler below.
+    Private _cboSandboxLevel As ToolStripComboBox
+    Private _btnKillOnClose As ToolStripButton
+
     Sub RestartAsAdmin()
         Dim exeName = Process.GetCurrentProcess().MainModule?.FileName
         If String.IsNullOrEmpty(exeName) Then Return
@@ -187,11 +192,17 @@ Public Class MainAppForm
                 Return
             End If
 
-            Dim result As Integer = LaunchProc(exePath, args)
-            If result = -1 Then
-                AppUtils.Log("Failed to launch process. See debug log for details.")
+            Dim opts As New SandboxLauncher.LaunchOptions With {
+                .Level = CType(_cboSandboxLevel.SelectedIndex, SandboxLauncher.SandboxLevel),
+                .KillOnClose = _btnKillOnClose.Checked
+            }
+            Dim launchResult = SandboxLauncher.Launch(exePath, args, opts)
+            If Not launchResult.Success Then
+                AppUtils.Log($"Failed to launch [{opts.Level}]: {launchResult.Message}")
             Else
-                AppUtils.Log($"Process launched successfully with PID {result}")
+                Dim tag = If(opts.Level = SandboxLauncher.SandboxLevel.None, "",
+                              $" [{opts.Level}{If(opts.KillOnClose, "+kill-on-close", "")}]")
+                AppUtils.Log($"Process launched successfully with PID {launchResult.Pid}{tag}")
             End If
 
         Catch ex As Exception
@@ -361,6 +372,32 @@ Public Class MainAppForm
         Dgv1.ContextMenuStrip = dgv1Menu
 
         AppUtils.Log("Right-click the process grid or child-form grids for more features.")
+
+        ' Insert sandbox controls right after the Launch button.  Order in
+        ' the strip: [Launch] [Sandbox: <combo>] [Kill on Close].
+        _cboSandboxLevel = New ToolStripComboBox() With {
+            .Name = "cboSandboxLevel",
+            .DropDownStyle = ComboBoxStyle.DropDownList,
+            .AutoSize = False,
+            .Width = 130,
+            .ToolTipText = "Sandbox level applied to the next Launch"
+        }
+        _cboSandboxLevel.Items.AddRange(New Object() {
+            "Normal", "Low IL", "Untrusted IL", "Restricted", "AppContainer"
+        })
+        _cboSandboxLevel.SelectedIndex = 0
+
+        _btnKillOnClose = New ToolStripButton() With {
+            .Name = "btnKillOnClose",
+            .Text = "Kill on Close",
+            .DisplayStyle = ToolStripItemDisplayStyle.Text,
+            .CheckOnClick = True,
+            .ToolTipText = "Bind child to a Job Object so it dies when ProcAnalyzer exits"
+        }
+
+        Dim launchIdx = ToolStrip1.Items.IndexOf(ToolStripButtonLaunch)
+        ToolStrip1.Items.Insert(launchIdx + 1, _cboSandboxLevel)
+        ToolStrip1.Items.Insert(launchIdx + 2, _btnKillOnClose)
 
         ' Extend the More... dropdown with the system-wide analysis
         ' tools.  Inserting from code rather than editing the Designer
