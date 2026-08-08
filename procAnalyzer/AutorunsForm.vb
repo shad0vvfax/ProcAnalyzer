@@ -1,11 +1,12 @@
 Option Strict Off
 Option Infer On
 
-Imports System.Diagnostics
 Imports System.IO
+Imports System.Runtime.InteropServices
 Imports System.ServiceProcess
 Imports System.Text
 Imports System.Threading.Tasks
+Imports System.Xml.Linq
 Imports Microsoft.Win32
 
 ' Autoruns-lite — surfaces the standard persistence surfaces Sysinternals
@@ -20,7 +21,8 @@ Imports Microsoft.Win32
 '   AppInit_DLLs (HKLM)
 '   IFEO\Debugger (per-exe hijacks)
 '   Services (auto-start only, via System.ServiceProcess)
-'   Scheduled Tasks (via `schtasks /query /fo csv /nh /v`)
+'   Scheduled Tasks (via %WINDIR%\System32\Tasks XML — resolves both
+'                    Exec and ComHandler action types)
 '   Startup Folders (common + per-user)
 '
 ' Not covered (would need shell-extension COM interop or kernel probes):
@@ -32,6 +34,7 @@ Public Class AutorunsForm
     Private ReadOnly _dgv As DataGridView
     Private ReadOnly _lblStatus As Label
     Private ReadOnly _btnRefresh As Button
+    Private ReadOnly _btnExport As Button
     Private ReadOnly _txtFilter As TextBox
     Private _rows As New List(Of AutorunRow)
 
@@ -88,6 +91,9 @@ Public Class AutorunsForm
         _btnRefresh = New Button() With {.Text = "Refresh", .AutoSize = True}
         AddHandler _btnRefresh.Click, Sub() LoadAsync().FireAndForget()
         btnRow.Controls.Add(_btnRefresh)
+        _btnExport = New Button() With {.Text = "Export…", .AutoSize = True}
+        AddHandler _btnExport.Click, AddressOf OnExport
+        btnRow.Controls.Add(_btnExport)
         tbl.Controls.Add(btnRow, 0, 3)
 
         AddHandler Me.Shown, Sub(s, e) LoadAsync().FireAndForget()
@@ -95,6 +101,7 @@ Public Class AutorunsForm
 
     Private Async Function LoadAsync() As Task
         _btnRefresh.Enabled = False
+        _btnExport.Enabled = False
         Me.Cursor = Cursors.WaitCursor
         _dgv.Rows.Clear()
         _rows.Clear()
@@ -106,6 +113,7 @@ Public Class AutorunsForm
             _lblStatus.Text = $"Failed: {ex.Message}"
             Me.Cursor = Cursors.Default
             _btnRefresh.Enabled = True
+            _btnExport.Enabled = True
             Return
         End Try
 
@@ -114,7 +122,31 @@ Public Class AutorunsForm
 
         Me.Cursor = Cursors.Default
         _btnRefresh.Enabled = True
+        _btnExport.Enabled = True
     End Function
+
+    Private Sub OnExport(sender As Object, e As EventArgs)
+        If _dgv.RowCount = 0 Then
+            AppUtils.Log("Autoruns: nothing to export.")
+            Return
+        End If
+        Using sfd As New SaveFileDialog() With {
+            .Title = "Export Autoruns",
+            .Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*",
+            .DefaultExt = "json",
+            .FileName = $"autoruns_{DateTime.Now:yyyyMMdd_HHmmss}.json",
+            .OverwritePrompt = True,
+            .AddExtension = True
+        }
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            Me.Cursor = Cursors.WaitCursor
+            Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
+            Me.Cursor = Cursors.Default
+            AppUtils.Log(If(ok,
+                $"Exported {_dgv.RowCount} row(s) to {sfd.FileName}",
+                $"Export failed writing {sfd.FileName}"))
+        End Using
+    End Sub
 
     Private Sub Repopulate()
         _dgv.Rows.Clear()
@@ -188,13 +220,21 @@ Public Class AutorunsForm
                 If rk IsNot Nothing Then
                     Dim v = TryCast(rk.GetValue("AppInit_DLLs", ""), String)
                     If Not String.IsNullOrEmpty(v) Then
-                        rows.Add(New AutorunRow With {
-                            .Category = "AppInit_DLLs",
-                            .Source = "HKLM\...\Windows",
-                            .Name = "AppInit_DLLs",
-                            .Command = v,
-                            .Signer = ""
-                        })
+                        ' Value data is a space/comma/semicolon delimited list of DLLs.
+                        ' Emit one row per DLL so each gets its own signature check —
+                        ' the whole point of surfacing AppInit_DLLs is spotting an
+                        ' unsigned or unexpected loader in the list.
+                        For Each dll In v.Split({" "c, ","c, ";"c}, StringSplitOptions.RemoveEmptyEntries)
+                            Dim d = dll.Trim().Trim(""""c)
+                            If String.IsNullOrEmpty(d) Then Continue For
+                            rows.Add(New AutorunRow With {
+                                .Category = "AppInit_DLLs",
+                                .Source = "HKLM\...\Windows",
+                                .Name = "AppInit_DLLs",
+                                .Command = d,
+                                .Signer = SigFor(sigCache, d)
+                            })
+                        Next
                     End If
                     Dim loadOn = CInt(rk.GetValue("LoadAppInit_DLLs", 0))
                     If loadOn <> 0 Then
@@ -266,20 +306,14 @@ Public Class AutorunsForm
         Catch
         End Try
 
-        ' Scheduled Tasks — schtasks CSV output.  Verbose (/v) so we get
-        ' Author, LastRunTime, task-to-run all in one pass.  We surface
-        ' the Task Name (col 1) and Task To Run (col ~8 depending on
-        ' locale).  Non-English Windows shifts column headers by name;
-        ' we pin by column INDEX after splitting the header line.
+        ' Scheduled Tasks — read %WINDIR%\System32\Tasks XML directly.
+        ' schtasks.exe /query flattens IComHandlerAction tasks to the
+        ' literal string "COM handler" with no CLSID, losing the only
+        ' useful field.  The on-disk XML has the ClassId which we can
+        ' resolve through HKCR\CLSID\{...}\InprocServer32 to a real
+        ' DLL/EXE path and then hand to Authenticode.
         Try
-            Dim taskRows = RunSchtasks()
-            rows.AddRange(taskRows.Select(Function(t) New AutorunRow With {
-                .Category = "Scheduled Task",
-                .Source = t.Path,
-                .Name = t.Name,
-                .Command = t.Action,
-                .Signer = SigFor(sigCache, ExtractExeFromCommand(t.Action))
-            }))
+            CollectScheduledTasks(rows, sigCache)
         Catch
         End Try
 
@@ -291,13 +325,36 @@ Public Class AutorunsForm
             If String.IsNullOrEmpty(folder.Item2) OrElse Not Directory.Exists(folder.Item2) Then Continue For
             Try
                 For Each f In Directory.EnumerateFiles(folder.Item2, "*", SearchOption.TopDirectoryOnly)
+                    Dim fileName = Path.GetFileName(f)
+                    ' desktop.ini is folder-view metadata Explorer drops in any
+                    ' folder with a custom icon/view — not a startup entry.
+                    ' Hidden files land here for similar reasons.
+                    If String.Equals(fileName, "desktop.ini", StringComparison.OrdinalIgnoreCase) Then Continue For
+                    Try
+                        If (File.GetAttributes(f) And FileAttributes.Hidden) <> 0 Then Continue For
+                    Catch
+                    End Try
+
+                    Dim isLnk = f.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
                     Dim target = ResolveShortcutTarget(f)
+                    Dim commandStr As String
+                    Dim signerStr As String
+                    If isLnk AndAlso String.IsNullOrEmpty(target) Then
+                        ' Signing the .lnk itself just yields 0x800B0003
+                        ' (TRUST_E_SUBJECT_FORM_UNKNOWN) — Authenticode doesn't
+                        ' cover shortcut files.  Say so directly instead.
+                        commandStr = f
+                        signerStr = "<shortcut target unresolved>"
+                    Else
+                        commandStr = If(String.IsNullOrEmpty(target), f, target)
+                        signerStr = SigFor(sigCache, commandStr)
+                    End If
                     rows.Add(New AutorunRow With {
                         .Category = folder.Item1,
                         .Source = folder.Item2,
-                        .Name = Path.GetFileName(f),
-                        .Command = If(String.IsNullOrEmpty(target), f, target),
-                        .Signer = SigFor(sigCache, If(String.IsNullOrEmpty(target), f, target))
+                        .Name = fileName,
+                        .Command = commandStr,
+                        .Signer = signerStr
                     })
                 Next
             Catch
@@ -372,8 +429,9 @@ Public Class AutorunsForm
         If cache.TryGetValue(key, val) Then Return val
         Dim sig As String = ""
         Try
-            If File.Exists(path) Then
-                Dim r = MalwareScanner.CheckAuthenticode(path)
+            Dim resolved = ResolvePathForCheck(path)
+            If Not String.IsNullOrEmpty(resolved) AndAlso File.Exists(resolved) Then
+                Dim r = MalwareScanner.CheckAuthenticode(resolved)
                 sig = r.SignatureStatus
                 If Not String.IsNullOrEmpty(r.SignerSubject) Then
                     sig &= $" — {r.SignerSubject}"
@@ -388,105 +446,306 @@ Public Class AutorunsForm
         Return sig
     End Function
 
-    ' schtasks /query CSV parse.  Returns (task path, name, action).
-    Private Shared Function RunSchtasks() As List(Of (Path As String, Name As String, Action As String))
-        Dim list As New List(Of (String, String, String))
-        Try
-            Dim psi As New ProcessStartInfo("schtasks.exe", "/query /fo csv /v /nh") With {
-                .UseShellExecute = False,
-                .RedirectStandardOutput = True,
-                .RedirectStandardError = True,
-                .CreateNoWindow = True
-            }
-            Using p = Process.Start(psi)
-                Dim stdout = p.StandardOutput.ReadToEnd()
-                p.WaitForExit(30000)
-                ' Each line is a CSV row.  Columns per Microsoft's
-                ' documented order include "TaskName" (0) and "Task To Run" (8).
-                For Each line In stdout.Split({vbCrLf, vbLf}, StringSplitOptions.RemoveEmptyEntries)
-                    Dim cols = ParseCsvLine(line)
-                    If cols.Count < 9 Then Continue For
-                    Dim name = cols(0)
-                    Dim action = cols(8)
-                    If String.IsNullOrWhiteSpace(name) OrElse name.StartsWith("TaskName", StringComparison.OrdinalIgnoreCase) Then Continue For
-                    ' Split "\Path\Name" for a cleaner display.
-                    Dim taskPath = name
-                    Dim taskName = name
-                    Dim slash = name.LastIndexOf("\"c)
-                    If slash >= 0 Then
-                        taskPath = name.Substring(0, slash + 1)
-                        taskName = name.Substring(slash + 1)
-                    End If
-                    list.Add((taskPath, taskName, action))
+    ' Turn a registry-flavoured path into something File.Exists can answer.
+    ' Handles four shapes that .NET's Path APIs choke on:
+    '   \??\C:\...           — object-manager prefix used in ImagePath / native
+    '   \SystemRoot\...      — kernel-loader shorthand for %SystemRoot%
+    '   system32\foo.sys     — drive-less relative, historically resolved to %WINDIR%
+    '   explorer.exe         — bare filename, resolved via System32 / SysWOW64 /
+    '                          Windows / PATH the same way LoadLibrary would
+    Private Shared Function ResolvePathForCheck(raw As String) As String
+        If String.IsNullOrWhiteSpace(raw) Then Return ""
+        Dim p = raw.Trim()
+
+        If p.StartsWith("\??\") Then p = p.Substring(4)
+
+        If p.StartsWith("\SystemRoot\", StringComparison.OrdinalIgnoreCase) Then
+            p = "%SystemRoot%\" & p.Substring("\SystemRoot\".Length)
+        ElseIf p.StartsWith("SystemRoot\", StringComparison.OrdinalIgnoreCase) Then
+            p = "%SystemRoot%\" & p.Substring("SystemRoot\".Length)
+        End If
+
+        p = ExpandEnvVars(p)
+
+        ' Drive-less relative like "system32\svchost.exe" — services registry
+        ' commonly stores ImagePath that way for in-box binaries.
+        If Not Path.IsPathRooted(p) AndAlso p.IndexOf("\"c) >= 0 Then
+            Dim winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
+            If Not String.IsNullOrEmpty(winDir) Then p = Path.Combine(winDir, p)
+        End If
+
+        If File.Exists(p) Then Return p
+
+        ' Bare filename fallback — mimics KnownDLLs / LoadLibrary lookup order
+        ' well enough for Winlogon\Shell = "explorer.exe" and similar.
+        If p.IndexOf("\"c) < 0 AndAlso p.IndexOf("/"c) < 0 Then
+            Dim onPath = ResolveOnSearchPath(p)
+            If Not String.IsNullOrEmpty(onPath) Then Return onPath
+        End If
+
+        Return p
+    End Function
+
+    Private Shared Function ResolveOnSearchPath(name As String) As String
+        Dim withExt As Boolean = Path.HasExtension(name)
+        Dim dirs As New List(Of String) From {
+            Environment.GetFolderPath(Environment.SpecialFolder.System),
+            Environment.GetFolderPath(Environment.SpecialFolder.SystemX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows)
+        }
+        Dim pathEnv = Environment.GetEnvironmentVariable("PATH")
+        If Not String.IsNullOrEmpty(pathEnv) Then
+            For Each d In pathEnv.Split(";"c)
+                Dim t = d.Trim()
+                If Not String.IsNullOrEmpty(t) Then dirs.Add(t)
+            Next
+        End If
+
+        For Each folder In dirs
+            If String.IsNullOrEmpty(folder) Then Continue For
+            Try
+                If withExt Then
+                    Dim c = Path.Combine(folder, name)
+                    If File.Exists(c) Then Return c
+                Else
+                    For Each ext In New String() {".exe", ".dll"}
+                        Dim c = Path.Combine(folder, name & ext)
+                        If File.Exists(c) Then Return c
+                    Next
+                End If
+            Catch
+            End Try
+        Next
+        Return ""
+    End Function
+
+    ' Walk %WINDIR%\System32\Tasks, parse each task's XML, and emit one
+    ' row per Action.  Some subfolders (or individual task files) are
+    ' ACL'd against non-elevated readers; enumeration and load errors
+    ' are swallowed per-item so one unreadable task can't wipe the pass.
+    Private Shared Sub CollectScheduledTasks(rows As List(Of AutorunRow),
+                                              sigCache As Dictionary(Of String, String))
+        Dim tasksRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\Tasks")
+        If Not Directory.Exists(tasksRoot) Then Return
+        For Each file In EnumerateFilesSafe(tasksRoot)
+            Try
+                ProcessTaskFile(rows, sigCache, tasksRoot, file)
+            Catch
+            End Try
+        Next
+    End Sub
+
+    ' Manual recursive walk — Directory.EnumerateFiles(..., AllDirectories)
+    ' aborts the whole iterator on the first UnauthorizedAccessException.
+    Private Shared Iterator Function EnumerateFilesSafe(root As String) As IEnumerable(Of String)
+        Dim stack As New Stack(Of String)()
+        stack.Push(root)
+        While stack.Count > 0
+            Dim dir = stack.Pop()
+            Try
+                For Each s In Directory.EnumerateDirectories(dir)
+                    stack.Push(s)
                 Next
-            End Using
-        Catch
-        End Try
-        Return list
-    End Function
-
-    Private Shared Function ParseCsvLine(line As String) As List(Of String)
-        Dim result As New List(Of String)
-        Dim sb As New StringBuilder()
-        Dim inQuote As Boolean = False
-        Dim i As Integer = 0
-        While i < line.Length
-            Dim c = line(i)
-            If inQuote Then
-                If c = """"c Then
-                    If i + 1 < line.Length AndAlso line(i + 1) = """"c Then
-                        sb.Append(""""c)
-                        i += 1
-                    Else
-                        inQuote = False
-                    End If
-                Else
-                    sb.Append(c)
-                End If
-            Else
-                If c = ","c Then
-                    result.Add(sb.ToString())
-                    sb.Clear()
-                ElseIf c = """"c AndAlso sb.Length = 0 Then
-                    inQuote = True
-                Else
-                    sb.Append(c)
-                End If
+            Catch
+            End Try
+            Dim files As String() = Nothing
+            Try
+                files = Directory.GetFiles(dir)
+            Catch
+            End Try
+            If files IsNot Nothing Then
+                For Each f In files
+                    Yield f
+                Next
             End If
-            i += 1
         End While
-        result.Add(sb.ToString())
-        Return result
     End Function
 
-    ' .lnk (shortcut) target resolution via Shell32 IShellLinkW.  Falls
-    ' back to the raw .lnk path when the COM cast fails (returns empty
-    ' string so the caller substitutes the .lnk itself).
+    Private Shared Sub ProcessTaskFile(rows As List(Of AutorunRow),
+                                        sigCache As Dictionary(Of String, String),
+                                        tasksRoot As String, file As String)
+        Dim xdoc As XDocument
+        Try
+            xdoc = XDocument.Load(file)
+        Catch
+            Return
+        End Try
+        ' Match by LocalName so we don't have to pin the schema
+        ' namespace (task XML has shipped as 1.0, 1.1, and 1.2 variants).
+        Dim actionsEl = xdoc.Descendants().FirstOrDefault(Function(e) e.Name.LocalName = "Actions")
+        If actionsEl Is Nothing Then Return
+
+        Dim rel = file.Substring(tasksRoot.Length)
+        Dim slash = rel.LastIndexOf("\"c)
+        Dim taskPath = If(slash > 0, rel.Substring(0, slash + 1), "\")
+        Dim taskName = If(slash >= 0, rel.Substring(slash + 1), rel)
+
+        For Each action In actionsEl.Elements()
+            Dim cmd As String = ""
+            Dim exeForSig As String = ""
+            Select Case action.Name.LocalName
+                Case "Exec"
+                    Dim command = ChildValue(action, "Command")
+                    If String.IsNullOrWhiteSpace(command) Then Continue For
+                    Dim args = ChildValue(action, "Arguments")
+                    exeForSig = ExpandEnvVars(StripQuotes(command))
+                    cmd = If(String.IsNullOrEmpty(args), command, command & " " & args)
+                Case "ComHandler"
+                    Dim clsid = ChildValue(action, "ClassId")
+                    If String.IsNullOrWhiteSpace(clsid) Then Continue For
+                    exeForSig = ResolveComClsid(clsid)
+                    cmd = If(String.IsNullOrEmpty(exeForSig),
+                              $"COM {clsid} (unregistered)",
+                              $"COM {clsid} → {exeForSig}")
+                Case Else
+                    ' SendEmail / ShowMessage — deprecated since Win8 but
+                    ' still legal in the schema.  Surface the type so it's
+                    ' visible; there's no exe to sign-check.
+                    cmd = $"[{action.Name.LocalName}]"
+            End Select
+            rows.Add(New AutorunRow With {
+                .Category = "Scheduled Task",
+                .Source = taskPath,
+                .Name = taskName,
+                .Command = cmd,
+                .Signer = If(String.IsNullOrEmpty(exeForSig), "", SigFor(sigCache, exeForSig))
+            })
+        Next
+    End Sub
+
+    Private Shared Function ChildValue(el As XElement, localName As String) As String
+        Dim c = el.Elements().FirstOrDefault(Function(e) e.Name.LocalName = localName)
+        Return If(c Is Nothing, "", c.Value)
+    End Function
+
+    Private Shared Function StripQuotes(s As String) As String
+        If String.IsNullOrEmpty(s) Then Return s
+        s = s.Trim()
+        If s.Length >= 2 AndAlso s(0) = """"c AndAlso s(s.Length - 1) = """"c Then
+            Return s.Substring(1, s.Length - 2)
+        End If
+        Return s
+    End Function
+
+    ' HKCR\CLSID\{guid} merges HKLM\Software\Classes\CLSID for the current
+    ' bitness view; a 32-bit COM server registered under Wow6432Node is
+    ' invisible from the 64-bit view, so we probe both.  InprocServer32
+    ' wins over LocalServer32 when both exist (matches how COM itself
+    ' picks between them for an in-proc-preferred activation).
+    Private Shared Function ResolveComClsid(clsid As String) As String
+        If String.IsNullOrWhiteSpace(clsid) Then Return ""
+        Dim g = clsid.Trim()
+        If Not g.StartsWith("{") Then g = "{" & g
+        If Not g.EndsWith("}") Then g = g & "}"
+        For Each view In New RegistryView() {RegistryView.Registry64, RegistryView.Registry32}
+            Try
+                Using rk = RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, view).
+                            OpenSubKey($"CLSID\{g}", writable:=False)
+                    If rk Is Nothing Then Continue For
+                    For Each server In New String() {"InprocServer32", "LocalServer32"}
+                        Try
+                            Using sk = rk.OpenSubKey(server, writable:=False)
+                                If sk Is Nothing Then Continue For
+                                Dim v = TryCast(sk.GetValue(""), String)
+                                If Not String.IsNullOrEmpty(v) Then
+                                    Return ExpandEnvVars(StripQuotes(v))
+                                End If
+                            End Using
+                        Catch
+                        End Try
+                    Next
+                End Using
+            Catch
+            End Try
+        Next
+        Return ""
+    End Function
+
+    ' .lnk target resolution via IShellLinkW.  Direct COM interop (rather
+    ' than Shell.Application late-binding) works from any COM apartment
+    ' and doesn't depend on Explorer being sane — the earlier Shell.Application
+    ' path returned empty for some perfectly valid shortcuts, forcing the
+    ' caller to sign-check the .lnk itself (0x800B0003).
     Private Shared Function ResolveShortcutTarget(lnkPath As String) As String
         If Not lnkPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) Then Return ""
+        Dim link As Object = Nothing
         Try
-            Dim shellType = Type.GetTypeFromProgID("Shell.Application")
-            If shellType Is Nothing Then Return ""
-            Dim shell = Activator.CreateInstance(shellType)
-            Dim folder = shellType.InvokeMember("Namespace",
-                Reflection.BindingFlags.InvokeMethod, Nothing, shell,
-                {Path.GetDirectoryName(lnkPath)})
-            If folder Is Nothing Then Return ""
-            Dim item = folder.GetType().InvokeMember("ParseName",
-                Reflection.BindingFlags.InvokeMethod, Nothing, folder,
-                {Path.GetFileName(lnkPath)})
-            If item Is Nothing Then Return ""
-            Dim link = item.GetType().InvokeMember("GetLink",
-                Reflection.BindingFlags.GetProperty, Nothing, item, Nothing)
-            If link Is Nothing Then Return ""
-            Dim target = link.GetType().InvokeMember("Target",
-                Reflection.BindingFlags.GetProperty, Nothing, link, Nothing)
-            If target Is Nothing Then Return ""
-            Return CStr(target.GetType().InvokeMember("Path",
-                Reflection.BindingFlags.GetProperty, Nothing, target, Nothing))
+            link = New ShellLink()
+            CType(link, IPersistFile).Load(lnkPath, 0)
+            Dim sb As New StringBuilder(260)
+            Dim wfd As New WIN32_FIND_DATAW()
+            ' SLGP_UNCPRIORITY = 2 — prefer the resolved UNC path over the
+            ' original local drive path (matches Explorer's own behavior).
+            CType(link, IShellLinkW).GetPath(sb, sb.Capacity, wfd, 2)
+            Return sb.ToString()
         Catch
             Return ""
+        Finally
+            If link IsNot Nothing Then
+                Try
+                    Marshal.ReleaseComObject(link)
+                Catch
+                End Try
+            End If
         End Try
     End Function
+
+    <ComImport, Guid("00021401-0000-0000-C000-000000000046")>
+    Private Class ShellLink
+    End Class
+
+    <ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)>
+    Private Interface IShellLinkW
+        Sub GetPath(<Out, MarshalAs(UnmanagedType.LPWStr)> pszFile As StringBuilder,
+                    cch As Integer,
+                    <Out> ByRef pfd As WIN32_FIND_DATAW,
+                    fFlags As UInteger)
+        Sub GetIDList(<Out> ByRef ppidl As IntPtr)
+        Sub SetIDList(pidl As IntPtr)
+        Sub GetDescription(<Out, MarshalAs(UnmanagedType.LPWStr)> pszName As StringBuilder, cch As Integer)
+        Sub SetDescription(<MarshalAs(UnmanagedType.LPWStr)> pszName As String)
+        Sub GetWorkingDirectory(<Out, MarshalAs(UnmanagedType.LPWStr)> pszDir As StringBuilder, cch As Integer)
+        Sub SetWorkingDirectory(<MarshalAs(UnmanagedType.LPWStr)> pszDir As String)
+        Sub GetArguments(<Out, MarshalAs(UnmanagedType.LPWStr)> pszArgs As StringBuilder, cch As Integer)
+        Sub SetArguments(<MarshalAs(UnmanagedType.LPWStr)> pszArgs As String)
+        Sub GetHotkey(<Out> ByRef pwHotkey As Short)
+        Sub SetHotkey(wHotkey As Short)
+        Sub GetShowCmd(<Out> ByRef piShowCmd As Integer)
+        Sub SetShowCmd(iShowCmd As Integer)
+        Sub GetIconLocation(<Out, MarshalAs(UnmanagedType.LPWStr)> pszIconPath As StringBuilder,
+                            cch As Integer, <Out> ByRef piIcon As Integer)
+        Sub SetIconLocation(<MarshalAs(UnmanagedType.LPWStr)> pszIconPath As String, iIcon As Integer)
+        Sub SetRelativePath(<MarshalAs(UnmanagedType.LPWStr)> pszPathRel As String, dwReserved As UInteger)
+        Sub Resolve(hwnd As IntPtr, fFlags As UInteger)
+        Sub SetPath(<MarshalAs(UnmanagedType.LPWStr)> pszFile As String)
+    End Interface
+
+    <ComImport, Guid("0000010B-0000-0000-C000-000000000046"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)>
+    Private Interface IPersistFile
+        Sub GetClassID(<Out> ByRef pClassID As Guid)
+        <PreserveSig> Function IsDirty() As Integer
+        Sub Load(<MarshalAs(UnmanagedType.LPWStr)> pszFileName As String, dwMode As UInteger)
+        Sub Save(<MarshalAs(UnmanagedType.LPWStr)> pszFileName As String, fRemember As Boolean)
+        Sub SaveCompleted(<MarshalAs(UnmanagedType.LPWStr)> pszFileName As String)
+        Sub GetCurFile(<Out, MarshalAs(UnmanagedType.LPWStr)> ByRef ppszFileName As String)
+    End Interface
+
+    <StructLayout(LayoutKind.Sequential, CharSet:=CharSet.Unicode)>
+    Private Structure WIN32_FIND_DATAW
+        Public dwFileAttributes As UInteger
+        Public ftCreationTime As Long
+        Public ftLastAccessTime As Long
+        Public ftLastWriteTime As Long
+        Public nFileSizeHigh As UInteger
+        Public nFileSizeLow As UInteger
+        Public dwReserved0 As UInteger
+        Public dwReserved1 As UInteger
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=260)>
+        Public cFileName As String
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=14)>
+        Public cAlternateFileName As String
+    End Structure
 
 End Class

@@ -21,6 +21,7 @@ Public Class LoadedDriversForm
     Private ReadOnly _dgv As DataGridView
     Private ReadOnly _lblStatus As Label
     Private ReadOnly _btnRefresh As Button
+    Private ReadOnly _btnExport As Button
 
     Public Sub New()
         Me.Text = "Loaded Drivers"
@@ -66,6 +67,9 @@ Public Class LoadedDriversForm
         _btnRefresh = New Button() With {.Text = "Refresh", .AutoSize = True}
         AddHandler _btnRefresh.Click, Sub() LoadAsync().FireAndForget()
         btnRow.Controls.Add(_btnRefresh)
+        _btnExport = New Button() With {.Text = "Export…", .AutoSize = True}
+        AddHandler _btnExport.Click, AddressOf OnExport
+        btnRow.Controls.Add(_btnExport)
         tbl.Controls.Add(btnRow, 0, 2)
 
         AddHandler Me.Shown, Sub(s, e) LoadAsync().FireAndForget()
@@ -88,6 +92,7 @@ Public Class LoadedDriversForm
 
     Private Async Function LoadAsync() As Task
         _btnRefresh.Enabled = False
+        _btnExport.Enabled = False
         Me.Cursor = Cursors.WaitCursor
         _dgv.Rows.Clear()
         _lblStatus.Text = "Enumerating drivers…"
@@ -99,6 +104,7 @@ Public Class LoadedDriversForm
             _lblStatus.Text = $"Failed: {ex.Message}"
             Me.Cursor = Cursors.Default
             _btnRefresh.Enabled = True
+            _btnExport.Enabled = True
             Return
         End Try
 
@@ -109,7 +115,31 @@ Public Class LoadedDriversForm
 
         Me.Cursor = Cursors.Default
         _btnRefresh.Enabled = True
+        _btnExport.Enabled = True
     End Function
+
+    Private Sub OnExport(sender As Object, e As EventArgs)
+        If _dgv.RowCount = 0 Then
+            AppUtils.Log("Loaded drivers: nothing to export.")
+            Return
+        End If
+        Using sfd As New SaveFileDialog() With {
+            .Title = "Export Loaded Drivers",
+            .Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*",
+            .DefaultExt = "json",
+            .FileName = $"loaded_drivers_{DateTime.Now:yyyyMMdd_HHmmss}.json",
+            .OverwritePrompt = True,
+            .AddExtension = True
+        }
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            Me.Cursor = Cursors.WaitCursor
+            Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
+            Me.Cursor = Cursors.Default
+            AppUtils.Log(If(ok,
+                $"Exported {_dgv.RowCount} row(s) to {sfd.FileName}",
+                $"Export failed writing {sfd.FileName}"))
+        End Using
+    End Sub
 
     Private Function CollectDrivers() As List(Of (Base As IntPtr, Name As String, Path As String, Sig As String))
         Dim result As New List(Of (IntPtr, String, String, String))
