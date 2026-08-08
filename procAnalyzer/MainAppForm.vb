@@ -109,6 +109,9 @@ Public Class MainAppForm
             .HeaderText = "CFG", .Width = 50, .ReadOnly = True
         })
         Dgv1.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .HeaderText = "Sandbox", .Width = 120, .ReadOnly = True
+        })
+        Dgv1.Columns.Add(New DataGridViewTextBoxColumn() With {
             .HeaderText = "Command Line", .Width = 250, .ReadOnly = True
         })
         Dgv1.Columns.Add(New DataGridViewTextBoxColumn() With {
@@ -128,14 +131,16 @@ Public Class MainAppForm
 
             AppUtils.Log($"Retrieved {procs.Count} processes")
 
-            ' Bitness/CFG each need a per-process OpenProcess + query — compute
-            ' them off the UI thread alongside the rest of the (already
-            ' background) enumeration work rather than during row-building.
+            ' Bitness/CFG/Sandbox each need a per-process OpenProcess + query
+            ' — compute them off the UI thread alongside the rest of the
+            ' (already background) enumeration work rather than during
+            ' row-building.
             Dim attrsByPid = Await Task.Run(Function()
-                                                Dim d As New Dictionary(Of Integer, (Bitness As String, Cfg As String))
+                                                Dim d As New Dictionary(Of Integer, (Bitness As String, Cfg As String, Sandbox As String))
                                                 For Each p In procs
                                                     d(p.ProcessId) = (XExeAndXDll.GetProcessBitnessLabel(p.ProcessId),
-                                                                       XExeAndXDll.GetProcessCfgStatus(p.ProcessId))
+                                                                       XExeAndXDll.GetProcessCfgStatus(p.ProcessId),
+                                                                       ProcessSecurityInfo.GetSandboxLabel(p.ProcessId))
                                                 Next
                                                 Return d
                                             End Function)
@@ -158,6 +163,7 @@ Public Class MainAppForm
                                 p.PriorityClassName,
                                 attrs.Bitness,
                                 attrs.Cfg,
+                                attrs.Sandbox,
                                 p.CommandLine,
                                 p.Owner)
                 rowList.Add(row)

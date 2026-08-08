@@ -75,10 +75,23 @@ Public NotInheritable Class SandboxLauncher
         End Property
     End Class
 
-    ' Job handles held for the session so KILL_ON_JOB_CLOSE stays armed
-    ' until ProcAnalyzer exits (at which point Windows closes the handles
-    ' and terminates the whole job tree).
-    Private Shared ReadOnly _jobHandles As New List(Of IntPtr)
+    ' Per-launch ownership record used to prune handles as soon as the
+    ' sandboxed child exits — a RegisterWaitForSingleObject callback
+    ' fires on process termination and closes both the process handle
+    ' and the job handle (which, with KILL_ON_JOB_CLOSE, also releases
+    ' the last reference that was keeping the job kernel object alive).
+    ' Held live in _jobBindings so the GC doesn't collect the pinned
+    ' delegate context out from under a pending wait callback.
+    Private NotInheritable Class JobBinding
+        Public JobHandle As IntPtr
+        Public ProcessHandle As IntPtr
+        Public WaitHandle As IntPtr
+        Public GcPin As GCHandle
+    End Class
+    Private Shared ReadOnly _jobBindings As New List(Of JobBinding)
+    ' Delegate instance is field-scoped so the GC can't collect it while
+    ' the OS still has a live wait registered pointing at its thunk.
+    Private Shared ReadOnly _waitCallback As WaitOrTimerCallback = AddressOf OnProcessExited
 
     Public Shared Function Launch(exePath As String, args As String, options As LaunchOptions) As LaunchResult
         Dim r As New LaunchResult()
@@ -450,9 +463,10 @@ Public NotInheritable Class SandboxLauncher
 
     Private Shared Sub AttachJobAndFinish(pi As PROCESS_INFORMATION, options As LaunchOptions,
                                     creationFlags As UInteger, r As LaunchResult)
+        Dim hJob As IntPtr = IntPtr.Zero
         Try
             If options.KillOnClose OrElse options.MaxProcesses > 0 Then
-                Dim hJob = CreateJobObjectW(IntPtr.Zero, Nothing)
+                hJob = CreateJobObjectW(IntPtr.Zero, Nothing)
                 If hJob = IntPtr.Zero Then
                     r.Message = $"CreateJobObject failed (err {Marshal.GetLastWin32Error()})"
                     Return
@@ -473,7 +487,7 @@ Public NotInheritable Class SandboxLauncher
                     If Not SetInformationJobObject(hJob, JobObjectExtendedLimitInformation,
                                                     pInfo, CUInt(Marshal.SizeOf(info))) Then
                         r.Message = $"SetInformationJobObject failed (err {Marshal.GetLastWin32Error()})"
-                        CloseHandle(hJob)
+                        CloseHandle(hJob) : hJob = IntPtr.Zero
                         Return
                     End If
                 Finally
@@ -481,15 +495,9 @@ Public NotInheritable Class SandboxLauncher
                 End Try
                 If Not AssignProcessToJobObject(hJob, pi.hProcess) Then
                     r.Message = $"AssignProcessToJobObject failed (err {Marshal.GetLastWin32Error()})"
-                    CloseHandle(hJob)
+                    CloseHandle(hJob) : hJob = IntPtr.Zero
                     Return
                 End If
-                ' Keep the job handle alive for the ProcAnalyzer session so
-                ' KILL_ON_JOB_CLOSE stays armed.  It's released only when
-                ' the app exits, at which point Windows tears down the job.
-                SyncLock _jobHandles
-                    _jobHandles.Add(hJob)
-                End SyncLock
             End If
 
             If (creationFlags And CREATE_SUSPENDED) <> 0 Then
@@ -509,10 +517,75 @@ Public NotInheritable Class SandboxLauncher
                 GetExitCodeProcess(pi.hProcess, exitCode)
                 r.Pid = 0
                 r.Message = $"Started but exited immediately (code 0x{exitCode:X8}) — sandbox likely too restrictive for this binary"
+                Return  ' Finally closes hJob and pi handles
+            End If
+
+            ' Child survived init — hand hJob + hProcess to a wait-callback
+            ' binding.  The binding closes both handles the moment the child
+            ' eventually exits, keeping ProcAnalyzer's HANDLE count flat
+            ' across many launches.  Zeroing pi.hProcess suppresses the
+            ' Finally-block close now that ownership has moved.
+            If hJob <> IntPtr.Zero Then
+                RegisterJobBinding(hJob, pi.hProcess)
+                pi.hProcess = IntPtr.Zero
+                hJob = IntPtr.Zero
             End If
         Finally
             If pi.hThread <> IntPtr.Zero Then CloseHandle(pi.hThread)
             If pi.hProcess <> IntPtr.Zero Then CloseHandle(pi.hProcess)
+            If hJob <> IntPtr.Zero Then CloseHandle(hJob)
+        End Try
+    End Sub
+
+    ' Takes ownership of hJob and hProcess unconditionally.  Registers a
+    ' thread-pool wait on the process handle; when the child exits the
+    ' callback closes both handles and drops the binding.  If the wait
+    ' registration itself fails, the binding is retained so nothing is
+    ' leaked mid-session (handles get reclaimed at ProcAnalyzer exit).
+    Private Shared Sub RegisterJobBinding(hJob As IntPtr, hProcess As IntPtr)
+        Dim jb As New JobBinding With {
+            .JobHandle = hJob,
+            .ProcessHandle = hProcess
+        }
+        jb.GcPin = GCHandle.Alloc(jb, GCHandleType.Normal)
+        SyncLock _jobBindings
+            _jobBindings.Add(jb)
+        End SyncLock
+        Dim hWait As IntPtr = IntPtr.Zero
+        Dim ok = RegisterWaitForSingleObject(hWait, hProcess, _waitCallback,
+                                              GCHandle.ToIntPtr(jb.GcPin),
+                                              INFINITE, WT_EXECUTEONLYONCE)
+        If ok Then jb.WaitHandle = hWait
+    End Sub
+
+    ' Fires on the thread pool when the target process exits.  Calling
+    ' UnregisterWaitEx(handle, NULL) from inside the callback is
+    ' documented-safe (no self-deadlock).
+    Private Shared Sub OnProcessExited(context As IntPtr,
+                                        <MarshalAs(UnmanagedType.U1)> timerOrWaitFired As Boolean)
+        Dim gch As GCHandle
+        Dim jb As JobBinding = Nothing
+        Try
+            gch = GCHandle.FromIntPtr(context)
+            jb = TryCast(gch.Target, JobBinding)
+        Catch
+            Return
+        End Try
+        If jb Is Nothing Then
+            Try : gch.Free() : Catch : End Try
+            Return
+        End If
+        Try
+            SyncLock _jobBindings
+                _jobBindings.Remove(jb)
+            End SyncLock
+            If jb.WaitHandle <> IntPtr.Zero Then
+                UnregisterWaitEx(jb.WaitHandle, IntPtr.Zero)
+            End If
+            If jb.ProcessHandle <> IntPtr.Zero Then CloseHandle(jb.ProcessHandle)
+            If jb.JobHandle <> IntPtr.Zero Then CloseHandle(jb.JobHandle)
+        Finally
+            Try : gch.Free() : Catch : End Try
         End Try
     End Sub
 
@@ -661,8 +734,27 @@ Public NotInheritable Class SandboxLauncher
     Private Shared Function GetExitCodeProcess(hProcess As IntPtr, ByRef lpExitCode As UInteger) As Boolean
     End Function
 
+    <UnmanagedFunctionPointer(CallingConvention.StdCall)>
+    Private Delegate Sub WaitOrTimerCallback(context As IntPtr,
+                                              <MarshalAs(UnmanagedType.U1)> timerOrWaitFired As Boolean)
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function RegisterWaitForSingleObject(ByRef phNewWaitObject As IntPtr,
+                                                         hObject As IntPtr,
+                                                         callback As WaitOrTimerCallback,
+                                                         context As IntPtr,
+                                                         dwMilliseconds As UInteger,
+                                                         dwFlags As UInteger) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function UnregisterWaitEx(hWaitHandle As IntPtr, hCompletionEvent As IntPtr) As Boolean
+    End Function
+
     Private Const STILL_ACTIVE As UInteger = 259UI
     Private Const WAIT_OBJECT_0 As UInteger = 0UI
+    Private Const INFINITE As UInteger = &HFFFFFFFFUI
+    Private Const WT_EXECUTEONLYONCE As UInteger = &H8UI
 
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Shared Function LocalFree(hMem As IntPtr) As IntPtr
