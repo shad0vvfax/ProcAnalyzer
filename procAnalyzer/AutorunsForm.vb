@@ -407,10 +407,37 @@ Public Class AutorunsForm
         Dim comma = cmd.IndexOf(","c)
         If comma > 0 Then cmd = cmd.Substring(0, comma).Trim()
 
-        Dim spaceIdx = cmd.IndexOf(" "c)
-        Dim candidate = If(spaceIdx > 0, cmd.Substring(0, spaceIdx), cmd)
-        candidate = ExpandEnvVars(candidate)
-        Return candidate
+        Dim expanded = ExpandEnvVars(cmd)
+
+        ' Unquoted paths with spaces are ambiguous: "C:\Program Files\App.exe /flag"
+        ' could be split at any space.  CreateProcess resolves the ambiguity by
+        ' trying progressively longer prefixes and taking the longest one that
+        ' resolves to a real file — mirror that here so we don't return
+        ' "C:\Program" and get a bogus <file missing>.
+        Dim best As String = ""
+        Dim search As Integer = 0
+        While True
+            Dim spaceIdx = expanded.IndexOf(" "c, search)
+            Dim candidate = If(spaceIdx > 0, expanded.Substring(0, spaceIdx), expanded)
+            Try
+                If File.Exists(candidate) Then
+                    best = candidate
+                ElseIf Not Path.HasExtension(candidate) AndAlso File.Exists(candidate & ".exe") Then
+                    best = candidate & ".exe"
+                End If
+            Catch
+            End Try
+            If spaceIdx < 0 Then Exit While
+            search = spaceIdx + 1
+        End While
+
+        If Not String.IsNullOrEmpty(best) Then Return best
+
+        ' Nothing on disk matched — fall back to first-token so ResolvePathForCheck
+        ' in SigFor still gets a shot at \??\, \SystemRoot\, drive-less relative,
+        ' and bare-name search-path resolution.
+        Dim firstSpace = expanded.IndexOf(" "c)
+        Return If(firstSpace > 0, expanded.Substring(0, firstSpace), expanded)
     End Function
 
     Private Shared Function ExpandEnvVars(s As String) As String
