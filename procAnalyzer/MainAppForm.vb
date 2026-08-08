@@ -3,10 +3,32 @@ Imports System.Threading.Tasks
 
 Public Class MainAppForm
 
-    ' Sandbox launch controls — added to ToolStrip1 at runtime rather than in
-    ' the Designer so ordering stays visible next to the launch handler below.
-    Private _cboSandboxLevel As ToolStripComboBox
-    Private _btnKillOnClose As ToolStripButton
+    ' Sandbox launch controls are the Designer-bound bLaunch, cbSandbox,
+    ' cbCaps, and bKoc controls next to TextBox1.  bKoc is a plain Button
+    ' rather than a CheckBox, so we track its toggle state manually and
+    ' reflect it via BackColor.
+    Private _killOnClose As Boolean = False
+    Private ReadOnly _kocOffColor As Color = SystemColors.Control
+    Private ReadOnly _kocOnColor As Color = Color.LightYellow
+
+    ' Preset capability sets exposed via the cbCaps dropdown.  Index ↔ flags.
+    Private ReadOnly _capPresets As (Name As String, Caps As SandboxLauncher.AcCapabilities)() = {
+        ("Caps: None", SandboxLauncher.AcCapabilities.None),
+        ("Caps: Internet", SandboxLauncher.AcCapabilities.InternetClient),
+        ("Caps: Internet+LAN", SandboxLauncher.AcCapabilities.InternetClient Or
+                               SandboxLauncher.AcCapabilities.PrivateNetworkClientServer),
+        ("Caps: User Libs", SandboxLauncher.AcCapabilities.DocumentsLibrary Or
+                            SandboxLauncher.AcCapabilities.PicturesLibrary Or
+                            SandboxLauncher.AcCapabilities.MusicLibrary Or
+                            SandboxLauncher.AcCapabilities.VideosLibrary),
+        ("Caps: Net+Libs", SandboxLauncher.AcCapabilities.InternetClient Or
+                           SandboxLauncher.AcCapabilities.PrivateNetworkClientServer Or
+                           SandboxLauncher.AcCapabilities.DocumentsLibrary Or
+                           SandboxLauncher.AcCapabilities.PicturesLibrary Or
+                           SandboxLauncher.AcCapabilities.MusicLibrary Or
+                           SandboxLauncher.AcCapabilities.VideosLibrary Or
+                           SandboxLauncher.AcCapabilities.RemovableStorage)
+    }
 
     Sub RestartAsAdmin()
         Dim exeName = Process.GetCurrentProcess().MainModule?.FileName
@@ -164,50 +186,9 @@ Public Class MainAppForm
         EnumProcs()
     End Sub
 
-    Private Sub Button2_Click(sender As Object, e As EventArgs) Handles ToolStripButtonLaunch.Click
-        Dim inputText As String = TextBox1.Text.Trim()
-
-        If inputText = "" Then
-            AppUtils.Log("Please enter an executable path!")
-            Return
-        End If
-
-        Try
-            Dim exePath As String = ""
-            Dim args As String = ""
-
-            ' Check if pipe delimiter is used for arguments
-            ' Format: C:\path\to\exe.exe | /arg1 /arg2
-            If inputText.Contains("|") Then
-                Dim parts() As String = inputText.Split(New Char() {"|"c}, 2)
-                exePath = Trim(parts(0))
-                args = Trim(parts(1))
-            Else
-                exePath = inputText
-            End If
-
-            ' Validate that the executable exists
-            If Not System.IO.File.Exists(exePath) Then
-                AppUtils.Log($"ERROR: Executable not found at '{exePath}'")
-                Return
-            End If
-
-            Dim opts As New SandboxLauncher.LaunchOptions With {
-                .Level = CType(_cboSandboxLevel.SelectedIndex, SandboxLauncher.SandboxLevel),
-                .KillOnClose = _btnKillOnClose.Checked
-            }
-            Dim launchResult = SandboxLauncher.Launch(exePath, args, opts)
-            If Not launchResult.Success Then
-                AppUtils.Log($"Failed to launch [{opts.Level}]: {launchResult.Message}")
-            Else
-                Dim tag = If(opts.Level = SandboxLauncher.SandboxLevel.None, "",
-                              $" [{opts.Level}{If(opts.KillOnClose, "+kill-on-close", "")}]")
-                AppUtils.Log($"Process launched successfully with PID {launchResult.Pid}{tag}")
-            End If
-
-        Catch ex As Exception
-            AppUtils.Log($"ERROR in Button2_Click: {ex.GetType.Name}: {ex.Message}")
-        End Try
+    Private Sub bKoc_Click(sender As Object, e As EventArgs) Handles bKoc.Click
+        _killOnClose = Not _killOnClose
+        bKoc.BackColor = If(_killOnClose, _kocOnColor, _kocOffColor)
     End Sub
 
     Private Sub Button4_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFind.Click
@@ -373,31 +354,25 @@ Public Class MainAppForm
 
         AppUtils.Log("Right-click the process grid or child-form grids for more features.")
 
-        ' Insert sandbox controls right after the Launch button.  Order in
-        ' the strip: [Launch] [Sandbox: <combo>] [Kill on Close].
-        _cboSandboxLevel = New ToolStripComboBox() With {
-            .Name = "cboSandboxLevel",
-            .DropDownStyle = ComboBoxStyle.DropDownList,
-            .AutoSize = False,
-            .Width = 130,
-            .ToolTipText = "Sandbox level applied to the next Launch"
-        }
-        _cboSandboxLevel.Items.AddRange(New Object() {
+        ' Populate the Designer-bound sandbox combos next to TextBox1.
+        cbSandbox.DropDownStyle = ComboBoxStyle.DropDownList
+        cbSandbox.Items.AddRange(New Object() {
             "Normal", "Low IL", "Untrusted IL", "Restricted", "AppContainer"
         })
-        _cboSandboxLevel.SelectedIndex = 0
+        cbSandbox.SelectedIndex = 0
 
-        _btnKillOnClose = New ToolStripButton() With {
-            .Name = "btnKillOnClose",
-            .Text = "Kill on Close",
-            .DisplayStyle = ToolStripItemDisplayStyle.Text,
-            .CheckOnClick = True,
-            .ToolTipText = "Bind child to a Job Object so it dies when ProcAnalyzer exits"
-        }
+        cbCaps.DropDownStyle = ComboBoxStyle.DropDownList
+        For Each preset In _capPresets
+            cbCaps.Items.Add(preset.Name)
+        Next
+        cbCaps.SelectedIndex = 0
 
-        Dim launchIdx = ToolStrip1.Items.IndexOf(ToolStripButtonLaunch)
-        ToolStrip1.Items.Insert(launchIdx + 1, _cboSandboxLevel)
-        ToolStrip1.Items.Insert(launchIdx + 2, _btnKillOnClose)
+        ' Give bKoc a tooltip and paint it as "off" initially.
+        Dim tip As New ToolTip()
+        tip.SetToolTip(bKoc, "Kill on Close — bind child to a Job Object so it dies when ProcAnalyzer exits.")
+        bKoc.FlatStyle = FlatStyle.Standard
+        bKoc.UseVisualStyleBackColor = False
+        bKoc.BackColor = _kocOffColor
 
         ' Extend the More... dropdown with the system-wide analysis
         ' tools.  Inserting from code rather than editing the Designer
@@ -807,6 +782,60 @@ Public Class MainAppForm
             f.Show()
         Catch ex As Exception
             AppUtils.Log($"ERROR in ToolStripButtonLaunchDebug_Click: {ex.GetType.Name}: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub ToolStripButtonLaunch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonLaunch.Click
+        Dim inputText As String = TextBox1.Text.Trim()
+
+        If inputText = "" Then
+            AppUtils.Log("Please enter an executable path!")
+            Return
+        End If
+
+        Try
+            Dim exePath As String = ""
+            Dim args As String = ""
+
+            ' Check if pipe delimiter is used for arguments
+            ' Format: C:\path\to\exe.exe | /arg1 /arg2
+            If inputText.Contains("|") Then
+                Dim parts() As String = inputText.Split(New Char() {"|"c}, 2)
+                exePath = Trim(parts(0))
+                args = Trim(parts(1))
+            Else
+                exePath = inputText
+            End If
+
+            ' Validate that the executable exists
+            If Not System.IO.File.Exists(exePath) Then
+                AppUtils.Log($"ERROR: Executable not found at '{exePath}'")
+                Return
+            End If
+
+            Dim capsIdx = cbCaps.SelectedIndex
+            If capsIdx < 0 OrElse capsIdx >= _capPresets.Length Then capsIdx = 0
+            Dim levelIdx = cbSandbox.SelectedIndex
+            If levelIdx < 0 Then levelIdx = 0
+            Dim opts As New SandboxLauncher.LaunchOptions With {
+                .Level = CType(levelIdx, SandboxLauncher.SandboxLevel),
+                .KillOnClose = _killOnClose,
+                .Capabilities = _capPresets(capsIdx).Caps
+            }
+            Dim launchResult = SandboxLauncher.Launch(exePath, args, opts)
+            If Not launchResult.Success Then
+                AppUtils.Log($"Failed to launch [{opts.Level}]: {launchResult.Message}")
+            Else
+                Dim capTag = If(opts.Level = SandboxLauncher.SandboxLevel.AppContainer AndAlso
+                                opts.Capabilities <> SandboxLauncher.AcCapabilities.None,
+                                $"+{opts.Capabilities}", "")
+                Dim tag = If(opts.Level = SandboxLauncher.SandboxLevel.None, "",
+                              $" [{opts.Level}{capTag}{If(opts.KillOnClose, "+kill-on-close", "")}]")
+                AppUtils.Log($"Process launched successfully with PID {launchResult.Pid}{tag}")
+            End If
+
+        Catch ex As Exception
+            AppUtils.Log($"ERROR in Button2_Click: {ex.GetType.Name}: {ex.Message}")
         End Try
     End Sub
 End Class

@@ -56,6 +56,9 @@ Partial Class MainAppForm
         Dgv1 = New DataGridView()
         TxtDbg = New TextBox()
         ButtonSelectExec = New Button()
+        cbSandbox = New ComboBox()
+        cbCaps = New ComboBox()
+        bKoc = New Button()
         ToolStrip1.SuspendLayout()
         CType(Dgv1, ComponentModel.ISupportInitialize).BeginInit()
         SuspendLayout()
@@ -149,10 +152,11 @@ Partial Class MainAppForm
         ' 
         ToolStripSeparator2.Name = "ToolStripSeparator2"
         ToolStripSeparator2.Size = New Size(6, 34)
-        '
+        ' 
         ' ToolStripButtonLaunch
         ' 
         ToolStripButtonLaunch.DisplayStyle = ToolStripItemDisplayStyle.Text
+        ToolStripButtonLaunch.Image = CType(resources.GetObject("ToolStripButtonLaunch.Image"), Image)
         ToolStripButtonLaunch.ImageTransparentColor = Color.Magenta
         ToolStripButtonLaunch.Name = "ToolStripButtonLaunch"
         ToolStripButtonLaunch.Size = New Size(71, 29)
@@ -274,10 +278,10 @@ Partial Class MainAppForm
         ' 
         TextBox1.Anchor = AnchorStyles.Top Or AnchorStyles.Left Or AnchorStyles.Right
         TextBox1.Font = New Font("Courier New", 9F, FontStyle.Regular, GraphicsUnit.Point, CByte(0))
-        TextBox1.Location = New Point(148, 49)
+        TextBox1.Location = New Point(131, 49)
         TextBox1.Margin = New Padding(4, 6, 4, 6)
         TextBox1.Name = "TextBox1"
-        TextBox1.Size = New Size(1348, 28)
+        TextBox1.Size = New Size(941, 28)
         TextBox1.TabIndex = 1
         TextBox1.Text = "C:\path\to\exe.exe | /arg1 /arg2"
         ' 
@@ -316,18 +320,49 @@ Partial Class MainAppForm
         ' 
         ' ButtonSelectExec
         ' 
-        ButtonSelectExec.Location = New Point(13, 49)
+        ButtonSelectExec.Location = New Point(13, 45)
         ButtonSelectExec.Name = "ButtonSelectExec"
-        ButtonSelectExec.Size = New Size(128, 34)
+        ButtonSelectExec.Size = New Size(111, 34)
         ButtonSelectExec.TabIndex = 4
         ButtonSelectExec.Text = "Select Exec."
         ButtonSelectExec.UseVisualStyleBackColor = True
+        ' 
+        ' cbSandbox
+        ' 
+        cbSandbox.Anchor = AnchorStyles.Top Or AnchorStyles.Right
+        cbSandbox.FormattingEnabled = True
+        cbSandbox.Location = New Point(1141, 47)
+        cbSandbox.Name = "cbSandbox"
+        cbSandbox.Size = New Size(175, 33)
+        cbSandbox.TabIndex = 6
+        ' 
+        ' cbCaps
+        ' 
+        cbCaps.Anchor = AnchorStyles.Top Or AnchorStyles.Right
+        cbCaps.FormattingEnabled = True
+        cbCaps.Location = New Point(1322, 47)
+        cbCaps.Name = "cbCaps"
+        cbCaps.Size = New Size(175, 33)
+        cbCaps.TabIndex = 7
+        ' 
+        ' bKoc
+        ' 
+        bKoc.Anchor = AnchorStyles.Top Or AnchorStyles.Right
+        bKoc.Location = New Point(1079, 45)
+        bKoc.Name = "bKoc"
+        bKoc.Size = New Size(56, 34)
+        bKoc.TabIndex = 8
+        bKoc.Text = "KOC"
+        bKoc.UseVisualStyleBackColor = True
         ' 
         ' MainAppForm
         ' 
         AutoScaleDimensions = New SizeF(144F, 144F)
         AutoScaleMode = AutoScaleMode.Dpi
         ClientSize = New Size(1511, 976)
+        Controls.Add(bKoc)
+        Controls.Add(cbCaps)
+        Controls.Add(cbSandbox)
         Controls.Add(ButtonSelectExec)
         Controls.Add(TxtDbg)
         Controls.Add(Dgv1)
@@ -348,7 +383,6 @@ Partial Class MainAppForm
     Friend WithEvents ToolStrip1 As ToolStrip
     Friend WithEvents ToolStripButtonEnumProcs As ToolStripButton
     Friend WithEvents ToolStripSeparator1 As ToolStripSeparator
-    Friend WithEvents ToolStripButtonLaunch As ToolStripButton
     Friend WithEvents ToolStripButtonFind As ToolStripButton
     Friend WithEvents ToolStripSeparator2 As ToolStripSeparator
     Friend WithEvents ToolStripSeparator3 As ToolStripSeparator
@@ -378,4 +412,9 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemAbout As ToolStripMenuItem
     Friend WithEvents ToolStripButtonDebug As ToolStripButton
     Friend WithEvents ToolStripSeparator4 As ToolStripSeparator
+    Friend WithEvents bLaunch As Button
+    Friend WithEvents cbSandbox As ComboBox
+    Friend WithEvents cbCaps As ComboBox
+    Friend WithEvents bKoc As Button
+    Friend WithEvents ToolStripButtonLaunch As ToolStripButton
 End Class

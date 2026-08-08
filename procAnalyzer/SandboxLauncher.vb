@@ -37,6 +37,23 @@ Public NotInheritable Class SandboxLauncher
         AppContainer = 4
     End Enum
 
+    ' Well-known AppContainer capability SIDs (S-1-15-3-N).  Each grants
+    ' the LowBox token access to a specific class of user data or network
+    ' surface that would otherwise be blocked by the AC's default zero-
+    ' capability sandbox.  Only meaningful when Level = AppContainer.
+    <Flags>
+    Public Enum AcCapabilities
+        None = 0
+        InternetClient = 1
+        InternetClientServer = 2
+        PrivateNetworkClientServer = 4
+        PicturesLibrary = 8
+        VideosLibrary = 16
+        MusicLibrary = 32
+        DocumentsLibrary = 64
+        RemovableStorage = 128
+    End Enum
+
     Public Class LaunchOptions
         Public Property Level As SandboxLevel = SandboxLevel.None
         ' KillOnClose keeps the child bound to ProcAnalyzer's lifetime via a
@@ -44,6 +61,8 @@ Public NotInheritable Class SandboxLauncher
         Public Property KillOnClose As Boolean = False
         ' 0 = unlimited.  Set to 1 to prevent the target spawning helpers.
         Public Property MaxProcesses As UInteger = 0
+        ' Only applied at AppContainer level.  Ignored otherwise.
+        Public Property Capabilities As AcCapabilities = AcCapabilities.None
     End Class
 
     Public Class LaunchResult
@@ -156,12 +175,17 @@ Public NotInheritable Class SandboxLauncher
                 ' without — it gates directory traversal notifications).
                 ' Deny BUILTIN\Administrators so admin group membership
                 ' can't grant access even if the file ACL permits it.
-                ' Add RESTRICTED_CODE as a restricting SID — the token
-                ' must pass access checks against BOTH its normal SIDs
-                ' AND the restricting SID list, so anything not ACL'd
-                ' for RESTRICTED_CODE is off limits.
+                ' Restricting SIDs: a restricted token does a SECOND access
+                ' check using only these SIDs, and access requires both
+                ' checks to pass.  RESTRICTED_CODE alone is what Chromium
+                ' uses for its most locked-down sandboxes but almost no
+                ' files ACL for it, so the target can't even open its own
+                ' image — hence adding BUILTIN\Users and Authenticated
+                ' Users, which most user-readable files grant.  Matches
+                ' Chromium's GPU-process restriction level.
                 Dim denySids() As SID_AND_ATTRIBUTES = BuildDenyOnlySidList(BuiltinAdministratorsSid)
-                Dim restrictSids() As SID_AND_ATTRIBUTES = BuildRestrictingSidList(RestrictedCodeSid)
+                Dim restrictSids() As SID_AND_ATTRIBUTES = BuildRestrictingSidList(
+                    RestrictedCodeSid, BuiltinUsersSid, AuthenticatedUsersSid)
                 If Not TryCreateRestrictedToken(hDup, denySids, restrictSids, hRestricted, r) Then Return
                 tokenToUse = hRestricted
             End If
@@ -179,14 +203,22 @@ Public NotInheritable Class SandboxLauncher
 
             Dim flags As UInteger = If(options.KillOnClose OrElse options.MaxProcesses > 0,
                                        CREATE_SUSPENDED, 0UI)
+            ' Restricted tokens often can't traverse the target's parent
+            ' directory (RESTRICTED_CODE is not on the folder's ACL), which
+            ' surfaces as CreateProcessAsUserW err 267 (ERROR_DIRECTORY).
+            ' Passing NULL makes the child inherit ProcAnalyzer's CWD
+            ' instead — that path is already validated against the
+            ' caller's token, not the child's.
+            Dim effectiveWorkDir As String = If(restricted, Nothing, workDir)
+
             Dim cmdBuf As New StringBuilder(cmdLine)
             Dim ok = CreateProcessAsUserW(tokenToUse, exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero,
-                                          False, flags, IntPtr.Zero, workDir, si, pi)
+                                          False, flags, IntPtr.Zero, effectiveWorkDir, si, pi)
             Dim err = Marshal.GetLastWin32Error()
             If Not ok Then
                 cmdBuf = New StringBuilder(cmdLine)
                 ok = CreateProcessWithTokenW(tokenToUse, 0, exePath, cmdBuf, flags,
-                                             IntPtr.Zero, workDir, si, pi)
+                                             IntPtr.Zero, effectiveWorkDir, si, pi)
                 err = Marshal.GetLastWin32Error()
                 If Not ok Then
                     r.Message = $"CreateProcessAsUser/WithToken failed (err {err})"
@@ -319,10 +351,18 @@ Public NotInheritable Class SandboxLauncher
                 End If
             End If
 
+            ' Translate the AcCapabilities flag set into an array of
+            ' SID_AND_ATTRIBUTES pointing at well-known capability SIDs.
+            ' Each SID is allocated by ConvertStringSidToSid and must be
+            ' released with LocalFree once CreateProcess has consumed
+            ' the SECURITY_CAPABILITIES pointer.
+            Dim capSids As SID_AND_ATTRIBUTES() = BuildCapabilitySids(options.Capabilities)
+            Dim pCapArray As IntPtr = MarshalSidArray(capSids)
+
             Dim caps As New SECURITY_CAPABILITIES()
             caps.AppContainerSid = pAcSid
-            caps.Capabilities = IntPtr.Zero
-            caps.CapabilityCount = 0
+            caps.Capabilities = pCapArray
+            caps.CapabilityCount = CUInt(capSids.Length)
             caps.Reserved = 0
 
             Dim pCaps = Marshal.AllocHGlobal(Marshal.SizeOf(caps))
@@ -356,8 +396,18 @@ Public NotInheritable Class SandboxLauncher
                 If Not CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, False,
                                        flags, IntPtr.Zero, workDir, siex, pi) Then
                     Dim err = Marshal.GetLastWin32Error()
-                    r.Message = $"CreateProcess(AppContainer) failed (err {err})" &
-                                If(err = 5, " — grant the AppContainer SID read/execute on the exe folder.", "")
+                    Dim hint As String = ""
+                    Select Case err
+                        Case 5   ' ERROR_ACCESS_DENIED
+                            hint = " — grant ALL APPLICATION PACKAGES read/execute on the exe folder."
+                        Case 740 ' ERROR_ELEVATION_REQUIRED
+                            hint = " — target requires elevation; incompatible with AppContainer."
+                        Case 623 ' seen with binaries whose manifest requests admin-only execution
+                            hint = " — target's manifest is likely incompatible with AppContainer " &
+                                   "(requestedExecutionLevel=highestAvailable / requireAdministrator, " &
+                                   "or an IL/policy annotation that blocks LowBox activation)."
+                    End Select
+                    r.Message = $"CreateProcess(AppContainer) failed (err {err}){hint}"
                     Return
                 End If
 
@@ -366,11 +416,35 @@ Public NotInheritable Class SandboxLauncher
                 DeleteProcThreadAttributeList(pAttrList)
                 Marshal.FreeHGlobal(pAttrList)
                 Marshal.FreeHGlobal(pCaps)
+                If pCapArray <> IntPtr.Zero Then Marshal.FreeHGlobal(pCapArray)
+                For Each c In capSids
+                    If c.Sid <> IntPtr.Zero Then LocalFree(c.Sid)
+                Next
             End Try
         Finally
             If pAcSid <> IntPtr.Zero Then FreeSid(pAcSid)
         End Try
     End Sub
+
+    Private Shared Function BuildCapabilitySids(caps As AcCapabilities) As SID_AND_ATTRIBUTES()
+        Dim list As New List(Of SID_AND_ATTRIBUTES)
+        Dim add = Sub(flag As AcCapabilities, sidStr As String)
+                      If (caps And flag) = 0 Then Return
+                      Dim pSid As IntPtr = IntPtr.Zero
+                      If ConvertStringSidToSidW(sidStr, pSid) Then
+                          list.Add(New SID_AND_ATTRIBUTES With {.Sid = pSid, .Attributes = SE_GROUP_ENABLED})
+                      End If
+                  End Sub
+        add(AcCapabilities.InternetClient, "S-1-15-3-1")
+        add(AcCapabilities.InternetClientServer, "S-1-15-3-2")
+        add(AcCapabilities.PrivateNetworkClientServer, "S-1-15-3-3")
+        add(AcCapabilities.PicturesLibrary, "S-1-15-3-4")
+        add(AcCapabilities.VideosLibrary, "S-1-15-3-5")
+        add(AcCapabilities.MusicLibrary, "S-1-15-3-6")
+        add(AcCapabilities.DocumentsLibrary, "S-1-15-3-7")
+        add(AcCapabilities.RemovableStorage, "S-1-15-3-10")
+        Return list.ToArray()
+    End Function
 
     ' ── Job Object + finalise ────────────────────────────────────────────────
 
@@ -423,6 +497,19 @@ Public NotInheritable Class SandboxLauncher
             End If
 
             r.Pid = CInt(pi.dwProcessId)
+
+            ' Sandboxed launches — especially Untrusted IL and heavily
+            ' restricted tokens — often survive CreateProcess but die
+            ' during ntdll init or CSRSS registration before running any
+            ' user code.  A short wait catches those cases so we don't
+            ' report a "successful" PID that vanished 5 ms later.
+            Dim waitResult = WaitForSingleObject(pi.hProcess, 250)
+            If waitResult = WAIT_OBJECT_0 Then
+                Dim exitCode As UInteger = 0
+                GetExitCodeProcess(pi.hProcess, exitCode)
+                r.Pid = 0
+                r.Message = $"Started but exited immediately (code 0x{exitCode:X8}) — sandbox likely too restrictive for this binary"
+            End If
         Finally
             If pi.hThread <> IntPtr.Zero Then CloseHandle(pi.hThread)
             If pi.hProcess <> IntPtr.Zero Then CloseHandle(pi.hProcess)
@@ -434,6 +521,8 @@ Public NotInheritable Class SandboxLauncher
     Private Const IntegritySidUntrusted As String = "S-1-16-0"
     Private Const IntegritySidLow As String = "S-1-16-4096"
     Private Const BuiltinAdministratorsSid As String = "S-1-5-32-544"
+    Private Const BuiltinUsersSid As String = "S-1-5-32-545"
+    Private Const AuthenticatedUsersSid As String = "S-1-5-11"
     Private Const RestrictedCodeSid As String = "S-1-5-12"
 
     Private Const TOKEN_DUPLICATE As UInteger = &H2
@@ -446,6 +535,7 @@ Public NotInheritable Class SandboxLauncher
     Private Const TokenIntegrityLevel As Integer = 25
     Private Const SE_GROUP_INTEGRITY As UInteger = &H20
     Private Const SE_GROUP_USE_FOR_DENY_ONLY As UInteger = &H10
+    Private Const SE_GROUP_ENABLED As UInteger = &H4
     Private Const DISABLE_MAX_PRIVILEGE As UInteger = &H1
 
     Private Const CREATE_SUSPENDED As UInteger = &H4
@@ -562,6 +652,17 @@ Public NotInheritable Class SandboxLauncher
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Shared Function ResumeThread(hThread As IntPtr) As UInteger
     End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function WaitForSingleObject(hHandle As IntPtr, dwMilliseconds As UInteger) As UInteger
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function GetExitCodeProcess(hProcess As IntPtr, ByRef lpExitCode As UInteger) As Boolean
+    End Function
+
+    Private Const STILL_ACTIVE As UInteger = 259UI
+    Private Const WAIT_OBJECT_0 As UInteger = 0UI
 
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Shared Function LocalFree(hMem As IntPtr) As IntPtr
