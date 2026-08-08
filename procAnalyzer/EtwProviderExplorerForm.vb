@@ -231,6 +231,8 @@ Public Class EtwProviderExplorerForm
                                      _split.SplitterDistance = CInt(_split.ClientSize.Height * 0.6)
                                  Catch
                                  End Try
+                                 AppUtils.FreezeFillColumn(_dgvProviders.Columns("colNotes"))
+                                 AppUtils.FreezeFillColumn(_dgvEvents.Columns("colMsg"))
                                  RefreshAsync().FireAndForget()
                              End Sub
     End Sub

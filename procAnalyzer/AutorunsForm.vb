@@ -96,7 +96,10 @@ Public Class AutorunsForm
         btnRow.Controls.Add(_btnExport)
         tbl.Controls.Add(btnRow, 0, 3)
 
-        AddHandler Me.Shown, Sub(s, e) LoadAsync().FireAndForget()
+        AddHandler Me.Shown, Sub(s, e)
+                                 AppUtils.FreezeFillColumn(_dgv.Columns("colCmd"))
+                                 LoadAsync().FireAndForget()
+                             End Sub
     End Sub
 
     Private Async Function LoadAsync() As Task

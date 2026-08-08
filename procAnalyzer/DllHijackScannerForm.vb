@@ -117,6 +117,8 @@ Public Class DllHijackScannerForm
 
         _lblStatus = New Label() With {.Dock = DockStyle.Fill, .AutoEllipsis = True, .Text = "Pick an EXE to begin."}
         tbl.Controls.Add(_lblStatus, 0, 3)
+
+        AddHandler Me.Shown, Sub(s, e) AppUtils.FreezeFillColumn(_dgv.Columns("colResolved"))
     End Sub
 
     Private Sub OnBrowse(sender As Object, e As EventArgs)

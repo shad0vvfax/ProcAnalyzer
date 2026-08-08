@@ -323,6 +323,19 @@ Public Module AppUtils
         End Try
     End Sub
 
+    ' Capture a DataGridView column's currently-displayed width and pin it,
+    ' so a column set to AutoSizeMode = Fill on initial layout becomes a
+    ' normal fixed-width column that users can resize past the grid edge
+    ' (Fill mode dynamically shrinks to fit and blocks the horizontal
+    ' scrollbar from ever appearing).  Call from the form's Shown handler,
+    ' once the grid has laid out.
+    Public Sub FreezeFillColumn(col As DataGridViewColumn)
+        If col Is Nothing Then Return
+        Dim w = col.Width
+        col.AutoSizeMode = DataGridViewAutoSizeColumnMode.None
+        col.Width = w
+    End Sub
+
 End Module
 
 ' Fixed-capacity ring buffer used as the backing store for VirtualMode

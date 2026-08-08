@@ -63,6 +63,7 @@ Public Class WaitChainForm
 
         AddHandler _btnRefresh.Click, Sub() Populate()
         AddHandler Me.Load, Sub() Populate()
+        AddHandler Me.Shown, Sub(s, e) AppUtils.FreezeFillColumn(_dgv.Columns("colDetail"))
     End Sub
 
     Private Sub Populate()

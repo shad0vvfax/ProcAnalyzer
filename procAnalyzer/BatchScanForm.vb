@@ -198,6 +198,8 @@ Public Class BatchScanForm
         Me.Controls.Add(row1)
         Me.Controls.Add(_status)
         Me.ResumeLayout(True)
+
+        AddHandler Me.Shown, Sub(s, e) AppUtils.FreezeFillColumn(_dgv.Columns("colPath"))
     End Sub
 
     Private Sub BtnBrowse_Click(sender As Object, e As EventArgs)

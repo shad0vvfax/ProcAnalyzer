@@ -72,7 +72,10 @@ Public Class LoadedDriversForm
         btnRow.Controls.Add(_btnExport)
         tbl.Controls.Add(btnRow, 0, 2)
 
-        AddHandler Me.Shown, Sub(s, e) LoadAsync().FireAndForget()
+        AddHandler Me.Shown, Sub(s, e)
+                                 AppUtils.FreezeFillColumn(_dgv.Columns("colPath"))
+                                 LoadAsync().FireAndForget()
+                             End Sub
     End Sub
 
     ' EnumDeviceDrivers is a psapi call returning kernel-space base
