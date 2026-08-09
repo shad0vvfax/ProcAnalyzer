@@ -152,13 +152,13 @@ Friend Class ProcMenuBuilder
         ' of this tool is).  See the original comment in
         ' Dgv1ContextMenu_Opening for the full breakdown.
         Dim m As New ToolStripMenuItem("Inject")
-        m.DropDownItems.Add("Inject DLL (x86/x64 target)", Nothing, AddressOf OnInjectDll)
-        m.DropDownItems.Add("Inject DLL (Manual Map, x86/x64 target)", Nothing, AddressOf OnInjectDllManualMap)
-        m.DropDownItems.Add("Inject EXE (Spawn via target, x86/x64 target)", Nothing, AddressOf OnInjectExe)
-        m.DropDownItems.Add("Inject EXE (Parent spoof, x86/x64 target)", Nothing, AddressOf OnInjectExeParentSpoof)
-        m.DropDownItems.Add("Inject EXE (Thread hijack, x86/x64 target)", Nothing, AddressOf OnInjectExeThreadHijack)
-        m.DropDownItems.Add("Inject Shellcode (x86/x64 target)", Nothing, AddressOf OnInjectShellcode)
-        m.DropDownItems.Add("Process Hollowing (x86/x64 payload)", Nothing, AddressOf OnHollowProcess)
+        m.DropDownItems.Add("Inject DLL", Nothing, AddressOf OnInjectDll)
+        m.DropDownItems.Add("Inject DLL (Manual Map)", Nothing, AddressOf OnInjectDllManualMap)
+        m.DropDownItems.Add("Inject EXE (Spawn via target)", Nothing, AddressOf OnInjectExe)
+        m.DropDownItems.Add("Inject EXE (Parent spoof)", Nothing, AddressOf OnInjectExeParentSpoof)
+        m.DropDownItems.Add("Inject EXE (Thread hijack)", Nothing, AddressOf OnInjectExeThreadHijack)
+        m.DropDownItems.Add("Inject Shellcode", Nothing, AddressOf OnInjectShellcode)
+        m.DropDownItems.Add("Process Hollowing", Nothing, AddressOf OnHollowProcess)
         Return m
     End Function
 
