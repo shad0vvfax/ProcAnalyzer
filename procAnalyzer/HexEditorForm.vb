@@ -240,9 +240,12 @@ Public Class HexEditorForm
         If e.Button <> MouseButtons.Left Then Return
         Dim hit = DataGridView1.HitTest(e.X, e.Y)
 
-        ' Row-header click — convenience shortcut to select an entire row's
-        ' worth of bytes in one click, same as the old full-row selection.
-        If hit.RowIndex >= 0 AndAlso hit.ColumnIndex = -1 Then
+        ' Row-header or Offset-column click — convenience shortcut to select
+        ' an entire row's worth of bytes in one click.  Row headers are
+        ' hidden by default so the Offset column is the only reachable
+        ' trigger today; the row-header branch stays wired in case headers
+        ' get turned back on.
+        If hit.RowIndex >= 0 AndAlso (hit.ColumnIndex = -1 OrElse hit.ColumnIndex = 0) Then
             Dim rowStart As Long = CLng(hit.RowIndex) * BytesPerRow
             Dim rowEnd As Long = rowStart + BytesPerRow - 1
             If (Control.ModifierKeys And Keys.Shift) = Keys.Shift AndAlso _selAnchorByte >= 0 Then

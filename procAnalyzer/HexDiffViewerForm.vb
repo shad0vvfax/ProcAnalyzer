@@ -466,6 +466,24 @@ Public Class HexDiffViewerForm
         If e.Button <> MouseButtons.Left Then Return
         Dim hit = dgv.HitTest(e.X, e.Y)
 
+        ' Offset-column (or row-header, if ever re-enabled) click selects
+        ' the whole row's 16 bytes.  Same convenience as HexEditorForm.
+        If hit.RowIndex >= 0 AndAlso (hit.ColumnIndex = -1 OrElse hit.ColumnIndex = 0) Then
+            Dim rowStart As Long = CLng(hit.RowIndex) * BytesPerRow
+            Dim rowEnd As Long = rowStart + BytesPerRow - 1
+            If (Control.ModifierKeys And Keys.Shift) = Keys.Shift AndAlso _selAnchorByte >= 0 Then
+                _selCurrentByte = If(rowEnd >= _selAnchorByte, rowEnd, rowStart)
+            Else
+                _selAnchorByte = rowStart
+                _selCurrentByte = rowEnd
+            End If
+            _isDraggingSelection = True
+            dgv.ClearSelection()
+            _dgvA.Invalidate()
+            _dgvB.Invalidate()
+            Return
+        End If
+
         If hit.RowIndex < 0 OrElse Not IsByteColumn(hit.ColumnIndex) Then
             ClearByteSelection()
             Return
