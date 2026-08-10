@@ -53,7 +53,7 @@ Public Class WaitChainForm
         _dgv.Columns("colKind").Width = 100
         _dgv.Columns("colType").Width = 130
         _dgv.Columns("colStatus").Width = 110
-        _dgv.Columns("colDetail").AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+        _dgv.Columns("colDetail").Width = 500
         AppUtils.EnableDoubleBuffering(_dgv)
 
         _bottomBar.Controls.Add(_btnRefresh)
@@ -63,7 +63,6 @@ Public Class WaitChainForm
 
         AddHandler _btnRefresh.Click, Sub() Populate()
         AddHandler Me.Load, Sub() Populate()
-        AddHandler Me.Shown, Sub(s, e) AppUtils.FreezeFillColumn(_dgv.Columns("colDetail"))
     End Sub
 
     Private Sub Populate()

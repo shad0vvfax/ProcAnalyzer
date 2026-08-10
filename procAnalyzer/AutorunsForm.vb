@@ -83,7 +83,7 @@ Public Class AutorunsForm
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colCat", .HeaderText = "Category", .Width = 140})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSrc", .HeaderText = "Source", .Width = 240})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .Width = 200})
-        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colCmd", .HeaderText = "Command", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colCmd", .HeaderText = "Command", .Width = 500})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSig", .HeaderText = "Signer", .Width = 240})
         tbl.Controls.Add(_dgv, 0, 2)
 
@@ -96,10 +96,7 @@ Public Class AutorunsForm
         btnRow.Controls.Add(_btnExport)
         tbl.Controls.Add(btnRow, 0, 3)
 
-        AddHandler Me.Shown, Sub(s, e)
-                                 AppUtils.FreezeFillColumn(_dgv.Columns("colCmd"))
-                                 LoadAsync().FireAndForget()
-                             End Sub
+        AddHandler Me.Shown, Sub(s, e) LoadAsync().FireAndForget()
     End Sub
 
     Private Async Function LoadAsync() As Task

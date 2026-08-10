@@ -73,7 +73,7 @@ Public Class StolenHandlesForm
         _grid.Columns.Add(New DataGridViewTextBoxColumn() With {.HeaderText = "Src Handle", .Width = 110})
         _grid.Columns.Add(New DataGridViewTextBoxColumn() With {.HeaderText = "Local Handle", .Width = 120})
         _grid.Columns.Add(New DataGridViewTextBoxColumn() With {.HeaderText = "Type", .Width = 130})
-        _grid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        _grid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .Width = 500})
         _grid.Columns.Add(New DataGridViewTextBoxColumn() With {.HeaderText = "Stolen", .Width = 140})
         AppUtils.EnableDoubleBuffering(_grid)
         tbl.Controls.Add(_grid, 0, 1)
@@ -103,7 +103,6 @@ Public Class StolenHandlesForm
         buttonBar.Controls.Add(_btnPlant)
 
         AddHandler Me.Load, Sub(s, e) LoadRows()
-        AddHandler Me.Shown, Sub(s, e) AppUtils.FreezeFillColumn(_grid.Columns("colName"))
     End Sub
 
     Private Sub LoadRows()

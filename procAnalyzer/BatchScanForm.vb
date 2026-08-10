@@ -149,7 +149,7 @@ Public Class BatchScanForm
         _dgv.Columns.Add("colFindings", "Findings")
         _dgv.Columns.Add("colSig", "Signature")
         _dgv.Columns.Add("colSha256", "SHA256")
-        _dgv.Columns("colPath").AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+        _dgv.Columns("colPath").Width = 500
         _dgv.Columns("colScore").Width = 60
         _dgv.Columns("colRisk").Width = 90
         _dgv.Columns("colFindings").Width = 70
@@ -198,8 +198,6 @@ Public Class BatchScanForm
         Me.Controls.Add(row1)
         Me.Controls.Add(_status)
         Me.ResumeLayout(True)
-
-        AddHandler Me.Shown, Sub(s, e) AppUtils.FreezeFillColumn(_dgv.Columns("colPath"))
     End Sub
 
     Private Sub BtnBrowse_Click(sender As Object, e As EventArgs)

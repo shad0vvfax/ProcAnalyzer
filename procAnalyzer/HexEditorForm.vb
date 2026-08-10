@@ -168,6 +168,14 @@ Public Class HexEditorForm
             ' to avoid two competing visuals.
             .SelectionMode = DataGridViewSelectionMode.CellSelect
             .MultiSelect = False
+
+            ' Kill the DGV's built-in selection tint by matching its colours
+            ' to the unselected background/foreground. CurrentCell defaults
+            ' to (0,0) on init so DGV would otherwise paint that cell blue
+            ' before the user has clicked anything — a stale visual that
+            ' has nothing to do with our own selection state.
+            .DefaultCellStyle.SelectionBackColor = .DefaultCellStyle.BackColor
+            .DefaultCellStyle.SelectionForeColor = .DefaultCellStyle.ForeColor
         End With
 
         ' Context menu for editing
@@ -309,13 +317,32 @@ Public Class HexEditorForm
     End Sub
 
     Private Sub DataGridView1_CellPainting(sender As Object, e As DataGridViewCellPaintingEventArgs) Handles DataGridView1.CellPainting
-        If e.RowIndex < 0 OrElse Not IsByteColumn(e.ColumnIndex) OrElse _selAnchorByte < 0 Then
+        If e.RowIndex < 0 OrElse _selAnchorByte < 0 Then Return
+
+        Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+        Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
+
+        ' Offset column gets a solid highlight on any row that contains
+        ' part of the selection — same anchor cue the diff viewer uses.
+        If e.ColumnIndex = 0 Then
+            Dim rowFirst As Long = CLng(e.RowIndex) * BytesPerRow
+            Dim rowLast As Long = rowFirst + BytesPerRow - 1
+            If rowLast < lo OrElse rowFirst > hi Then Return
+
+            Using highlightBrush As New SolidBrush(Color.FromArgb(0, 120, 215))
+                e.Graphics.FillRectangle(highlightBrush, e.CellBounds)
+            End Using
+            Dim text As String = If(e.Value?.ToString(), "")
+            Using fmt As New StringFormat() With {.Alignment = StringAlignment.Center, .LineAlignment = StringAlignment.Center}
+                e.Graphics.DrawString(text, e.CellStyle.Font, Brushes.White, e.CellBounds, fmt)
+            End Using
+            e.Handled = True
             Return
         End If
 
+        If Not IsByteColumn(e.ColumnIndex) Then Return
+
         Dim byteIdx As Long = CellToByteIndex(e.RowIndex, e.ColumnIndex)
-        Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
-        Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
         If byteIdx < lo OrElse byteIdx > hi Then Return
 
         ' Manual paint: fill, draw the value in white for contrast, outline.
@@ -323,9 +350,9 @@ Public Class HexEditorForm
             e.Graphics.FillRectangle(highlightBrush, e.CellBounds)
         End Using
 
-        Dim text As String = If(e.Value?.ToString(), "")
+        Dim text2 As String = If(e.Value?.ToString(), "")
         Using fmt As New StringFormat() With {.Alignment = StringAlignment.Center, .LineAlignment = StringAlignment.Center}
-            e.Graphics.DrawString(text, e.CellStyle.Font, Brushes.White, e.CellBounds, fmt)
+            e.Graphics.DrawString(text2, e.CellStyle.Font, Brushes.White, e.CellBounds, fmt)
         End Using
 
         Using borderPen As New Pen(Color.FromArgb(0, 90, 180))
@@ -590,16 +617,6 @@ Public Class HexEditorForm
             DisposeProvider()
         End If
         MyBase.OnFormClosing(e)
-    End Sub
-
-    ' Briefly hides the grid during a live resize to avoid the flicker/redraw
-    ' storm DataGridView produces while its columns are being re-measured.
-    Private Sub Form4_ResizeBegin(sender As Object, e As EventArgs) Handles Me.ResizeBegin
-        DataGridView1.Visible = False
-    End Sub
-
-    Private Sub Form4_ResizeEnd(sender As Object, e As EventArgs) Handles Me.ResizeEnd
-        DataGridView1.Visible = True
     End Sub
 
     Private Sub Form4_Load(sender As Object, e As EventArgs) Handles Me.Load

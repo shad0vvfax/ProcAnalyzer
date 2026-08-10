@@ -169,7 +169,7 @@ Public Class EtwProviderExplorerForm
         _dgvProviders.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colType", .HeaderText = "Type", .Width = 90, .ReadOnly = True})
         ' The Notes column doubles as an on-demand "View Keywords / Levels"
         ' target: right-click a row → we populate this cell for that row.
-        _dgvProviders.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNotes", .HeaderText = "Notes", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, .ReadOnly = True})
+        _dgvProviders.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNotes", .HeaderText = "Notes", .Width = 500, .ReadOnly = True})
 
         _providerCtx.Items.Add("View Keywords & Levels", Nothing, AddressOf ProviderMenu_ViewFields)
         _providerCtx.Items.Add("Copy GUID", Nothing, AddressOf ProviderMenu_CopyGuid)
@@ -216,7 +216,7 @@ Public Class EtwProviderExplorerForm
         _dgvEvents.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLvl", .HeaderText = "Level", .Width = 60})
         _dgvEvents.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPid", .HeaderText = "PID", .Width = 60})
         _dgvEvents.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTid", .HeaderText = "TID", .Width = 60})
-        _dgvEvents.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMsg", .HeaderText = "Message", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        _dgvEvents.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMsg", .HeaderText = "Message", .Width = 500})
         _split.Panel2.Controls.Add(_dgvEvents)
 
         tbl.Controls.Add(_split, 0, 1)
@@ -231,8 +231,6 @@ Public Class EtwProviderExplorerForm
                                      _split.SplitterDistance = CInt(_split.ClientSize.Height * 0.6)
                                  Catch
                                  End Try
-                                 AppUtils.FreezeFillColumn(_dgvProviders.Columns("colNotes"))
-                                 AppUtils.FreezeFillColumn(_dgvEvents.Columns("colMsg"))
                                  RefreshAsync().FireAndForget()
                              End Sub
     End Sub

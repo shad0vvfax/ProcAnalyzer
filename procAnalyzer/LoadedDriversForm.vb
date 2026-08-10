@@ -59,7 +59,7 @@ Public Class LoadedDriversForm
         AppUtils.EnableDoubleBuffering(_dgv)
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBase", .HeaderText = "Base Address", .Width = 160})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .Width = 200})
-        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPath", .HeaderText = "Path", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPath", .HeaderText = "Path", .Width = 500})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSig", .HeaderText = "Signature", .Width = 150})
         tbl.Controls.Add(_dgv, 0, 1)
 
@@ -72,10 +72,7 @@ Public Class LoadedDriversForm
         btnRow.Controls.Add(_btnExport)
         tbl.Controls.Add(btnRow, 0, 2)
 
-        AddHandler Me.Shown, Sub(s, e)
-                                 AppUtils.FreezeFillColumn(_dgv.Columns("colPath"))
-                                 LoadAsync().FireAndForget()
-                             End Sub
+        AddHandler Me.Shown, Sub(s, e) LoadAsync().FireAndForget()
     End Sub
 
     ' EnumDeviceDrivers is a psapi call returning kernel-space base

@@ -215,6 +215,14 @@ Public Class HexDiffViewerForm
             .ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize
         }
         g.RowTemplate.Height = 22
+
+        ' Kill the DGV's built-in selection tint by matching its colours to
+        ' the unselected background/foreground.  CurrentCell defaults to
+        ' (0,0) on init, and any grid the user hasn't clicked into keeps a
+        ' phantom blue-highlighted (0,0) cell that our own selection paint
+        ' would otherwise have to fight against.
+        g.DefaultCellStyle.SelectionBackColor = g.DefaultCellStyle.BackColor
+        g.DefaultCellStyle.SelectionForeColor = g.DefaultCellStyle.ForeColor
         Return g
     End Function
 
@@ -364,8 +372,25 @@ Public Class HexDiffViewerForm
 
     Private Sub PaintDiffCell(dgv As DataGridView, isA As Boolean, e As DataGridViewCellPaintingEventArgs)
         If e.RowIndex < 0 Then Return
-        If e.ColumnIndex < HexColStart OrElse e.ColumnIndex > AsciiColEnd Then Return
+        If e.ColumnIndex < 0 OrElse e.ColumnIndex > AsciiColEnd Then Return
         If _providerA Is Nothing AndAlso _providerB Is Nothing AndAlso _selAnchorByte < 0 Then Return
+
+        ' Offset column gets a lighter tint on any row that contains part
+        ' of the selection.  Painted on BOTH grids so the offset value in
+        ' the non-clicked side visually anchors to the selected row — that
+        ' was the whole reason the offset column ever ended up in the paint
+        ' path here.
+        If e.ColumnIndex = 0 Then
+            If _selAnchorByte < 0 Then Return
+            Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+            Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
+            Dim rowFirst As Long = CLng(e.RowIndex) * BytesPerRow
+            Dim rowLast As Long = rowFirst + BytesPerRow - 1
+            If rowLast < lo OrElse rowFirst > hi Then Return
+            PaintCellFilled(e, SelectionBack, Brushes.White)
+            e.Handled = True
+            Return
+        End If
 
         Dim byteCol As Integer
         If e.ColumnIndex >= HexColStart AndAlso e.ColumnIndex <= HexColEnd Then

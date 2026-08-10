@@ -364,6 +364,18 @@ Public Class DisassemblerForm
         ' Create bold font once; reused every paint cycle in RowPrePaint
         _boldFont = New Font(DgvDis.Font, FontStyle.Bold)
 
+        ' Nudge DataGridView into recomputing its vertical scrollbar after
+        ' RowCount was set (in ShowDisassembly) before the form was ever
+        ' shown.  Without this, the scrollbar is missing on first render
+        ' and only appears once the user actually scrolls with the wheel.
+        ' Reading and re-assigning FirstDisplayedScrollingRowIndex is the
+        ' lightest way to force the scroll geometry to refresh.
+        AddHandler Me.Shown, Sub()
+                                 If DgvDis.RowCount > 0 Then
+                                     DgvDis.FirstDisplayedScrollingRowIndex = 0
+                                 End If
+                             End Sub
+
         ' Right-click on any instruction row lets the user try to resolve an
         ' immediate constant as an API-name hash.  Common pattern in loaders:
         '   mov ecx, 0x6A4ABC5B ; call rbx
@@ -672,7 +684,7 @@ Public Class DisassemblerForm
         DgvDis.Columns.Add(New DataGridViewTextBoxColumn() With {
             .Name = "Operands",
             .HeaderText = "Operands",
-            .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+            .Width = 250,
             .ReadOnly = True
         })
 
@@ -720,25 +732,8 @@ Public Class DisassemblerForm
             DgvDis.Columns("Mnemonic").Width = TextRenderer.MeasureText(g, New String("F"c, Math.Max(maxMnem, 1)), DgvDis.Font, Size.Empty, flags).Width + Pad
             DgvDis.Columns("Operands").Width = Math.Min(500, TextRenderer.MeasureText(g, New String("F"c, Math.Max(maxOps, 1)), DgvDis.Font, Size.Empty, flags).Width + Pad)
             DgvDis.Columns("TargetRVA").Width = TextRenderer.MeasureText(g, New String("F"c, TargetRvaChars), DgvDis.Font, Size.Empty, flags).Width + Pad
-
-            ' Let the last column absorb any leftover horizontal space
-            ' instead of leaving a dead gap on the right edge.
-            DgvDis.Columns("TargetRVA").AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
         End Using
     End Sub
-
-    Private Sub Form5_ResizeBegin(sender As Object, e As EventArgs) Handles Me.ResizeBegin
-        DgvDis.Visible = False
-        TreeView1.Visible = False
-    End Sub
-
-    Private Sub Form5_ResizeEnd(sender As Object, e As EventArgs) Handles Me.ResizeEnd
-        ' Restore whichever panel was active before the resize began
-        DgvDis.Visible = Not _showingCallGraph
-        TreeView1.Visible = _showingCallGraph
-
-    End Sub
-
 
     ' Double-clicking any cell on a jump row navigates to the target instruction.
     ' Works even when the target is far off-screen because it uses _rvaToRowIndex

@@ -112,13 +112,11 @@ Public Class DllHijackScannerForm
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDll", .HeaderText = "DLL", .Width = 200})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVerdict", .HeaderText = "Verdict", .Width = 220})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHijackDir", .HeaderText = "Hijack Directory", .Width = 320})
-        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colResolved", .HeaderText = "Actually Loaded From", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colResolved", .HeaderText = "Actually Loaded From", .Width = 500})
         tbl.Controls.Add(_dgv, 0, 2)
 
         _lblStatus = New Label() With {.Dock = DockStyle.Fill, .AutoEllipsis = True, .Text = "Pick an EXE to begin."}
         tbl.Controls.Add(_lblStatus, 0, 3)
-
-        AddHandler Me.Shown, Sub(s, e) AppUtils.FreezeFillColumn(_dgv.Columns("colResolved"))
     End Sub
 
     Private Sub OnBrowse(sender As Object, e As EventArgs)

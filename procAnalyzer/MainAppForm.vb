@@ -285,14 +285,6 @@ Public Class MainAppForm
 
     End Sub
 
-    Private Sub Form1_ResizeBegin(sender As Object, e As EventArgs) Handles Me.ResizeBegin
-        Dgv1.Visible = False
-    End Sub
-
-    Private Sub Form1_ResizeEnd(sender As Object, e As EventArgs) Handles Me.ResizeEnd
-        Dgv1.Visible = True
-    End Sub
-
     Private Sub ToolStripButtonExportGrid_Click(sender As Object, e As EventArgs) Handles ToolStripButtonExportGrid.Click
         Dim filepicker As New SaveFileDialog() With {
             .Title = "Export Grid to Text File",

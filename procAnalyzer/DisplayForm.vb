@@ -3296,14 +3296,6 @@ Public Class DisplayForm
         _cachedPePath = ""
     End Sub
 
-    Private Sub Form2_ResizeBegin(sender As Object, e As EventArgs) Handles Me.ResizeBegin
-        Dgv2.Visible = False
-    End Sub
-
-    Private Sub Form2_ResizeEnd(sender As Object, e As EventArgs) Handles Me.ResizeEnd
-        Dgv2.Visible = True
-    End Sub
-
     Private Async Sub ToolStripButtonThreads_Click(sender As Object, e As EventArgs) Handles ToolStripButtonThreads.Click
         Await ViewThreads(CurrentProcessId)
     End Sub
