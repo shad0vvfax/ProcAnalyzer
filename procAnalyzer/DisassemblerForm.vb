@@ -3,10 +3,8 @@ Public Class DisassemblerForm
     Private _instrs As List(Of PeInspector.DisassembledInstruction) = New List(Of PeInspector.DisassembledInstruction)()
     Private _title As String = ""
 
-    ' Jump relationships for visible overlay drawing
-    Public JumpMap As New List(Of (Integer, Integer))
-
-    ' Fast lookup for RVA -> row index (populated by PeInspector.BuildRvaIndexAndJumpMap)
+    ' Fast lookup for RVA -> row index (populated by PeInspector.BuildRvaIndexAndJumpMap
+    ' and consumed by CellDoubleClick to navigate to jump/call targets).
     Private _rvaToRowIndex As New Dictionary(Of ULong, Integer)
 
     Private isClosing As Boolean = False
@@ -15,13 +13,6 @@ Public Class DisassemblerForm
 
     ' Pre-created bold font — reused in RowPrePaint to avoid GDI leaks
     Private _boldFont As Font = Nothing
-
-    ' Width of the jump-arrow gutter drawn on the left of the RVA column.
-    ' Must match the lane cap computed in DgvDis_Paint so text never overlaps
-    ' arrows. DgvDis_Paint derives the actual max lane count from this value
-    ' at paint time (see MaxJumpLanes below) rather than assuming a fixed
-    ' count, so the two can never drift out of sync again.
-    Private Const JumpGutterWidth As Integer = 164
 
     ' Tracks which panel is active so ResizeEnd can restore correctly
     ' True = call graph TreeView, False = disassembly DGV
@@ -56,7 +47,6 @@ Public Class DisassemblerForm
         ' instance drops the only reference to the old backing storage so
         ' the GC can actually reclaim it.
         _instrs = New List(Of PeInspector.DisassembledInstruction)()
-        JumpMap = New List(Of (Integer, Integer))()
         _rvaToRowIndex = New Dictionary(Of ULong, Integer)()
         _graph = Nothing
 
@@ -198,9 +188,13 @@ Public Class DisassemblerForm
         SetupDisassemblyColumns()
         AutoFitColumnWidths()
 
-        ' Delegate index/jump-map construction to PeInspector — pure data logic
-        ' belongs there, not in the form.
-        PeInspector.BuildRvaIndexAndJumpMap(_instrs, _rvaToRowIndex, JumpMap)
+        ' Delegate RVA-index construction to PeInspector — pure data logic
+        ' belongs there, not in the form.  The jump-map output is unused
+        ' (the visible-arrow overlay was removed); CellDoubleClick uses
+        ' _rvaToRowIndex + the per-instruction TargetRva field for
+        ' navigation, so the map itself buys us nothing.
+        Dim _unusedJumpMap As New List(Of (Integer, Integer))()
+        PeInspector.BuildRvaIndexAndJumpMap(_instrs, _rvaToRowIndex, _unusedJumpMap)
 
         DgvDis.RowCount = _instrs.Count
 
@@ -500,154 +494,6 @@ Public Class DisassemblerForm
         End Select
     End Sub
 
-    Private Function TryGetRowMidY(dgv As DataGridView, rowIndex As Integer,
-                                ByRef midY As Integer) As Boolean
-        Dim rect = dgv.GetRowDisplayRectangle(rowIndex, False)
-        If rect.Height = 0 Then Return False
-        midY = rect.Top + rect.Height \ 2
-        Return True
-    End Function
-
-    ' JumpMap is kept sorted ascending by Math.Min(Item1, Item2) — see
-    ' PeInspector.BuildRvaIndexAndJumpMap. That means every entry relevant to
-    ' a given viewport sits in one contiguous run; this finds the start of
-    ' that run in O(log n) instead of the O(n) full scan a fresh-every-paint
-    ' linear search would need. For a file with millions of jump instructions,
-    ' that's the difference between a repaint costing a handful of comparisons
-    ' versus walking the entire jump table every time the grid redraws.
-    Private Function FindFirstJumpIndexAtOrAfter(lowBound As Integer) As Integer
-        Dim lo As Integer = 0
-        Dim hi As Integer = JumpMap.Count
-        While lo < hi
-            Dim mid = lo + (hi - lo) \ 2
-            Dim midKey = Math.Min(JumpMap(mid).Item1, JumpMap(mid).Item2)
-            If midKey < lowBound Then
-                lo = mid + 1
-            Else
-                hi = mid
-            End If
-        End While
-        Return lo
-    End Function
-
-    Private Sub DgvDis_Paint(sender As Object, e As PaintEventArgs) Handles DgvDis.Paint
-
-        If isClosing Then Return
-        If JumpMap Is Nothing OrElse JumpMap.Count = 0 Then Return
-
-        Dim dgv = DgvDis
-        Dim visibleTop = dgv.FirstDisplayedScrollingRowIndex
-        If visibleTop < 0 Then Return
-        Dim visibleBottom = visibleTop + dgv.DisplayedRowCount(False)
-
-        e.Graphics.SmoothingMode = Drawing2D.SmoothingMode.AntiAlias
-
-        Dim viewTop As Integer = dgv.ColumnHeadersHeight
-        Dim viewBottom As Integer = dgv.Height - 1
-        e.Graphics.SetClip(New Rectangle(0, viewTop, dgv.Width, viewBottom - viewTop))
-
-        ' ── 1. Filter: keep only jumps where BOTH endpoints are visible ────────────
-        '    Off-screen jumps are navigable via double-click on the Target RVA
-        '    column, so there is no need to draw clamped stubs into the gutter.
-        Dim laneWidth As Integer = 12
-        Dim arrowSize As Integer = 5
-        Dim rightEdge As Integer = 4
-        Dim edgeMargin As Integer = arrowSize + 2
-
-        ' Each entry: srcIdx, dstIdx, y1, y2  (all fully on-screen)
-        Dim resolved As New List(Of (srcIdx As Integer, dstIdx As Integer,
-                                     y1 As Integer, y2 As Integer))
-
-        ' Jump straight to the first entry whose lower endpoint could fall
-        ' inside the viewport — everything before it is guaranteed (by sort
-        ' order) to start above visibleTop and therefore can't qualify.
-        Dim startIdx = FindFirstJumpIndexAtOrAfter(visibleTop)
-
-        For idx As Integer = startIdx To JumpMap.Count - 1
-            Dim p = JumpMap(idx)
-            Dim lo = Math.Min(p.Item1, p.Item2)
-
-            ' Sorted ascending by lo — once lo itself is past the bottom of
-            ' the viewport, every remaining entry is too. Nothing further to
-            ' check; stop scanning instead of walking the rest of the file.
-            If lo > visibleBottom Then Exit For
-
-            If p.Item1 < 0 OrElse p.Item2 < 0 Then Continue For
-            If p.Item1 >= dgv.Rows.Count OrElse p.Item2 >= dgv.Rows.Count Then Continue For
-
-            Dim hi = Math.Max(p.Item1, p.Item2)
-            ' lo is already known to be >= visibleTop (that's what the binary
-            ' search above guarantees); only the upper endpoint still needs
-            ' checking against the bottom of the viewport.
-            If hi > visibleBottom Then Continue For
-
-            Dim y1 As Integer = 0, y2 As Integer = 0
-            If Not TryGetRowMidY(dgv, p.Item1, y1) Then Continue For
-            If Not TryGetRowMidY(dgv, p.Item2, y2) Then Continue For
-            ' Skip rows whose midpoint lands right on the viewport edge
-            If y1 <= viewTop + edgeMargin OrElse y1 >= viewBottom - edgeMargin Then Continue For
-            If y2 <= viewTop + edgeMargin OrElse y2 >= viewBottom - edgeMargin Then Continue For
-
-            resolved.Add((p.Item1, p.Item2, y1, y2))
-        Next
-
-        ' ── 2. Sort by pixel span: shorter spans → innermost lane ─────────────────
-        resolved.Sort(Function(a, b)
-                          Return Math.Abs(a.y1 - a.y2).CompareTo(Math.Abs(b.y1 - b.y2))
-                      End Function)
-
-        ' ── 3. Paint ──────────────────────────────────────────────────────────────
-        ' Cap how many lanes we actually draw to what JumpGutterWidth can hold.
-        ' Without this, a dense region with many simultaneously-visible jumps
-        ' (e.g. a tight cluster of loops) would push lane columns past the
-        ' reserved gutter and draw straight over the RVA column text.
-        ' Shortest-span jumps were sorted to the front above, so when there
-        ' isn't room for all of them, it's the longest (least locally useful,
-        ' and still reachable via double-click) jumps that get dropped first.
-        Dim laneMargin As Integer = arrowSize + 2
-        Dim maxLanes As Integer = Math.Max(1, (JumpGutterWidth - rightEdge - laneMargin) \ laneWidth)
-        Dim laneCount As Integer = Math.Min(resolved.Count, maxLanes)
-
-        For i As Integer = 0 To laneCount - 1
-            Dim r = resolved(i)
-            Dim srcIndex = r.srcIdx
-            Dim dstIndex = r.dstIdx
-            Dim y1 = r.y1, y2 = r.y2
-
-            Dim x As Integer = rightEdge + laneWidth + (i * laneWidth)
-
-            Dim isBackward As Boolean = dstIndex < srcIndex
-
-            Dim isUnconditional As Boolean = False
-            If srcIndex < _instrs.Count Then
-                Dim di = _instrs(srcIndex)
-                isUnconditional = (di IsNot Nothing AndAlso
-                               di.Mnemonic.Equals("jmp", StringComparison.OrdinalIgnoreCase))
-            End If
-
-            Dim lineColor As Color = If(isBackward, Color.FromArgb(255, 180, 60), Color.FromArgb(80, 200, 255))
-            Dim penWidth As Single = If(isUnconditional, 2.0F, 1.5F)
-
-            Using pen As New Pen(lineColor, penWidth)
-                If Not isUnconditional Then
-                    pen.DashStyle = Drawing2D.DashStyle.Dash
-                End If
-
-                ' Vertical stem between source and destination rows
-                e.Graphics.DrawLine(pen, x, y1, x, y2)
-
-                ' Horizontal tick at source row
-                e.Graphics.DrawLine(pen, x, y1, rightEdge, y1)
-
-                ' Horizontal tick at destination row + arrowhead
-                e.Graphics.DrawLine(pen, x, y2, rightEdge, y2)
-                e.Graphics.DrawLine(pen, rightEdge, y2, rightEdge + arrowSize, y2 - arrowSize)
-                e.Graphics.DrawLine(pen, rightEdge, y2, rightEdge + arrowSize, y2 + arrowSize)
-            End Using
-        Next
-
-    End Sub
-
     Private Sub ToolStripButtonDis_Click(sender As Object, e As EventArgs) Handles ToolStripButtonDis.Click
         _showingCallGraph = False
         DgvDis.Visible = True
@@ -686,11 +532,11 @@ Public Class DisassemblerForm
         DgvDis.Columns.Add(New DataGridViewTextBoxColumn() With {
             .Name = "RVA",
             .HeaderText = "RVA",
-            .Width = 492,
+            .Width = 200,
             .ReadOnly = True,
             .DefaultCellStyle = New DataGridViewCellStyle() With {
                 .Alignment = DataGridViewContentAlignment.MiddleRight,
-                .Padding = New Padding(JumpGutterWidth, 0, 4, 0)
+                .Padding = New Padding(4, 0, 4, 0)
             }
         })
 
@@ -732,11 +578,10 @@ Public Class DisassemblerForm
         Using g As Graphics = DgvDis.CreateGraphics()
             Dim flags = TextFormatFlags.NoPadding
 
-            ' RVA is fixed-format: "0x" + 16 hex digits, plus the jump
-            ' gutter reserved on the left and a little right-side padding.
+            ' RVA is fixed-format: "0x" + 16 hex digits + a little padding.
             Dim measureFont As Font = If(_boldFont, New Font(DgvDis.Font, FontStyle.Bold))
             Dim rvaTextW = TextRenderer.MeasureText(g, "0x0000000000000000", measureFont, Size.Empty, flags).Width
-            DgvDis.Columns("RVA").Width = JumpGutterWidth + rvaTextW + 24
+            DgvDis.Columns("RVA").Width = rvaTextW + 24
 
             Dim longestBytes As String = ""
             Dim maxMnem = 0, maxOps = 0
