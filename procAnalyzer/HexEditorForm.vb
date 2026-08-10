@@ -633,6 +633,7 @@ Public Class HexEditDialog
     Private ReadOnly _maxTotalBytes As Long
 
     Private _txtBytes As TextBox
+    Private _txtAscii As TextBox
     Private _lblStatus As Label
     Private _btnOk As Button
     Private _btnCancel As Button
@@ -644,6 +645,7 @@ Public Class HexEditDialog
     ' Layout constants
     Private Const DlgWidth As Integer = 700
     Private Const TxtBoxHeight As Integer = 90
+    Private Const AsciiBoxHeight As Integer = 44
 
     Public Sub New(offset As Long, currentBytes() As Byte,
                    Optional maxTotalBytes As Long = Long.MaxValue)
@@ -684,8 +686,32 @@ Public Class HexEditDialog
         }
         AddHandler _txtBytes.TextChanged, AddressOf Txt_TextChanged
 
+        ' ── ASCII preview (read-only) ────────────────────────────────────────
+        ' Mirrors the parsed bytes as printable ASCII so the user can eyeball
+        ' what a string edit is producing without decoding hex in their head.
+        ' Non-printable bytes render as '.' to match the main grid's ASCII
+        ' pane (HexEditorForm.CellValueNeeded, same 0x20-0x7E filter).
+        Dim asciiHeaderTop As Integer = 38 + TxtBoxHeight + 6
+        Dim lblAsciiHeader As New Label() With {
+            .Text = "ASCII preview:",
+            .AutoSize = False,
+            .Size = New Size(DlgWidth - 24, 16),
+            .Location = New Point(12, asciiHeaderTop)
+        }
+
+        Dim asciiBoxTop As Integer = asciiHeaderTop + 18
+        _txtAscii = New TextBox() With {
+            .Location = New Point(12, asciiBoxTop),
+            .Size = New Size(DlgWidth - 24, AsciiBoxHeight),
+            .Multiline = True,
+            .ScrollBars = ScrollBars.Vertical,
+            .ReadOnly = True,
+            .WordWrap = True,
+            .BackColor = SystemColors.Control
+        }
+
         ' ── status label ──────────────────────────────────────────────────────
-        Dim statusTop As Integer = 38 + TxtBoxHeight + 8
+        Dim statusTop As Integer = asciiBoxTop + AsciiBoxHeight + 8
         _lblStatus = New Label() With {
             .Location = New Point(12, statusTop),
             .Size = New Size(DlgWidth - 24, 20),
@@ -710,7 +736,8 @@ Public Class HexEditDialog
         }
 
         Me.ClientSize = New Size(DlgWidth, btnTop + 38)
-        Me.Controls.AddRange({lblHeader, _txtBytes, _lblStatus, _btnOk, _btnCancel})
+        Me.Controls.AddRange({lblHeader, _txtBytes, lblAsciiHeader, _txtAscii,
+                              _lblStatus, _btnOk, _btnCancel})
         Me.AcceptButton = _btnOk
         Me.CancelButton = _btnCancel
 
@@ -744,7 +771,9 @@ Public Class HexEditDialog
 
     Private Sub RefreshStatus()
         Dim parsed() As Byte = Nothing
-        If Not TryParseHex(_txtBytes.Text, parsed) Then
+        Dim parseOk As Boolean = TryParseHex(_txtBytes.Text, parsed)
+
+        If Not parseOk Then
             _lblStatus.Text = "Invalid hex — use space-separated pairs (e.g. 4D 5A 90)"
             _lblStatus.ForeColor = Color.Firebrick
         ElseIf parsed.Length > _maxTotalBytes Then
@@ -755,7 +784,19 @@ Public Class HexEditDialog
             _lblStatus.Text = $"{parsed.Length} byte(s) — valid{note}"
             _lblStatus.ForeColor = Color.Green
         End If
+
+        _txtAscii.Text = If(parseOk, BytesToPreviewAscii(parsed), "")
     End Sub
+
+    ' Same printable-ASCII filter as the main grid's ASCII pane
+    ' (HexEditorForm.CellValueNeeded): 0x20-0x7E verbatim, everything else '.'.
+    Private Shared Function BytesToPreviewAscii(bytes() As Byte) As String
+        Dim sb As New System.Text.StringBuilder(bytes.Length)
+        For Each b As Byte In bytes
+            sb.Append(If(b >= 32 AndAlso b <= 126, ChrW(b), "."c))
+        Next
+        Return sb.ToString()
+    End Function
 
     ' ── commit ───────────────────────────────────────────────────────────────
 
