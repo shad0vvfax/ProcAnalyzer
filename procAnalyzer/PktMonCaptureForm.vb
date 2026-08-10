@@ -106,6 +106,13 @@ Public Class PktMonCaptureForm
     Private _liveStartedAtUtc As DateTime
     Private _liveWarnedNoEvents As Boolean
 
+    ' Component-ID filter applied in the consumer.  0 = accept all.
+    ' pktmon itself captures everything (see PktMon.Session.Start) —
+    ' filtering pktmon at the session layer emits zero events on the
+    ' setups we've tested, so we filter here where per-event ComponentId
+    ' is available from the ETW payload.
+    Private _liveComponentFilter As Integer
+
     Public Sub New(Optional initialPid As Integer = 0)
         _initialPid = initialPid
         Me.Text = "Full Packet Capture (pktmon)"
@@ -458,8 +465,8 @@ Public Class PktMonCaptureForm
         _detail.Clear()
         _hex.Clear()
 
-        Dim selectedComps = SelectedComponentIds()
-        _session = New PktMon.Session(AddressOf AppUtils.Log, selectedComps)
+        _liveComponentFilter = SelectedComponentId()
+        _session = New PktMon.Session(AddressOf AppUtils.Log)
         Try
             _session.Start()
         Catch ex As Exception
@@ -496,15 +503,15 @@ Public Class PktMonCaptureForm
         _lblStats.Text = FormatStats(0, 0, 0L, 0L)
     End Sub
 
-    ' Read the ComboBox selection.  Returns Nothing when "All components"
-    ' is chosen (or the separator row was somehow selected, which the
-    ' DropDownList style shouldn't allow but we guard anyway) — Session
-    ' treats Nothing as "no --comp filter".
-    Private Function SelectedComponentIds() As IEnumerable(Of Integer)
+    ' Read the ComboBox selection.  Returns 0 when "All components" is
+    ' chosen (or the separator row was somehow selected, which the
+    ' DropDownList style shouldn't allow but we guard anyway).  The
+    ' consumer treats 0 as "accept every ComponentId".
+    Private Function SelectedComponentId() As Integer
         Dim sel = TryCast(_cmbComponent.SelectedItem, ComponentItem)
-        If sel Is Nothing Then Return Nothing
-        If sel.Id <= 0 Then Return Nothing
-        Return {sel.Id}
+        If sel Is Nothing Then Return 0
+        If sel.Id <= 0 Then Return 0
+        Return sel.Id
     End Function
 
     Private Sub StartLiveConsumer(pcapPath As String)
@@ -526,6 +533,12 @@ Public Class PktMonCaptureForm
     ' enqueue for the UI drain.  Never touch _dgv from here.
     Private Sub OnLivePacketFromConsumerThread(pkt As PktMonRealtime.RtPacket)
         Try
+            ' Component filter — 0 means accept everything.  Applied
+            ' before dedup so a filtered-out component doesn't poison the
+            ' hash cache for the component we actually want.
+            Dim compFilter = Volatile.Read(_liveComponentFilter)
+            If compFilter <> 0 AndAlso pkt.ComponentId <> compFilter Then Return
+
             If _chkDedup.Checked Then
                 Dim h = ContentHash(pkt.PacketBytes)
                 Dim now = pkt.TimestampUtc

@@ -39,18 +39,10 @@ Public Module PktMon
 
     Public Class Session
         Private ReadOnly _log As Action(Of String)
-        Private ReadOnly _componentIds As Integer()
         Private _proc As Process
 
         Public Sub New(log As Action(Of String))
-            Me.New(log, Nothing)
-        End Sub
-
-        ' componentIds: restrict capture to these pktmon components.
-        ' Nothing / empty → capture on everything (current behaviour).
-        Public Sub New(log As Action(Of String), componentIds As IEnumerable(Of Integer))
             _log = log
-            _componentIds = If(componentIds Is Nothing, Nothing, componentIds.ToArray())
         End Sub
 
         ' Arm the pktmon driver so the PktMon ETW provider fans out
@@ -63,6 +55,13 @@ Public Module PktMon
         ' pktmon CLI insists on a --file-name.  The ETL is a byproduct
         ' the user can discard; our own PcapNgWriter is the authoritative
         ' recording.  Kept in %TEMP% so it self-cleans on reboot.
+        '
+        ' Note: we deliberately do NOT pass --comp here.  Filtering at
+        ' the pktmon session layer produces zero events on many setups
+        ' (verified empirically across Wi-Fi and other adapters — the
+        ' driver reports capture armed and then never fans a packet to
+        ' the consumer), so component filtering is done in the ETW
+        ' consumer instead — see PktMonCaptureForm.
         Public Sub Start()
             RunPktMonQuiet("stop")
             RunPktMonQuiet("filter remove")
@@ -71,15 +70,7 @@ Public Module PktMon
                                          $"procAnalyzer_pktmon_scratch_{Process.GetCurrentProcess().Id}.etl")
             ' --capture      enable packet logging (default is drop counters only).
             ' --pkt-size 0   full packet, no truncation.
-            ' --comp <id>    optional; may be repeated.  When omitted,
-            '                pktmon captures on every component.
-            Dim compArgs As New Text.StringBuilder()
-            If _componentIds IsNot Nothing AndAlso _componentIds.Length > 0 Then
-                For Each cid In _componentIds
-                    compArgs.Append($" --comp {cid}")
-                Next
-            End If
-            Dim args = $"start --capture --pkt-size 0{compArgs} --file-name ""{throwaway}"""
+            Dim args = $"start --capture --pkt-size 0 --file-name ""{throwaway}"""
             Dim rc As Integer
             Dim errText As String = ""
             _proc = RunPktMonCaptured(args, rc, errText)
