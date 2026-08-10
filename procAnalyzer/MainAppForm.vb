@@ -261,17 +261,16 @@ Public Class MainAppForm
     Private Sub ToolStripButtonHexView_Click(sender As Object, e As EventArgs) Handles ToolStripButtonHexView.Click
         Dim f As New HexEditorForm()
 
-        If Dgv1.CurrentRow Is Nothing Then
-            ShowChildForm(f)
-        Else
-            Dim modulePath = Dgv1.CurrentRow.Cells(3).Value?.ToString()
-            If String.IsNullOrWhiteSpace(modulePath) Then
-                AppUtils.Log("No file path available for selected process.")
-            Else
-                ShowChildForm(f)
-                f.LoadFile(modulePath)
-            End If
-        End If
+        ShowChildForm(f)
+    End Sub
+
+    ' Mirror of the Hex Editor menu item — opens the disassembler empty.
+    ' Loading a file is the form's own responsibility (its "Open File"
+    ' button handles that); the process grid's context menu is the entry
+    ' point for "disassemble the selected process's exe" instead.
+    Private Sub ToolStripButtonDis_Click(sender As Object, e As EventArgs) Handles ToolStripButtonDis.Click
+        Dim f As New DisassemblerForm()
+        ShowChildForm(f)
     End Sub
 
     Private Sub ToolStripButtonMemRegions_Click(sender As Object, e As EventArgs) Handles ToolStripButtonMemRegions.Click
@@ -836,4 +835,5 @@ Public Class MainAppForm
             AppUtils.Log($"ERROR in Button2_Click: {ex.GetType.Name}: {ex.Message}")
         End Try
     End Sub
+
 End Class

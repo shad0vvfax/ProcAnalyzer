@@ -31,6 +31,8 @@ Partial Class DisassemblerForm
         ToolStripButtonExport = New ToolStripButton()
         DgvDis = New DataGridView()
         TreeView1 = New TreeView()
+        ToolStripButtonOpen = New ToolStripButton()
+        ToolStripSeparator2 = New ToolStripSeparator()
         ToolStrip1.SuspendLayout()
         CType(DgvDis, ComponentModel.ISupportInitialize).BeginInit()
         SuspendLayout()
@@ -38,7 +40,7 @@ Partial Class DisassemblerForm
         ' ToolStrip1
         ' 
         ToolStrip1.ImageScalingSize = New Size(24, 24)
-        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonDis, ToolStripButtonCG, ToolStripSeparator1, ToolStripButtonSearch, ToolStripButtonExport})
+        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonOpen, ToolStripSeparator2, ToolStripButtonDis, ToolStripButtonCG, ToolStripSeparator1, ToolStripButtonSearch, ToolStripButtonExport})
         ToolStrip1.Location = New Point(0, 0)
         ToolStrip1.Name = "ToolStrip1"
         ToolStrip1.Size = New Size(1348, 34)
@@ -114,6 +116,20 @@ Partial Class DisassemblerForm
         TreeView1.TabIndex = 2
         TreeView1.Visible = False
         ' 
+        ' ToolStripButtonOpen
+        ' 
+        ToolStripButtonOpen.DisplayStyle = ToolStripItemDisplayStyle.Text
+        ToolStripButtonOpen.Image = CType(resources.GetObject("ToolStripButtonOpen.Image"), Image)
+        ToolStripButtonOpen.ImageTransparentColor = Color.Magenta
+        ToolStripButtonOpen.Name = "ToolStripButtonOpen"
+        ToolStripButtonOpen.Size = New Size(91, 29)
+        ToolStripButtonOpen.Text = "Open File"
+        ' 
+        ' ToolStripSeparator2
+        ' 
+        ToolStripSeparator2.Name = "ToolStripSeparator2"
+        ToolStripSeparator2.Size = New Size(6, 34)
+        ' 
         ' DisassemblerForm
         ' 
         AutoScaleDimensions = New SizeF(144F, 144F)
@@ -143,4 +159,6 @@ Partial Class DisassemblerForm
     Friend WithEvents ToolStripSeparator1 As ToolStripSeparator
     Friend WithEvents ToolStripButtonDis As ToolStripButton
     Friend WithEvents TreeView1 As TreeView
+    Friend WithEvents ToolStripButtonOpen As ToolStripButton
+    Friend WithEvents ToolStripSeparator2 As ToolStripSeparator
 End Class

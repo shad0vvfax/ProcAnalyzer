@@ -32,7 +32,6 @@ Partial Class MainAppForm
         ToolStripButtonMemRegions = New ToolStripButton()
         ToolStripButtonNetwork = New ToolStripButton()
         ToolStripButtonPEInfo = New ToolStripButton()
-        ToolStripButtonHexView = New ToolStripButton()
         ToolStripSeparator2 = New ToolStripSeparator()
         ToolStripButtonLaunch = New ToolStripButton()
         ToolStripButtonDebug = New ToolStripButton()
@@ -42,7 +41,9 @@ Partial Class MainAppForm
         ToolStripSeparator3 = New ToolStripSeparator()
         ToolStripDropDownButtonMore = New ToolStripDropDownButton()
         ToolStripMenuItemApiHash = New ToolStripMenuItem()
+        ToolStripButtonHexView = New ToolStripMenuItem()
         ToolStripMenuItemDiffFiles = New ToolStripMenuItem()
+        ToolStripButtonDis = New ToolStripMenuItem()
         ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
         ToolStripMenuItemBatchScan = New ToolStripMenuItem()
         ToolStripMenuItemJsonToHtml = New ToolStripMenuItem()
@@ -66,7 +67,7 @@ Partial Class MainAppForm
         ' ToolStrip1
         ' 
         ToolStrip1.ImageScalingSize = New Size(24, 24)
-        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonEnumProcs, ToolStripSeparator1, ToolStripButtonShowModules, ToolStripButtonShowHandles, ToolStripButtonThreads, ToolStripButtonMemRegions, ToolStripButtonNetwork, ToolStripButtonPEInfo, ToolStripButtonHexView, ToolStripSeparator2, ToolStripButtonLaunch, ToolStripButtonDebug, ToolStripSeparator6, ToolStripButtonFind, ToolStripButtonExportGrid, ToolStripSeparator3, ToolStripDropDownButtonMore})
+        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonEnumProcs, ToolStripSeparator1, ToolStripButtonShowModules, ToolStripButtonShowHandles, ToolStripButtonThreads, ToolStripButtonMemRegions, ToolStripButtonNetwork, ToolStripButtonPEInfo, ToolStripSeparator2, ToolStripButtonLaunch, ToolStripButtonDebug, ToolStripSeparator6, ToolStripButtonFind, ToolStripButtonExportGrid, ToolStripSeparator3, ToolStripDropDownButtonMore})
         ToolStrip1.Location = New Point(0, 0)
         ToolStrip1.Name = "ToolStrip1"
         ToolStrip1.Size = New Size(1511, 34)
@@ -139,15 +140,6 @@ Partial Class MainAppForm
         ToolStripButtonPEInfo.Size = New Size(72, 29)
         ToolStripButtonPEInfo.Text = "PE Info"
         ' 
-        ' ToolStripButtonHexView
-        ' 
-        ToolStripButtonHexView.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripButtonHexView.Image = CType(resources.GetObject("ToolStripButtonHexView.Image"), Image)
-        ToolStripButtonHexView.ImageTransparentColor = Color.Magenta
-        ToolStripButtonHexView.Name = "ToolStripButtonHexView"
-        ToolStripButtonHexView.Size = New Size(98, 29)
-        ToolStripButtonHexView.Text = "Hex Editor"
-        ' 
         ' ToolStripSeparator2
         ' 
         ToolStripSeparator2.Name = "ToolStripSeparator2"
@@ -201,7 +193,7 @@ Partial Class MainAppForm
         ' ToolStripDropDownButtonMore
         ' 
         ToolStripDropDownButtonMore.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemDiffFiles, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
+        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripButtonHexView, ToolStripMenuItemDiffFiles, ToolStripButtonDis, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
         ToolStripDropDownButtonMore.Image = CType(resources.GetObject("ToolStripDropDownButtonMore.Image"), Image)
         ToolStripDropDownButtonMore.ImageTransparentColor = Color.Magenta
         ToolStripDropDownButtonMore.Name = "ToolStripDropDownButtonMore"
@@ -214,11 +206,23 @@ Partial Class MainAppForm
         ToolStripMenuItemApiHash.Size = New Size(349, 34)
         ToolStripMenuItemApiHash.Text = "Reverse API Hash"
         ' 
+        ' ToolStripButtonHexView
+        ' 
+        ToolStripButtonHexView.Name = "ToolStripButtonHexView"
+        ToolStripButtonHexView.Size = New Size(349, 34)
+        ToolStripButtonHexView.Text = "Hex Editor"
+        ' 
         ' ToolStripMenuItemDiffFiles
         ' 
         ToolStripMenuItemDiffFiles.Name = "ToolStripMenuItemDiffFiles"
         ToolStripMenuItemDiffFiles.Size = New Size(349, 34)
         ToolStripMenuItemDiffFiles.Text = "Diff Files"
+        ' 
+        ' ToolStripButtonDis
+        ' 
+        ToolStripButtonDis.Name = "ToolStripButtonDis"
+        ToolStripButtonDis.Size = New Size(349, 34)
+        ToolStripButtonDis.Text = "Disassembler"
         ' 
         ' ToolStripMenuItemPktMonCapture
         ' 
@@ -389,7 +393,6 @@ Partial Class MainAppForm
     Friend WithEvents TextBox1 As TextBox
     Friend WithEvents Dgv1 As DataGridView
     Friend WithEvents TxtDbg As TextBox
-    Friend WithEvents ToolStripButtonHexView As ToolStripButton
     Friend WithEvents ToolStripSeparator6 As ToolStripSeparator
     Friend WithEvents ToolStripButtonMemRegions As ToolStripButton
     Friend WithEvents ToolStripButtonExportGrid As ToolStripButton
@@ -417,4 +420,6 @@ Partial Class MainAppForm
     Friend WithEvents cbCaps As ComboBox
     Friend WithEvents bKoc As Button
     Friend WithEvents ToolStripButtonLaunch As ToolStripButton
+    Friend WithEvents ToolStripButtonHexView As ToolStripMenuItem
+    Friend WithEvents ToolStripButtonDis As ToolStripMenuItem
 End Class

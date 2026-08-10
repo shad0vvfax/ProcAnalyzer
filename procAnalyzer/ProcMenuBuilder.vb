@@ -123,6 +123,9 @@ Friend Class ProcMenuBuilder
 
     Private Function BuildModulesMemoryMenu() As ToolStripMenuItem
         Dim m As New ToolStripMenuItem("Modules && Memory")
+        m.DropDownItems.Add("Open in Hex Editor", Nothing, AddressOf OnOpenInHexEditor)
+        m.DropDownItems.Add("Open in Disassembler", Nothing, AddressOf OnOpenInDisassembler)
+        m.DropDownItems.Add(New ToolStripSeparator())
         m.DropDownItems.Add("Module Integrity Check", Nothing, AddressOf OnModuleIntegrity)
         m.DropDownItems.Add("Dump Process (MiniDump)…", Nothing, AddressOf OnMiniDump)
         Return m
@@ -305,6 +308,29 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ObtainDisplayForm().ViewModuleIntegrity(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnOpenInHexEditor(sender As Object, e As EventArgs)
+        Dim path As String = If(ExecutablePathProvider?.Invoke(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
+            AppUtils.Log("No executable path available for the selected process.")
+            Return
+        End If
+        Dim f As New HexEditorForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Owner.Left + 60, Owner.Top - 100)
+        }
+        f.Show()
+        f.LoadFile(path)
+    End Sub
+
+    Private Async Sub OnOpenInDisassembler(sender As Object, e As EventArgs)
+        Dim path As String = If(ExecutablePathProvider?.Invoke(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
+            AppUtils.Log("No executable path available for the selected process.")
+            Return
+        End If
+        Await ProcessActions.ShowModuleDisassembly(path, Owner)
     End Sub
 
     Private Sub OnMiniDump(sender As Object, e As EventArgs)

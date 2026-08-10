@@ -1343,97 +1343,18 @@ Public Class DisplayForm
     End Sub
 
     Private Async Function DisassembleDotText(modulePath As String) As Task
-
-        If Not IO.File.Exists(modulePath) Then
-            AppUtils.Log($"File not found: {modulePath}")
-            Return
-        End If
-
-        Me.Cursor = Cursors.WaitCursor
-
+        ' Warm the DisplayForm-scoped PE cache so subsequent tabs/actions
+        ' on the same module (PE Info, strings, overlay extract, function
+        ' disassembly) reuse this parse instead of hitting disk again.
+        ' Then hand the parsed PE to the shared ProcessActions helper for
+        ' the disassemble / build-graph / title-composition pipeline.
         Dim pe As PeInspector.PeFileInfo = Nothing
-        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
-        Dim graph As PeInspector.ModuleCallGraph = Nothing
-        Dim packer As PeInspector.PackerDetectionResult = Nothing
+        Await Task.Run(Sub() pe = GetOrParsePe(modulePath))
 
-        Try
-            Await Task.Run(Sub()
+        Dim res = Await ProcessActions.DisassembleDotTextAsync(modulePath, Me, preparsedPe:=pe)
+        If res Is Nothing Then Return
 
-                               ' Parse PE (cached — fast on repeat calls for the same file)
-                               pe = GetOrParsePe(modulePath)
-
-                               If pe Is Nothing OrElse Not pe.IsValidPe Then
-                                   Throw New Exception("Could not parse PE.")
-                               End If
-
-                               ' A managed (.NET) assembly's .text is mostly CLR metadata
-                               ' tables and IL bytecode, not native machine code — only a
-                               ' tiny bootstrap stub near the entry point is real x86/x64.
-                               ' Disassembling the rest as native code is expected to look
-                               ' like garbage; that's not a bug in the disassembler.
-                               If pe.IsDotNet Then
-                                   _log($"Note: {IO.Path.GetFileName(modulePath)} is a .NET managed assembly — most of .text is IL/metadata, not native code. Garbled disassembly outside the small native entry stub is expected, not a decode bug.")
-                               End If
-
-                               ' Reuses the same entropy/heuristic engine as the PE Info view.
-                               ' Surfacing it here too means a packed .text section gets flagged
-                               ' right where the garbled disassembly would otherwise be confusing,
-                               ' instead of only showing up in a separate PE Info dump.
-                               Try
-                                   packer = PeInspector.DetectPacker(pe)
-                                   If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
-                                       _log($"Warning: {IO.Path.GetFileName(modulePath)} looks packed/protected ({packer.PackerName}, confidence {packer.Confidence}%) — disassembly of .text may be unreliable.")
-                                       For Each reason In packer.Reasons
-                                           _log($"  - {reason}")
-                                       Next
-                                   End If
-                               Catch
-                                   ' Best-effort only — a failure here should never block disassembly.
-                                   packer = Nothing
-                               End Try
-
-                               ' Unlimited (-1) — safe now that rawInstrs uses a ring buffer
-                               ' and the DGV is in virtual mode (only visible rows are rendered).
-                               instrs = PeInspector.DisassembleSection(
-                                                        pe,
-                                                        ".text",
-                                                        -1,
-                                                        _log
-                                                    )
-
-                               If instrs Is Nothing OrElse instrs.Count = 0 Then
-                                   Throw New Exception("No instructions disassembled — section may be empty or packed.")
-                               End If
-
-                               graph = PeInspector.BuildModuleCallGraph(
-                                                    pe,
-                                                    _log,
-                                                    startRva:=Nothing,
-                                                    maxPerFunctionInstructions:=1000, maxNodes:=20000,
-                                                    scanTextForSeeds:=False,
-                                                    cachedInstrs:=instrs)
-
-                           End Sub)
-
-        Catch ex As Exception
-            _log(ex.Message)
-            Return
-
-        Finally
-            Me.Cursor = Cursors.Default
-        End Try
-
-        ' Back on UI thread here (safe)
-        Dim rootName As String = IO.Path.GetFileName(modulePath)
-        Dim title As String = rootName & " — .text"
-        If pe IsNot Nothing AndAlso pe.IsDotNet Then
-            title &= " (.NET — mostly IL/metadata, not native code)"
-        End If
-        If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
-            title &= $" ⚠ possibly packed ({packer.PackerName})"
-        End If
-
-        ShowDisassemblyForm(instrs, title, graph)
+        ShowDisassemblyForm(res.Instrs, res.Title, res.Graph)
     End Function
 
     Private Async Sub DisassembleFunction(sender As Object, e As EventArgs)

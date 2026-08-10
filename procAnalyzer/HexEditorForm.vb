@@ -30,7 +30,6 @@ Public Class HexEditorForm
 
         _isMemoryMode = False
         _isReadOnly = False
-        TextBoxFilename.Text = filePath
         Dim fileBytes As Long = New System.IO.FileInfo(filePath).Length
         Me.Text = $"Hex Editor — {System.IO.Path.GetFileName(filePath)}  ({fileBytes:#,0} bytes)"
         Me.Cursor = Cursors.WaitCursor
@@ -60,7 +59,6 @@ Public Class HexEditorForm
         ' covers e.g. a snippet's transient output buffer where editing bytes
         ' would only mutate an in-memory copy that dies with the form.
         _isReadOnly = (processId = 0)
-        TextBoxFilename.Text = If(String.IsNullOrEmpty(title), $"<memory>  ({data.Length} bytes)", title)
         Dim displayTitle As String = If(String.IsNullOrEmpty(title), "Memory Region", title)
         Dim readOnlySuffix As String = If(_isReadOnly, "  [read-only]", "")
         Me.Text = $"Hex Editor — {displayTitle}  ({data.Length:#,0} bytes){readOnlySuffix}"
@@ -494,7 +492,7 @@ Public Class HexEditorForm
         End Using
     End Sub
 
-    Private Sub OpenFileButton_Click(sender As Object, e As EventArgs) Handles OpenFileButton.Click
+    Private Sub ToolStripButtonOpen_Click(sender As Object, e As EventArgs) Handles ToolStripButtonOpen.Click
         Using ofd As New OpenFileDialog()
             ofd.Title = "Open file"
             ofd.Filter = "All Files (*.*)|*.*"

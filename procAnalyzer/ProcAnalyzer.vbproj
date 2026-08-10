@@ -143,6 +143,7 @@
     <EmbeddedResource Include="DebuggerForm.resx" />
     <EmbeddedResource Include="DebugStringCaptureForm.resx" />
     <EmbeddedResource Include="EtwPacketCaptureForm.resx" />
+    <EmbeddedResource Include="HexDiffViewerForm.resx" />
     <EmbeddedResource Include="MainAppForm.resx">
       <DependentUpon>MainAppForm.vb</DependentUpon>
       <SubType>Designer</SubType>

@@ -1,4 +1,4 @@
-﻿<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
+<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
 Partial Class HexEditorForm
     Inherits System.Windows.Forms.Form
 
@@ -18,24 +18,43 @@ Partial Class HexEditorForm
     Private components As System.ComponentModel.IContainer
 
     'NOTE: The following procedure is required by the Windows Form Designer
-    'It can be modified using the Windows Form Designer.  
+    'It can be modified using the Windows Form Designer.
     'Do not modify it using the code editor.
     <System.Diagnostics.DebuggerStepThrough()> _
     Private Sub InitializeComponent()
+        ToolStrip1 = New ToolStrip()
+        ToolStripButtonOpen = New ToolStripButton()
         DataGridView1 = New DataGridView()
-        OpenFileButton = New Button()
-        TextBoxFilename = New TextBox()
+        ToolStrip1.SuspendLayout()
         CType(DataGridView1, ComponentModel.ISupportInitialize).BeginInit()
         SuspendLayout()
-        ' 
+        '
+        ' ToolStrip1
+        '
+        ToolStrip1.ImageScalingSize = New Size(24, 24)
+        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonOpen})
+        ToolStrip1.Location = New Point(0, 0)
+        ToolStrip1.Name = "ToolStrip1"
+        ToolStrip1.Size = New Size(1299, 34)
+        ToolStrip1.TabIndex = 0
+        ToolStrip1.Text = "ToolStrip1"
+        '
+        ' ToolStripButtonOpen
+        '
+        ToolStripButtonOpen.DisplayStyle = ToolStripItemDisplayStyle.Text
+        ToolStripButtonOpen.ImageTransparentColor = Color.Magenta
+        ToolStripButtonOpen.Name = "ToolStripButtonOpen"
+        ToolStripButtonOpen.Size = New Size(91, 29)
+        ToolStripButtonOpen.Text = "Open File"
+        '
         ' DataGridView1
-        ' 
+        '
         DataGridView1.AllowUserToAddRows = False
         DataGridView1.AllowUserToDeleteRows = False
         DataGridView1.AllowUserToResizeRows = False
         DataGridView1.Anchor = AnchorStyles.Top Or AnchorStyles.Bottom Or AnchorStyles.Left Or AnchorStyles.Right
         DataGridView1.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize
-        DataGridView1.Location = New Point(15, 66)
+        DataGridView1.Location = New Point(15, 46)
         DataGridView1.Margin = New Padding(3, 4, 3, 4)
         DataGridView1.Name = "DataGridView1"
         DataGridView1.ReadOnly = True
@@ -43,50 +62,31 @@ Partial Class HexEditorForm
         DataGridView1.RowHeadersWidth = 62
         DataGridView1.RowTemplate.Height = 28
         DataGridView1.SelectionMode = DataGridViewSelectionMode.FullRowSelect
-        DataGridView1.Size = New Size(1272, 766)
-        DataGridView1.TabIndex = 0
+        DataGridView1.Size = New Size(1272, 786)
+        DataGridView1.TabIndex = 1
         DataGridView1.VirtualMode = True
-        ' 
-        ' OpenFileButton
-        ' 
-        OpenFileButton.Location = New Point(12, 13)
-        OpenFileButton.Margin = New Padding(3, 4, 3, 4)
-        OpenFileButton.Name = "OpenFileButton"
-        OpenFileButton.Size = New Size(149, 45)
-        OpenFileButton.TabIndex = 1
-        OpenFileButton.Text = "Open File"
-        OpenFileButton.UseVisualStyleBackColor = True
-        ' 
-        ' TextBoxFilename
-        ' 
-        TextBoxFilename.Anchor = AnchorStyles.Top Or AnchorStyles.Left Or AnchorStyles.Right
-        TextBoxFilename.Location = New Point(167, 13)
-        TextBoxFilename.Margin = New Padding(3, 4, 3, 4)
-        TextBoxFilename.Name = "TextBoxFilename"
-        TextBoxFilename.ReadOnly = True
-        TextBoxFilename.Size = New Size(1118, 31)
-        TextBoxFilename.TabIndex = 2
-        ' 
+        '
         ' HexEditorForm
-        ' 
+        '
         AutoScaleDimensions = New SizeF(144F, 144F)
         AutoScaleMode = AutoScaleMode.Dpi
         ClientSize = New Size(1299, 845)
-        Controls.Add(TextBoxFilename)
-        Controls.Add(OpenFileButton)
         Controls.Add(DataGridView1)
+        Controls.Add(ToolStrip1)
         Margin = New Padding(3, 4, 3, 4)
         MinimumSize = New Size(932, 632)
         Name = "HexEditorForm"
         StartPosition = FormStartPosition.CenterScreen
         Text = "Hex Editor"
+        ToolStrip1.ResumeLayout(False)
+        ToolStrip1.PerformLayout()
         CType(DataGridView1, ComponentModel.ISupportInitialize).EndInit()
         ResumeLayout(False)
         PerformLayout()
 
     End Sub
 
+    Friend WithEvents ToolStrip1 As ToolStrip
+    Friend WithEvents ToolStripButtonOpen As ToolStripButton
     Friend WithEvents DataGridView1 As DataGridView
-    Friend WithEvents OpenFileButton As Button
-    Friend WithEvents TextBoxFilename As TextBox
 End Class

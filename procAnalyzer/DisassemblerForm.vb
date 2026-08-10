@@ -364,15 +364,22 @@ Public Class DisassemblerForm
         ' Create bold font once; reused every paint cycle in RowPrePaint
         _boldFont = New Font(DgvDis.Font, FontStyle.Bold)
 
-        ' Nudge DataGridView into recomputing its vertical scrollbar after
-        ' RowCount was set (in ShowDisassembly) before the form was ever
-        ' shown.  Without this, the scrollbar is missing on first render
-        ' and only appears once the user actually scrolls with the wheel.
-        ' Reading and re-assigning FirstDisplayedScrollingRowIndex is the
-        ' lightest way to force the scroll geometry to refresh.
+        ' LoadData (the caller in DisplayForm) sets RowCount before the
+        ' form is ever shown, so DGV lays out with no idea of the final
+        ' row count — both scrollbars end up missing until the user
+        ' actually scrolls with the wheel.  Every other DGV in the app
+        ' happens to be populated after its form is visible, which is
+        ' why only this one hit the bug.
+        '
+        ' Setting RowCount to 0 and back is the reliable fix: subtler
+        ' nudges (FirstDisplayedScrollingRowIndex, toggling ScrollBars)
+        ' don't force the metrics recompute in this "populated before
+        ' show" state, but an actual RowCount change does.
         AddHandler Me.Shown, Sub()
                                  If DgvDis.RowCount > 0 Then
-                                     DgvDis.FirstDisplayedScrollingRowIndex = 0
+                                     Dim n = DgvDis.RowCount
+                                     DgvDis.RowCount = 0
+                                     DgvDis.RowCount = n
                                  End If
                              End Sub
 
@@ -647,6 +654,26 @@ Public Class DisassemblerForm
         TreeView1.Visible = False
     End Sub
 
+    ' Prompts for a PE file and disassembles its .text section into this
+    ' form's grid.  Uses the shared ProcessActions pipeline so the packer
+    ' detection, .NET note, and call-graph build match every other entry
+    ' point in the app.  Loads into Me (not a fresh window) so repeated
+    ' "Open File..." clicks swap content the same way the reused
+    ' _disasmForm in DisplayForm does.
+    Private Async Sub ToolStripButtonOpen_Click(sender As Object, e As EventArgs) Handles ToolStripButtonOpen.Click
+        Dim path As String
+        Using ofd As New OpenFileDialog()
+            ofd.Title = "Open a PE file to disassemble"
+            ofd.Filter = "Executables (*.exe;*.dll;*.sys)|*.exe;*.dll;*.sys|All Files (*.*)|*.*"
+            If ofd.ShowDialog(Me) <> DialogResult.OK Then Return
+            path = ofd.FileName
+        End Using
+
+        Dim res = Await ProcessActions.DisassembleDotTextAsync(path, Me)
+        If res Is Nothing Then Return
+        LoadData(res.Instrs, res.Title, res.Graph)
+    End Sub
+
     Private Sub ToolStripButtonCG_Click(sender As Object, e As EventArgs) Handles ToolStripButtonCG.Click
         _showingCallGraph = True
         DgvDis.Visible = False
@@ -730,7 +757,7 @@ Public Class DisassemblerForm
             ' placeholder of all "F" characters is noticeably wider than that.
             DgvDis.Columns("Bytes").Width = TextRenderer.MeasureText(g, If(longestBytes.Length > 0, longestBytes, "F"), DgvDis.Font, Size.Empty, flags).Width + Pad
             DgvDis.Columns("Mnemonic").Width = TextRenderer.MeasureText(g, New String("F"c, Math.Max(maxMnem, 1)), DgvDis.Font, Size.Empty, flags).Width + Pad
-            DgvDis.Columns("Operands").Width = Math.Min(500, TextRenderer.MeasureText(g, New String("F"c, Math.Max(maxOps, 1)), DgvDis.Font, Size.Empty, flags).Width + Pad)
+            DgvDis.Columns("Operands").Width = Math.Min(250, TextRenderer.MeasureText(g, New String("F"c, Math.Max(maxOps, 1)), DgvDis.Font, Size.Empty, flags).Width + Pad)
             DgvDis.Columns("TargetRVA").Width = TextRenderer.MeasureText(g, New String("F"c, TargetRvaChars), DgvDis.Font, Size.Empty, flags).Width + Pad
         End Using
     End Sub

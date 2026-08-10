@@ -627,6 +627,135 @@ Friend Module ProcessActions
         f.Show()
     End Sub
 
+    ' Bundles the outputs of a .text disassembly so callers can decide how
+    ' to display them — plug straight into a fresh DisassemblerForm, or
+    ' hand off to an existing one that swaps its content.  Split from the
+    ' "and open a form" convenience so DisplayForm can reuse its cached
+    ' _disasmForm instead of stacking a new window on every click.
+    Friend Class DisassemblyResult
+        Public Instrs As List(Of PeInspector.DisassembledInstruction)
+        Public Title As String
+        Public Graph As PeInspector.ModuleCallGraph
+    End Class
+
+    ' Heavy work half of the disassembly pipeline: parse PE (unless one is
+    ' supplied), detect packing, disassemble .text (the only section worth
+    ' decoding as machine code — every other PE section is structured data),
+    ' build a module call graph.  Runs off-thread so the UI stays responsive
+    ' on large modules (winlogon.exe is ~190k instructions).
+    '
+    ' Returns Nothing on failure — a message has already been logged in
+    ' that case, so the caller only needs to bail.  Success path returns
+    ' the three inputs a DisassemblerForm.LoadData call needs.
+    '
+    ' preparsedPe lets callers with their own PE cache skip re-parsing
+    ' (DisplayForm passes its cached PeFileInfo here).  Pass Nothing to
+    ' have this function parse from disk.
+    Friend Async Function DisassembleDotTextAsync(modulePath As String, owner As Form,
+                                                   Optional preparsedPe As PeInspector.PeFileInfo = Nothing) As Task(Of DisassemblyResult)
+        If String.IsNullOrWhiteSpace(modulePath) Then
+            AppUtils.Log("Disassemble: no file path provided.")
+            Return Nothing
+        End If
+        If preparsedPe Is Nothing AndAlso Not IO.File.Exists(modulePath) Then
+            AppUtils.Log($"Disassemble: file not found: {modulePath}")
+            Return Nothing
+        End If
+
+        owner.Cursor = Cursors.WaitCursor
+
+        Dim pe As PeInspector.PeFileInfo = preparsedPe
+        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
+        Dim graph As PeInspector.ModuleCallGraph = Nothing
+        Dim packer As PeInspector.PackerDetectionResult = Nothing
+
+        Try
+            Await Task.Run(Sub()
+                               If pe Is Nothing Then
+                                   pe = PeInspector.ParsePe(modulePath)
+                               End If
+                               If pe Is Nothing OrElse Not pe.IsValidPe Then
+                                   Throw New Exception("Could not parse PE.")
+                               End If
+
+                               ' .NET assemblies: most of .text is IL / metadata, not native code.
+                               ' Flag it so garbled disassembly outside the tiny native entry stub
+                               ' reads as expected, not a decode bug.
+                               If pe.IsDotNet Then
+                                   AppUtils.Log($"Note: {IO.Path.GetFileName(modulePath)} is a .NET managed assembly — most of .text is IL/metadata, not native code. Garbled disassembly outside the small native entry stub is expected, not a decode bug.")
+                               End If
+
+                               ' Same entropy/heuristic engine as PE Info uses.  Surfacing packer
+                               ' status right at the disassembly entry point means confusing output
+                               ' on a packed binary gets flagged where the user sees it.
+                               Try
+                                   packer = PeInspector.DetectPacker(pe)
+                                   If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
+                                       AppUtils.Log($"Warning: {IO.Path.GetFileName(modulePath)} looks packed/protected ({packer.PackerName}, confidence {packer.Confidence}%) — disassembly of .text may be unreliable.")
+                                       For Each reason In packer.Reasons
+                                           AppUtils.Log($"  - {reason}")
+                                       Next
+                                   End If
+                               Catch
+                                   packer = Nothing
+                               End Try
+
+                               instrs = PeInspector.DisassembleSection(pe, ".text", -1, AddressOf AppUtils.Log)
+
+                               If instrs Is Nothing OrElse instrs.Count = 0 Then
+                                   Throw New Exception("No instructions disassembled — section may be empty or packed.")
+                               End If
+
+                               graph = PeInspector.BuildModuleCallGraph(
+                                                    pe,
+                                                    AddressOf AppUtils.Log,
+                                                    startRva:=Nothing,
+                                                    maxPerFunctionInstructions:=1000,
+                                                    maxNodes:=20000,
+                                                    scanTextForSeeds:=False,
+                                                    cachedInstrs:=instrs)
+                           End Sub)
+        Catch ex As Exception
+            AppUtils.Log($"Disassemble: {ex.Message}")
+            Return Nothing
+        Finally
+            owner.Cursor = Cursors.Default
+        End Try
+
+        Dim rootName As String = IO.Path.GetFileName(modulePath)
+        Dim title As String = rootName & " — .text"
+        If pe IsNot Nothing AndAlso pe.IsDotNet Then
+            title &= " (.NET — mostly IL/metadata, not native code)"
+        End If
+        If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
+            title &= $" ⚠ possibly packed ({packer.PackerName})"
+        End If
+
+        Return New DisassemblyResult With {
+            .Instrs = instrs,
+            .Title = title,
+            .Graph = graph
+        }
+    End Function
+
+    ' Convenience wrapper for callers that don't have a disassembler window
+    ' to reuse (e.g. MainAppForm) — opens a fresh DisassemblerForm with the
+    ' results.  DisplayForm intentionally does NOT call this: it wants the
+    ' result to land in its already-cached _disasmForm so consecutive
+    ' "Disassemble ..." clicks swap content in one window instead of
+    ' stacking new ones.
+    Friend Async Function ShowModuleDisassembly(modulePath As String, owner As Form) As Task
+        Dim res = Await DisassembleDotTextAsync(modulePath, owner)
+        If res Is Nothing Then Return
+
+        Dim f As New DisassemblerForm With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(owner.Left + 60, owner.Top - 100)
+        }
+        f.Show()
+        f.LoadData(res.Instrs, res.Title, res.Graph)
+    End Function
+
     Friend Sub AttachDebugger(pid As Integer, owner As Form)
         Dim f As New DebuggerForm(CUInt(pid)) With {
             .StartPosition = FormStartPosition.Manual,
