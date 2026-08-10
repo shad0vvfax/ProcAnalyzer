@@ -15,7 +15,10 @@ Imports System.IO
 '
 ' Layout: SplitContainer(Vertical), one HexFileProvider + DataGridView per
 ' side; vertical scroll is mirrored so both sides always show the same
-' offset.  No selection / editing wiring — this is a viewer.
+' offset.  Selection is shared — a click or drag in either grid mirrors
+' the same byte range on the other side, so you can immediately see the
+' corresponding bytes in the other file.  Editing is not wired (use
+' HexEditorForm for that).
 ' ---------------------------------------------------------------------------
 Public Class HexDiffViewerForm
     Inherits Form
@@ -43,6 +46,20 @@ Public Class HexDiffViewerForm
     ' Prevents the Scroll → sync → Scroll re-entrancy loop when we mirror
     ' one grid's row position onto the other.
     Private _syncingScroll As Boolean
+
+    ' Shared byte-range selection (see HexEditorForm's selection block for
+    ' the model: two linear byte indices, staircase highlight).  The two
+    ' grids share one range because both are indexed by the same offset
+    ' space — dragging in either pane naturally highlights the same bytes
+    ' in the other.
+    Private _selAnchorByte As Long = -1
+    Private _selCurrentByte As Long = -1
+    Private _isDraggingSelection As Boolean = False
+
+    ' Selection highlight colours — same values HexEditorForm uses so the
+    ' two views feel like the same widget.
+    Private Shared ReadOnly SelectionBack As Color = Color.FromArgb(0, 120, 215)
+    Private Shared ReadOnly SelectionBorder As Color = Color.FromArgb(0, 90, 180)
 
     ' Per-row diff mask cache: rowIndex → BytesPerRow booleans (True where
     ' the two files differ at that byte, or where only one side has data).
@@ -122,6 +139,16 @@ Public Class HexDiffViewerForm
         AddHandler _dgvB.CellPainting, AddressOf DgvB_CellPainting
         AddHandler _dgvA.Scroll, AddressOf DgvA_Scroll
         AddHandler _dgvB.Scroll, AddressOf DgvB_Scroll
+
+        AddHandler _dgvA.MouseDown, Sub(s, e) HandleMouseDown(_dgvA, e)
+        AddHandler _dgvB.MouseDown, Sub(s, e) HandleMouseDown(_dgvB, e)
+        AddHandler _dgvA.MouseMove, Sub(s, e) HandleMouseMove(_dgvA, e)
+        AddHandler _dgvB.MouseMove, Sub(s, e) HandleMouseMove(_dgvB, e)
+        AddHandler _dgvA.MouseUp, Sub(s, e) _isDraggingSelection = False
+        AddHandler _dgvB.MouseUp, Sub(s, e) _isDraggingSelection = False
+
+        AttachContextMenu(_dgvA)
+        AttachContextMenu(_dgvB)
 
         AppUtils.EnableDoubleBuffering(_dgvA)
         AppUtils.EnableDoubleBuffering(_dgvB)
@@ -338,7 +365,7 @@ Public Class HexDiffViewerForm
     Private Sub PaintDiffCell(dgv As DataGridView, isA As Boolean, e As DataGridViewCellPaintingEventArgs)
         If e.RowIndex < 0 Then Return
         If e.ColumnIndex < HexColStart OrElse e.ColumnIndex > AsciiColEnd Then Return
-        If _providerA Is Nothing AndAlso _providerB Is Nothing Then Return
+        If _providerA Is Nothing AndAlso _providerB Is Nothing AndAlso _selAnchorByte < 0 Then Return
 
         Dim byteCol As Integer
         If e.ColumnIndex >= HexColStart AndAlso e.ColumnIndex <= HexColEnd Then
@@ -347,14 +374,33 @@ Public Class HexDiffViewerForm
             byteCol = e.ColumnIndex - AsciiColStart
         End If
 
+        Dim absOffset As Long = CLng(e.RowIndex) * BytesPerRow + byteCol
+
+        ' Selection wins visually — same as HexEditorForm. Diff colours are
+        ' still legible immediately around a selected range, so overriding
+        ' the diff tint on the selected cells themselves is fine.
+        If _selAnchorByte >= 0 Then
+            Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+            Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
+            If absOffset >= lo AndAlso absOffset <= hi Then
+                PaintCellFilled(e, SelectionBack, Brushes.White)
+                Using borderPen As New Pen(SelectionBorder)
+                    e.Graphics.DrawRectangle(borderPen, e.CellBounds.X, e.CellBounds.Y,
+                                              e.CellBounds.Width - 1, e.CellBounds.Height - 1)
+                End Using
+                e.Handled = True
+                Return
+            End If
+        End If
+
+        If _providerA Is Nothing AndAlso _providerB Is Nothing Then Return
+
         Dim mask As Boolean() = GetOrBuildDiffMask(e.RowIndex)
         If mask Is Nothing Then Return
 
         ' Which per-side condition applies at this byte?  A missing side
         ' still needs its "missing" tint even if mask(byteCol) is True;
         ' distinguishing that visually is the whole point of the two tones.
-        Dim rowStart As Long = CLng(e.RowIndex) * BytesPerRow
-        Dim absOffset As Long = rowStart + byteCol
         Dim lenA As Long = If(_providerA IsNot Nothing, _providerA.FileLength, 0L)
         Dim lenB As Long = If(_providerB IsNot Nothing, _providerB.FileLength, 0L)
         Dim hasHere As Boolean = If(isA, absOffset < lenA, absOffset < lenB)
@@ -373,19 +419,159 @@ Public Class HexDiffViewerForm
             Return  ' identical byte — let the grid paint it normally
         End If
 
+        PaintCellFilled(e, back, Brushes.Black)
+        e.Handled = True
+    End Sub
+
+    ' Fills the cell with a background colour and re-draws its text centred
+    ' in the given brush.  Extracted so selection and diff painting share
+    ' one code path instead of duplicating the FillRectangle/DrawString dance.
+    Private Sub PaintCellFilled(e As DataGridViewCellPaintingEventArgs, back As Color, textBrush As Brush)
         Using bg As New SolidBrush(back)
             e.Graphics.FillRectangle(bg, e.CellBounds)
         End Using
-
         Dim text As String = If(e.Value?.ToString(), "")
-        Dim alignRight As Boolean = (e.ColumnIndex >= HexColStart AndAlso e.ColumnIndex <= HexColEnd)
         Using fmt As New StringFormat() With {
-                .Alignment = If(alignRight, StringAlignment.Center, StringAlignment.Center),
+                .Alignment = StringAlignment.Center,
                 .LineAlignment = StringAlignment.Center}
-            e.Graphics.DrawString(text, e.CellStyle.Font, Brushes.Black, e.CellBounds, fmt)
+            e.Graphics.DrawString(text, e.CellStyle.Font, textBrush, e.CellBounds, fmt)
         End Using
+    End Sub
 
-        e.Handled = True
+    ' ── Selection (shared across both sides) ─────────────────────────────────
+
+    Private Function IsByteColumn(columnIndex As Integer) As Boolean
+        Return (columnIndex >= HexColStart AndAlso columnIndex <= HexColEnd) OrElse
+               (columnIndex >= AsciiColStart AndAlso columnIndex <= AsciiColEnd)
+    End Function
+
+    Private Function CellToByteIndex(rowIndex As Integer, columnIndex As Integer) As Long
+        If columnIndex >= HexColStart AndAlso columnIndex <= HexColEnd Then
+            Return CLng(rowIndex) * BytesPerRow + (columnIndex - HexColStart)
+        ElseIf columnIndex >= AsciiColStart AndAlso columnIndex <= AsciiColEnd Then
+            Return CLng(rowIndex) * BytesPerRow + (columnIndex - AsciiColStart)
+        Else
+            Return -1
+        End If
+    End Function
+
+    Private Sub ClearByteSelection()
+        _selAnchorByte = -1
+        _selCurrentByte = -1
+        _dgvA.Invalidate()
+        _dgvB.Invalidate()
+    End Sub
+
+    Private Sub HandleMouseDown(dgv As DataGridView, e As MouseEventArgs)
+        If e.Button <> MouseButtons.Left Then Return
+        Dim hit = dgv.HitTest(e.X, e.Y)
+
+        If hit.RowIndex < 0 OrElse Not IsByteColumn(hit.ColumnIndex) Then
+            ClearByteSelection()
+            Return
+        End If
+
+        Dim byteIdx As Long = CellToByteIndex(hit.RowIndex, hit.ColumnIndex)
+
+        If (Control.ModifierKeys And Keys.Shift) = Keys.Shift AndAlso _selAnchorByte >= 0 Then
+            _selCurrentByte = byteIdx
+        Else
+            _selAnchorByte = byteIdx
+            _selCurrentByte = byteIdx
+        End If
+
+        _isDraggingSelection = True
+        dgv.ClearSelection()
+        _dgvA.Invalidate()
+        _dgvB.Invalidate()
+    End Sub
+
+    Private Sub HandleMouseMove(dgv As DataGridView, e As MouseEventArgs)
+        If Not _isDraggingSelection Then Return
+        Dim hit = dgv.HitTest(e.X, e.Y)
+        If hit.RowIndex < 0 Then Return
+
+        ' Clamp to the byte-column range so dragging into the Offset column
+        ' (or slightly off the right edge) still extends sensibly — mirrors
+        ' HexEditorForm's behaviour.
+        Dim col As Integer = hit.ColumnIndex
+        If col < HexColStart Then
+            col = HexColStart
+        ElseIf col > AsciiColEnd Then
+            col = AsciiColEnd
+        End If
+
+        Dim byteIdx As Long = CellToByteIndex(hit.RowIndex, col)
+        If byteIdx <> _selCurrentByte Then
+            _selCurrentByte = byteIdx
+            _dgvA.Invalidate()
+            _dgvB.Invalidate()
+        End If
+    End Sub
+
+    ' ── Context menu ────────────────────────────────────────────────────────
+
+    ' Both grids get the same menu shape, but each one gets its own instance
+    ' so ContextMenuStrip.SourceControl tells us which side was right-clicked
+    ' (the "Resolve as API hash…" handler reads bytes from that side's
+    ' provider — the natural mental model given you can see both sides).
+    Private Sub AttachContextMenu(dgv As DataGridView)
+        Dim ctx As New ContextMenuStrip()
+        Dim hashItem As New ToolStripMenuItem("Resolve as API hash…")
+        AddHandler hashItem.Click, AddressOf ResolveAsApiHash_Click
+        ctx.Items.Add(hashItem)
+        AddHandler ctx.Opening, AddressOf DiffContextMenu_Opening
+        dgv.ContextMenuStrip = ctx
+    End Sub
+
+    Private Sub DiffContextMenu_Opening(sender As Object, e As System.ComponentModel.CancelEventArgs)
+        Dim menu As ContextMenuStrip = CType(sender, ContextMenuStrip)
+        Dim srcGrid As DataGridView = TryCast(menu.SourceControl, DataGridView)
+        Dim provider As HexFileProvider = If(srcGrid Is _dgvA, _providerA, _providerB)
+
+        If provider Is Nothing Then
+            e.Cancel = True
+            Return
+        End If
+
+        For Each item As ToolStripItem In menu.Items
+            If item.Text = "Resolve as API hash…" Then
+                item.Enabled = (_selAnchorByte >= 0)
+            End If
+        Next
+    End Sub
+
+    ' Reads up to 4 bytes at the current selection from the right-clicked
+    ' side's provider, reassembles them as a little-endian UInt32, and
+    ' hands that to the API-hash resolver.  Mirrors HexEditorForm's version
+    ' — same rationale (little-endian matches how 32-bit constants live in
+    ' memory on x86/x64).
+    Private Sub ResolveAsApiHash_Click(sender As Object, e As EventArgs)
+        Dim item As ToolStripMenuItem = TryCast(sender, ToolStripMenuItem)
+        If item Is Nothing Then Return
+        Dim menu As ContextMenuStrip = TryCast(item.Owner, ContextMenuStrip)
+        If menu Is Nothing Then Return
+        Dim srcGrid As DataGridView = TryCast(menu.SourceControl, DataGridView)
+        Dim provider As HexFileProvider = If(srcGrid Is _dgvA, _providerA, _providerB)
+        If provider Is Nothing OrElse _selAnchorByte < 0 Then Return
+
+        Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+        Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
+        Dim count As Integer = CInt(Math.Min(4L, hi - lo + 1))
+        Dim buf(3) As Byte
+        For i As Integer = 0 To count - 1
+            Dim linear As Long = lo + i
+            Dim r As Integer = CInt(linear \ BytesPerRow)
+            Dim c As Integer = CInt(linear Mod BytesPerRow)
+            If CLng(r) < provider.TotalRows Then
+                Dim rd As HexRow = provider.GetRow(r)
+                buf(i) = If(c < rd.Bytes.Length, rd.Bytes(c), CByte(0))
+            End If
+        Next
+        Dim v As UInteger = BitConverter.ToUInt32(buf, 0)
+        Dim seed As String = $"0x{v:X8}"
+
+        ProcessActions.ShowApiHashResolver(Me, "", seed, -1)
     End Sub
 
     ' Returns a 16-slot boolean array where True means "this byte differs".
