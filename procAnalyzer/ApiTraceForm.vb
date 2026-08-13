@@ -454,14 +454,19 @@ Public Class ApiTraceForm
         End If
 
         _session = s
-        _hTarget = OpenProcess(PROCESS_SYNCHRONIZE Or PROCESS_QUERY_LIMITED_INFORMATION,
-                                False, CUInt(pid))
+        ' Access rights breakdown:
+        '   PROCESS_SYNCHRONIZE              — WaitForSingleObject for exit-watch
+        '   PROCESS_QUERY_LIMITED_INFORMATION — EnumProcessModulesEx / GetModuleFileNameExW
+        '   PROCESS_VM_READ                  — EnumProcessModulesEx also needs this
+        '                                      (v1 shipped without and modules silently
+        '                                      returned empty, breaking symbolication)
+        _hTarget = OpenProcess(
+            PROCESS_SYNCHRONIZE Or PROCESS_QUERY_LIMITED_INFORMATION Or NativeMethods.PROCESS_VM_READ,
+            False, CUInt(pid))
         If _hTarget = IntPtr.Zero Then
-            AppUtils.Log($"ApiTraceForm: could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); auto-stop on target exit will not work.")
+            AppUtils.Log($"ApiTraceForm: could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); auto-stop on target exit and RetAddr symbolication will not work.")
         End If
-        ' Snapshot loaded modules for RetAddr symbolication. Non-fatal if
-        ' it fails (already sits behind PROCESS_QUERY_LIMITED_INFORMATION
-        ' which the exit-watch open above granted).
+        ' Snapshot loaded modules for RetAddr symbolication.
         SnapshotModules()
         _btnStop.Enabled = True
         _lblStatus.Text = $"Tracing… namespace={s.Namespace_}"
