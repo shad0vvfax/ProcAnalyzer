@@ -632,18 +632,16 @@ Public Class ApiTraceForm
                     End If
                 End If
 
-                ' Predefined HKEY sentinel? Only check on arg slots we know
-                ' actually carry an HKEY — HkeyArgIndex gates this to the two
-                ' Reg* APIs. Applying it universally would misrender
-                ' GENERIC_READ (0x80000000) as HKCR in ACCESS_MASK slots.
-                If ev.ApiId < CUInt(ApiTracer.HkeyArgIndex.Length) Then
-                    Dim hkeyIdx = ApiTracer.HkeyArgIndex(CInt(ev.ApiId))
-                    If hkeyIdx = argIdx Then
-                        Dim hkeyLabel = ApiTracer.TryFormatHkeySentinel(rawArg)
-                        If hkeyLabel IsNot Nothing Then
-                            Return $"{hkeyLabel} (0x{rawArg:X})"
-                        End If
-                    End If
+                ' Human-readable formatters — HKEY sentinels, enum values,
+                ' bitmask decodes, IOCTL names. GetArgFormatter gates on
+                ' (apiId, argIdx) so e.g. the HKEY check only fires on Reg*
+                ' Arg0 (avoiding the GENERIC_READ vs HKCR collision), and
+                ' FormatArg returns Nothing when the formatter can't decode
+                ' this specific value (unknown enum, non-sentinel handle).
+                Dim fmt = ApiTracer.GetArgFormatter(ev.ApiId, argIdx)
+                If fmt <> ApiTracer.ArgFormatterId.None Then
+                    Dim decoded = ApiTracer.FormatArg(fmt, rawArg)
+                    If decoded IsNot Nothing Then Return decoded
                 End If
 
                 Return $"0x{rawArg:X}"

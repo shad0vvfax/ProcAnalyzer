@@ -584,13 +584,23 @@ static FARPROC WINAPI Hook_GetProcAddress(HMODULE hMod, LPCSTR name) {
     return orig(hMod, name);
 }
 
+// WriteProcessMemory — the shellcode-injection primitive. Snapshot the source
+// buffer pre-call (it's local to this process, so no cross-process read
+// needed) so the trace shows *what* was injected, not just where. Guarded
+// __try because a bogus buf pointer would otherwise crash the target.
 static BOOL WINAPI Hook_WriteProcessMemory(HANDLE hProc, LPVOID base, LPCVOID buf,
                                            SIZE_T sz, SIZE_T* written) {
     typedef BOOL (WINAPI *fn_t)(HANDLE, LPVOID, LPCVOID, SIZE_T, SIZE_T*);
     fn_t orig = (fn_t)g_hooks[API_WriteProcessMemory].original;
     if (hook_enter()) {
+        uint32_t sample_len = 0;
+        const void* sample_ptr = NULL;
+        if (buf && sz) {
+            sample_len = (sz > API_TRACER_BYTES_CAP) ? API_TRACER_BYTES_CAP : (uint32_t)sz;
+            sample_ptr = buf;
+        }
         write_event(API_WriteProcessMemory, (uint64_t)hProc, (uint64_t)base, (uint64_t)buf, (uint64_t)sz,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
+                    _ReturnAddress(), NULL, NULL, sample_ptr, sample_len);
         BOOL r = orig(hProc, base, buf, sz, written);
         hook_leave();
         return r;

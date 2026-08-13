@@ -162,46 +162,173 @@ Public Module ApiTracer
         -1   ' NtQueryKey         no string
     }
 
-    ' Which arg slot (0..3) holds a value that MAY be a predefined HKEY
-    ' sentinel handle (HKLM, HKCU, …), so the UI can render it as a label.
-    ' -1 = don't try; the arg means something else on this API.
+    ' ── Human-readable arg formatters ──────────────────────────────────────
+    ' Some raw arg values decode into small, well-known enums (REG_DWORD,
+    ' OPEN_EXISTING) or bitmasks (PAGE_EXECUTE_READWRITE|PAGE_GUARD) that
+    ' are ambiguous or annoying to read as raw hex. GetArgFormatter maps
+    ' (apiId, argIdx) → formatter id; FormatArg dispatches on that id.
     '
-    ' NB the 0x80000000-range sentinels collide with GENERIC_READ (0x80000000)
-    ' — so we must NOT apply the check to ACCESS_MASK / dwDesiredAccess slots
-    ' or `GENERIC_READ` will render as `HKCR`. This is why the check is arg-
-    ' scoped rather than applied to every arg cell.
+    ' Every formatter returns Nothing to mean "raw hex fallback please" — so
+    ' e.g. HkeyHandle returns Nothing when the arg is a real open key handle
+    ' (not a predefined sentinel), keeping the "0x1DA4" style for those.
     '
-    ' Nt* registry APIs are absent here: the HANDLE they accept comes in via
-    ' ObjectAttributes.RootDirectory (a struct pointer), not one of our
-    ' repacked arg slots — and by the time kernel32 dispatches to Nt* it has
-    ' already translated the predefined sentinels to concrete key handles.
-    Public ReadOnly HkeyArgIndex As Integer() = {
-        -1,  ' CreateFileW
-        -1,  ' WriteFile
-        -1,  ' ReadFile
-        -1,  ' VirtualAllocEx
-        -1,  ' LoadLibraryW
-        0,   ' RegOpenKeyExW     arg0 = hKey (predefined sentinel or open handle)
-        -1,  ' CreateProcessW
-        -1,  ' GetProcAddress
-        -1,  ' WriteProcessMemory
-        -1,  ' VirtualProtectEx
-        0,   ' RegSetValueExW    arg0 = hKey (predefined sentinel or open handle)
-        -1,  ' NtCreateFile
-        -1,  ' NtReadFile
-        -1,  ' NtWriteFile
-        -1,  ' NtFsControlFile
-        -1,  ' NtOpenKey
-        -1,  ' NtOpenKeyEx
-        -1,  ' NtCreateKey
-        -1,  ' NtQueryValueKey
-        -1,  ' NtSetValueKey
-        -1,  ' NtEnumerateKey
-        -1,  ' NtEnumerateValueKey
-        -1,  ' NtDeleteKey
-        -1,  ' NtDeleteValueKey
-        -1   ' NtQueryKey
-    }
+    ' Output style is uniform: "NAME (0x…)" — e.g. "OPEN_EXISTING (0x3)" —
+    ' so power users don't lose fidelity to the raw value.
+    Public Enum ArgFormatterId
+        None = 0
+        HkeyHandle
+        CreateDispositionWin32
+        CreateDispositionNt
+        RegValueType
+        PageProtect
+        FsCtlCode
+    End Enum
+
+    ' Parameter is `apiIdVal` not `apiId` because VB is case-insensitive and
+    ' `apiId` would shadow the `ApiId` enum type inside the function body,
+    ' making `ApiId.CreateFileW` resolve to a UInteger member access.
+    Public Function GetArgFormatter(apiIdVal As UInteger, argIdx As Integer) As ArgFormatterId
+        Select Case apiIdVal
+            Case CUInt(ApiId.CreateFileW)
+                If argIdx = 3 Then Return ArgFormatterId.CreateDispositionWin32
+            Case CUInt(ApiId.RegOpenKeyExW)
+                If argIdx = 0 Then Return ArgFormatterId.HkeyHandle
+            Case CUInt(ApiId.RegSetValueExW)
+                If argIdx = 0 Then Return ArgFormatterId.HkeyHandle
+                If argIdx = 2 Then Return ArgFormatterId.RegValueType
+            Case CUInt(ApiId.VirtualProtectEx)
+                If argIdx = 3 Then Return ArgFormatterId.PageProtect
+            Case CUInt(ApiId.NtCreateFile)
+                If argIdx = 3 Then Return ArgFormatterId.CreateDispositionNt
+            Case CUInt(ApiId.NtFsControlFile)
+                If argIdx = 1 Then Return ArgFormatterId.FsCtlCode
+            Case CUInt(ApiId.NtSetValueKey)
+                If argIdx = 2 Then Return ArgFormatterId.RegValueType
+        End Select
+        Return ArgFormatterId.None
+    End Function
+
+    ' Returns "NAME (0xhex)" on match, Nothing for "no format, use raw hex".
+    Public Function FormatArg(fmt As ArgFormatterId, val As ULong) As String
+        Select Case fmt
+            Case ArgFormatterId.HkeyHandle
+                Dim s = TryFormatHkeySentinel(val)
+                If s Is Nothing Then Return Nothing
+                Return $"{s} (0x{val:X})"
+            Case ArgFormatterId.CreateDispositionWin32
+                Return WithHex(TryFormatCreateDispositionWin32(val), val)
+            Case ArgFormatterId.CreateDispositionNt
+                Return WithHex(TryFormatCreateDispositionNt(val), val)
+            Case ArgFormatterId.RegValueType
+                Return WithHex(TryFormatRegValueType(val), val)
+            Case ArgFormatterId.PageProtect
+                Return WithHex(TryFormatPageProtect(val), val)
+            Case ArgFormatterId.FsCtlCode
+                Return WithHex(TryFormatFsCtlCode(val), val)
+        End Select
+        Return Nothing
+    End Function
+
+    Private Function WithHex(name As String, val As ULong) As String
+        If name Is Nothing Then Return Nothing
+        Return $"{name} (0x{val:X})"
+    End Function
+
+    Private Function TryFormatCreateDispositionWin32(v As ULong) As String
+        Select Case v
+            Case 1UL : Return "CREATE_NEW"
+            Case 2UL : Return "CREATE_ALWAYS"
+            Case 3UL : Return "OPEN_EXISTING"
+            Case 4UL : Return "OPEN_ALWAYS"
+            Case 5UL : Return "TRUNCATE_EXISTING"
+        End Select
+        Return Nothing
+    End Function
+
+    Private Function TryFormatCreateDispositionNt(v As ULong) As String
+        Select Case v
+            Case 0UL : Return "FILE_SUPERSEDE"
+            Case 1UL : Return "FILE_OPEN"
+            Case 2UL : Return "FILE_CREATE"
+            Case 3UL : Return "FILE_OPEN_IF"
+            Case 4UL : Return "FILE_OVERWRITE"
+            Case 5UL : Return "FILE_OVERWRITE_IF"
+        End Select
+        Return Nothing
+    End Function
+
+    Private Function TryFormatRegValueType(v As ULong) As String
+        Select Case v
+            Case 0UL  : Return "REG_NONE"
+            Case 1UL  : Return "REG_SZ"
+            Case 2UL  : Return "REG_EXPAND_SZ"
+            Case 3UL  : Return "REG_BINARY"
+            Case 4UL  : Return "REG_DWORD"
+            Case 5UL  : Return "REG_DWORD_BIG_ENDIAN"
+            Case 6UL  : Return "REG_LINK"
+            Case 7UL  : Return "REG_MULTI_SZ"
+            Case 8UL  : Return "REG_RESOURCE_LIST"
+            Case 9UL  : Return "REG_FULL_RESOURCE_DESCRIPTOR"
+            Case 10UL : Return "REG_RESOURCE_REQUIREMENTS_LIST"
+            Case 11UL : Return "REG_QWORD"
+        End Select
+        Return Nothing
+    End Function
+
+    ' PAGE_* protection bitmask. Low byte is mutually-exclusive base
+    ' protection (NOACCESS/READONLY/READWRITE/…); high bits are modifier
+    ' flags (PAGE_GUARD/PAGE_NOCACHE/PAGE_WRITECOMBINE) that can be OR'd
+    ' with any base. Rendered as "BASE|MOD1|MOD2".
+    Private Function TryFormatPageProtect(v As ULong) As String
+        Dim baseBits As ULong = v And &HFFUL
+        Dim modBits As ULong = v And &H700UL
+        Dim baseName As String
+        Select Case baseBits
+            Case &H1UL  : baseName = "PAGE_NOACCESS"
+            Case &H2UL  : baseName = "PAGE_READONLY"
+            Case &H4UL  : baseName = "PAGE_READWRITE"
+            Case &H8UL  : baseName = "PAGE_WRITECOPY"
+            Case &H10UL : baseName = "PAGE_EXECUTE"
+            Case &H20UL : baseName = "PAGE_EXECUTE_READ"
+            Case &H40UL : baseName = "PAGE_EXECUTE_READWRITE"
+            Case &H80UL : baseName = "PAGE_EXECUTE_WRITECOPY"
+            Case Else : Return Nothing
+        End Select
+        If modBits = 0UL Then Return baseName
+        Dim sb As New Text.StringBuilder(baseName)
+        If (modBits And &H100UL) <> 0UL Then sb.Append("|PAGE_GUARD")
+        If (modBits And &H200UL) <> 0UL Then sb.Append("|PAGE_NOCACHE")
+        If (modBits And &H400UL) <> 0UL Then sb.Append("|PAGE_WRITECOMBINE")
+        Return sb.ToString()
+    End Function
+
+    ' FSCTL_* codes for NtFsControlFile. Modest set covering the pipe ops
+    ' (which dominate this call's real-world traffic) plus a handful of
+    ' commonly-seen filesystem control codes. Unknown codes fall back to
+    ' raw hex — no attempt to decode the (DeviceType, Function, Method,
+    ' Access) sub-fields inline, keeps the cell narrow.
+    Private Function TryFormatFsCtlCode(v As ULong) As String
+        Select Case v
+            Case &H110000UL : Return "FSCTL_PIPE_ASSIGN_EVENT"
+            Case &H110004UL : Return "FSCTL_PIPE_DISCONNECT"
+            Case &H110008UL : Return "FSCTL_PIPE_LISTEN"
+            Case &H11000CUL : Return "FSCTL_PIPE_PEEK"
+            Case &H110010UL : Return "FSCTL_PIPE_QUERY_EVENT"
+            Case &H110018UL : Return "FSCTL_PIPE_WAIT"
+            Case &H110020UL : Return "FSCTL_PIPE_SET_CLIENT_PROCESS"
+            Case &H110024UL : Return "FSCTL_PIPE_QUERY_CLIENT_PROCESS"
+            Case &H11C017UL : Return "FSCTL_PIPE_TRANSCEIVE"
+            Case &H11400CUL : Return "FSCTL_PIPE_PEEK"
+            Case &H90000UL  : Return "FSCTL_REQUEST_OPLOCK_LEVEL_1"
+            Case &H90018UL  : Return "FSCTL_LOCK_VOLUME"
+            Case &H9001CUL  : Return "FSCTL_UNLOCK_VOLUME"
+            Case &H90020UL  : Return "FSCTL_DISMOUNT_VOLUME"
+            Case &H900A8UL  : Return "FSCTL_GET_REPARSE_POINT"
+            Case &H900A4UL  : Return "FSCTL_SET_REPARSE_POINT"
+            Case &H90074UL  : Return "FSCTL_SET_SPARSE"
+        End Select
+        Return Nothing
+    End Function
 
     ' Which repacked arg slot the captured byte payload should be associated
     ' with in the UI.  -1 = no bytes captured for this API.  The bytes
@@ -217,7 +344,7 @@ Public Module ApiTracer
         -1,  ' RegOpenKeyExW
         -1,  ' CreateProcessW
         -1,  ' GetProcAddress
-        -1,  ' WriteProcessMemory
+        2,   ' WriteProcessMemory arg2 = buf (pre-call snapshot — the injected payload)
         -1,  ' VirtualProtectEx
         -1,  ' RegSetValueExW
         -1,  ' NtCreateFile
