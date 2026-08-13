@@ -224,14 +224,21 @@ Public Class ApiTraceForm
         _dgv.Columns.Add("colArg2", "Arg2")
         _dgv.Columns.Add("colArg3", "Arg3")
         _dgv.Columns.Add("colRet", "RetAddr")
+        ' Count column added at the end so column-index numbering (used by
+        ' FormatCell's Select Case) stays stable; DisplayIndex reorders it
+        ' to sit visually between API and Arg0 where it's most useful.
+        _dgv.Columns.Add("colCount", "Count")
         _dgv.Columns("colTime").Width = 110
         _dgv.Columns("colTid").Width = 70
         _dgv.Columns("colApi").Width = 140
-        _dgv.Columns("colArg0").Width = 130
+        _dgv.Columns("colCount").Width = 55
+        _dgv.Columns("colArg0").Width = 260
         _dgv.Columns("colArg1").Width = 260
         _dgv.Columns("colArg2").Width = 260
         _dgv.Columns("colArg3").Width = 130
         _dgv.Columns("colRet").Width = 130
+        _dgv.Columns("colCount").DisplayIndex = 3
+        _dgv.Columns("colCount").DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight
 
         _detailPane = New TextBox With {
             .Dock = DockStyle.Fill,
@@ -575,6 +582,8 @@ Public Class ApiTraceForm
                 w.Write(",""Arg2"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 5, n)))
                 w.Write(",""Arg3"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 6, n)))
                 w.Write(",""RetAddr"":")  : w.Write(AppUtils.JsonString(FormatCell(ev, 7, n)))
+                ' Emit Count numerically (not via FormatCell col 8 which returns
+                ' "" for singletons) so JSON consumers get a scannable integer.
                 w.Write(",""Count"":")    : w.Write(n.ToString())
                 If ev.RetValue <> 0UL AndAlso ev.RetValue <> &HFFFFFFFFFFFFFFFFUL Then
                     w.Write(",""RetValue"":")
@@ -729,9 +738,7 @@ Public Class ApiTraceForm
             Case 1
                 Return ev.Tid.ToString()
             Case 2
-                Dim n = ApiName(ev.ApiId)
-                If dupCount > 1UI Then Return $"{n}  ×{dupCount}"
-                Return n
+                Return ApiName(ev.ApiId)
             Case 3, 4, 5, 6
                 Dim argIdx As Integer = colIdx - 3
                 Dim rawArg As ULong = {ev.Arg0, ev.Arg1, ev.Arg2, ev.Arg3}(argIdx)
@@ -805,6 +812,13 @@ Public Class ApiTraceForm
                 Dim sym = SymbolicateAddress(ev.RetAddr)
                 If sym Is Nothing Then Return $"0x{ev.RetAddr:X}"
                 Return $"{sym} (0x{ev.RetAddr:X})"
+            Case 8
+                ' Count column — blank for singletons, "×N" for collapsed rows.
+                ' Blank (not "1") because most rows are singletons and a wall
+                ' of "1 1 1 1" wastes visual bandwidth; the collapsed few
+                ' stand out against the empty column instead.
+                If dupCount <= 1UI Then Return String.Empty
+                Return $"×{dupCount}"
         End Select
         Return String.Empty
     End Function
