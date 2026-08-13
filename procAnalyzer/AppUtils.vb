@@ -375,6 +375,17 @@ Public Class RingBuffer(Of T)
         Return _buf(CInt((startAbs + CLng(rowIndex)) Mod CLng(_cap)))
     End Function
 
+    ' Mutate the slot at rowIndex in place. Used by ApiTraceForm's adjacent-
+    ' duplicate collapse to increment the count on the most-recent slot
+    ' rather than adding a new row. Silently no-ops if rowIndex is out of
+    ' range — callers should check Count first.
+    Public Sub Update(rowIndex As Integer, item As T)
+        Dim c As Integer = Count
+        If rowIndex < 0 OrElse rowIndex >= c Then Return
+        Dim startAbs As Long = _writeIndex - CLng(c)
+        _buf(CInt((startAbs + CLng(rowIndex)) Mod CLng(_cap))) = item
+    End Sub
+
     Public Sub Clear()
         _writeIndex = 0
         Array.Clear(_buf, 0, _buf.Length)

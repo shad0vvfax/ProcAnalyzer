@@ -162,6 +162,48 @@ Public Module ApiTracer
         -1   ' NtQueryKey         no string
     }
 
+    ' ── Handle tracking ────────────────────────────────────────────────────
+    ' Tags the HANDLE-carrying argument slots of subsequent ops (ReadFile,
+    ' NtQueryValueKey, …) so the host can enrich them with a "[name]"
+    ' suffix looked up from the handle→name map (which itself is populated
+    ' by matching every open/create API's RetValue).
+    Public Enum HandleKind
+        None = 0
+        File = 1
+        RegistryKey = 2
+    End Enum
+
+    ' Returns (argIdx, kind) if this API takes a handle in one of its arg
+    ' slots — that arg gets a "[name]" suffix when the handle is known.
+    Public Function GetHandleArg(apiIdVal As UInteger) As (ArgIdx As Integer, Kind As HandleKind)
+        Select Case apiIdVal
+            Case CUInt(ApiId.ReadFile), CUInt(ApiId.WriteFile),
+                 CUInt(ApiId.NtReadFile), CUInt(ApiId.NtWriteFile),
+                 CUInt(ApiId.NtFsControlFile)
+                Return (0, HandleKind.File)
+            Case CUInt(ApiId.NtQueryValueKey), CUInt(ApiId.NtSetValueKey),
+                 CUInt(ApiId.NtEnumerateKey), CUInt(ApiId.NtEnumerateValueKey),
+                 CUInt(ApiId.NtDeleteKey), CUInt(ApiId.NtDeleteValueKey),
+                 CUInt(ApiId.NtQueryKey)
+                Return (0, HandleKind.RegistryKey)
+        End Select
+        Return (-1, HandleKind.None)
+    End Function
+
+    ' Kind of handle this API returns (via RetValue) — the host adds an
+    ' entry to the handle→name map keyed on the returned handle value.
+    Public Function GetReturnedHandleKind(apiIdVal As UInteger) As HandleKind
+        Select Case apiIdVal
+            Case CUInt(ApiId.CreateFileW), CUInt(ApiId.NtCreateFile)
+                Return HandleKind.File
+            Case CUInt(ApiId.RegOpenKeyExW),
+                 CUInt(ApiId.NtOpenKey), CUInt(ApiId.NtOpenKeyEx),
+                 CUInt(ApiId.NtCreateKey)
+                Return HandleKind.RegistryKey
+        End Select
+        Return HandleKind.None
+    End Function
+
     ' ── Human-readable arg formatters ──────────────────────────────────────
     ' Some raw arg values decode into small, well-known enums (REG_DWORD,
     ' OPEN_EXISTING) or bitmasks (PAGE_EXECUTE_READWRITE|PAGE_GUARD) that
@@ -199,7 +241,11 @@ Public Module ApiTracer
                 If argIdx = 1 Then Return ArgFormatterId.FileAccessMask
                 If argIdx = 3 Then Return ArgFormatterId.CreateDispositionWin32
             Case CUInt(ApiId.VirtualAllocEx)
-                If argIdx = 3 Then Return ArgFormatterId.MemAllocType
+                ' Arg3 is flProtect (PAGE_*) — cpp hook stores prot here
+                ' rather than flAllocationType because prot is the malware-
+                ' detection signal (PAGE_EXECUTE_READWRITE on cross-process
+                ' allocations = shellcode injection).
+                If argIdx = 3 Then Return ArgFormatterId.PageProtect
             Case CUInt(ApiId.RegOpenKeyExW)
                 If argIdx = 0 Then Return ArgFormatterId.HkeyHandle
                 If argIdx = 3 Then Return ArgFormatterId.RegistryAccessMask
@@ -558,8 +604,8 @@ Public Module ApiTracer
     ' (which cell shows the "[N B] xx xx xx ..." preview).
     Public ReadOnly BytesArgIndex As Integer() = {
         -1,  ' CreateFileW
-        -1,  ' WriteFile          (kernel32 shim — payload capture happens at Nt layer)
-        -1,  ' ReadFile           (kernel32 shim — payload capture happens at Nt layer)
+        1,   ' WriteFile          arg1 = buf (pre-call snapshot at kernel32 layer — Nt-layer capture is suppressed by re-entrancy guard when called from kernel32)
+        1,   ' ReadFile           arg1 = buf (post-call snapshot on sync success)
         -1,  ' VirtualAllocEx
         -1,  ' LoadLibraryW
         -1,  ' RegOpenKeyExW
@@ -637,10 +683,13 @@ Public Module ApiTracer
         Return Text.Encoding.Unicode.GetString(bytes, 0, endIdx)
     End Function
 
-    ' Layout mirrors TraceEvent in api_tracer.cpp — 456 bytes exactly.
-    ' StrArg / BytesArg are captured target-side inside the hook (before the
-    ' caller can race us on stack/heap reuse), so PollEvents just decodes them
-    ' as-is; no ReadProcessMemory needed on the reader side for either.
+    ' Layout mirrors TraceEvent in api_tracer.cpp — 600 bytes exactly.
+    ' StrArg / BytesArg / Bytes2Arg are captured target-side inside the hook
+    ' (before the caller can race us on stack/heap reuse), so PollEvents just
+    ' decodes them as-is; no ReadProcessMemory needed on the reader side.
+    ' RetValue holds the API's return value (for open/create APIs, the
+    ' resolved handle) — 0 or INVALID_HANDLE_VALUE means the call failed
+    ' and no handle map entry should be recorded.
     Public Const StrCharsPerEvent As Integer = 128
     Public Const BytesPerEvent As Integer = 128
     <StructLayout(LayoutKind.Sequential, Pack:=8, CharSet:=CharSet.Unicode)>
@@ -661,12 +710,17 @@ Public Module ApiTracer
         Public Reserved2 As UInteger
         <MarshalAs(UnmanagedType.ByValArray, SizeConst:=BytesPerEvent, ArraySubType:=UnmanagedType.U1)>
         Public BytesArg As Byte()
+        Public RetValue As ULong
+        Public Bytes2Len As UInteger
+        Public Reserved3 As UInteger
+        <MarshalAs(UnmanagedType.ByValArray, SizeConst:=BytesPerEvent, ArraySubType:=UnmanagedType.U1)>
+        Public Bytes2Arg As Byte()
     End Structure
 
     Public Const MaxEvents As Integer = 4096
     Public Const RingHeaderSize As Integer = 32   ' writer_index(8) + reader_index(8) + buffer_size(8) + dropped(8)
-    Public Const EventSize As Integer = 456       ' must match sizeof(TraceEvent) in api_tracer.cpp
-    Public Const RingBufferBytes As Integer = RingHeaderSize + MaxEvents * EventSize   ' ~1.78 MB
+    Public Const EventSize As Integer = 600       ' must match sizeof(TraceEvent) in api_tracer.cpp
+    Public Const RingBufferBytes As Integer = RingHeaderSize + MaxEvents * EventSize   ' ~2.4 MB
 
     ' ─────────────────────────────────────────────────────────────────────
     ' Session controller

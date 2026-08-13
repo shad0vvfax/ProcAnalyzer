@@ -26,14 +26,51 @@ Imports System.Windows.Forms
 Public Class ApiTraceForm
     Inherits Form
 
-    Private Const RingCapacity As Integer = 50000
+    ' Bumped from 50000 → 200000 after a DetectItEasy trace filled the
+    ' original cap in ~30 seconds. 200k × 600 bytes = 120 MB — acceptable
+    ' for a diagnostic tool. If this ever becomes a problem, expose as a
+    ' Session-scoped setting rather than shrinking the default.
+    Private Const RingCapacity As Integer = 200000
     Private Const MaxPerTick As Integer = 1000
+    Private Const RingWarnRatio As Double = 0.8   ' show cap warning at 80% full
+    Private Const DupWindow As Integer = 8         ' collapse-adjacent: look back N slots
 
     Private ReadOnly _pid As Integer
     Private _session As ApiTracer.TraceSession
     Private ReadOnly _pollTimer As New System.Windows.Forms.Timer()
     Private ReadOnly _ring As New RingBuffer(Of ApiTracer.TraceEvent)(RingCapacity)
+    ' Parallel to _ring: per-slot dedup counter. 0/1 = singleton, N>1 = this
+    ' slot represents N adjacent identical events (same ApiId+args+RetAddr).
+    ' Extended via AddOrCollapse in OnPoll; consumed by FormatCell to show
+    ' "×N" suffix on the API column.
+    Private ReadOnly _counts As New RingBuffer(Of UInteger)(RingCapacity)
     Private ReadOnly _backlog As New Queue(Of ApiTracer.TraceEvent)()
+
+    ' Handle → (kind, name) map, populated from every open/create API's
+    ' RetValue as events flow through the poll loop. Consumed by FormatCell
+    ' to annotate handle-carrying arg slots with a "[name]" suffix — turns
+    ' "0xBD8" into "0xBD8 [upx.exe]" or "0x1DA4 [HKCU\Software\Die]".
+    ' Bounded by trimming old entries every N inserts (see MaxHandleEntries).
+    Private Structure HandleInfo
+        Public Kind As ApiTracer.HandleKind
+        Public Name As String
+    End Structure
+    Private ReadOnly _handles As New Dictionary(Of ULong, HandleInfo)
+    Private Const MaxHandleEntries As Integer = 65536
+
+    ' Loaded-module snapshot for RetAddr symbolication — populated once at
+    ' Start and refreshable via OnRefreshModules. Each entry is (Base, End,
+    ' ShortName). ShortName is the module filename without directory or
+    ' extension (e.g. "kernel32", "die"). RetAddr resolution is a linear
+    ' scan — few hundred modules max, called once per rendered cell, cheap
+    ' enough. Sorted by Base ascending so we could switch to binary search
+    ' if traces ever get big enough to matter.
+    Private Structure ModuleInfo
+        Public BaseAddr As ULong
+        Public EndAddr As ULong
+        Public ShortName As String
+    End Structure
+    Private _modules As List(Of ModuleInfo) = New List(Of ModuleInfo)()
     ' Long-lived handle to the target process, opened once at Start with
     ' PROCESS_SYNCHRONIZE so WaitForSingleObject can signal on exit.
     ' PROCESS_QUERY_LIMITED_INFORMATION is included so this succeeds
@@ -245,20 +282,40 @@ Public Class ApiTraceForm
     End Sub
 
     Private Function FormatPayload(ev As ApiTracer.TraceEvent) As String
-        If ev.BytesLen = 0UI Then
+        If ev.BytesLen = 0UI AndAlso ev.Bytes2Len = 0UI Then
             Return $"(no payload captured for {ApiName(ev.ApiId)})"
         End If
-        Dim data = ev.BytesArg
-        Dim n As Integer = CInt(Math.Min(ev.BytesLen, CUInt(ApiTracer.BytesPerEvent)))
-        Dim sb As New StringBuilder(n * 4 + 128)
-        sb.AppendLine($"{ApiName(ev.ApiId)}  —  captured {n} of {ev.BytesLen} bytes")
+        Dim sb As New StringBuilder(1024)
+        If ev.BytesLen > 0UI Then
+            AppendHexDump(sb, "Payload", ev.BytesArg, CInt(ev.BytesLen), CUInt(ev.BytesLen))
+        End If
+        If ev.Bytes2Len > 0UI Then
+            If sb.Length > 0 Then sb.AppendLine()
+            ' Nt* second-payload use is currently NtFsControlFile OutputBuffer,
+            ' so label accordingly. If other APIs get bytes2 later, generalize
+            ' via a parallel-array lookup.
+            Dim label = "Payload"
+            If ev.ApiId = CUInt(ApiTracer.ApiId.NtFsControlFile) Then label = "OutputBuffer"
+            AppendHexDump(sb, label, ev.Bytes2Arg, CInt(ev.Bytes2Len), CUInt(ev.Bytes2Len))
+        End If
+        Return sb.ToString()
+    End Function
+
+    ' hexdump-style output into sb. capturedLen may be less than fullLen when
+    ' the source buffer exceeded API_TRACER_BYTES_CAP; header shows the
+    ' truncation. Magic tag (if any) shown alongside the header.
+    Private Sub AppendHexDump(sb As StringBuilder, label As String,
+                              data As Byte(), capturedLen As Integer,
+                              fullLen As UInteger)
+        Dim magic = DetectMagic(data, capturedLen)
+        Dim tag = If(magic Is Nothing, "", $"  {magic}")
+        sb.AppendLine($"{label}  —  captured {capturedLen} of {fullLen} bytes{tag}")
         sb.AppendLine()
         Dim i As Integer = 0
-        While i < n
+        While i < capturedLen
             sb.AppendFormat("{0:X4}  ", i)
-            ' Hex bytes column (16 per row, gap after byte 7 for readability).
             For j As Integer = 0 To 15
-                If i + j < n Then
+                If i + j < capturedLen Then
                     sb.AppendFormat("{0:X2} ", data(i + j))
                 Else
                     sb.Append("   ")
@@ -266,9 +323,8 @@ Public Class ApiTraceForm
                 If j = 7 Then sb.Append(" "c)
             Next
             sb.Append(" |")
-            ' ASCII column — printable 7-bit only, everything else prints as '.'.
             For j As Integer = 0 To 15
-                If i + j < n Then
+                If i + j < capturedLen Then
                     Dim b = data(i + j)
                     If b >= 32 AndAlso b < 127 Then
                         sb.Append(ChrW(b))
@@ -282,8 +338,7 @@ Public Class ApiTraceForm
             sb.AppendLine("|")
             i += 16
         End While
-        Return sb.ToString()
-    End Function
+    End Sub
 
     ' Build the checkable tree.  Category nodes get their .Tag set to Nothing;
     ' leaf (API) nodes store the API index (Integer) in .Tag so the OnStart
@@ -404,6 +459,10 @@ Public Class ApiTraceForm
         If _hTarget = IntPtr.Zero Then
             AppUtils.Log($"ApiTraceForm: could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); auto-stop on target exit will not work.")
         End If
+        ' Snapshot loaded modules for RetAddr symbolication. Non-fatal if
+        ' it fails (already sits behind PROCESS_QUERY_LIMITED_INFORMATION
+        ' which the exit-watch open above granted).
+        SnapshotModules()
         _btnStop.Enabled = True
         _lblStatus.Text = $"Tracing… namespace={s.Namespace_}"
         _pollTimer.Start()
@@ -435,7 +494,9 @@ Public Class ApiTraceForm
 
     Private Sub OnClear(sender As Object, e As EventArgs)
         _ring.Clear()
+        _counts.Clear()
         _backlog.Clear()
+        _handles.Clear()
         _dgv.RowCount = 0
         _totalRows = 0
     End Sub
@@ -489,32 +550,39 @@ Public Class ApiTraceForm
             w.Write(DateTime.Now.ToString("o"))
             w.Write(""",""source"":")
             w.Write(AppUtils.JsonString(Me.Text))
-            w.Write(",""columns"":[""Time"",""TID"",""API"",""Arg0"",""Arg1"",""Arg2"",""Arg3"",""RetAddr"",""Payload""],""rows"":[")
+            w.Write(",""columns"":[""Time"",""TID"",""API"",""Arg0"",""Arg1"",""Arg2"",""Arg3"",""RetAddr"",""Count"",""RetValue"",""Payload"",""Payload2""],""rows"":[")
 
             Dim firstRow As Boolean = True
             For i As Integer = 0 To _ring.Count - 1
                 Dim ev = _ring.Item(i)
+                Dim n As UInteger = 1UI
+                If i < _counts.Count Then n = _counts.Item(i)
+                If n = 0UI Then n = 1UI
+
                 If Not firstRow Then w.WriteLine(",")
                 firstRow = False
 
-                w.Write("{""Time"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 0)))
-                w.Write(",""TID"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 1)))
-                w.Write(",""API"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 2)))
-                w.Write(",""Arg0"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 3)))
-                w.Write(",""Arg1"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 4)))
-                w.Write(",""Arg2"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 5)))
-                w.Write(",""Arg3"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 6)))
-                w.Write(",""RetAddr"":")  : w.Write(AppUtils.JsonString(FormatCell(ev, 7)))
+                w.Write("{""Time"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 0, n)))
+                w.Write(",""TID"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 1, n)))
+                w.Write(",""API"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 2, n)))
+                w.Write(",""Arg0"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 3, n)))
+                w.Write(",""Arg1"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 4, n)))
+                w.Write(",""Arg2"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 5, n)))
+                w.Write(",""Arg3"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 6, n)))
+                w.Write(",""RetAddr"":")  : w.Write(AppUtils.JsonString(FormatCell(ev, 7, n)))
+                w.Write(",""Count"":")    : w.Write(n.ToString())
+                If ev.RetValue <> 0UL AndAlso ev.RetValue <> &HFFFFFFFFFFFFFFFFUL Then
+                    w.Write(",""RetValue"":")
+                    w.Write(AppUtils.JsonString($"0x{ev.RetValue:X}"))
+                End If
 
                 If ev.BytesLen > 0UI Then
-                    Dim n As Integer = CInt(Math.Min(ev.BytesLen, CUInt(ApiTracer.BytesPerEvent)))
-                    Dim hex As New StringBuilder(n * 3)
-                    For k As Integer = 0 To n - 1
-                        hex.AppendFormat("{0:X2}", ev.BytesArg(k))
-                        If k < n - 1 Then hex.Append(" "c)
-                    Next
                     w.Write(",""Payload"":")
-                    w.Write(AppUtils.JsonString(hex.ToString()))
+                    w.Write(AppUtils.JsonString(HexJoin(ev.BytesArg, CInt(ev.BytesLen))))
+                End If
+                If ev.Bytes2Len > 0UI Then
+                    w.Write(",""Payload2"":")
+                    w.Write(AppUtils.JsonString(HexJoin(ev.Bytes2Arg, CInt(ev.Bytes2Len))))
                 End If
 
                 w.Write("}")
@@ -525,6 +593,16 @@ Public Class ApiTraceForm
             w.Write("]}")
         End Using
         Return written
+    End Function
+
+    Private Shared Function HexJoin(buf As Byte(), len As Integer) As String
+        Dim cap As Integer = Math.Min(len, ApiTracer.BytesPerEvent)
+        Dim sb As New StringBuilder(cap * 3)
+        For k As Integer = 0 To cap - 1
+            sb.AppendFormat("{0:X2}", buf(k))
+            If k < cap - 1 Then sb.Append(" "c)
+        Next
+        Return sb.ToString()
     End Function
 
     Private Sub OnPoll(sender As Object, e As EventArgs)
@@ -552,7 +630,39 @@ Public Class ApiTraceForm
 
         Dim moved As Integer = 0
         While moved < MaxPerTick AndAlso _backlog.Count > 0
-            _ring.Add(_backlog.Dequeue())
+            Dim ev = _backlog.Dequeue()
+            ' Populate handle→name map from every open/create RetValue we
+            ' recognize. Bounded: clear on overflow (see MaxHandleEntries
+            ' commentary — stale entries otherwise leak forever).
+            Dim retKind = ApiTracer.GetReturnedHandleKind(ev.ApiId)
+            If retKind <> ApiTracer.HandleKind.None AndAlso
+               ev.RetValue <> 0UL AndAlso ev.RetValue <> &HFFFFFFFFFFFFFFFFUL AndAlso
+               ev.StrLen > 0UI Then
+                If _handles.Count >= MaxHandleEntries Then _handles.Clear()
+                _handles(ev.RetValue) = New HandleInfo With {
+                    .Kind = retKind,
+                    .Name = If(ev.StrArg, "")
+                }
+            End If
+
+            ' Adjacent-duplicate collapse: if this event is byte-identical
+            ' (API+args+RetAddr) to the most-recent slot, bump its count
+            ' instead of adding a new row. Same-signature bursts (a scan
+            ' loop reading a file 1000 times, etc.) compress to a single
+            ' row with "×N" — massively easier to read.
+            Dim collapsed As Boolean = False
+            If _ring.Count > 0 Then
+                Dim last = _ring.Item(_ring.Count - 1)
+                If IsSameEvent(last, ev) Then
+                    Dim c As UInteger = _counts.Item(_counts.Count - 1)
+                    _counts.Update(_counts.Count - 1, c + 1UI)
+                    collapsed = True
+                End If
+            End If
+            If Not collapsed Then
+                _ring.Add(ev)
+                _counts.Add(1UI)
+            End If
             moved += 1
         End While
 
@@ -561,19 +671,29 @@ Public Class ApiTraceForm
         If _dgv.RowCount <> newCount Then
             _dgv.RowCount = newCount
         Else
-            ' Ring at capacity: RowCount unchanged, but visible rows now
-            ' map to newer slots — force a repaint since the setter no-ops.
+            ' Ring at capacity or all collapsed: RowCount unchanged, but
+            ' visible rows now map to newer slots or updated counts —
+            ' force a repaint since the setter no-ops.
             _dgv.Invalidate()
         End If
         If _chkAutoScroll.Checked AndAlso newCount > 0 Then
             _dgv.FirstDisplayedScrollingRowIndex = newCount - 1
         End If
 
-        If _backlog.Count > 0 Then
-            _lblStatus.Text = $"Tracing… rows: {_totalRows} (backlog: {_backlog.Count})"
-        Else
-            _lblStatus.Text = $"Tracing… rows: {_totalRows}"
+        ' Status: base line + optional cpp-side drop count + optional cap
+        ' warning. drop counter comes from the shared ring header, so it
+        ' reflects source-side losses (writer lapping reader) — distinct
+        ' from display ring wrap. Cap warning fires at RingWarnRatio and
+        ' hints at raising RingCapacity for heavy workloads.
+        Dim sb As New StringBuilder()
+        sb.Append($"Tracing… rows: {_totalRows}")
+        If _backlog.Count > 0 Then sb.Append($" (backlog: {_backlog.Count})")
+        Dim dropped As ULong = ReadDroppedCount()
+        If dropped > 0UL Then sb.Append($"  dropped: {dropped}")
+        If newCount >= CInt(RingCapacity * RingWarnRatio) Then
+            sb.Append($"  ⚠ display ring {(newCount * 100 \ RingCapacity)}% full")
         End If
+        _lblStatus.Text = sb.ToString()
 
         ' When the ring is at capacity, older rows fall off the top and each
         ' fixed row index now points at a newer event — including whichever
@@ -584,20 +704,29 @@ Public Class ApiTraceForm
 
     Private Sub OnCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
         If e.RowIndex < 0 OrElse e.RowIndex >= _ring.Count Then Return
-        e.Value = FormatCell(_ring.Item(e.RowIndex), e.ColumnIndex)
+        Dim n As UInteger = 1UI
+        If e.RowIndex < _counts.Count Then n = _counts.Item(e.RowIndex)
+        If n = 0UI Then n = 1UI   ' safety: fresh (uninitialised) slot
+        e.Value = FormatCell(_ring.Item(e.RowIndex), e.ColumnIndex, n)
     End Sub
 
     ' Shared cell formatter — used by both the DGV (via CellValueNeeded) and
     ' the JSON exporter, so the file output matches what the user sees on
     ' screen without a second render path drifting.
-    Private Function FormatCell(ev As ApiTracer.TraceEvent, colIdx As Integer) As String
+    '
+    ' dupCount, when > 1, means this row was collapsed from N adjacent
+    ' identical events; the API column shows a "×N" suffix.
+    Private Function FormatCell(ev As ApiTracer.TraceEvent, colIdx As Integer,
+                                Optional dupCount As UInteger = 1UI) As String
         Select Case colIdx
             Case 0
                 Return DateTime.FromFileTimeUtc(CLng(ev.Timestamp)).ToLocalTime().ToString("HH:mm:ss.fff")
             Case 1
                 Return ev.Tid.ToString()
             Case 2
-                Return ApiName(ev.ApiId)
+                Dim n = ApiName(ev.ApiId)
+                If dupCount > 1UI Then Return $"{n}  ×{dupCount}"
+                Return n
             Case 3, 4, 5, 6
                 Dim argIdx As Integer = colIdx - 3
                 Dim rawArg As ULong = {ev.Arg0, ev.Arg1, ev.Arg2, ev.Arg3}(argIdx)
@@ -616,8 +745,9 @@ Public Class ApiTraceForm
 
                 ' Bytes preview: if this arg slot is the one the tracer
                 ' snapshotted a payload buffer against, render a short hex
-                ' dump inline.  Full dump is in _detailPane below the grid
-                ' (and now in the JSON export's "Payload" field).
+                ' dump inline plus any recognized magic-byte tag ([PE], [PNG],
+                ' [UTF-16 "…"], …).  Full dump is in _detailPane below the
+                ' grid and in the JSON export's "Payload" field.
                 If ev.BytesLen > 0UI AndAlso ev.ApiId < CUInt(ApiTracer.BytesArgIndex.Length) Then
                     Dim byteIdx = ApiTracer.BytesArgIndex(CInt(ev.ApiId))
                     If byteIdx = argIdx Then
@@ -628,7 +758,23 @@ Public Class ApiTraceForm
                             If k < preview - 1 Then hex.Append(" "c)
                         Next
                         Dim more = If(CUInt(preview) < ev.BytesLen, "…", "")
-                        Return $"[{ev.BytesLen} B] {hex}{more}"
+                        Dim magic = DetectMagic(ev.BytesArg, CInt(ev.BytesLen))
+                        Dim tag = If(magic Is Nothing, "", $" {magic}")
+                        Return $"[{ev.BytesLen} B]{tag} {hex}{more}"
+                    End If
+                End If
+
+                ' Handle enrichment: if this arg holds a HANDLE we've seen
+                ' returned from a prior open/create, annotate it with the
+                ' associated name.  Handles may be reused after Close (which
+                ' we don't currently hook), so a stale annotation is possible
+                ' — accept for v1, revisit when CloseHandle is added.
+                Dim handleTag As (ArgIdx As Integer, Kind As ApiTracer.HandleKind) =
+                    ApiTracer.GetHandleArg(ev.ApiId)
+                If handleTag.ArgIdx = argIdx AndAlso rawArg <> 0UL Then
+                    Dim info As HandleInfo = Nothing
+                    If _handles.TryGetValue(rawArg, info) Then
+                        Return $"0x{rawArg:X} [{info.Name}]"
                     End If
                 End If
 
@@ -646,9 +792,193 @@ Public Class ApiTraceForm
 
                 Return $"0x{rawArg:X}"
             Case 7
-                Return $"0x{ev.RetAddr:X}"
+                ' RetAddr: try to resolve to module+offset using the loaded-
+                ' modules snapshot taken at trace start (see SnapshotModules).
+                ' Falls back to raw hex if the address is outside every
+                ' known module — new modules loaded mid-trace won't resolve
+                ' until the user hits Refresh Modules.
+                Dim sym = SymbolicateAddress(ev.RetAddr)
+                If sym Is Nothing Then Return $"0x{ev.RetAddr:X}"
+                Return $"{sym} (0x{ev.RetAddr:X})"
         End Select
         Return String.Empty
+    End Function
+
+    ' Cheap adjacent-event equality — used by the collapse loop. Compares
+    ' the fields a caller can control (API, args, RetAddr). Ignores Timestamp
+    ' and Tid deliberately — a tight loop hits the same API+args across
+    ' microseconds, and collapsing across TIDs would misrepresent parallel
+    ' work, so include Tid too.
+    Private Function IsSameEvent(a As ApiTracer.TraceEvent, b As ApiTracer.TraceEvent) As Boolean
+        Return a.ApiId = b.ApiId AndAlso
+               a.Tid = b.Tid AndAlso
+               a.Arg0 = b.Arg0 AndAlso a.Arg1 = b.Arg1 AndAlso
+               a.Arg2 = b.Arg2 AndAlso a.Arg3 = b.Arg3 AndAlso
+               a.RetAddr = b.RetAddr
+    End Function
+
+    ' Sniff the first bytes of a captured buffer for known magic and return
+    ' a short tag like "[PE]" or "[UTF-16 \"...\"]".  Returns Nothing when
+    ' no pattern matches — the caller then just shows raw hex. Called from
+    ' both the DGV inline preview and the detail-pane header.
+    Private Function DetectMagic(buf As Byte(), len As Integer) As String
+        If buf Is Nothing OrElse len < 2 Then Return Nothing
+
+        ' PE / MZ executable — DOS stub magic.
+        If len >= 2 AndAlso buf(0) = &H4D AndAlso buf(1) = &H5A Then Return "[PE]"
+        ' ELF — 7F 45 4C 46.
+        If len >= 4 AndAlso buf(0) = &H7F AndAlso buf(1) = &H45 AndAlso
+           buf(2) = &H4C AndAlso buf(3) = &H46 Then Return "[ELF]"
+        ' PNG — 89 50 4E 47 0D 0A 1A 0A.
+        If len >= 4 AndAlso buf(0) = &H89 AndAlso buf(1) = &H50 AndAlso
+           buf(2) = &H4E AndAlso buf(3) = &H47 Then Return "[PNG]"
+        ' JPEG — FF D8 FF.
+        If len >= 3 AndAlso buf(0) = &HFF AndAlso buf(1) = &HD8 AndAlso buf(2) = &HFF Then Return "[JPEG]"
+        ' GIF — 47 49 46 38.
+        If len >= 4 AndAlso buf(0) = &H47 AndAlso buf(1) = &H49 AndAlso
+           buf(2) = &H46 AndAlso buf(3) = &H38 Then Return "[GIF]"
+        ' ZIP / DOCX / JAR — 50 4B 03 04.
+        If len >= 4 AndAlso buf(0) = &H50 AndAlso buf(1) = &H4B AndAlso
+           buf(2) = &H3 AndAlso buf(3) = &H4 Then Return "[ZIP]"
+        ' PDF — 25 50 44 46.
+        If len >= 4 AndAlso buf(0) = &H25 AndAlso buf(1) = &H50 AndAlso
+           buf(2) = &H44 AndAlso buf(3) = &H46 Then Return "[PDF]"
+        ' UTF-16 LE heuristic: >75% of even-indexed bytes look like ASCII
+        ' AND every odd-indexed byte in that run is 0x00. Snapshot up to
+        ' first NUL wchar or first 24 chars, whichever comes first.
+        Dim probe = Math.Min(len, 48)
+        If probe >= 4 AndAlso probe Mod 2 = 0 Then
+            Dim asciiCount As Integer = 0
+            Dim zeroCount As Integer = 0
+            Dim pairs As Integer = probe \ 2
+            For k As Integer = 0 To pairs - 1
+                Dim lo = buf(k * 2)
+                Dim hi = buf(k * 2 + 1)
+                If lo >= &H20 AndAlso lo < &H7F Then asciiCount += 1
+                If hi = 0 Then zeroCount += 1
+            Next
+            If pairs > 0 AndAlso asciiCount * 4 >= pairs * 3 AndAlso zeroCount = pairs Then
+                Dim sb As New StringBuilder(pairs + 2)
+                sb.Append("["c)
+                For k As Integer = 0 To Math.Min(pairs, 24) - 1
+                    Dim lo = buf(k * 2)
+                    If lo = 0 Then Exit For
+                    sb.Append(ChrW(lo))
+                Next
+                sb.Append("]"c)
+                Return sb.ToString()
+            End If
+        End If
+        Return Nothing
+    End Function
+
+    ' Linear scan through _modules for the range containing addr. Called from
+    ' FormatCell (~once per rendered RetAddr cell) — few hundred modules max,
+    ' fine unless we're rendering tens of thousands of cells at once. If that
+    ' becomes an issue, sort + binary search.
+    Private Function SymbolicateAddress(addr As ULong) As String
+        If _modules Is Nothing OrElse _modules.Count = 0 OrElse addr = 0UL Then Return Nothing
+        For Each m In _modules
+            If addr >= m.BaseAddr AndAlso addr < m.EndAddr Then
+                Dim offset As ULong = addr - m.BaseAddr
+                Return $"{m.ShortName}+0x{offset:X}"
+            End If
+        Next
+        Return Nothing
+    End Function
+
+    ' PSAPI declarations for module enumeration + info. LIST_MODULES_ALL
+    ' asks for both 32- and 64-bit modules; on an x64 target this is
+    ' harmless (returns the same list).
+    Private Const LIST_MODULES_ALL As UInteger = 3UI
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure PSAPI_MODULE_INFO
+        Public lpBaseOfDll As IntPtr
+        Public SizeOfImage As UInteger
+        Public EntryPoint As IntPtr
+    End Structure
+
+    <DllImport("psapi.dll", SetLastError:=True)>
+    Private Shared Function EnumProcessModulesEx(hProcess As IntPtr,
+                                                 lphModule() As IntPtr,
+                                                 cb As UInteger,
+                                                 ByRef lpcbNeeded As UInteger,
+                                                 dwFilterFlag As UInteger) As Boolean
+    End Function
+
+    <DllImport("psapi.dll", SetLastError:=True, CharSet:=CharSet.Unicode, EntryPoint:="GetModuleFileNameExW")>
+    Private Shared Function GetModuleFileNameEx(hProcess As IntPtr, hModule As IntPtr,
+                                                 lpFilename As StringBuilder,
+                                                 nSize As UInteger) As UInteger
+    End Function
+
+    <DllImport("psapi.dll", SetLastError:=True)>
+    Private Shared Function GetModuleInformation(hProcess As IntPtr, hModule As IntPtr,
+                                                  ByRef lpmodinfo As PSAPI_MODULE_INFO,
+                                                  cb As UInteger) As Boolean
+    End Function
+
+    ' Snapshot the target's currently loaded modules for RetAddr symbolication.
+    ' Called from OnStart (after inject+install succeed) and re-callable via
+    ' a Refresh Modules button if the trace runs long enough for LoadLibrary
+    ' events to change the map. Silently no-ops on failure — traces still
+    ' work, RetAddrs just render as raw hex.
+    Private Sub SnapshotModules()
+        Dim newList As New List(Of ModuleInfo)()
+        If _hTarget = IntPtr.Zero Then
+            _modules = newList
+            Return
+        End If
+
+        Dim mods(1023) As IntPtr
+        Dim needed As UInteger = 0UI
+        If Not EnumProcessModulesEx(_hTarget, mods, CUInt(mods.Length * IntPtr.Size),
+                                    needed, LIST_MODULES_ALL) Then
+            _modules = newList
+            Return
+        End If
+
+        Dim count As Integer = CInt(needed) \ IntPtr.Size
+        If count > mods.Length Then count = mods.Length
+
+        Dim nameBuf As New StringBuilder(260)
+        For i As Integer = 0 To count - 1
+            Dim mi As New PSAPI_MODULE_INFO()
+            If Not GetModuleInformation(_hTarget, mods(i), mi,
+                                        CUInt(Marshal.SizeOf(GetType(PSAPI_MODULE_INFO)))) Then Continue For
+            nameBuf.Length = 0
+            If GetModuleFileNameEx(_hTarget, mods(i), nameBuf, CUInt(nameBuf.Capacity)) = 0UI Then Continue For
+
+            Dim full As String = nameBuf.ToString()
+            Dim shortName As String = IO.Path.GetFileNameWithoutExtension(full).ToLowerInvariant()
+            Dim base_ As ULong = CULng(mi.lpBaseOfDll.ToInt64())
+            newList.Add(New ModuleInfo With {
+                .BaseAddr = base_,
+                .EndAddr = base_ + CULng(mi.SizeOfImage),
+                .ShortName = shortName
+            })
+        Next
+
+        newList.Sort(Function(a, b) a.BaseAddr.CompareTo(b.BaseAddr))
+        _modules = newList
+        AppUtils.Log($"ApiTraceForm: symbol snapshot — {_modules.Count} modules loaded in PID {_pid}")
+    End Sub
+
+    ' Read the cpp-side dropped counter from the shared ring buffer header.
+    ' The tracer increments this each time the writer laps our reader; it
+    ' means events were overwritten in the source ring before we drained
+    ' them (distinct from _ring capacity in the display buffer). Non-zero
+    ' surfaces in the status bar so users know they lost source data.
+    Private Function ReadDroppedCount() As ULong
+        Dim s = _session
+        If s Is Nothing OrElse s._readerView = IntPtr.Zero Then Return 0UL
+        Try
+            ' Layout: writer(8) + reader(8) + buffer_size(8) + dropped(8) → offset 24
+            Return CULng(Marshal.ReadInt64(s._readerView, 24))
+        Catch
+            Return 0UL
+        End Try
     End Function
 
     Private Function ApiName(id As UInteger) As String

@@ -146,7 +146,21 @@ typedef struct {
     uint8_t  bytes_arg[API_TRACER_BYTES_CAP]; // inline snapshot of a data buffer (pipe payload,
                                             // ioctl input, etc.) — same race-free rationale
                                             // as str_arg
-} TraceEvent;                               // 8+4+4+32+8+4+4+256+4+4+128 = 456 bytes
+    uint64_t ret_value;                     // return value of the API — captured post-call.
+                                            // For open/create APIs (CreateFileW, NtOpenKey,
+                                            // NtCreateFile, RegOpenKeyExW, …) this holds the
+                                            // resolved handle (extracted from PHANDLE for the
+                                            // Nt* flavours). The host uses this to build a
+                                            // handle→path map so subsequent Read/Write/Query
+                                            // events on the same handle can display "0xBD8
+                                            // [upx.exe]" instead of just "0xBD8". 0 or
+                                            // INVALID_HANDLE_VALUE means the call failed.
+    uint32_t bytes2_len;                    // secondary payload count (0 = unused)
+    uint32_t reserved3;                     // padding, keeps bytes2_arg 8-byte aligned
+    uint8_t  bytes2_arg[API_TRACER_BYTES_CAP]; // second payload slot — currently used by
+                                            // NtFsControlFile to snapshot OutputBuffer alongside
+                                            // InputBuffer (previously we could only capture one).
+} TraceEvent;                               // 456 + 8+4+4+128 = 600 bytes
                                             // MUST match ApiTracer.EventSize in the VB side.
 
 typedef struct {
@@ -393,7 +407,10 @@ static void write_event(uint32_t api_id,
                         const wchar_t* strW,
                         const char* strA,
                         const void* bytes,
-                        uint32_t bytes_len) {
+                        uint32_t bytes_len,
+                        uint64_t ret_value,
+                        const void* bytes2,
+                        uint32_t bytes2_len) {
     if (!g_ring) return;
     uint64_t idx = InterlockedIncrement64((LONG64*)&g_ring->writer_index) - 1;
     TraceEvent* ev = &g_ring->events[idx % API_TRACER_MAX_EVENTS];
@@ -411,6 +428,8 @@ static void write_event(uint32_t api_id,
     ev->str_len   = 0;
     ev->str_arg[0] = 0;
     ev->bytes_len = 0;
+    ev->ret_value = ret_value;
+    ev->bytes2_len = 0;
 
     if (strW) {
         __try {
@@ -453,6 +472,16 @@ static void write_event(uint32_t api_id,
             ev->bytes_len = 0;
         }
     }
+
+    if (bytes2 && bytes2_len) {
+        __try {
+            uint32_t n = (bytes2_len > API_TRACER_BYTES_CAP) ? API_TRACER_BYTES_CAP : bytes2_len;
+            for (uint32_t i = 0; i < n; i++) ev->bytes2_arg[i] = ((const uint8_t*)bytes2)[i];
+            ev->bytes2_len = n;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ev->bytes2_len = 0;
+        }
+    }
 }
 
 // _ReturnAddress is declared with C linkage by <intrin.h> (included above),
@@ -465,26 +494,44 @@ static void write_event(uint32_t api_id,
 // hook_enter/hook_leave gate the log path: nested calls (either recursive
 // through our own helpers or triggered by other hooks) skip logging and
 // tail-call the trampoline directly.
+// Fires AFTER the call so we can log the returned handle in ret_value —
+// the host maps handle → filename so subsequent ReadFile rows on the same
+// handle can display "0xBD8 [foo.exe]" instead of a bare number.
+// INVALID_HANDLE_VALUE (0xFFFFFFFFFFFFFFFF) on failure — host filters
+// those out of the handle map.
 static HANDLE WINAPI Hook_CreateFileW(LPCWSTR name, DWORD acc, DWORD sh, LPSECURITY_ATTRIBUTES sa,
                                      DWORD disp, DWORD flags, HANDLE tmpl) {
     typedef HANDLE (WINAPI *fn_t)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
     fn_t orig = (fn_t)g_hooks[API_CreateFileW].original;
     if (hook_enter()) {
-        write_event(API_CreateFileW, (uint64_t)name, acc, sh, disp,
-                    _ReturnAddress(), name, NULL, NULL, 0);
+        void* ra = _ReturnAddress();
         HANDLE r = orig(name, acc, sh, sa, disp, flags, tmpl);
+        write_event(API_CreateFileW, (uint64_t)name, acc, sh, disp,
+                    ra, name, NULL, NULL, 0, (uint64_t)r, NULL, 0);
         hook_leave();
         return r;
     }
     return orig(name, acc, sh, sa, disp, flags, tmpl);
 }
 
+// Kernel32 WriteFile — pre-call payload snapshot. The Nt-layer WriteFile
+// hook only fires when the caller went through kernelbase->ntdll AND our
+// re-entrancy guard let the nested call through; with the guard active
+// (default), Nt-layer capture is suppressed for kernel32 origins, so we
+// capture at this layer too. Small dup risk when both layers fire, worth
+// it for the visibility.
 static BOOL WINAPI Hook_WriteFile(HANDLE h, LPCVOID buf, DWORD n, LPDWORD written, LPOVERLAPPED ov) {
     typedef BOOL (WINAPI *fn_t)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
     fn_t orig = (fn_t)g_hooks[API_WriteFile].original;
     if (hook_enter()) {
+        uint32_t sample_len = 0;
+        const void* sample_ptr = NULL;
+        if (buf && n) {
+            sample_len = (n > API_TRACER_BYTES_CAP) ? API_TRACER_BYTES_CAP : n;
+            sample_ptr = buf;
+        }
         write_event(API_WriteFile, (uint64_t)h, (uint64_t)buf, n, (uint64_t)ov,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
+                    _ReturnAddress(), NULL, NULL, sample_ptr, sample_len, 0, NULL, 0);
         BOOL r = orig(h, buf, n, written, ov);
         hook_leave();
         return r;
@@ -492,25 +539,46 @@ static BOOL WINAPI Hook_WriteFile(HANDLE h, LPCVOID buf, DWORD n, LPDWORD writte
     return orig(h, buf, n, written, ov);
 }
 
+// Kernel32 ReadFile — post-call payload snapshot on synchronous success.
+// Buffer is populated by the callee, so snapshot after orig() returns.
+// Skip on async (r == FALSE with GLE == ERROR_IO_PENDING) — buffer may
+// still be filling on another thread. Use readN (bytes-actually-read) as
+// the copy length; fall back to requested n if the caller didn't ask.
 static BOOL WINAPI Hook_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD readN, LPOVERLAPPED ov) {
     typedef BOOL (WINAPI *fn_t)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
     fn_t orig = (fn_t)g_hooks[API_ReadFile].original;
+    void* ra = _ReturnAddress();
+    BOOL r = orig(h, buf, n, readN, ov);
     if (hook_enter()) {
+        uint32_t sample_len = 0;
+        const void* sample_ptr = NULL;
+        __try {
+            if (r && buf) {
+                DWORD actual = readN ? *readN : n;
+                if (actual) {
+                    sample_len = (actual > API_TRACER_BYTES_CAP) ? API_TRACER_BYTES_CAP : actual;
+                    sample_ptr = buf;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { sample_len = 0; sample_ptr = NULL; }
         write_event(API_ReadFile, (uint64_t)h, (uint64_t)buf, n, (uint64_t)ov,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
-        BOOL r = orig(h, buf, n, readN, ov);
+                    ra, NULL, NULL, sample_ptr, sample_len, 0, NULL, 0);
         hook_leave();
-        return r;
     }
-    return orig(h, buf, n, readN, ov);
+    return r;
 }
 
+// VirtualAllocEx — repacked args: {hProc, addr, sz, prot}. flAllocationType
+// (MEM_COMMIT|MEM_RESERVE) is discarded because flProtect (PAGE_*) is the
+// diagnostic signal — PAGE_EXECUTE_READWRITE on a cross-process allocation
+// is the shellcode-injection primitive. If we ever need both, use bytes2
+// or bump to a 5-arg event.
 static LPVOID WINAPI Hook_VirtualAllocEx(HANDLE h, LPVOID addr, SIZE_T sz, DWORD type, DWORD prot) {
     typedef LPVOID (WINAPI *fn_t)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
     fn_t orig = (fn_t)g_hooks[API_VirtualAllocEx].original;
     if (hook_enter()) {
-        write_event(API_VirtualAllocEx, (uint64_t)h, (uint64_t)addr, sz, type,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
+        write_event(API_VirtualAllocEx, (uint64_t)h, (uint64_t)addr, sz, prot,
+                    _ReturnAddress(), NULL, NULL, NULL, 0, 0, NULL, 0);
         LPVOID r = orig(h, addr, sz, type, prot);
         hook_leave();
         return r;
@@ -523,7 +591,7 @@ static HMODULE WINAPI Hook_LoadLibraryW(LPCWSTR name) {
     fn_t orig = (fn_t)g_hooks[API_LoadLibraryW].original;
     if (hook_enter()) {
         write_event(API_LoadLibraryW, (uint64_t)name, 0, 0, 0,
-                    _ReturnAddress(), name, NULL, NULL, 0);
+                    _ReturnAddress(), name, NULL, NULL, 0, 0, NULL, 0);
         HMODULE r = orig(name);
         hook_leave();
         return r;
@@ -535,9 +603,14 @@ static LONG WINAPI Hook_RegOpenKeyExW(HKEY k, LPCWSTR sub, DWORD opts, REGSAM sa
     typedef LONG (WINAPI *fn_t)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
     fn_t orig = (fn_t)g_hooks[API_RegOpenKeyExW].original;
     if (hook_enter()) {
-        write_event(API_RegOpenKeyExW, (uint64_t)k, (uint64_t)sub, opts, sam,
-                    _ReturnAddress(), sub, NULL, NULL, 0);
+        void* ra = _ReturnAddress();
         LONG r = orig(k, sub, opts, sam, out);
+        uint64_t retHandle = 0;
+        if (r == 0 && out) {
+            __try { retHandle = (uint64_t)*out; } __except (EXCEPTION_EXECUTE_HANDLER) { retHandle = 0; }
+        }
+        write_event(API_RegOpenKeyExW, (uint64_t)k, (uint64_t)sub, opts, sam,
+                    ra, sub, NULL, NULL, 0, retHandle, NULL, 0);
         hook_leave();
         return r;
     }
@@ -557,7 +630,7 @@ static BOOL WINAPI Hook_CreateProcessW(LPCWSTR appName, LPWSTR cmdLine,
     fn_t orig = (fn_t)g_hooks[API_CreateProcessW].original;
     if (hook_enter()) {
         write_event(API_CreateProcessW, (uint64_t)appName, (uint64_t)cmdLine, flags, (uint64_t)pi,
-                    _ReturnAddress(), cmdLine, NULL, NULL, 0);
+                    _ReturnAddress(), cmdLine, NULL, NULL, 0, 0, NULL, 0);
         BOOL r = orig(appName, cmdLine, pa, ta, inherit, flags, env, curDir, si, pi);
         hook_leave();
         return r;
@@ -576,7 +649,7 @@ static FARPROC WINAPI Hook_GetProcAddress(HMODULE hMod, LPCSTR name) {
     if (hook_enter()) {
         LPCSTR capturePtr = ((uintptr_t)name >= 0x10000) ? name : NULL;
         write_event(API_GetProcAddress, (uint64_t)hMod, (uint64_t)name, 0, 0,
-                    _ReturnAddress(), NULL, capturePtr, NULL, 0);
+                    _ReturnAddress(), NULL, capturePtr, NULL, 0, 0, NULL, 0);
         FARPROC r = orig(hMod, name);
         hook_leave();
         return r;
@@ -600,7 +673,7 @@ static BOOL WINAPI Hook_WriteProcessMemory(HANDLE hProc, LPVOID base, LPCVOID bu
             sample_ptr = buf;
         }
         write_event(API_WriteProcessMemory, (uint64_t)hProc, (uint64_t)base, (uint64_t)buf, (uint64_t)sz,
-                    _ReturnAddress(), NULL, NULL, sample_ptr, sample_len);
+                    _ReturnAddress(), NULL, NULL, sample_ptr, sample_len, 0, NULL, 0);
         BOOL r = orig(hProc, base, buf, sz, written);
         hook_leave();
         return r;
@@ -614,7 +687,7 @@ static BOOL WINAPI Hook_VirtualProtectEx(HANDLE hProc, LPVOID addr, SIZE_T sz,
     fn_t orig = (fn_t)g_hooks[API_VirtualProtectEx].original;
     if (hook_enter()) {
         write_event(API_VirtualProtectEx, (uint64_t)hProc, (uint64_t)addr, (uint64_t)sz, newProt,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
+                    _ReturnAddress(), NULL, NULL, NULL, 0, 0, NULL, 0);
         BOOL r = orig(hProc, addr, sz, newProt, oldProt);
         hook_leave();
         return r;
@@ -639,7 +712,7 @@ static LONG APIENTRY Hook_RegSetValueExW(HKEY hKey, LPCWSTR valueName,
             sample_ptr = data;
         }
         write_event(API_RegSetValueExW, (uint64_t)hKey, (uint64_t)valueName, type, cbData,
-                    _ReturnAddress(), valueName, NULL, sample_ptr, sample_len);
+                    _ReturnAddress(), valueName, NULL, sample_ptr, sample_len, 0, NULL, 0);
         LONG r = orig(hKey, valueName, reserved, type, data, cbData);
         hook_leave();
         return r;
@@ -686,14 +759,21 @@ static NTSTATUS NTAPI Hook_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredA
                 namePtr = local;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) { namePtr = NULL; }
+        void* ra = _ReturnAddress();
+        NTSTATUS r = orig(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                          AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+                          CreateOptions, EaBuffer, EaLength);
+        // Extract resolved handle from PHANDLE on success so host can build
+        // the handle→path map.
+        uint64_t retHandle = 0;
+        if (r == 0 && FileHandle) {
+            __try { retHandle = (uint64_t)*FileHandle; } __except (EXCEPTION_EXECUTE_HANDLER) { retHandle = 0; }
+        }
         // Repacked args: {FileHandle*, DesiredAccess, ObjectAttrs*, CreateDisp}
         write_event(API_NtCreateFile,
                     (uint64_t)FileHandle, (uint64_t)DesiredAccess,
                     (uint64_t)ObjectAttributes, (uint64_t)CreateDisposition,
-                    _ReturnAddress(), namePtr, NULL, NULL, 0);
-        NTSTATUS r = orig(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
-                          AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
-                          CreateOptions, EaBuffer, EaLength);
+                    ra, namePtr, NULL, NULL, 0, retHandle, NULL, 0);
         hook_leave();
         return r;
     }
@@ -729,7 +809,7 @@ static NTSTATUS NTAPI Hook_NtReadFile(HANDLE FileHandle, HANDLE Event,
         // Repacked args: {FileHandle, Buffer, Length, ByteOffset*}
         write_event(API_NtReadFile,
                     (uint64_t)FileHandle, (uint64_t)Buffer, (uint64_t)Length, (uint64_t)ByteOffset,
-                    retaddr, NULL, NULL, sample_ptr, sample_len);
+                    retaddr, NULL, NULL, sample_ptr, sample_len, 0, NULL, 0);
         hook_leave();
     }
     return status;
@@ -754,7 +834,7 @@ static NTSTATUS NTAPI Hook_NtWriteFile(HANDLE FileHandle, HANDLE Event,
         // Repacked args: {FileHandle, Buffer, Length, ByteOffset*}
         write_event(API_NtWriteFile,
                     (uint64_t)FileHandle, (uint64_t)Buffer, (uint64_t)Length, (uint64_t)ByteOffset,
-                    _ReturnAddress(), NULL, NULL, sample_ptr, sample_len);
+                    _ReturnAddress(), NULL, NULL, sample_ptr, sample_len, 0, NULL, 0);
         NTSTATUS r = orig(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
                           Buffer, Length, ByteOffset, Key);
         hook_leave();
@@ -784,14 +864,33 @@ static NTSTATUS NTAPI Hook_NtFsControlFile(HANDLE FileHandle, HANDLE Event,
                        ? API_TRACER_BYTES_CAP : InputBufferLength;
             sample_ptr = InputBuffer;
         }
+        void* ra = _ReturnAddress();
+        NTSTATUS r = orig(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+                          FsControlCode, InputBuffer, InputBufferLength,
+                          OutputBuffer, OutputBufferLength);
+        // Post-call: OutputBuffer is now populated (for sync completion).
+        // Snapshot into the second payload slot so the reader can see e.g.
+        // a TRANSCEIVE response alongside the request. Only sync completions
+        // are safe to sample; STATUS_PENDING (0x103) still-filling buffers
+        // are skipped.
+        uint32_t out_len = 0;
+        const void* out_ptr = NULL;
+        __try {
+            if (r == STATUS_SUCCESS && OutputBuffer && OutputBufferLength &&
+                IoStatusBlock) {
+                ULONG_PTR info = IoStatusBlock->Information;
+                if (info) {
+                    out_len = (info > API_TRACER_BYTES_CAP)
+                              ? API_TRACER_BYTES_CAP : (uint32_t)info;
+                    out_ptr = OutputBuffer;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { out_len = 0; out_ptr = NULL; }
         // Repacked args: {FileHandle, FsControlCode, InputBuffer, InputBufferLength}
         write_event(API_NtFsControlFile,
                     (uint64_t)FileHandle, (uint64_t)FsControlCode,
                     (uint64_t)InputBuffer, (uint64_t)InputBufferLength,
-                    _ReturnAddress(), NULL, NULL, sample_ptr, sample_len);
-        NTSTATUS r = orig(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
-                          FsControlCode, InputBuffer, InputBufferLength,
-                          OutputBuffer, OutputBufferLength);
+                    ra, NULL, NULL, sample_ptr, sample_len, 0, out_ptr, out_len);
         hook_leave();
         return r;
     }
@@ -851,12 +950,17 @@ static NTSTATUS NTAPI Hook_NtOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAcces
     if (hook_enter()) {
         wchar_t local[API_TRACER_STR_CHARS];
         const wchar_t* namePtr = snapshot_oa_name(ObjectAttributes, local, API_TRACER_STR_CHARS);
+        void* ra = _ReturnAddress();
+        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes);
+        uint64_t retHandle = 0;
+        if (r == 0 && KeyHandle) {
+            __try { retHandle = (uint64_t)*KeyHandle; } __except (EXCEPTION_EXECUTE_HANDLER) { retHandle = 0; }
+        }
         // Repacked args: {KeyHandle*, DesiredAccess, ObjectAttrs*, 0}
         write_event(API_NtOpenKey,
                     (uint64_t)KeyHandle, (uint64_t)DesiredAccess,
                     (uint64_t)ObjectAttributes, 0,
-                    _ReturnAddress(), namePtr, NULL, NULL, 0);
-        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes);
+                    ra, namePtr, NULL, NULL, 0, retHandle, NULL, 0);
         hook_leave();
         return r;
     }
@@ -870,12 +974,17 @@ static NTSTATUS NTAPI Hook_NtOpenKeyEx(PHANDLE KeyHandle, ACCESS_MASK DesiredAcc
     if (hook_enter()) {
         wchar_t local[API_TRACER_STR_CHARS];
         const wchar_t* namePtr = snapshot_oa_name(ObjectAttributes, local, API_TRACER_STR_CHARS);
+        void* ra = _ReturnAddress();
+        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes, OpenOptions);
+        uint64_t retHandle = 0;
+        if (r == 0 && KeyHandle) {
+            __try { retHandle = (uint64_t)*KeyHandle; } __except (EXCEPTION_EXECUTE_HANDLER) { retHandle = 0; }
+        }
         // Repacked args: {KeyHandle*, DesiredAccess, ObjectAttrs*, OpenOptions}
         write_event(API_NtOpenKeyEx,
                     (uint64_t)KeyHandle, (uint64_t)DesiredAccess,
                     (uint64_t)ObjectAttributes, (uint64_t)OpenOptions,
-                    _ReturnAddress(), namePtr, NULL, NULL, 0);
-        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes, OpenOptions);
+                    ra, namePtr, NULL, NULL, 0, retHandle, NULL, 0);
         hook_leave();
         return r;
     }
@@ -890,13 +999,18 @@ static NTSTATUS NTAPI Hook_NtCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAcc
     if (hook_enter()) {
         wchar_t local[API_TRACER_STR_CHARS];
         const wchar_t* namePtr = snapshot_oa_name(ObjectAttributes, local, API_TRACER_STR_CHARS);
+        void* ra = _ReturnAddress();
+        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes, TitleIndex,
+                          Class, CreateOptions, Disposition);
+        uint64_t retHandle = 0;
+        if (r == 0 && KeyHandle) {
+            __try { retHandle = (uint64_t)*KeyHandle; } __except (EXCEPTION_EXECUTE_HANDLER) { retHandle = 0; }
+        }
         // Repacked args: {KeyHandle*, DesiredAccess, ObjectAttrs*, CreateOptions}
         write_event(API_NtCreateKey,
                     (uint64_t)KeyHandle, (uint64_t)DesiredAccess,
                     (uint64_t)ObjectAttributes, (uint64_t)CreateOptions,
-                    _ReturnAddress(), namePtr, NULL, NULL, 0);
-        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes, TitleIndex,
-                          Class, CreateOptions, Disposition);
+                    ra, namePtr, NULL, NULL, 0, retHandle, NULL, 0);
         hook_leave();
         return r;
     }
@@ -917,7 +1031,7 @@ static NTSTATUS NTAPI Hook_NtQueryValueKey(HANDLE KeyHandle,
         write_event(API_NtQueryValueKey,
                     (uint64_t)KeyHandle, (uint64_t)ValueName,
                     (uint64_t)KeyValueInformationClass, (uint64_t)Length,
-                    _ReturnAddress(), namePtr, NULL, NULL, 0);
+                    _ReturnAddress(), namePtr, NULL, NULL, 0, 0, NULL, 0);
         NTSTATUS r = orig(KeyHandle, ValueName, KeyValueInformationClass,
                           KeyValueInformation, Length, ResultLength);
         hook_leave();
@@ -947,7 +1061,7 @@ static NTSTATUS NTAPI Hook_NtSetValueKey(HANDLE KeyHandle,
         write_event(API_NtSetValueKey,
                     (uint64_t)KeyHandle, (uint64_t)ValueName,
                     (uint64_t)Type, (uint64_t)DataSize,
-                    _ReturnAddress(), namePtr, NULL, sample_ptr, sample_len);
+                    _ReturnAddress(), namePtr, NULL, sample_ptr, sample_len, 0, NULL, 0);
         NTSTATUS r = orig(KeyHandle, ValueName, TitleIndex, Type, Data, DataSize);
         hook_leave();
         return r;
@@ -965,7 +1079,7 @@ static NTSTATUS NTAPI Hook_NtEnumerateKey(HANDLE KeyHandle, ULONG Index,
         write_event(API_NtEnumerateKey,
                     (uint64_t)KeyHandle, (uint64_t)Index,
                     (uint64_t)KeyInformationClass, (uint64_t)Length,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
+                    _ReturnAddress(), NULL, NULL, NULL, 0, 0, NULL, 0);
         NTSTATUS r = orig(KeyHandle, Index, KeyInformationClass,
                           KeyInformation, Length, ResultLength);
         hook_leave();
@@ -985,7 +1099,7 @@ static NTSTATUS NTAPI Hook_NtEnumerateValueKey(HANDLE KeyHandle, ULONG Index,
         write_event(API_NtEnumerateValueKey,
                     (uint64_t)KeyHandle, (uint64_t)Index,
                     (uint64_t)KeyValueInformationClass, (uint64_t)Length,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
+                    _ReturnAddress(), NULL, NULL, NULL, 0, 0, NULL, 0);
         NTSTATUS r = orig(KeyHandle, Index, KeyValueInformationClass,
                           KeyValueInformation, Length, ResultLength);
         hook_leave();
@@ -1000,7 +1114,7 @@ static NTSTATUS NTAPI Hook_NtDeleteKey(HANDLE KeyHandle) {
     if (hook_enter()) {
         write_event(API_NtDeleteKey,
                     (uint64_t)KeyHandle, 0, 0, 0,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
+                    _ReturnAddress(), NULL, NULL, NULL, 0, 0, NULL, 0);
         NTSTATUS r = orig(KeyHandle);
         hook_leave();
         return r;
@@ -1017,7 +1131,7 @@ static NTSTATUS NTAPI Hook_NtDeleteValueKey(HANDLE KeyHandle,
         // Repacked args: {KeyHandle, ValueName*, 0, 0}
         write_event(API_NtDeleteValueKey,
                     (uint64_t)KeyHandle, (uint64_t)ValueName, 0, 0,
-                    _ReturnAddress(), namePtr, NULL, NULL, 0);
+                    _ReturnAddress(), namePtr, NULL, NULL, 0, 0, NULL, 0);
         NTSTATUS r = orig(KeyHandle, ValueName);
         hook_leave();
         return r;
@@ -1034,7 +1148,7 @@ static NTSTATUS NTAPI Hook_NtQueryKey(HANDLE KeyHandle, ULONG KeyInformationClas
         write_event(API_NtQueryKey,
                     (uint64_t)KeyHandle, (uint64_t)KeyInformationClass,
                     (uint64_t)KeyInformation, (uint64_t)Length,
-                    _ReturnAddress(), NULL, NULL, NULL, 0);
+                    _ReturnAddress(), NULL, NULL, NULL, 0, 0, NULL, 0);
         NTSTATUS r = orig(KeyHandle, KeyInformationClass, KeyInformation,
                           Length, ResultLength);
         hook_leave();
