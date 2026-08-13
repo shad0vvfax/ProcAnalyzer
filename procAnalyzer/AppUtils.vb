@@ -252,7 +252,7 @@ Public Module AppUtils
 
     ' Minimal JSON string escaper — handles the characters that appear in
     ' disassembly operands, function names, and call graph labels.
-    Private Function JsonString(s As String) As String
+    Public Function JsonString(s As String) As String
         If s Is Nothing Then Return "null"
         If s.Length = 0 Then Return """"""
 

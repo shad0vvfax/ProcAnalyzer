@@ -42,6 +42,16 @@
 //    12  ntdll.dll      NtReadFile
 //    13  ntdll.dll      NtWriteFile
 //    14  ntdll.dll      NtFsControlFile
+//    15  ntdll.dll      NtOpenKey
+//    16  ntdll.dll      NtOpenKeyEx
+//    17  ntdll.dll      NtCreateKey
+//    18  ntdll.dll      NtQueryValueKey
+//    19  ntdll.dll      NtSetValueKey
+//    20  ntdll.dll      NtEnumerateKey
+//    21  ntdll.dll      NtEnumerateValueKey
+//    22  ntdll.dll      NtDeleteKey
+//    23  ntdll.dll      NtDeleteValueKey
+//    24  ntdll.dll      NtQueryKey
 //
 // x64 only.  Re-entrancy is guarded by a TLS depth counter — when a hook
 // stub calls anything that ends up hitting one of our own hooks (kernel32
@@ -68,7 +78,7 @@
 #endif
 
 #define API_TRACER_MAX_EVENTS   4096
-#define API_TRACER_NUM_APIS     15
+#define API_TRACER_NUM_APIS     25
 #define API_TRACER_STR_CHARS    128       // max wchars we snapshot per event
 #define API_TRACER_BYTES_CAP    128       // max bytes we snapshot per event
 
@@ -90,7 +100,17 @@ enum {
     API_NtCreateFile       = 11,
     API_NtReadFile         = 12,
     API_NtWriteFile        = 13,
-    API_NtFsControlFile    = 14
+    API_NtFsControlFile    = 14,
+    API_NtOpenKey          = 15,
+    API_NtOpenKeyEx        = 16,
+    API_NtCreateKey        = 17,
+    API_NtQueryValueKey    = 18,
+    API_NtSetValueKey      = 19,
+    API_NtEnumerateKey     = 20,
+    API_NtEnumerateValueKey= 21,
+    API_NtDeleteKey        = 22,
+    API_NtDeleteValueKey   = 23,
+    API_NtQueryKey         = 24
 };
 
 #pragma pack(push, 8)
@@ -101,10 +121,20 @@ typedef struct {
     uint64_t args[4];                       // first 4 args by calling convention (RCX, RDX, R8, R9)
                                             // — but Nt* hooks REPACK this to hold the four
                                             //   most-useful args regardless of position:
-                                            //   NtCreateFile      : {FileHandle*, DesiredAccess, ObjectAttrs*, CreateDisp}
-                                            //   NtReadFile        : {FileHandle,  Buffer,        Length,       ByteOffset*}
-                                            //   NtWriteFile       : {FileHandle,  Buffer,        Length,       ByteOffset*}
-                                            //   NtFsControlFile   : {FileHandle,  FsCtlCode,     InBuffer,     InBufLen}
+                                            //   NtCreateFile        : {FileHandle*, DesiredAccess, ObjectAttrs*, CreateDisp}
+                                            //   NtReadFile          : {FileHandle,  Buffer,        Length,       ByteOffset*}
+                                            //   NtWriteFile         : {FileHandle,  Buffer,        Length,       ByteOffset*}
+                                            //   NtFsControlFile     : {FileHandle,  FsCtlCode,     InBuffer,     InBufLen}
+                                            //   NtOpenKey           : {KeyHandle*,  DesiredAccess, ObjectAttrs*, 0}
+                                            //   NtOpenKeyEx         : {KeyHandle*,  DesiredAccess, ObjectAttrs*, OpenOptions}
+                                            //   NtCreateKey         : {KeyHandle*,  DesiredAccess, ObjectAttrs*, CreateOptions}
+                                            //   NtQueryValueKey     : {KeyHandle,   ValueName*,    InfoClass,    Length}
+                                            //   NtSetValueKey       : {KeyHandle,   ValueName*,    Type,         DataSize}
+                                            //   NtEnumerateKey      : {KeyHandle,   Index,         InfoClass,    Length}
+                                            //   NtEnumerateValueKey : {KeyHandle,   Index,         InfoClass,    Length}
+                                            //   NtDeleteKey         : {KeyHandle,   0,             0,            0}
+                                            //   NtDeleteValueKey    : {KeyHandle,   ValueName*,    0,            0}
+                                            //   NtQueryKey          : {KeyHandle,   InfoClass,     KeyInfo*,     Length}
     uint64_t retaddr;                       // caller RIP
     uint32_t str_len;                       // captured wchar count (0 = no string / capture failed)
     uint32_t reserved;                      // padding, keeps str_arg 8-byte aligned
@@ -181,6 +211,49 @@ typedef NTSTATUS (NTAPI *pfn_NtFsControlFile)(
     PVOID InputBuffer, ULONG InputBufferLength,
     PVOID OutputBuffer, ULONG OutputBufferLength);
 
+// Nt* registry APIs — the choke point regedit and every other consumer of the
+// Reg* family ultimately funnels through. KEY_VALUE_INFORMATION_CLASS and
+// KEY_INFORMATION_CLASS are enums; typed as ULONG here since we only pass
+// through, never inspect.
+typedef NTSTATUS (NTAPI *pfn_NtOpenKey)(
+    PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
+    PAPI_TRACER_OBJECT_ATTRIBUTES ObjectAttributes);
+
+typedef NTSTATUS (NTAPI *pfn_NtOpenKeyEx)(
+    PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
+    PAPI_TRACER_OBJECT_ATTRIBUTES ObjectAttributes, ULONG OpenOptions);
+
+typedef NTSTATUS (NTAPI *pfn_NtCreateKey)(
+    PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
+    PAPI_TRACER_OBJECT_ATTRIBUTES ObjectAttributes, ULONG TitleIndex,
+    PAPI_TRACER_UNICODE_STRING Class, ULONG CreateOptions, PULONG Disposition);
+
+typedef NTSTATUS (NTAPI *pfn_NtQueryValueKey)(
+    HANDLE KeyHandle, PAPI_TRACER_UNICODE_STRING ValueName,
+    ULONG KeyValueInformationClass, PVOID KeyValueInformation,
+    ULONG Length, PULONG ResultLength);
+
+typedef NTSTATUS (NTAPI *pfn_NtSetValueKey)(
+    HANDLE KeyHandle, PAPI_TRACER_UNICODE_STRING ValueName,
+    ULONG TitleIndex, ULONG Type, PVOID Data, ULONG DataSize);
+
+typedef NTSTATUS (NTAPI *pfn_NtEnumerateKey)(
+    HANDLE KeyHandle, ULONG Index, ULONG KeyInformationClass,
+    PVOID KeyInformation, ULONG Length, PULONG ResultLength);
+
+typedef NTSTATUS (NTAPI *pfn_NtEnumerateValueKey)(
+    HANDLE KeyHandle, ULONG Index, ULONG KeyValueInformationClass,
+    PVOID KeyValueInformation, ULONG Length, PULONG ResultLength);
+
+typedef NTSTATUS (NTAPI *pfn_NtDeleteKey)(HANDLE KeyHandle);
+
+typedef NTSTATUS (NTAPI *pfn_NtDeleteValueKey)(
+    HANDLE KeyHandle, PAPI_TRACER_UNICODE_STRING ValueName);
+
+typedef NTSTATUS (NTAPI *pfn_NtQueryKey)(
+    HANDLE KeyHandle, ULONG KeyInformationClass, PVOID KeyInformation,
+    ULONG Length, PULONG ResultLength);
+
 // ── Global state (per DLL instance = per target process) ────────────────────
 typedef struct {
     LPCSTR module_name;      // "kernel32.dll" / "ntdll.dll"
@@ -221,6 +294,19 @@ static NTSTATUS NTAPI Hook_NtWriteFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID,
 static NTSTATUS NTAPI Hook_NtFsControlFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID,
                                            PAPI_TRACER_IO_STATUS_BLOCK, ULONG,
                                            PVOID, ULONG, PVOID, ULONG);
+static NTSTATUS NTAPI Hook_NtOpenKey(PHANDLE, ACCESS_MASK, PAPI_TRACER_OBJECT_ATTRIBUTES);
+static NTSTATUS NTAPI Hook_NtOpenKeyEx(PHANDLE, ACCESS_MASK, PAPI_TRACER_OBJECT_ATTRIBUTES, ULONG);
+static NTSTATUS NTAPI Hook_NtCreateKey(PHANDLE, ACCESS_MASK, PAPI_TRACER_OBJECT_ATTRIBUTES,
+                                       ULONG, PAPI_TRACER_UNICODE_STRING, ULONG, PULONG);
+static NTSTATUS NTAPI Hook_NtQueryValueKey(HANDLE, PAPI_TRACER_UNICODE_STRING,
+                                           ULONG, PVOID, ULONG, PULONG);
+static NTSTATUS NTAPI Hook_NtSetValueKey(HANDLE, PAPI_TRACER_UNICODE_STRING,
+                                         ULONG, ULONG, PVOID, ULONG);
+static NTSTATUS NTAPI Hook_NtEnumerateKey(HANDLE, ULONG, ULONG, PVOID, ULONG, PULONG);
+static NTSTATUS NTAPI Hook_NtEnumerateValueKey(HANDLE, ULONG, ULONG, PVOID, ULONG, PULONG);
+static NTSTATUS NTAPI Hook_NtDeleteKey(HANDLE);
+static NTSTATUS NTAPI Hook_NtDeleteValueKey(HANDLE, PAPI_TRACER_UNICODE_STRING);
+static NTSTATUS NTAPI Hook_NtQueryKey(HANDLE, ULONG, PVOID, ULONG, PULONG);
 
 static HookEntry g_hooks[API_TRACER_NUM_APIS] = {
     { "kernel32.dll", "CreateFileW",         (void*)Hook_CreateFileW,         0, 0, {0} },
@@ -237,7 +323,17 @@ static HookEntry g_hooks[API_TRACER_NUM_APIS] = {
     { "ntdll.dll",    "NtCreateFile",        (void*)Hook_NtCreateFile,        0, 1, {0} },
     { "ntdll.dll",    "NtReadFile",          (void*)Hook_NtReadFile,          0, 1, {0} },
     { "ntdll.dll",    "NtWriteFile",         (void*)Hook_NtWriteFile,         0, 1, {0} },
-    { "ntdll.dll",    "NtFsControlFile",     (void*)Hook_NtFsControlFile,     0, 1, {0} }
+    { "ntdll.dll",    "NtFsControlFile",     (void*)Hook_NtFsControlFile,     0, 1, {0} },
+    { "ntdll.dll",    "NtOpenKey",           (void*)Hook_NtOpenKey,           0, 1, {0} },
+    { "ntdll.dll",    "NtOpenKeyEx",         (void*)Hook_NtOpenKeyEx,         0, 1, {0} },
+    { "ntdll.dll",    "NtCreateKey",         (void*)Hook_NtCreateKey,         0, 1, {0} },
+    { "ntdll.dll",    "NtQueryValueKey",     (void*)Hook_NtQueryValueKey,     0, 1, {0} },
+    { "ntdll.dll",    "NtSetValueKey",       (void*)Hook_NtSetValueKey,       0, 1, {0} },
+    { "ntdll.dll",    "NtEnumerateKey",      (void*)Hook_NtEnumerateKey,      0, 1, {0} },
+    { "ntdll.dll",    "NtEnumerateValueKey", (void*)Hook_NtEnumerateValueKey, 0, 1, {0} },
+    { "ntdll.dll",    "NtDeleteKey",         (void*)Hook_NtDeleteKey,         0, 1, {0} },
+    { "ntdll.dll",    "NtDeleteValueKey",    (void*)Hook_NtDeleteValueKey,    0, 1, {0} },
+    { "ntdll.dll",    "NtQueryKey",          (void*)Hook_NtQueryKey,          0, 1, {0} }
 };
 
 // Record of every IAT slot we patched, so Uninstall can restore each in place
@@ -682,6 +778,250 @@ static NTSTATUS NTAPI Hook_NtFsControlFile(HANDLE FileHandle, HANDLE Event,
     return orig(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
                 FsControlCode, InputBuffer, InputBufferLength,
                 OutputBuffer, OutputBufferLength);
+}
+
+// ── Nt registry hooks (ntdll — inline-hooked) ──────────────────────────────
+// Regedit and every Reg* consumer end up here. The Reg* API family in
+// advapi32/kernelbase are thin shims; the real work happens at this layer,
+// so hooking here catches everything regardless of what code path a caller
+// took to get to the registry.
+//
+// String capture strategy:
+//   * Open/Create   → key path from ObjectAttributes->ObjectName (UNICODE_STRING,
+//                     not necessarily NUL-terminated — snapshot exactly Length/2
+//                     wchars into a local buffer).
+//   * Query/Set/DeleteValue → value name from the ValueName UNICODE_STRING param.
+//   * Enumerate/DeleteKey/QueryKey → no interesting string arg; index/class
+//                     encoded in the repacked args instead.
+//
+// NtSetValueKey additionally snapshots the value payload (Data/DataSize) into
+// bytes_arg so the UI can show what's actually being written.
+
+// Snapshot a UNICODE_STRING into a caller-provided wchar_t buffer. Returns
+// the buffer on success, NULL on any deref fault or empty string. Kept
+// separate from the OA extraction so it can be reused for ValueName args
+// where the UNICODE_STRING is passed directly (not wrapped in an OA).
+static const wchar_t* snapshot_us(PAPI_TRACER_UNICODE_STRING us,
+                                  wchar_t* buf, uint32_t bufchars) {
+    if (bufchars == 0) return NULL;
+    __try {
+        if (us && us->Buffer && us->Length > 0) {
+            USHORT bytes = us->Length;
+            uint32_t nchars = bytes / 2;
+            if (nchars >= bufchars) nchars = bufchars - 1;
+            for (uint32_t i = 0; i < nchars; i++) buf[i] = us->Buffer[i];
+            buf[nchars] = 0;
+            return buf;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { }
+    return NULL;
+}
+
+static const wchar_t* snapshot_oa_name(PAPI_TRACER_OBJECT_ATTRIBUTES oa,
+                                       wchar_t* buf, uint32_t bufchars) {
+    __try {
+        if (oa && oa->ObjectName) return snapshot_us(oa->ObjectName, buf, bufchars);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { }
+    return NULL;
+}
+
+static NTSTATUS NTAPI Hook_NtOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
+                                     PAPI_TRACER_OBJECT_ATTRIBUTES ObjectAttributes) {
+    pfn_NtOpenKey orig = (pfn_NtOpenKey)g_hooks[API_NtOpenKey].original;
+    if (hook_enter()) {
+        wchar_t local[API_TRACER_STR_CHARS];
+        const wchar_t* namePtr = snapshot_oa_name(ObjectAttributes, local, API_TRACER_STR_CHARS);
+        // Repacked args: {KeyHandle*, DesiredAccess, ObjectAttrs*, 0}
+        write_event(API_NtOpenKey,
+                    (uint64_t)KeyHandle, (uint64_t)DesiredAccess,
+                    (uint64_t)ObjectAttributes, 0,
+                    _ReturnAddress(), namePtr, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, DesiredAccess, ObjectAttributes);
+}
+
+static NTSTATUS NTAPI Hook_NtOpenKeyEx(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
+                                       PAPI_TRACER_OBJECT_ATTRIBUTES ObjectAttributes,
+                                       ULONG OpenOptions) {
+    pfn_NtOpenKeyEx orig = (pfn_NtOpenKeyEx)g_hooks[API_NtOpenKeyEx].original;
+    if (hook_enter()) {
+        wchar_t local[API_TRACER_STR_CHARS];
+        const wchar_t* namePtr = snapshot_oa_name(ObjectAttributes, local, API_TRACER_STR_CHARS);
+        // Repacked args: {KeyHandle*, DesiredAccess, ObjectAttrs*, OpenOptions}
+        write_event(API_NtOpenKeyEx,
+                    (uint64_t)KeyHandle, (uint64_t)DesiredAccess,
+                    (uint64_t)ObjectAttributes, (uint64_t)OpenOptions,
+                    _ReturnAddress(), namePtr, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes, OpenOptions);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, DesiredAccess, ObjectAttributes, OpenOptions);
+}
+
+static NTSTATUS NTAPI Hook_NtCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
+                                       PAPI_TRACER_OBJECT_ATTRIBUTES ObjectAttributes,
+                                       ULONG TitleIndex, PAPI_TRACER_UNICODE_STRING Class,
+                                       ULONG CreateOptions, PULONG Disposition) {
+    pfn_NtCreateKey orig = (pfn_NtCreateKey)g_hooks[API_NtCreateKey].original;
+    if (hook_enter()) {
+        wchar_t local[API_TRACER_STR_CHARS];
+        const wchar_t* namePtr = snapshot_oa_name(ObjectAttributes, local, API_TRACER_STR_CHARS);
+        // Repacked args: {KeyHandle*, DesiredAccess, ObjectAttrs*, CreateOptions}
+        write_event(API_NtCreateKey,
+                    (uint64_t)KeyHandle, (uint64_t)DesiredAccess,
+                    (uint64_t)ObjectAttributes, (uint64_t)CreateOptions,
+                    _ReturnAddress(), namePtr, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle, DesiredAccess, ObjectAttributes, TitleIndex,
+                          Class, CreateOptions, Disposition);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, DesiredAccess, ObjectAttributes, TitleIndex,
+                Class, CreateOptions, Disposition);
+}
+
+static NTSTATUS NTAPI Hook_NtQueryValueKey(HANDLE KeyHandle,
+                                           PAPI_TRACER_UNICODE_STRING ValueName,
+                                           ULONG KeyValueInformationClass,
+                                           PVOID KeyValueInformation,
+                                           ULONG Length, PULONG ResultLength) {
+    pfn_NtQueryValueKey orig = (pfn_NtQueryValueKey)g_hooks[API_NtQueryValueKey].original;
+    if (hook_enter()) {
+        wchar_t local[API_TRACER_STR_CHARS];
+        const wchar_t* namePtr = snapshot_us(ValueName, local, API_TRACER_STR_CHARS);
+        // Repacked args: {KeyHandle, ValueName*, InfoClass, Length}
+        write_event(API_NtQueryValueKey,
+                    (uint64_t)KeyHandle, (uint64_t)ValueName,
+                    (uint64_t)KeyValueInformationClass, (uint64_t)Length,
+                    _ReturnAddress(), namePtr, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle, ValueName, KeyValueInformationClass,
+                          KeyValueInformation, Length, ResultLength);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, ValueName, KeyValueInformationClass,
+                KeyValueInformation, Length, ResultLength);
+}
+
+// NtSetValueKey — snapshot both the value name AND the payload. Data is
+// populated on entry (it's what the caller wants written), so snapshot pre-call.
+static NTSTATUS NTAPI Hook_NtSetValueKey(HANDLE KeyHandle,
+                                         PAPI_TRACER_UNICODE_STRING ValueName,
+                                         ULONG TitleIndex, ULONG Type,
+                                         PVOID Data, ULONG DataSize) {
+    pfn_NtSetValueKey orig = (pfn_NtSetValueKey)g_hooks[API_NtSetValueKey].original;
+    if (hook_enter()) {
+        wchar_t local[API_TRACER_STR_CHARS];
+        const wchar_t* namePtr = snapshot_us(ValueName, local, API_TRACER_STR_CHARS);
+        uint32_t sample_len = 0;
+        const void* sample_ptr = NULL;
+        if (Data && DataSize) {
+            sample_len = (DataSize > API_TRACER_BYTES_CAP) ? API_TRACER_BYTES_CAP : DataSize;
+            sample_ptr = Data;
+        }
+        // Repacked args: {KeyHandle, ValueName*, Type, DataSize}
+        write_event(API_NtSetValueKey,
+                    (uint64_t)KeyHandle, (uint64_t)ValueName,
+                    (uint64_t)Type, (uint64_t)DataSize,
+                    _ReturnAddress(), namePtr, NULL, sample_ptr, sample_len);
+        NTSTATUS r = orig(KeyHandle, ValueName, TitleIndex, Type, Data, DataSize);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, ValueName, TitleIndex, Type, Data, DataSize);
+}
+
+static NTSTATUS NTAPI Hook_NtEnumerateKey(HANDLE KeyHandle, ULONG Index,
+                                          ULONG KeyInformationClass,
+                                          PVOID KeyInformation, ULONG Length,
+                                          PULONG ResultLength) {
+    pfn_NtEnumerateKey orig = (pfn_NtEnumerateKey)g_hooks[API_NtEnumerateKey].original;
+    if (hook_enter()) {
+        // Repacked args: {KeyHandle, Index, InfoClass, Length}
+        write_event(API_NtEnumerateKey,
+                    (uint64_t)KeyHandle, (uint64_t)Index,
+                    (uint64_t)KeyInformationClass, (uint64_t)Length,
+                    _ReturnAddress(), NULL, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle, Index, KeyInformationClass,
+                          KeyInformation, Length, ResultLength);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, Index, KeyInformationClass,
+                KeyInformation, Length, ResultLength);
+}
+
+static NTSTATUS NTAPI Hook_NtEnumerateValueKey(HANDLE KeyHandle, ULONG Index,
+                                               ULONG KeyValueInformationClass,
+                                               PVOID KeyValueInformation, ULONG Length,
+                                               PULONG ResultLength) {
+    pfn_NtEnumerateValueKey orig = (pfn_NtEnumerateValueKey)g_hooks[API_NtEnumerateValueKey].original;
+    if (hook_enter()) {
+        // Repacked args: {KeyHandle, Index, InfoClass, Length}
+        write_event(API_NtEnumerateValueKey,
+                    (uint64_t)KeyHandle, (uint64_t)Index,
+                    (uint64_t)KeyValueInformationClass, (uint64_t)Length,
+                    _ReturnAddress(), NULL, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle, Index, KeyValueInformationClass,
+                          KeyValueInformation, Length, ResultLength);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, Index, KeyValueInformationClass,
+                KeyValueInformation, Length, ResultLength);
+}
+
+static NTSTATUS NTAPI Hook_NtDeleteKey(HANDLE KeyHandle) {
+    pfn_NtDeleteKey orig = (pfn_NtDeleteKey)g_hooks[API_NtDeleteKey].original;
+    if (hook_enter()) {
+        write_event(API_NtDeleteKey,
+                    (uint64_t)KeyHandle, 0, 0, 0,
+                    _ReturnAddress(), NULL, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle);
+}
+
+static NTSTATUS NTAPI Hook_NtDeleteValueKey(HANDLE KeyHandle,
+                                            PAPI_TRACER_UNICODE_STRING ValueName) {
+    pfn_NtDeleteValueKey orig = (pfn_NtDeleteValueKey)g_hooks[API_NtDeleteValueKey].original;
+    if (hook_enter()) {
+        wchar_t local[API_TRACER_STR_CHARS];
+        const wchar_t* namePtr = snapshot_us(ValueName, local, API_TRACER_STR_CHARS);
+        // Repacked args: {KeyHandle, ValueName*, 0, 0}
+        write_event(API_NtDeleteValueKey,
+                    (uint64_t)KeyHandle, (uint64_t)ValueName, 0, 0,
+                    _ReturnAddress(), namePtr, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle, ValueName);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, ValueName);
+}
+
+static NTSTATUS NTAPI Hook_NtQueryKey(HANDLE KeyHandle, ULONG KeyInformationClass,
+                                      PVOID KeyInformation, ULONG Length,
+                                      PULONG ResultLength) {
+    pfn_NtQueryKey orig = (pfn_NtQueryKey)g_hooks[API_NtQueryKey].original;
+    if (hook_enter()) {
+        // Repacked args: {KeyHandle, InfoClass, KeyInformation*, Length}
+        write_event(API_NtQueryKey,
+                    (uint64_t)KeyHandle, (uint64_t)KeyInformationClass,
+                    (uint64_t)KeyInformation, (uint64_t)Length,
+                    _ReturnAddress(), NULL, NULL, NULL, 0);
+        NTSTATUS r = orig(KeyHandle, KeyInformationClass, KeyInformation,
+                          Length, ResultLength);
+        hook_leave();
+        return r;
+    }
+    return orig(KeyHandle, KeyInformationClass, KeyInformation,
+                Length, ResultLength);
 }
 
 // ── IAT walk / patch (kernel32/advapi32 hooks only) ────────────────────────

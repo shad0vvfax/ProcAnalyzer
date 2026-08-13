@@ -47,6 +47,16 @@ Public Module ApiTracer
         NtReadFile = 12
         NtWriteFile = 13
         NtFsControlFile = 14
+        NtOpenKey = 15
+        NtOpenKeyEx = 16
+        NtCreateKey = 17
+        NtQueryValueKey = 18
+        NtSetValueKey = 19
+        NtEnumerateKey = 20
+        NtEnumerateValueKey = 21
+        NtDeleteKey = 22
+        NtDeleteValueKey = 23
+        NtQueryKey = 24
     End Enum
 
     Public ReadOnly ApiNames As String() = {
@@ -64,7 +74,17 @@ Public Module ApiTracer
         "NtCreateFile",
         "NtReadFile",
         "NtWriteFile",
-        "NtFsControlFile"
+        "NtFsControlFile",
+        "NtOpenKey",
+        "NtOpenKeyEx",
+        "NtCreateKey",
+        "NtQueryValueKey",
+        "NtSetValueKey",
+        "NtEnumerateKey",
+        "NtEnumerateValueKey",
+        "NtDeleteKey",
+        "NtDeleteValueKey",
+        "NtQueryKey"
     }
 
     ' Category label per API (parallel to ApiNames).  Used by ApiTraceForm
@@ -85,7 +105,17 @@ Public Module ApiTracer
         "NTDLL",              ' NtCreateFile
         "NTDLL",              ' NtReadFile
         "NTDLL",              ' NtWriteFile
-        "NTDLL"               ' NtFsControlFile
+        "NTDLL",              ' NtFsControlFile
+        "Registry",           ' NtOpenKey
+        "Registry",           ' NtOpenKeyEx
+        "Registry",           ' NtCreateKey
+        "Registry",           ' NtQueryValueKey
+        "Registry",           ' NtSetValueKey
+        "Registry",           ' NtEnumerateKey
+        "Registry",           ' NtEnumerateValueKey
+        "Registry",           ' NtDeleteKey
+        "Registry",           ' NtDeleteValueKey
+        "Registry"            ' NtQueryKey
     }
 
     ' Display order for category nodes in the tree.  Not tied to ApiNames
@@ -119,7 +149,17 @@ Public Module ApiTracer
         2,   ' NtCreateFile       arg2 = ObjectAttributes*, name extracted from OA.ObjectName
         -1,  ' NtReadFile         no string
         -1,  ' NtWriteFile        no string
-        -1   ' NtFsControlFile    no string
+        -1,  ' NtFsControlFile    no string
+        2,   ' NtOpenKey          arg2 = ObjectAttributes*, key path from OA.ObjectName
+        2,   ' NtOpenKeyEx        arg2 = ObjectAttributes*, key path from OA.ObjectName
+        2,   ' NtCreateKey        arg2 = ObjectAttributes*, key path from OA.ObjectName
+        1,   ' NtQueryValueKey    arg1 = ValueName* (UNICODE_STRING)
+        1,   ' NtSetValueKey      arg1 = ValueName* (UNICODE_STRING)
+        -1,  ' NtEnumerateKey     no string (Index/InfoClass shown as raw args)
+        -1,  ' NtEnumerateValueKey no string (Index/InfoClass shown as raw args)
+        -1,  ' NtDeleteKey        no string (just the key handle)
+        1,   ' NtDeleteValueKey   arg1 = ValueName* (UNICODE_STRING)
+        -1   ' NtQueryKey         no string
     }
 
     ' Which repacked arg slot the captured byte payload should be associated
@@ -142,8 +182,45 @@ Public Module ApiTracer
         -1,  ' NtCreateFile
         1,   ' NtReadFile         arg1 = Buffer (post-call snapshot, sync only)
         1,   ' NtWriteFile        arg1 = Buffer (pre-call snapshot)
-        2    ' NtFsControlFile    arg2 = InputBuffer (pre-call snapshot)
+        2,   ' NtFsControlFile    arg2 = InputBuffer (pre-call snapshot)
+        -1,  ' NtOpenKey
+        -1,  ' NtOpenKeyEx
+        -1,  ' NtCreateKey
+        -1,  ' NtQueryValueKey    (v2: post-call snapshot of KeyValueInformation)
+        1,   ' NtSetValueKey      arg1 = payload (pre-call snapshot of Data)
+        -1,  ' NtEnumerateKey
+        -1,  ' NtEnumerateValueKey
+        -1,  ' NtDeleteKey
+        -1,  ' NtDeleteValueKey
+        -1   ' NtQueryKey
     }
+
+    ' If val matches one of the predefined HKEY sentinel handles (either as
+    ' a 32-bit unsigned value or its sign-extended 64-bit form on x64),
+    ' returns the short label ("HKLM", "HKCU", …). Returns Nothing otherwise.
+    ' Real registry key handles come from the kernel handle table (small
+    ' integers, well outside the 0x80000000-range), so this check is
+    ' collision-free in practice and can be applied to any arg cell.
+    Public Function TryFormatHkeySentinel(val As ULong) As String
+        ' Mask off the sign-extension bits so 0x80000002 and 0xFFFFFFFF80000002
+        ' both hit the same branch.
+        Dim low As UInteger = CUInt(val And &HFFFFFFFFUL)
+        Dim high As UInteger = CUInt((val >> 32) And &HFFFFFFFFUL)
+        If high <> 0UI AndAlso high <> &HFFFFFFFFUI Then Return Nothing
+        Select Case low
+            Case &H80000000UI : Return "HKCR"
+            Case &H80000001UI : Return "HKCU"
+            Case &H80000002UI : Return "HKLM"
+            Case &H80000003UI : Return "HKU"
+            Case &H80000004UI : Return "HKEY_PERFORMANCE_DATA"
+            Case &H80000005UI : Return "HKCC"
+            Case &H80000006UI : Return "HKEY_DYN_DATA"
+            Case &H80000007UI : Return "HKCULS"
+            Case &H80000050UI : Return "HKEY_PERFORMANCE_TEXT"
+            Case &H80000060UI : Return "HKEY_PERFORMANCE_NLSTEXT"
+            Case Else : Return Nothing
+        End Select
+    End Function
 
     ' Best-effort wide-string read from the target process at addr.  Returns
     ' Nothing if the address is unreadable, zero, or nothing readable was

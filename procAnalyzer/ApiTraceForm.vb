@@ -97,7 +97,7 @@ Public Class ApiTraceForm
         _lblPid = New Label With {.Text = $"PID: {_pid}", .Location = New Point(10, 10), .AutoSize = True}
 
         ' TreeView goes into the popup, NOT the panel — size it for the
-        ' expanded tree (5 categories + 15 leaves) so scrolling is rare.
+        ' expanded tree (categories + leaves from ApiTracer.ApiNames) so scrolling is rare.
         _treeApis = New TreeView With {
             .Width = 300,
             .Height = 380,
@@ -334,14 +334,14 @@ Public Class ApiTraceForm
             _suppressCheckSync = False
         End Try
         ' Update button caption AFTER End Try so we don't rebuild the string
-        ' 15+ times during a category cascade — cascade child events all bail
-        ' at the _suppressCheckSync guard at the top.
+        ' once per child during a category cascade — cascade child events all
+        ' bail at the _suppressCheckSync guard at the top.
         UpdateApisButtonLabel()
     End Sub
 
     ' Refreshes the dropdown button's caption to reflect current tick state:
-    ' "APIs to trace  (12/15)  ▾".  Cheap — 15 nodes, called from PopulateApiTree
-    ' and after each user-driven AfterCheck.
+    ' "APIs to trace  (12/25)  ▾".  Cheap — bounded by ApiNames.Length, called
+    ' from PopulateApiTree and after each user-driven AfterCheck.
     Private Sub UpdateApisButtonLabel()
         If _btnApis Is Nothing OrElse _treeApis Is Nothing Then Return
         Dim checkedLeaves As Integer = 0
@@ -442,16 +442,17 @@ Public Class ApiTraceForm
 
     ' Exports whatever's currently in the display ring to JSON via the shared
     ' AppUtils.ExportDgvToJsonFile helper.  Iterating _dgv.Rows in VirtualMode
-    ' fires CellValueNeeded per cell, which walks _ring.Item(rowIndex) — so we
-    ' get exactly what the grid is rendering, no separate export code path.
+    ' Walks _ring directly (not the DGV) so the export can include the full
+    ' captured payload bytes for the Nt* buffer-carrying APIs — the DGV only
+    ' shows a 12-byte preview per cell.  Formatting for the standard columns
+    ' goes through FormatCell so the JSON matches what the user sees on screen.
     '
-    ' Caveat: the Arg cells for Nt* payload rows contain the truncated preview
-    ' string (e.g. "[128 B] 48 65 6C ..."), not the full 128-byte buffer.
-    ' Full payloads live in TraceEvent.BytesArg — if that becomes a real need,
-    ' add a second "Export with payloads" path that bypasses the DGV and
-    ' serialises directly from _ring.
+    ' Payload emission: when TraceEvent.BytesLen > 0, adds a "Payload" field
+    ' as space-separated hex ("48 65 6C 6C 6F"). Rows with no snapshot have
+    ' no Payload field at all — keeps the noise down for the 99% case where
+    ' it doesn't apply.
     Private Sub OnExport(sender As Object, e As EventArgs)
-        If _dgv.RowCount = 0 Then
+        If _ring.Count = 0 Then
             AppUtils.Log("API tracer: nothing to export.")
             Return
         End If
@@ -465,13 +466,66 @@ Public Class ApiTraceForm
         }
             If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
             Me.Cursor = Cursors.WaitCursor
-            Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
+            Dim rows As Integer = 0
+            Dim ok As Boolean = False
+            Try
+                rows = ExportRingToJson(sfd.FileName)
+                ok = True
+            Catch ex As Exception
+                AppUtils.Log($"API tracer export failed writing '{sfd.FileName}': {ex.Message}")
+            End Try
             Me.Cursor = Cursors.Default
             AppUtils.Log(If(ok,
-                $"Exported {_dgv.RowCount} row(s) to {sfd.FileName}",
+                $"Exported {rows} row(s) to {sfd.FileName}",
                 $"Export failed writing {sfd.FileName}"))
         End Using
     End Sub
+
+    Private Function ExportRingToJson(filePath As String) As Integer
+        Const BufSize As Integer = 256 * 1024
+        Dim written As Integer = 0
+        Using w As New IO.StreamWriter(filePath, False, Encoding.UTF8, BufSize)
+            w.Write("{""exported"":""")
+            w.Write(DateTime.Now.ToString("o"))
+            w.Write(""",""source"":")
+            w.Write(AppUtils.JsonString(Me.Text))
+            w.Write(",""columns"":[""Time"",""TID"",""API"",""Arg0"",""Arg1"",""Arg2"",""Arg3"",""RetAddr"",""Payload""],""rows"":[")
+
+            Dim firstRow As Boolean = True
+            For i As Integer = 0 To _ring.Count - 1
+                Dim ev = _ring.Item(i)
+                If Not firstRow Then w.WriteLine(",")
+                firstRow = False
+
+                w.Write("{""Time"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 0)))
+                w.Write(",""TID"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 1)))
+                w.Write(",""API"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 2)))
+                w.Write(",""Arg0"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 3)))
+                w.Write(",""Arg1"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 4)))
+                w.Write(",""Arg2"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 5)))
+                w.Write(",""Arg3"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 6)))
+                w.Write(",""RetAddr"":")  : w.Write(AppUtils.JsonString(FormatCell(ev, 7)))
+
+                If ev.BytesLen > 0UI Then
+                    Dim n As Integer = CInt(Math.Min(ev.BytesLen, CUInt(ApiTracer.BytesPerEvent)))
+                    Dim hex As New StringBuilder(n * 3)
+                    For k As Integer = 0 To n - 1
+                        hex.AppendFormat("{0:X2}", ev.BytesArg(k))
+                        If k < n - 1 Then hex.Append(" "c)
+                    Next
+                    w.Write(",""Payload"":")
+                    w.Write(AppUtils.JsonString(hex.ToString()))
+                End If
+
+                w.Write("}")
+                written += 1
+            Next
+
+            w.WriteLine()
+            w.Write("]}")
+        End Using
+        Return written
+    End Function
 
     Private Sub OnPoll(sender As Object, e As EventArgs)
         Dim s = _session
@@ -530,17 +584,22 @@ Public Class ApiTraceForm
 
     Private Sub OnCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
         If e.RowIndex < 0 OrElse e.RowIndex >= _ring.Count Then Return
-        Dim ev = _ring.Item(e.RowIndex)
+        e.Value = FormatCell(_ring.Item(e.RowIndex), e.ColumnIndex)
+    End Sub
 
-        Select Case e.ColumnIndex
+    ' Shared cell formatter — used by both the DGV (via CellValueNeeded) and
+    ' the JSON exporter, so the file output matches what the user sees on
+    ' screen without a second render path drifting.
+    Private Function FormatCell(ev As ApiTracer.TraceEvent, colIdx As Integer) As String
+        Select Case colIdx
             Case 0
-                e.Value = DateTime.FromFileTimeUtc(CLng(ev.Timestamp)).ToLocalTime().ToString("HH:mm:ss.fff")
+                Return DateTime.FromFileTimeUtc(CLng(ev.Timestamp)).ToLocalTime().ToString("HH:mm:ss.fff")
             Case 1
-                e.Value = ev.Tid.ToString()
+                Return ev.Tid.ToString()
             Case 2
-                e.Value = ApiName(ev.ApiId)
+                Return ApiName(ev.ApiId)
             Case 3, 4, 5, 6
-                Dim argIdx As Integer = e.ColumnIndex - 3
+                Dim argIdx As Integer = colIdx - 3
                 Dim rawArg As ULong = {ev.Arg0, ev.Arg1, ev.Arg2, ev.Arg3}(argIdx)
 
                 ' Target-side inline capture: if the hook snapshot a string arg
@@ -551,14 +610,14 @@ Public Class ApiTraceForm
                     Dim strIdx = ApiTracer.StringArgIndex(CInt(ev.ApiId))
                     If strIdx = argIdx Then
                         Dim decoded As String = If(ev.StrArg, "")
-                        e.Value = $"""{decoded}"" (0x{rawArg:X})"
-                        Return
+                        Return $"""{decoded}"" (0x{rawArg:X})"
                     End If
                 End If
 
                 ' Bytes preview: if this arg slot is the one the tracer
                 ' snapshotted a payload buffer against, render a short hex
-                ' dump inline.  Full dump is in _detailPane below the grid.
+                ' dump inline.  Full dump is in _detailPane below the grid
+                ' (and now in the JSON export's "Payload" field).
                 If ev.BytesLen > 0UI AndAlso ev.ApiId < CUInt(ApiTracer.BytesArgIndex.Length) Then
                     Dim byteIdx = ApiTracer.BytesArgIndex(CInt(ev.ApiId))
                     If byteIdx = argIdx Then
@@ -569,15 +628,26 @@ Public Class ApiTraceForm
                             If k < preview - 1 Then hex.Append(" "c)
                         Next
                         Dim more = If(CUInt(preview) < ev.BytesLen, "…", "")
-                        e.Value = $"[{ev.BytesLen} B] {hex}{more}"
-                        Return
+                        Return $"[{ev.BytesLen} B] {hex}{more}"
                     End If
                 End If
-                e.Value = $"0x{rawArg:X}"
+
+                ' Predefined HKEY sentinel? Show the label with the raw value
+                ' in parens so power users can still see the hex.  Handles
+                ' returned from NtOpenKey/RegOpenKeyEx are ordinary kernel
+                ' handle values (small integers) that never collide with the
+                ' 0x80000000-range sentinels, so this is safe on any arg.
+                Dim hkeyLabel = ApiTracer.TryFormatHkeySentinel(rawArg)
+                If hkeyLabel IsNot Nothing Then
+                    Return $"{hkeyLabel} (0x{rawArg:X})"
+                End If
+
+                Return $"0x{rawArg:X}"
             Case 7
-                e.Value = $"0x{ev.RetAddr:X}"
+                Return $"0x{ev.RetAddr:X}"
         End Select
-    End Sub
+        Return String.Empty
+    End Function
 
     Private Function ApiName(id As UInteger) As String
         If id < CUInt(ApiTracer.ApiNames.Length) Then Return ApiTracer.ApiNames(CInt(id))
