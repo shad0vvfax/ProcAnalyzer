@@ -182,6 +182,12 @@ Public Module ApiTracer
         RegValueType
         PageProtect
         FsCtlCode
+        FileAccessMask
+        RegistryAccessMask
+        KeyInformationClass
+        KeyValueInformationClass
+        MemAllocType
+        ProcessCreationFlags
     End Enum
 
     ' Parameter is `apiIdVal` not `apiId` because VB is case-insensitive and
@@ -190,18 +196,33 @@ Public Module ApiTracer
     Public Function GetArgFormatter(apiIdVal As UInteger, argIdx As Integer) As ArgFormatterId
         Select Case apiIdVal
             Case CUInt(ApiId.CreateFileW)
+                If argIdx = 1 Then Return ArgFormatterId.FileAccessMask
                 If argIdx = 3 Then Return ArgFormatterId.CreateDispositionWin32
+            Case CUInt(ApiId.VirtualAllocEx)
+                If argIdx = 3 Then Return ArgFormatterId.MemAllocType
             Case CUInt(ApiId.RegOpenKeyExW)
                 If argIdx = 0 Then Return ArgFormatterId.HkeyHandle
+                If argIdx = 3 Then Return ArgFormatterId.RegistryAccessMask
+            Case CUInt(ApiId.CreateProcessW)
+                If argIdx = 2 Then Return ArgFormatterId.ProcessCreationFlags
             Case CUInt(ApiId.RegSetValueExW)
                 If argIdx = 0 Then Return ArgFormatterId.HkeyHandle
                 If argIdx = 2 Then Return ArgFormatterId.RegValueType
             Case CUInt(ApiId.VirtualProtectEx)
                 If argIdx = 3 Then Return ArgFormatterId.PageProtect
             Case CUInt(ApiId.NtCreateFile)
+                If argIdx = 1 Then Return ArgFormatterId.FileAccessMask
                 If argIdx = 3 Then Return ArgFormatterId.CreateDispositionNt
             Case CUInt(ApiId.NtFsControlFile)
                 If argIdx = 1 Then Return ArgFormatterId.FsCtlCode
+            Case CUInt(ApiId.NtOpenKey), CUInt(ApiId.NtOpenKeyEx), CUInt(ApiId.NtCreateKey)
+                If argIdx = 1 Then Return ArgFormatterId.RegistryAccessMask
+            Case CUInt(ApiId.NtQueryValueKey), CUInt(ApiId.NtEnumerateValueKey)
+                If argIdx = 2 Then Return ArgFormatterId.KeyValueInformationClass
+            Case CUInt(ApiId.NtEnumerateKey)
+                If argIdx = 2 Then Return ArgFormatterId.KeyInformationClass
+            Case CUInt(ApiId.NtQueryKey)
+                If argIdx = 1 Then Return ArgFormatterId.KeyInformationClass
             Case CUInt(ApiId.NtSetValueKey)
                 If argIdx = 2 Then Return ArgFormatterId.RegValueType
         End Select
@@ -225,6 +246,18 @@ Public Module ApiTracer
                 Return WithHex(TryFormatPageProtect(val), val)
             Case ArgFormatterId.FsCtlCode
                 Return WithHex(TryFormatFsCtlCode(val), val)
+            Case ArgFormatterId.FileAccessMask
+                Return WithHex(TryFormatFileAccessMask(val), val)
+            Case ArgFormatterId.RegistryAccessMask
+                Return WithHex(TryFormatRegistryAccessMask(val), val)
+            Case ArgFormatterId.KeyInformationClass
+                Return WithHex(TryFormatKeyInformationClass(val), val)
+            Case ArgFormatterId.KeyValueInformationClass
+                Return WithHex(TryFormatKeyValueInformationClass(val), val)
+            Case ArgFormatterId.MemAllocType
+                Return WithHex(TryFormatMemAllocType(val), val)
+            Case ArgFormatterId.ProcessCreationFlags
+                Return WithHex(TryFormatProcessCreationFlags(val), val)
         End Select
         Return Nothing
     End Function
@@ -309,6 +342,7 @@ Public Module ApiTracer
     ' Access) sub-fields inline, keeps the cell narrow.
     Private Function TryFormatFsCtlCode(v As ULong) As String
         Select Case v
+            ' Pipe operations (device 0x11, most common on this hook)
             Case &H110000UL : Return "FSCTL_PIPE_ASSIGN_EVENT"
             Case &H110004UL : Return "FSCTL_PIPE_DISCONNECT"
             Case &H110008UL : Return "FSCTL_PIPE_LISTEN"
@@ -319,15 +353,202 @@ Public Module ApiTracer
             Case &H110024UL : Return "FSCTL_PIPE_QUERY_CLIENT_PROCESS"
             Case &H11C017UL : Return "FSCTL_PIPE_TRANSCEIVE"
             Case &H11400CUL : Return "FSCTL_PIPE_PEEK"
+            ' Filesystem operations (device 0x9)
             Case &H90000UL  : Return "FSCTL_REQUEST_OPLOCK_LEVEL_1"
             Case &H90018UL  : Return "FSCTL_LOCK_VOLUME"
             Case &H9001CUL  : Return "FSCTL_UNLOCK_VOLUME"
             Case &H90020UL  : Return "FSCTL_DISMOUNT_VOLUME"
-            Case &H900A8UL  : Return "FSCTL_GET_REPARSE_POINT"
+            Case &H90028UL  : Return "FSCTL_IS_VOLUME_MOUNTED"
+            Case &H9003CUL  : Return "FSCTL_GET_COMPRESSION"
+            Case &H90050UL  : Return "FSCTL_MARK_HANDLE"
+            Case &H90064UL  : Return "FSCTL_GET_VOLUME_BITMAP"
+            Case &H90074UL  : Return "FSCTL_MOVE_FILE"
             Case &H900A4UL  : Return "FSCTL_SET_REPARSE_POINT"
-            Case &H90074UL  : Return "FSCTL_SET_SPARSE"
+            Case &H900A8UL  : Return "FSCTL_GET_REPARSE_POINT"
+            Case &H900ACUL  : Return "FSCTL_DELETE_REPARSE_POINT"
+            Case &H900C0UL  : Return "FSCTL_QUERY_ALLOCATED_RANGES"
+            Case &H900C4UL  : Return "FSCTL_SET_SPARSE"
+            Case &H901F0UL  : Return "FSCTL_QUERY_DEPENDENT_VOLUME"
+            Case &H902D0UL  : Return "FSCTL_QUERY_FILE_SYSTEM_RECOGNITION"
+            Case &H90350UL  : Return "FSCTL_GET_INTEGRITY_INFORMATION"
+            Case &H903BCUL  : Return "FSCTL_QUERY_FILE_LAYOUT"
+            Case &H940CFUL  : Return "FSCTL_QUERY_FILE_REGIONS"
+            Case &H980C8UL  : Return "FSCTL_SET_ZERO_DATA"
+            Case &H9C040UL  : Return "FSCTL_SET_COMPRESSION"
         End Select
         Return Nothing
+    End Function
+
+    ' File access mask — checks well-known composites (FILE_GENERIC_READ etc.)
+    ' first for cleaner output, then decomposes remaining bits. Returns
+    ' Nothing for value 0, treated as "no access" — never a valid combination
+    ' in practice, so callers get raw "0x0" fallback rather than a
+    ' misleading empty label.
+    Private Function TryFormatFileAccessMask(v As ULong) As String
+        If v = 0UL Then Return Nothing
+        Dim parts As New List(Of String)
+        Dim r As ULong = v
+        ' Composite file rights (mask+match) come first
+        If (r And &H1F01FFUL) = &H1F01FFUL Then parts.Add("FILE_ALL_ACCESS") : r = r And Not &H1F01FFUL
+        If (r And &H120089UL) = &H120089UL Then parts.Add("FILE_GENERIC_READ") : r = r And Not &H120089UL
+        If (r And &H120116UL) = &H120116UL Then parts.Add("FILE_GENERIC_WRITE") : r = r And Not &H120116UL
+        If (r And &H1200A0UL) = &H1200A0UL Then parts.Add("FILE_GENERIC_EXECUTE") : r = r And Not &H1200A0UL
+        ' Generic
+        If (r And &H80000000UL) <> 0UL Then parts.Add("GENERIC_READ") : r = r And Not &H80000000UL
+        If (r And &H40000000UL) <> 0UL Then parts.Add("GENERIC_WRITE") : r = r And Not &H40000000UL
+        If (r And &H20000000UL) <> 0UL Then parts.Add("GENERIC_EXECUTE") : r = r And Not &H20000000UL
+        If (r And &H10000000UL) <> 0UL Then parts.Add("GENERIC_ALL") : r = r And Not &H10000000UL
+        ' MAXIMUM_ALLOWED
+        If (r And &H2000000UL) <> 0UL Then parts.Add("MAXIMUM_ALLOWED") : r = r And Not &H2000000UL
+        ' Standard
+        If (r And &H100000UL) <> 0UL Then parts.Add("SYNCHRONIZE") : r = r And Not &H100000UL
+        If (r And &H80000UL) <> 0UL Then parts.Add("WRITE_OWNER") : r = r And Not &H80000UL
+        If (r And &H40000UL) <> 0UL Then parts.Add("WRITE_DAC") : r = r And Not &H40000UL
+        If (r And &H20000UL) <> 0UL Then parts.Add("READ_CONTROL") : r = r And Not &H20000UL
+        If (r And &H10000UL) <> 0UL Then parts.Add("DELETE") : r = r And Not &H10000UL
+        ' File-specific (low byte)
+        If (r And &H100UL) <> 0UL Then parts.Add("FILE_WRITE_ATTRIBUTES") : r = r And Not &H100UL
+        If (r And &H80UL) <> 0UL Then parts.Add("FILE_READ_ATTRIBUTES") : r = r And Not &H80UL
+        If (r And &H40UL) <> 0UL Then parts.Add("FILE_DELETE_CHILD") : r = r And Not &H40UL
+        If (r And &H20UL) <> 0UL Then parts.Add("FILE_EXECUTE") : r = r And Not &H20UL
+        If (r And &H10UL) <> 0UL Then parts.Add("FILE_WRITE_EA") : r = r And Not &H10UL
+        If (r And &H8UL) <> 0UL Then parts.Add("FILE_READ_EA") : r = r And Not &H8UL
+        If (r And &H4UL) <> 0UL Then parts.Add("FILE_APPEND_DATA") : r = r And Not &H4UL
+        If (r And &H2UL) <> 0UL Then parts.Add("FILE_WRITE_DATA") : r = r And Not &H2UL
+        If (r And &H1UL) <> 0UL Then parts.Add("FILE_READ_DATA") : r = r And Not &H1UL
+        If parts.Count = 0 Then Return Nothing
+        If r <> 0UL Then parts.Add($"0x{r:X}")
+        Return String.Join("|"c, parts)
+    End Function
+
+    ' Registry access mask — parallels TryFormatFileAccessMask but with
+    ' KEY_* specifics instead of FILE_*.
+    Private Function TryFormatRegistryAccessMask(v As ULong) As String
+        If v = 0UL Then Return Nothing
+        Dim parts As New List(Of String)
+        Dim r As ULong = v
+        ' Composite registry rights first
+        If (r And &HF003FUL) = &HF003FUL Then parts.Add("KEY_ALL_ACCESS") : r = r And Not &HF003FUL
+        If (r And &H20019UL) = &H20019UL Then parts.Add("KEY_READ") : r = r And Not &H20019UL
+        If (r And &H20006UL) = &H20006UL Then parts.Add("KEY_WRITE") : r = r And Not &H20006UL
+        ' Generic
+        If (r And &H80000000UL) <> 0UL Then parts.Add("GENERIC_READ") : r = r And Not &H80000000UL
+        If (r And &H40000000UL) <> 0UL Then parts.Add("GENERIC_WRITE") : r = r And Not &H40000000UL
+        If (r And &H20000000UL) <> 0UL Then parts.Add("GENERIC_EXECUTE") : r = r And Not &H20000000UL
+        If (r And &H10000000UL) <> 0UL Then parts.Add("GENERIC_ALL") : r = r And Not &H10000000UL
+        ' MAXIMUM_ALLOWED
+        If (r And &H2000000UL) <> 0UL Then parts.Add("MAXIMUM_ALLOWED") : r = r And Not &H2000000UL
+        ' Standard
+        If (r And &H100000UL) <> 0UL Then parts.Add("SYNCHRONIZE") : r = r And Not &H100000UL
+        If (r And &H80000UL) <> 0UL Then parts.Add("WRITE_OWNER") : r = r And Not &H80000UL
+        If (r And &H40000UL) <> 0UL Then parts.Add("WRITE_DAC") : r = r And Not &H40000UL
+        If (r And &H20000UL) <> 0UL Then parts.Add("READ_CONTROL") : r = r And Not &H20000UL
+        If (r And &H10000UL) <> 0UL Then parts.Add("DELETE") : r = r And Not &H10000UL
+        ' Registry-specific
+        If (r And &H200UL) <> 0UL Then parts.Add("KEY_WOW64_32KEY") : r = r And Not &H200UL
+        If (r And &H100UL) <> 0UL Then parts.Add("KEY_WOW64_64KEY") : r = r And Not &H100UL
+        If (r And &H20UL) <> 0UL Then parts.Add("KEY_CREATE_LINK") : r = r And Not &H20UL
+        If (r And &H10UL) <> 0UL Then parts.Add("KEY_NOTIFY") : r = r And Not &H10UL
+        If (r And &H8UL) <> 0UL Then parts.Add("KEY_ENUMERATE_SUB_KEYS") : r = r And Not &H8UL
+        If (r And &H4UL) <> 0UL Then parts.Add("KEY_CREATE_SUB_KEY") : r = r And Not &H4UL
+        If (r And &H2UL) <> 0UL Then parts.Add("KEY_SET_VALUE") : r = r And Not &H2UL
+        If (r And &H1UL) <> 0UL Then parts.Add("KEY_QUERY_VALUE") : r = r And Not &H1UL
+        If parts.Count = 0 Then Return Nothing
+        If r <> 0UL Then parts.Add($"0x{r:X}")
+        Return String.Join("|"c, parts)
+    End Function
+
+    Private Function TryFormatKeyInformationClass(v As ULong) As String
+        Select Case v
+            Case 0UL : Return "KeyBasicInformation"
+            Case 1UL : Return "KeyNodeInformation"
+            Case 2UL : Return "KeyFullInformation"
+            Case 3UL : Return "KeyNameInformation"
+            Case 4UL : Return "KeyCachedInformation"
+            Case 5UL : Return "KeyFlagsInformation"
+            Case 6UL : Return "KeyVirtualizationInformation"
+            Case 7UL : Return "KeyHandleTagsInformation"
+            Case 8UL : Return "KeyTrustInformation"
+            Case 9UL : Return "KeyLayerInformation"
+        End Select
+        Return Nothing
+    End Function
+
+    Private Function TryFormatKeyValueInformationClass(v As ULong) As String
+        Select Case v
+            Case 0UL : Return "KeyValueBasicInformation"
+            Case 1UL : Return "KeyValueFullInformation"
+            Case 2UL : Return "KeyValuePartialInformation"
+            Case 3UL : Return "KeyValueFullInformationAlign64"
+            Case 4UL : Return "KeyValuePartialInformationAlign64"
+            Case 5UL : Return "KeyValueLayerInformation"
+        End Select
+        Return Nothing
+    End Function
+
+    ' MEM_* allocation-type bitmask for VirtualAllocEx.
+    ' MEM_COMMIT|MEM_RESERVE is the mundane case; MEM_TOP_DOWN or a raw
+    ' MEM_COMMIT without RESERVE at an already-reserved region is a well-
+    ' known injection tell.
+    Private Function TryFormatMemAllocType(v As ULong) As String
+        If v = 0UL Then Return Nothing
+        Dim parts As New List(Of String)
+        Dim r As ULong = v
+        If (r And &H1000UL) <> 0UL Then parts.Add("MEM_COMMIT") : r = r And Not &H1000UL
+        If (r And &H2000UL) <> 0UL Then parts.Add("MEM_RESERVE") : r = r And Not &H2000UL
+        If (r And &H4000UL) <> 0UL Then parts.Add("MEM_DECOMMIT") : r = r And Not &H4000UL
+        If (r And &H8000UL) <> 0UL Then parts.Add("MEM_RELEASE") : r = r And Not &H8000UL
+        If (r And &H10000UL) <> 0UL Then parts.Add("MEM_FREE") : r = r And Not &H10000UL
+        If (r And &H20000UL) <> 0UL Then parts.Add("MEM_PRIVATE") : r = r And Not &H20000UL
+        If (r And &H40000UL) <> 0UL Then parts.Add("MEM_MAPPED") : r = r And Not &H40000UL
+        If (r And &H80000UL) <> 0UL Then parts.Add("MEM_RESET") : r = r And Not &H80000UL
+        If (r And &H100000UL) <> 0UL Then parts.Add("MEM_TOP_DOWN") : r = r And Not &H100000UL
+        If (r And &H200000UL) <> 0UL Then parts.Add("MEM_WRITE_WATCH") : r = r And Not &H200000UL
+        If (r And &H400000UL) <> 0UL Then parts.Add("MEM_PHYSICAL") : r = r And Not &H400000UL
+        If (r And &H800000UL) <> 0UL Then parts.Add("MEM_ROTATE") : r = r And Not &H800000UL
+        If (r And &H1000000UL) <> 0UL Then parts.Add("MEM_RESET_UNDO") : r = r And Not &H1000000UL
+        If (r And &H20000000UL) <> 0UL Then parts.Add("MEM_LARGE_PAGES") : r = r And Not &H20000000UL
+        If parts.Count = 0 Then Return Nothing
+        If r <> 0UL Then parts.Add($"0x{r:X}")
+        Return String.Join("|"c, parts)
+    End Function
+
+    ' CreateProcessW dwCreationFlags. Mix of creation-behavior flags and
+    ' priority-class values; both are OR'd into the same DWORD. CREATE_SUSPENDED
+    ' and DEBUG_PROCESS are the two injection-tell flags to watch for.
+    Private Function TryFormatProcessCreationFlags(v As ULong) As String
+        If v = 0UL Then Return Nothing
+        Dim parts As New List(Of String)
+        Dim r As ULong = v
+        ' Creation-behavior flags
+        If (r And &H1UL) <> 0UL Then parts.Add("DEBUG_PROCESS") : r = r And Not &H1UL
+        If (r And &H2UL) <> 0UL Then parts.Add("DEBUG_ONLY_THIS_PROCESS") : r = r And Not &H2UL
+        If (r And &H4UL) <> 0UL Then parts.Add("CREATE_SUSPENDED") : r = r And Not &H4UL
+        If (r And &H8UL) <> 0UL Then parts.Add("DETACHED_PROCESS") : r = r And Not &H8UL
+        If (r And &H10UL) <> 0UL Then parts.Add("CREATE_NEW_CONSOLE") : r = r And Not &H10UL
+        If (r And &H200UL) <> 0UL Then parts.Add("CREATE_NEW_PROCESS_GROUP") : r = r And Not &H200UL
+        If (r And &H400UL) <> 0UL Then parts.Add("CREATE_UNICODE_ENVIRONMENT") : r = r And Not &H400UL
+        If (r And &H800UL) <> 0UL Then parts.Add("CREATE_SEPARATE_WOW_VDM") : r = r And Not &H800UL
+        If (r And &H1000UL) <> 0UL Then parts.Add("CREATE_SHARED_WOW_VDM") : r = r And Not &H1000UL
+        If (r And &H10000UL) <> 0UL Then parts.Add("INHERIT_PARENT_AFFINITY") : r = r And Not &H10000UL
+        If (r And &H40000UL) <> 0UL Then parts.Add("CREATE_PROTECTED_PROCESS") : r = r And Not &H40000UL
+        If (r And &H80000UL) <> 0UL Then parts.Add("EXTENDED_STARTUPINFO_PRESENT") : r = r And Not &H80000UL
+        If (r And &H400000UL) <> 0UL Then parts.Add("CREATE_SECURE_PROCESS") : r = r And Not &H400000UL
+        If (r And &H1000000UL) <> 0UL Then parts.Add("CREATE_BREAKAWAY_FROM_JOB") : r = r And Not &H1000000UL
+        If (r And &H2000000UL) <> 0UL Then parts.Add("CREATE_PRESERVE_CODE_AUTHZ_LEVEL") : r = r And Not &H2000000UL
+        If (r And &H4000000UL) <> 0UL Then parts.Add("CREATE_DEFAULT_ERROR_MODE") : r = r And Not &H4000000UL
+        If (r And &H8000000UL) <> 0UL Then parts.Add("CREATE_NO_WINDOW") : r = r And Not &H8000000UL
+        ' Priority class (mutually exclusive but flags share the DWORD).
+        ' Test in descending value so a matched combo shows the higher bit.
+        If (r And &H100UL) <> 0UL Then parts.Add("REALTIME_PRIORITY_CLASS") : r = r And Not &H100UL
+        If (r And &H80UL) <> 0UL Then parts.Add("HIGH_PRIORITY_CLASS") : r = r And Not &H80UL
+        If (r And &H8000UL) <> 0UL Then parts.Add("ABOVE_NORMAL_PRIORITY_CLASS") : r = r And Not &H8000UL
+        If (r And &H4000UL) <> 0UL Then parts.Add("BELOW_NORMAL_PRIORITY_CLASS") : r = r And Not &H4000UL
+        If (r And &H40UL) <> 0UL Then parts.Add("IDLE_PRIORITY_CLASS") : r = r And Not &H40UL
+        If (r And &H20UL) <> 0UL Then parts.Add("NORMAL_PRIORITY_CLASS") : r = r And Not &H20UL
+        If parts.Count = 0 Then Return Nothing
+        If r <> 0UL Then parts.Add($"0x{r:X}")
+        Return String.Join("|"c, parts)
     End Function
 
     ' Which repacked arg slot the captured byte payload should be associated
@@ -346,7 +567,7 @@ Public Module ApiTracer
         -1,  ' GetProcAddress
         2,   ' WriteProcessMemory arg2 = buf (pre-call snapshot — the injected payload)
         -1,  ' VirtualProtectEx
-        -1,  ' RegSetValueExW
+        1,   ' RegSetValueExW    arg1 = data (pre-call snapshot; slot collides with string, string wins in DGV but JSON export gets payload)
         -1,  ' NtCreateFile
         1,   ' NtReadFile         arg1 = Buffer (post-call snapshot, sync only)
         1,   ' NtWriteFile        arg1 = Buffer (pre-call snapshot)

@@ -622,14 +622,24 @@ static BOOL WINAPI Hook_VirtualProtectEx(HANDLE hProc, LPVOID addr, SIZE_T sz,
     return orig(hProc, addr, sz, newProt, oldProt);
 }
 
+// Snapshot the value data pre-call (caller has it prepared, our reader-side
+// buffer is safe from race). Kernel32 shim path — NtSetValueKey handles this
+// too, but hooking both means we catch callers that ntdll-inline-hook AVs
+// have monkey-patched underneath us.
 static LONG APIENTRY Hook_RegSetValueExW(HKEY hKey, LPCWSTR valueName,
                                          DWORD reserved, DWORD type,
                                          const BYTE* data, DWORD cbData) {
     typedef LONG (APIENTRY *fn_t)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE*, DWORD);
     fn_t orig = (fn_t)g_hooks[API_RegSetValueExW].original;
     if (hook_enter()) {
+        uint32_t sample_len = 0;
+        const void* sample_ptr = NULL;
+        if (data && cbData) {
+            sample_len = (cbData > API_TRACER_BYTES_CAP) ? API_TRACER_BYTES_CAP : cbData;
+            sample_ptr = data;
+        }
         write_event(API_RegSetValueExW, (uint64_t)hKey, (uint64_t)valueName, type, cbData,
-                    _ReturnAddress(), valueName, NULL, NULL, 0);
+                    _ReturnAddress(), valueName, NULL, sample_ptr, sample_len);
         LONG r = orig(hKey, valueName, reserved, type, data, cbData);
         hook_leave();
         return r;
