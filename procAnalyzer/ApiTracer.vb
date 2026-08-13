@@ -162,6 +162,47 @@ Public Module ApiTracer
         -1   ' NtQueryKey         no string
     }
 
+    ' Which arg slot (0..3) holds a value that MAY be a predefined HKEY
+    ' sentinel handle (HKLM, HKCU, …), so the UI can render it as a label.
+    ' -1 = don't try; the arg means something else on this API.
+    '
+    ' NB the 0x80000000-range sentinels collide with GENERIC_READ (0x80000000)
+    ' — so we must NOT apply the check to ACCESS_MASK / dwDesiredAccess slots
+    ' or `GENERIC_READ` will render as `HKCR`. This is why the check is arg-
+    ' scoped rather than applied to every arg cell.
+    '
+    ' Nt* registry APIs are absent here: the HANDLE they accept comes in via
+    ' ObjectAttributes.RootDirectory (a struct pointer), not one of our
+    ' repacked arg slots — and by the time kernel32 dispatches to Nt* it has
+    ' already translated the predefined sentinels to concrete key handles.
+    Public ReadOnly HkeyArgIndex As Integer() = {
+        -1,  ' CreateFileW
+        -1,  ' WriteFile
+        -1,  ' ReadFile
+        -1,  ' VirtualAllocEx
+        -1,  ' LoadLibraryW
+        0,   ' RegOpenKeyExW     arg0 = hKey (predefined sentinel or open handle)
+        -1,  ' CreateProcessW
+        -1,  ' GetProcAddress
+        -1,  ' WriteProcessMemory
+        -1,  ' VirtualProtectEx
+        0,   ' RegSetValueExW    arg0 = hKey (predefined sentinel or open handle)
+        -1,  ' NtCreateFile
+        -1,  ' NtReadFile
+        -1,  ' NtWriteFile
+        -1,  ' NtFsControlFile
+        -1,  ' NtOpenKey
+        -1,  ' NtOpenKeyEx
+        -1,  ' NtCreateKey
+        -1,  ' NtQueryValueKey
+        -1,  ' NtSetValueKey
+        -1,  ' NtEnumerateKey
+        -1,  ' NtEnumerateValueKey
+        -1,  ' NtDeleteKey
+        -1,  ' NtDeleteValueKey
+        -1   ' NtQueryKey
+    }
+
     ' Which repacked arg slot the captured byte payload should be associated
     ' with in the UI.  -1 = no bytes captured for this API.  The bytes
     ' themselves live in TraceEvent.BytesArg / BytesLen regardless of which
