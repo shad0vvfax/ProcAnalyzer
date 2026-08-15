@@ -136,7 +136,6 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Scan for Hooks (IAT / Inline)", Nothing, AddressOf OnScanHooks)
         m.DropDownItems.Add("Scan For Malware Indicators", Nothing, AddressOf OnScanMalware)
         m.DropDownItems.Add("Verify Signature (Authenticode)", Nothing, AddressOf OnVerifySignature)
-        m.DropDownItems.Add("Build Call Snippet", Nothing, AddressOf OnRunSnippet)
         Return m
     End Function
 
@@ -157,6 +156,7 @@ Friend Class ProcMenuBuilder
         '   Inject EXE (parent spoof) — arch-agnostic (no code executes in target)
         '   Inject EXE (thread hijack)— x64 host → x64 or WOW64 target
         '   Inject Shellcode          — either bitness; user picks in the editor
+        '   Build Call Snippet        — compiles C++ per target bitness; runs via injected thread
         '   Process Hollowing         — payload and host bitness must match
         Dim m As New ToolStripMenuItem("Inject")
         m.DropDownItems.Add("Inject DLL", Nothing, AddressOf OnInjectDll)
@@ -165,6 +165,7 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Inject EXE (Parent spoof)", Nothing, AddressOf OnInjectExeParentSpoof)
         m.DropDownItems.Add("Inject EXE (Thread hijack)", Nothing, AddressOf OnInjectExeThreadHijack)
         m.DropDownItems.Add("Inject Shellcode", Nothing, AddressOf OnInjectShellcode)
+        m.DropDownItems.Add("Build Call Snippet", Nothing, AddressOf OnRunSnippet)
         m.DropDownItems.Add("Process Hollowing", Nothing, AddressOf OnHollowProcess)
         Return m
     End Function
