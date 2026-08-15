@@ -434,6 +434,26 @@ Public Class DisplayForm
                 menu.Items.Add("Close Connection", Nothing, AddressOf CloseAConnection)
 
             Case "SystemPipes"
+                ' Row-specific actions first — only when the right-clicked
+                ' row carries its NamedPipeServerInfo tag (set in
+                ' ViewSystemNamedPipes).
+                Dim pipeInfo As PipeAlpcEnumerator.NamedPipeServerInfo = Nothing
+                If Dgv2.CurrentRow IsNot Nothing Then
+                    pipeInfo = TryCast(Dgv2.CurrentRow.Tag, PipeAlpcEnumerator.NamedPipeServerInfo)
+                End If
+                If pipeInfo IsNot Nothing Then
+                    menu.Items.Add("View Pipe Security (DACL)", Nothing, AddressOf SystemPipesMenu_ViewSecurity)
+                    ' Peek is the only intrusive probe (opens a client
+                    ' handle) — label it so the operator knows before clicking.
+                    menu.Items.Add("Peek Pipe Contents (connects to pipe)…", Nothing, AddressOf SystemPipesMenu_Peek)
+                    If pipeInfo.OwnerPid > 0 Then
+                        menu.Items.Add($"Open Owner Process Handles (PID {pipeInfo.OwnerPid})", Nothing, AddressOf SystemPipesMenu_OpenOwnerHandles)
+                    End If
+                    menu.Items.Add(New ToolStripSeparator())
+                End If
+
+                menu.Items.Add("Highlight Suspicious Pipes", Nothing, AddressOf SystemPipesMenu_HighlightSuspicious)
+
                 ' Two-way toggle scoped to CurrentProcessId: the operator
                 ' opens the "all system pipes" view but usually only wants
                 ' to see the ones belonging to the process they right-clicked
@@ -2388,6 +2408,8 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
             .Name = "colOut", .HeaderText = "Out Buf", .Width = 80})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colType", .HeaderText = "Type", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
             .Name = "colNote", .HeaderText = "Note", .Width = 120})
 
         Me.Cursor = Cursors.WaitCursor
@@ -2408,7 +2430,9 @@ Public Class DisplayForm
                                 PipeAlpcEnumerator.FormatMaxInstances(p.MaxInstances),
                                 If(p.InBufferSize < 0, "?", p.InBufferSize.ToString()),
                                 If(p.OutBufferSize < 0, "?", p.OutBufferSize.ToString()),
+                                PipeAlpcEnumerator.PipeDataTypeLabel(p.RawInfoFlags),
                                 p.Note)
+                row.Tag = p
                 rows.Add(row)
             Next
 
@@ -4309,6 +4333,147 @@ Public Class DisplayForm
             If(currentlyFiltered,
                $"System pipes view: filter cleared, showing all {shown} pipe(s).",
                $"System pipes view: filtered to PID {pidStr} — {shown} shown, {hidden} hidden."))
+    End Sub
+
+    Private Function CurrentPipeInfo() As PipeAlpcEnumerator.NamedPipeServerInfo
+        If Dgv2.CurrentRow Is Nothing Then Return Nothing
+        Return TryCast(Dgv2.CurrentRow.Tag, PipeAlpcEnumerator.NamedPipeServerInfo)
+    End Function
+
+    Private Sub SystemPipesMenu_ViewSecurity(sender As Object, e As EventArgs)
+        Dim info = CurrentPipeInfo()
+        If info Is Nothing Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim sec = PipeAlpcEnumerator.QueryPipeSecurity(info.Name)
+            Dim sb As New Text.StringBuilder()
+            sb.AppendLine($"Pipe : \\.\pipe\{info.Name}")
+            sb.AppendLine()
+
+            If Not sec.Success Then
+                sb.AppendLine($"Could not read security descriptor: {sec.Error}")
+            Else
+                sb.AppendLine($"Owner : {sec.Owner}")
+                sb.AppendLine($"Group : {sec.Group}")
+                sb.AppendLine()
+                If sec.IsNullDacl Then
+                    sb.AppendLine("DACL  : NULL (no DACL present) — grants EVERYONE full control.")
+                    sb.AppendLine("        Classic weak-pipe / privilege-escalation red flag.")
+                ElseIf sec.Aces.Count = 0 Then
+                    sb.AppendLine("DACL  : empty (present, zero ACEs) — denies all access.")
+                Else
+                    sb.AppendLine($"DACL  : {sec.Aces.Count} ACE(s)")
+                    For Each a In sec.Aces
+                        sb.AppendLine($"  {If(a.Allowed, "ALLOW", "DENY ")}  {a.Account}")
+                        sb.AppendLine($"          {a.Rights}  (0x{a.Mask:X8})")
+                    Next
+                End If
+
+                If sec.WorldAccess OrElse sec.AnonymousAccess Then
+                    sb.AppendLine()
+                    If sec.WorldAccess Then sb.AppendLine("[!] Grants access to Everyone (S-1-1-0).")
+                    If sec.AnonymousAccess Then sb.AppendLine("[!] Grants access to Anonymous Logon (S-1-5-7).")
+                End If
+            End If
+
+            ShowValuePreviewPopup($"Pipe Security — {info.Name}", sb.ToString())
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Sub
+
+    Private Sub SystemPipesMenu_Peek(sender As Object, e As EventArgs)
+        Dim info = CurrentPipeInfo()
+        If info Is Nothing Then Return
+
+        ' Peek is intrusive: unlike enumeration it opens a real client handle,
+        ' consuming a pipe instance and letting the server observe a connect.
+        ' Confirm before doing it.
+        Dim resp = MessageBox.Show(
+            $"Peeking opens a client connection to \\.\pipe\{info.Name}." & vbCrLf & vbCrLf &
+            "This consumes a pipe instance and the server may observe the " &
+            "connection. Buffered data is previewed only, not removed. Continue?",
+            "Peek Named Pipe", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+        If resp <> DialogResult.Yes Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim res = PipeAlpcEnumerator.PeekPipe(info.Name, 512)
+            Dim sb As New Text.StringBuilder()
+            sb.AppendLine($"Pipe : \\.\pipe\{info.Name}")
+            sb.AppendLine()
+
+            If Not res.Success Then
+                sb.AppendLine($"Peek failed: {res.Error}")
+            Else
+                sb.AppendLine($"Bytes available in pipe : {res.TotalBytesAvailable}")
+                Dim shownLen = If(res.Preview Is Nothing, 0, res.Preview.Length)
+                sb.AppendLine($"Previewed               : {shownLen} bytes")
+                sb.AppendLine()
+                If shownLen > 0 Then
+                    sb.Append(FormatHexDump(res.Preview))
+                Else
+                    sb.AppendLine("(pipe empty — no buffered data to preview)")
+                End If
+            End If
+
+            ShowValuePreviewPopup($"Peek — {info.Name}", sb.ToString())
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Sub
+
+    ' Canonical 16-bytes-per-line hex + ASCII dump, built on the shared
+    ' AppUtils byte formatters.
+    Private Function FormatHexDump(data As Byte()) As String
+        If data Is Nothing OrElse data.Length = 0 Then Return String.Empty
+        Dim sb As New Text.StringBuilder()
+        Dim offset As Integer = 0
+        While offset < data.Length
+            Dim take = Math.Min(16, data.Length - offset)
+            Dim chunk(take - 1) As Byte
+            Array.Copy(data, offset, chunk, 0, take)
+            Dim hex = AppUtils.BytesToHex(chunk).PadRight(16 * 3 - 1)
+            Dim ascii = AppUtils.BytesToAscii(chunk)
+            sb.AppendLine($"{offset:X4}  {hex}  {ascii}")
+            offset += take
+        End While
+        Return sb.ToString()
+    End Function
+
+    Private Sub SystemPipesMenu_OpenOwnerHandles(sender As Object, e As EventArgs)
+        Dim info = CurrentPipeInfo()
+        If info Is Nothing OrElse info.OwnerPid <= 0 Then Return
+
+        ' Open the owner's handle list in a fresh window rather than
+        ' replacing the pipes grid the operator is working in.
+        Dim nf As New DisplayForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Drawing.Point(Me.Left + 40, Me.Top + 40)
+        }
+        nf.Show()
+        nf.ShowProcHandles(info.OwnerPid).FireAndForget()
+    End Sub
+
+    Private Sub SystemPipesMenu_HighlightSuspicious(sender As Object, e As EventArgs)
+        Dim flagged As Integer = 0
+        Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+        For Each row As DataGridViewRow In Dgv2.Rows
+            Dim info = TryCast(row.Tag, PipeAlpcEnumerator.NamedPipeServerInfo)
+            Dim name = If(info IsNot Nothing, info.Name, If(row.Cells("colName").Value?.ToString(), ""))
+            Dim reason = PipeAlpcEnumerator.ClassifySuspiciousPipe(name)
+            If Not String.IsNullOrEmpty(reason) Then
+                row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                row.DefaultCellStyle.Font = boldFont
+                row.Cells("colNote").Value = reason
+                flagged += 1
+            End If
+        Next
+        AppUtils.Log(
+            $"Highlighted {flagged} pipe(s) matching known offensive-tool name patterns " &
+            "(Cobalt Strike, PsExec, Covenant, etc.). Pattern-based: a hit warrants a look, " &
+            "and absence of a hit is not proof of safety.")
     End Sub
 
     Private Function TryParseHexUL(s As String, ByRef value As ULong) As Boolean
