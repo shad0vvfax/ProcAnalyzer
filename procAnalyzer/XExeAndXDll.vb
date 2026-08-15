@@ -924,6 +924,15 @@ Public Module XExeAndXDll
             Return InjectionResult.Fail("PE file is not marked as a DLL (IMAGE_FILE_DLL not set).")
         End If
 
+        ' Cap SizeOfImage at 2 GB — the local image buffer is a Byte() indexed
+        ' by CInt, and VirtualAllocEx below takes a UInteger.  A pathological
+        ' header claiming > 2 GB would overflow the CInt cast and throw inside
+        ' the ReDim, taking the mapping down before we can free anything.
+        If hdr.SizeOfImage = 0UI OrElse hdr.SizeOfImage > &H7FFFFFFFUI Then
+            Return InjectionResult.Fail(
+                $"Payload SizeOfImage=0x{hdr.SizeOfImage:X} is out of range (must be 1..0x7FFFFFFF).")
+        End If
+
         ' ── Warn on possible static TLS ──────────────────────────────────────
         ' Static TLS (__declspec(thread) / thread_local) requires the loader
         ' to hand out a TLS slot index, patch _tls_index, and allocate a
@@ -1319,7 +1328,7 @@ Public Module XExeAndXDll
     ' would fault (as OnTls → WriteDiagLine → OutputDebugStringA does).
     ' Kept as a hex string + Convert.FromHexString because Option Strict On
     ' rejects the natural `New Byte() { &H53, &H56, ... }` initializer form
-    ' (Integer→Byte narrowing).  Total = 93 bytes.
+    ' (Integer→Byte narrowing).  Total = 105 bytes.
     Private ReadOnly ManualMapStubX64 As Byte() = Convert.FromHexString(
         "53" &                          ' push rbx
         "56" &                          ' push rsi
@@ -1345,15 +1354,19 @@ Public Module XExeAndXDll
         "FFD0" &                        ' call rax
         "4883C608" &                    ' add rsi, 8
         "EBE5" &                        ' jmp tls_loop
-        "488B0B" &                      ' skip_tls: mov rcx, [rbx]
-        "BA01000000" &                  ' mov edx, 1
-        "4D33C0" &                      ' xor r8, r8
-        "488B4308" &                    ' mov rax, [rbx+8]      ; params.dllMainAddr
+        "488B4308" &                    ' skip_tls: mov rax, [rbx+8]  ; params.dllMainAddr
+        "4885C0" &                      ' test rax, rax
+        "740F" &                        ' jz skip_dllmain (skip 15 bytes)
+        "488B0B" &                      ' mov rcx, [rbx]        ; imageBase
+        "BA01000000" &                  ' mov edx, 1            ; DLL_PROCESS_ATTACH
+        "4D33C0" &                      ' xor r8, r8            ; NULL
         "FFD0" &                        ' call rax              ; DllMain(base, 1, NULL)
-        "4883C438" &                    ' add rsp, 38h
+        "EB05" &                        ' jmp done (skip 5 bytes)
+        "B801000000" &                  ' skip_dllmain: mov eax, 1  ; no entry → return TRUE
+        "4883C438" &                    ' done: add rsp, 38h
         "5E" &                          ' pop rsi
         "5B" &                          ' pop rbx
-        "C3")                           ' ret  (returns DllMain's BOOL in rax)
+        "C3")                           ' ret  (returns DllMain's BOOL in rax, or 1 if no entry)
 
     ' ── x86 loader stub ──────────────────────────────────────────────────────
     ' __stdcall entry: parameter (MMParams32 pointer) at [esp+4].  Preserves
@@ -1371,7 +1384,7 @@ Public Module XExeAndXDll
     '   +4  dllMainAddr            (u32)  — 0 if no entry point
     '   +8  tlsCallbackArrayAddr   (u32)  — 0 if no TLS directory
     '
-    ' Total = 50 bytes.
+    ' Total = 61 bytes.
     Private ReadOnly ManualMapStubX86 As Byte() = Convert.FromHexString(
         "53" &                          ' push ebx
         "56" &                          ' push esi
@@ -1381,21 +1394,25 @@ Public Module XExeAndXDll
         "8B7B04" &                      ' mov edi, [ebx+4]    ; dllMainAddr
         "8B4B08" &                      ' mov ecx, [ebx+8]    ; tlsCallbackArray (or 0)
         "85C9" &                        ' test ecx, ecx
-        "7412" &                        ' jz dllmain (skip TLS)
+        "7412" &                        ' jz dllmain (skip TLS; 18 bytes)
         "8B01" &                        ' tls_loop: mov eax, [ecx]
         "85C0" &                        ' test eax, eax
-        "740C" &                        ' jz dllmain (NULL terminator)
+        "740C" &                        ' jz dllmain (NULL terminator; 12 bytes)
         "6A00" &                        ' push 0              ; lpReserved
         "6A01" &                        ' push 1              ; DLL_PROCESS_ATTACH
         "56" &                          ' push esi            ; base
         "FFD0" &                        ' call eax            ; __stdcall cleans stack
         "83C104" &                      ' add ecx, 4
         "EBEE" &                        ' jmp tls_loop
-        "6A00" &                        ' dllmain: push 0
+        "85FF" &                        ' dllmain: test edi, edi
+        "7409" &                        ' jz skip_dllmain (skip 9 bytes when no entry)
+        "6A00" &                        ' push 0
         "6A01" &                        ' push 1
         "56" &                          ' push esi
-        "FFD7" &                        ' call edi            ; DllMain(base, 1, NULL)
-        "5F" &                          ' pop edi
+        "FFD7" &                        ' call edi            ; DllMain(base, 1, NULL) — __stdcall pops args
+        "EB05" &                        ' jmp epilogue (skip 5 bytes)
+        "B801000000" &                  ' skip_dllmain: mov eax, 1  ; no entry → return TRUE
+        "5F" &                          ' epilogue: pop edi
         "5E" &                          ' pop esi
         "5B" &                          ' pop ebx
         "C20400")                       ' ret 4 — __stdcall pops the LPVOID param

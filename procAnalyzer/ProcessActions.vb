@@ -12,148 +12,195 @@ Imports System.Windows.Forms
 ' Callers supply the target pid, process name, owner window, and debug-log delegate.
 Friend Module ProcessActions
 
-    Friend Sub InjectDll(pid As Integer, procName As String, owner As Form, debugAction As Action(Of String))
+    ' ── Injection helpers (shared plumbing) ───────────────────────────────────
+    '
+    ' All DLL/EXE inject handlers below share the same shape: pick a file
+    ' (optionally prompt for command-line args), show a Yes/No confirmation
+    ' with an admin warning, then run the injection off the UI thread with a
+    ' WaitCursor and log the outcome.  The helpers factor that repetition out
+    ' so per-handler code is limited to the parts that actually differ.
+
+    Private Function BuildAdminWarn(actionPhrase As String) As String
+        If XExeAndXDll.IsRunningAsAdmin() Then Return ""
+        Return $"{vbCrLf}{vbCrLf}Warning: not running as administrator — {actionPhrase} elevated processes will fail."
+    End Function
+
+    Private Function PickFile(owner As Form, title As String, filter As String,
+                              Optional initialDir As String = Nothing) As String
         Using ofd As New OpenFileDialog()
-            ofd.Title = "Select DLL to Inject"
-            ofd.Filter = "DLL Files (*.dll)|*.dll|All Files (*.*)|*.*"
-            If ofd.ShowDialog(owner) <> DialogResult.OK Then Return
-
-            Dim adminWarning = If(Not XExeAndXDll.IsRunningAsAdmin(),
-                $"{vbCrLf}{vbCrLf}Warning: not running as administrator — injection into elevated processes will fail.", "")
-
-            If MessageBox.Show(owner,
-                    $"Inject {Path.GetFileName(ofd.FileName)} into PID {pid} ({procName})?{adminWarning}",
-                    "Confirm DLL Injection", MessageBoxButtons.YesNo, MessageBoxIcon.Question) <> DialogResult.Yes Then Return
-
-            owner.Cursor = Cursors.WaitCursor
-            Try
-                Dim result = XExeAndXDll.InjectDllEx(pid, ofd.FileName, debugAction:=debugAction)
-                If result.Succeeded Then
-                    AppUtils.Log($"DLL injection succeeded. Module handle: 0x{result.LoadedModuleHandle:X}")
-                Else
-                    AppUtils.Log($"DLL injection failed: {result.Message}")
-                End If
-            Finally
-                owner.Cursor = Cursors.Default
-            End Try
+            ofd.Title = title
+            ofd.Filter = filter
+            If Not String.IsNullOrEmpty(initialDir) Then ofd.InitialDirectory = initialDir
+            If ofd.ShowDialog(owner) <> DialogResult.OK Then Return Nothing
+            Return ofd.FileName
         End Using
-    End Sub
+    End Function
 
-    ' Same dialog flow as InjectDll but routes to the manual-mapping code
-    ' path — no LoadLibrary in the target, no PEB.Ldr entry.  The confirmation
-    ' message calls that out so the operator can tell the two paths apart.
-    Friend Sub InjectDllManualMap(pid As Integer, procName As String, owner As Form, debugAction As Action(Of String))
-        Using ofd As New OpenFileDialog()
-            ofd.Title = "Select DLL to Manual-Map"
-            ofd.Filter = "DLL Files (*.dll)|*.dll|All Files (*.*)|*.*"
-            If ofd.ShowDialog(owner) <> DialogResult.OK Then Return
+    ' Empty / whitespace input maps to Nothing so downstream CreateProcessW gets
+    ' a NULL lpCommandLine (documented — derives cmdline from lpApplicationName).
+    Private Function PromptCommandLine(exeName As String) As String
+        Dim entered = Microsoft.VisualBasic.Interaction.InputBox(
+            $"Command-line arguments for {exeName} (leave blank for none):",
+            "Command Line", "")
+        Return If(String.IsNullOrWhiteSpace(entered), Nothing, entered)
+    End Function
 
-            Dim adminWarning = If(Not XExeAndXDll.IsRunningAsAdmin(),
-                $"{vbCrLf}{vbCrLf}Warning: not running as administrator — mapping into elevated processes will fail.", "")
+    ' Runs `work` on the thread pool with a WaitCursor on `owner`, then logs
+    ' either the success message or a "<failLabel> failed: <msg>" line.  The
+    ' Task.Run wrapper keeps the UI thread responsive while long-running
+    ' injections (thread hijack polls up to 15 s) do their work.
+    Private Async Function RunInjectAsync(owner As Form,
+                                          failLabel As String,
+                                          work As Func(Of InjectionResult),
+                                          successFmt As Func(Of InjectionResult, String)) As Task
+        owner.Cursor = Cursors.WaitCursor
+        Try
+            Dim result = Await Task.Run(work)
+            If result.Succeeded Then
+                AppUtils.Log(successFmt(result))
+            Else
+                AppUtils.Log($"{failLabel} failed: {result.Message}")
+            End If
+        Finally
+            owner.Cursor = Cursors.Default
+        End Try
+    End Function
 
-            If MessageBox.Show(owner,
-                    $"Manual-map {Path.GetFileName(ofd.FileName)} into PID {pid} ({procName})?" &
-                    $"{vbCrLf}{vbCrLf}Bypasses LoadLibrary — DLL will not appear in the target's module list." &
-                    $"{vbCrLf}Ejection is not supported for this path.{adminWarning}",
-                    "Confirm Manual-Map Injection", MessageBoxButtons.YesNo, MessageBoxIcon.Question) <> DialogResult.Yes Then Return
+    ' Combines PickFile + optional command-line prompt + confirmation dialog +
+    ' RunInjectAsync.  `inject` receives (path, cmdLine) — cmdLine is Nothing
+    ' when promptForCommandLine is False or the user left the prompt empty.
+    Private Async Function PickAndInjectAsync(owner As Form,
+                                              dialogTitle As String,
+                                              filter As String,
+                                              initialDir As String,
+                                              promptForCommandLine As Boolean,
+                                              confirmBody As Func(Of String, String, String),
+                                              confirmTitle As String,
+                                              confirmIcon As MessageBoxIcon,
+                                              adminWarnPhrase As String,
+                                              inject As Func(Of String, String, InjectionResult),
+                                              successFmt As Func(Of InjectionResult, String),
+                                              failLabel As String) As Task
+        ' NB: locals and lambda params must NOT be named `path` — VB is
+        ' case-insensitive, so `path` shadows `System.IO.Path` and breaks
+        ' `Path.GetFileName(...)` at compile time.
+        Dim filePath = PickFile(owner, dialogTitle, filter, initialDir)
+        If filePath Is Nothing Then Return
 
-            owner.Cursor = Cursors.WaitCursor
-            Try
-                Dim result = XExeAndXDll.InjectDllManualMap(pid, ofd.FileName, debugAction:=debugAction)
-                If result.Succeeded Then
-                    AppUtils.Log($"Manual-map injection succeeded. Remote image base: 0x{result.LoadedModuleHandle:X} (not in module list)")
-                Else
-                    AppUtils.Log($"Manual-map injection failed: {result.Message}")
-                End If
-            Finally
-                owner.Cursor = Cursors.Default
-            End Try
-        End Using
-    End Sub
+        Dim cmdLine As String = Nothing
+        If promptForCommandLine Then cmdLine = PromptCommandLine(Path.GetFileName(filePath))
 
-    Friend Sub InjectExe(pid As Integer, procName As String, owner As Form, debugAction As Action(Of String))
-        Using ofd As New OpenFileDialog()
-            ofd.Title = "Select EXE to Spawn via Target Process"
-            ofd.Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*"
-            If ofd.ShowDialog(owner) <> DialogResult.OK Then Return
+        ' Show the resolved command line inside the confirmation so the operator
+        ' can catch typos before the injection actually fires.
+        Dim cmdLineLine As String = If(String.IsNullOrEmpty(cmdLine), "",
+                                       $"{vbCrLf}Command line: {cmdLine}")
+        Dim adminWarn = BuildAdminWarn(adminWarnPhrase) & cmdLineLine
+        If MessageBox.Show(owner, confirmBody(filePath, adminWarn), confirmTitle,
+                           MessageBoxButtons.YesNo, confirmIcon) <> DialogResult.Yes Then Return
 
-            Dim adminWarning = If(Not XExeAndXDll.IsRunningAsAdmin(),
-                $"{vbCrLf}{vbCrLf}Warning: not running as administrator — spawning via elevated processes may fail.", "")
+        Await RunInjectAsync(owner, failLabel,
+                             Function() inject(filePath, cmdLine),
+                             successFmt)
+    End Function
 
-            If MessageBox.Show(owner,
-                    $"Spawn {Path.GetFileName(ofd.FileName)} via PID {pid} ({procName})?{adminWarning}",
-                    "Confirm EXE Spawn", MessageBoxButtons.YesNo, MessageBoxIcon.Question) <> DialogResult.Yes Then Return
+    ' ── Per-handler wrappers ─────────────────────────────────────────────────
 
-            owner.Cursor = Cursors.WaitCursor
-            Try
-                Dim result = XExeAndXDll.InjectExeRemote(pid, ofd.FileName, debugAction:=debugAction)
-                If result.Succeeded Then
-                    AppUtils.Log($"EXE spawn succeeded. Spawned PID: {result.SpawnedProcessId}")
-                Else
-                    AppUtils.Log($"EXE spawn failed: {result.Message}")
-                End If
-            Finally
-                owner.Cursor = Cursors.Default
-            End Try
-        End Using
-    End Sub
+    Friend Function InjectDll(pid As Integer, procName As String, owner As Form,
+                              debugAction As Action(Of String)) As Task
+        Return PickAndInjectAsync(owner,
+            dialogTitle:="Select DLL to Inject",
+            filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
+            initialDir:=Nothing,
+            promptForCommandLine:=False,
+            confirmBody:=Function(filePath, warn) $"Inject {Path.GetFileName(filePath)} into PID {pid} ({procName})?{warn}",
+            confirmTitle:="Confirm DLL Injection",
+            confirmIcon:=MessageBoxIcon.Question,
+            adminWarnPhrase:="injection into",
+            inject:=Function(filePath, cmd) XExeAndXDll.InjectDllEx(pid, filePath, debugAction:=debugAction),
+            successFmt:=Function(r) $"DLL injection succeeded. Module handle: 0x{r.LoadedModuleHandle:X}",
+            failLabel:="DLL injection")
+    End Function
 
-    Friend Sub InjectExeParentSpoof(pid As Integer, procName As String, owner As Form, debugAction As Action(Of String))
-        Using ofd As New OpenFileDialog()
-            ofd.Title = "Select EXE to Spawn (Parent Spoof as target process)"
-            ofd.Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*"
-            If ofd.ShowDialog(owner) <> DialogResult.OK Then Return
+    ' Same as InjectDll but routes to the manual-mapping path — no LoadLibrary
+    ' in the target, no PEB.Ldr entry.  Marked with a Warning icon since the
+    ' operation is less reversible (no ejection support).
+    Friend Function InjectDllManualMap(pid As Integer, procName As String, owner As Form,
+                                       debugAction As Action(Of String)) As Task
+        Return PickAndInjectAsync(owner,
+            dialogTitle:="Select DLL to Manual-Map",
+            filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
+            initialDir:=Nothing,
+            promptForCommandLine:=False,
+            confirmBody:=Function(filePath, warn) _
+                $"Manual-map {Path.GetFileName(filePath)} into PID {pid} ({procName})?" &
+                $"{vbCrLf}{vbCrLf}Bypasses LoadLibrary — DLL will not appear in the target's module list." &
+                $"{vbCrLf}Ejection is not supported for this path.{warn}",
+            confirmTitle:="Confirm Manual-Map Injection",
+            confirmIcon:=MessageBoxIcon.Warning,
+            adminWarnPhrase:="mapping into",
+            inject:=Function(filePath, cmd) XExeAndXDll.InjectDllManualMap(pid, filePath, debugAction:=debugAction),
+            successFmt:=Function(r) $"Manual-map injection succeeded. Remote image base: 0x{r.LoadedModuleHandle:X} (not in module list)",
+            failLabel:="Manual-map injection")
+    End Function
 
-            Dim adminWarning = If(Not XExeAndXDll.IsRunningAsAdmin(),
-                $"{vbCrLf}{vbCrLf}Warning: not running as administrator — spoofing elevated processes may fail.", "")
+    ' dwCreationFlags = 0 → inherit the parent console (no orphan black window
+    ' for GUI EXEs).  A future enhancement could surface a "new console"
+    ' checkbox alongside the cmdline prompt.
+    Friend Function InjectExe(pid As Integer, procName As String, owner As Form,
+                              debugAction As Action(Of String)) As Task
+        Return PickAndInjectAsync(owner,
+            dialogTitle:="Select EXE to Spawn via Target Process",
+            filter:="Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
+            initialDir:=Nothing,
+            promptForCommandLine:=True,
+            confirmBody:=Function(filePath, warn) _
+                $"Spawn {Path.GetFileName(filePath)} via PID {pid} ({procName})?{warn}",
+            confirmTitle:="Confirm EXE Spawn",
+            confirmIcon:=MessageBoxIcon.Question,
+            adminWarnPhrase:="spawning via",
+            inject:=Function(filePath, cmd) XExeAndXDll.InjectExeRemote(pid, filePath, commandLine:=cmd, dwCreationFlags:=0UI, debugAction:=debugAction),
+            successFmt:=Function(r) $"EXE spawn succeeded. Spawned PID: {r.SpawnedProcessId}",
+            failLabel:="EXE spawn")
+    End Function
 
-            If MessageBox.Show(owner,
-                    $"Spawn {Path.GetFileName(ofd.FileName)} with PID {pid} ({procName}) as parent (parent spoof)?{adminWarning}",
-                    "Confirm Parent-Spoof Spawn", MessageBoxButtons.YesNo, MessageBoxIcon.Question) <> DialogResult.Yes Then Return
+    Friend Function InjectExeParentSpoof(pid As Integer, procName As String, owner As Form,
+                                         debugAction As Action(Of String)) As Task
+        Return PickAndInjectAsync(owner,
+            dialogTitle:="Select EXE to Spawn (Parent Spoof as target process)",
+            filter:="Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
+            initialDir:=Nothing,
+            promptForCommandLine:=True,
+            confirmBody:=Function(filePath, warn) _
+                $"Spawn {Path.GetFileName(filePath)} with PID {pid} ({procName}) as parent (parent spoof)?{warn}",
+            confirmTitle:="Confirm Parent-Spoof Spawn",
+            confirmIcon:=MessageBoxIcon.Question,
+            adminWarnPhrase:="spoofing",
+            inject:=Function(filePath, cmd) XExeAndXDll.InjectExeParentSpoof(pid, filePath, commandLine:=cmd, dwCreationFlags:=0UI, debugAction:=debugAction),
+            successFmt:=Function(r) $"Parent-spoof spawn succeeded. Spawned PID: {r.SpawnedProcessId}",
+            failLabel:="Parent-spoof spawn")
+    End Function
 
-            owner.Cursor = Cursors.WaitCursor
-            Try
-                Dim result = XExeAndXDll.InjectExeParentSpoof(pid, ofd.FileName, debugAction:=debugAction)
-                If result.Succeeded Then
-                    AppUtils.Log($"Parent-spoof spawn succeeded. Spawned PID: {result.SpawnedProcessId}")
-                Else
-                    AppUtils.Log($"Parent-spoof spawn failed: {result.Message}")
-                End If
-            Finally
-                owner.Cursor = Cursors.Default
-            End Try
-        End Using
-    End Sub
+    Friend Function InjectExeThreadHijack(pid As Integer, procName As String, owner As Form,
+                                          debugAction As Action(Of String)) As Task
+        Return PickAndInjectAsync(owner,
+            dialogTitle:="Select EXE to Spawn via Thread Hijack",
+            filter:="Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
+            initialDir:=Nothing,
+            promptForCommandLine:=True,
+            confirmBody:=Function(filePath, warn) _
+                $"Spawn {Path.GetFileName(filePath)} by hijacking a thread in PID {pid} ({procName})?" &
+                $"{vbCrLf}The target thread will be briefly suspended.{warn}",
+            confirmTitle:="Confirm Thread-Hijack Spawn",
+            confirmIcon:=MessageBoxIcon.Warning,
+            adminWarnPhrase:="hijacking threads in",
+            inject:=Function(filePath, cmd) XExeAndXDll.HijackThreadInjectExe(pid, filePath, commandLine:=cmd, dwCreationFlags:=0UI, debugAction:=debugAction),
+            successFmt:=Function(r) $"Thread-hijack spawn succeeded. Spawned PID: {r.SpawnedProcessId}",
+            failLabel:="Thread-hijack spawn")
+    End Function
 
-    Friend Sub InjectExeThreadHijack(pid As Integer, procName As String, owner As Form, debugAction As Action(Of String))
-        Using ofd As New OpenFileDialog()
-            ofd.Title = "Select EXE to Spawn via Thread Hijack"
-            ofd.Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*"
-            If ofd.ShowDialog(owner) <> DialogResult.OK Then Return
-
-            Dim adminWarning = If(Not XExeAndXDll.IsRunningAsAdmin(),
-                $"{vbCrLf}{vbCrLf}Warning: not running as administrator — hijacking threads in elevated processes may fail.", "")
-
-            If MessageBox.Show(owner,
-                    $"Spawn {Path.GetFileName(ofd.FileName)} by hijacking a thread in PID {pid} ({procName})?{vbCrLf}The target thread will be briefly suspended.{adminWarning}",
-                    "Confirm Thread-Hijack Spawn", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) <> DialogResult.Yes Then Return
-
-            owner.Cursor = Cursors.WaitCursor
-            Try
-                Dim result = XExeAndXDll.HijackThreadInjectExe(pid, ofd.FileName, debugAction:=debugAction)
-                If result.Succeeded Then
-                    AppUtils.Log($"Thread-hijack spawn succeeded. Spawned PID: {result.SpawnedProcessId}")
-                Else
-                    AppUtils.Log($"Thread-hijack spawn failed: {result.Message}")
-                End If
-            Finally
-                owner.Cursor = Cursors.Default
-            End Try
-        End Using
-    End Sub
-
-    Friend Sub InjectShellcode(pid As Integer, procName As String, owner As Form)
-        Dim f As New ShellcodeInputForm(pid, procName)
+    Friend Sub InjectShellcode(pid As Integer, procName As String, owner As Form,
+                               debugAction As Action(Of String))
+        Dim f As New ShellcodeInputForm(pid, procName, debugAction)
         f.Show(owner)
     End Sub
 
@@ -162,42 +209,31 @@ Friend Module ProcessActions
         f.Show()
     End Sub
 
-    Friend Sub HollowProcess(owner As Form, debugAction As Action(Of String))
-        Dim targetPath As String
-        Dim payloadPath As String
+    Friend Async Function HollowProcess(owner As Form, debugAction As Action(Of String)) As Task
+        Dim system32 = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32")
 
-        Using ofd As New OpenFileDialog()
-            ofd.Title = "Select Host EXE (process to hollow)"
-            ofd.Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*"
-            ofd.InitialDirectory = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32")
-            If ofd.ShowDialog(owner) <> DialogResult.OK Then Return
-            targetPath = ofd.FileName
-        End Using
+        Dim targetPath = PickFile(owner, "Select Host EXE (process to hollow)",
+                                  "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
+                                  initialDir:=system32)
+        If targetPath Is Nothing Then Return
 
-        Using ofd As New OpenFileDialog()
-            ofd.Title = "Select Payload PE (will replace host image)"
-            ofd.Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*"
-            If ofd.ShowDialog(owner) <> DialogResult.OK Then Return
-            payloadPath = ofd.FileName
-        End Using
+        ' Seed the payload picker to the host's directory — operators typically
+        ' keep a matched host+payload pair together, and defaulting to whatever
+        ' Windows last showed adds a needless click.
+        Dim payloadPath = PickFile(owner, "Select Payload PE (will replace host image)",
+                                   "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
+                                   initialDir:=Path.GetDirectoryName(targetPath))
+        If payloadPath Is Nothing Then Return
 
         If MessageBox.Show(owner,
                 $"Hollow:{vbCrLf}  Host:    {Path.GetFileName(targetPath)}{vbCrLf}  Payload: {Path.GetFileName(payloadPath)}{vbCrLf}{vbCrLf}The host will be spawned suspended, its image replaced with the payload, then resumed.",
                 "Confirm Process Hollowing", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) <> DialogResult.Yes Then Return
 
-        owner.Cursor = Cursors.WaitCursor
-        Try
-            Dim result = XExeAndXDll.HollowProcess(targetPath, payloadPath, debugAction:=debugAction)
-            If result.Succeeded Then
-                AppUtils.Log($"Process hollowing succeeded: {result.Message}")
-            Else
-                AppUtils.Log($"Process hollowing failed: {result.Message}")
-            End If
-        Finally
-            owner.Cursor = Cursors.Default
-        End Try
-    End Sub
+        Await RunInjectAsync(owner, "Process hollowing",
+            Function() XExeAndXDll.HollowProcess(targetPath, payloadPath, debugAction:=debugAction),
+            Function(r) $"Process hollowing succeeded: {r.Message}")
+    End Function
 
     Friend Sub ShowLivePacketCapture(pid As Integer, owner As Form)
         If Not XExeAndXDll.IsRunningAsAdmin() Then

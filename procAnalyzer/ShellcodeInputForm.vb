@@ -12,8 +12,14 @@ Public Class ShellcodeInputForm
 
     Private ReadOnly _targetPid As Integer    ' -1 = no target, editor-only mode
     Private ReadOnly _procName As String
+    Private ReadOnly _debugAction As Action(Of String)  ' propagated to XExeAndXDll injectors so custom log sinks receive stub-level detail
     Private _disasmTimer As Timer             ' debounce timer for auto-disassemble
     Private _lastBytes() As Byte = {}        ' most recently parsed bytes
+
+    ' Guard against a runaway file selection blowing up the hex formatter or
+    ' Iced disassembler.  256 KB is far above any real shellcode payload
+    ' (typical is < 4 KB) and low enough that formatting stays instant.
+    Private Const MAX_LOAD_BYTES As Integer = 262144
 
     ' ── Controls ──────────────────────────────────────────────────────────────
 
@@ -28,9 +34,11 @@ Public Class ShellcodeInputForm
     ' ── Constructor ───────────────────────────────────────────────────────────
 
     Public Sub New(Optional targetPid As Integer = -1,
-                   Optional procName As String = "")
+                   Optional procName As String = "",
+                   Optional debugAction As Action(Of String) = Nothing)
         _targetPid = targetPid
         _procName = procName
+        _debugAction = debugAction
         InitForm()
     End Sub
 
@@ -168,8 +176,26 @@ Public Class ShellcodeInputForm
             ofd.InitialDirectory = System.IO.Path.GetDirectoryName(Application.ExecutablePath) & "\Includes\shellcode"
             If ofd.ShowDialog(Me) <> DialogResult.OK Then Return
 
-            Dim ext = Path.GetExtension(ofd.FileName).ToLowerInvariant()
-            Dim data() As Byte = File.ReadAllBytes(ofd.FileName)
+            ' Cap the load up front so a mispicked multi-MB file doesn't lock the
+            ' UI in the hex formatter / Iced disassembler pipeline.
+            Try
+                Dim fi As New FileInfo(ofd.FileName)
+                If fi.Length > MAX_LOAD_BYTES Then
+                    SetStatus($"File too large ({fi.Length:N0} bytes; max {MAX_LOAD_BYTES:N0}).", Drawing.Color.OrangeRed)
+                    Return
+                End If
+            Catch ex As Exception
+                SetStatus($"Cannot stat file: {ex.Message}", Drawing.Color.OrangeRed)
+                Return
+            End Try
+
+            Dim data() As Byte
+            Try
+                data = File.ReadAllBytes(ofd.FileName)
+            Catch ex As Exception
+                SetStatus($"Read failed: {ex.Message}", Drawing.Color.OrangeRed)
+                Return
+            End Try
 
             ' Format as \xNN\xNN..., 16 bytes per line
             Dim sb As New StringBuilder(data.Length * 5)
@@ -198,9 +224,24 @@ Public Class ShellcodeInputForm
         Dim useApc = CmbMethod.SelectedIndex = 1
         Dim methodLabel = If(useApc, "APC (QueueUserAPC)", "RWX + CreateRemoteThread")
 
+        ' Arch sanity check — an x86 blob queued into a WOW64 thread (or an
+        ' x64 blob into a 32-bit target) faults the moment execution reaches
+        ' it.  ApcInject warns internally; mirror the check here so both
+        ' methods surface the same guard, and let the operator confirm they
+        ' intended the mismatch rather than silently crashing the target.
+        Dim editorIs64 As Boolean = CmbBitness.SelectedIndex = 0
+        Dim targetIs32 As Boolean = XExeAndXDll.IsRemoteProcess32Bit(_targetPid)
+        Dim archMismatch As Boolean = (editorIs64 AndAlso targetIs32) OrElse (Not editorIs64 AndAlso Not targetIs32)
+        Dim archWarn As String = ""
+        If archMismatch Then
+            archWarn = vbCrLf & vbCrLf &
+                       $"WARNING: bitness mismatch — editor is {(If(editorIs64, "x64", "x86"))} but target PID {_targetPid} is " &
+                       $"{(If(targetIs32, "32-bit (WOW64)", "64-bit"))}.  Execution will fault on the first instruction."
+        End If
+
         Dim confirm = MessageBox.Show(
             Me,
-            $"Inject {_lastBytes.Length} byte(s) into PID {_targetPid} ({_procName}) via {methodLabel}?",
+            $"Inject {_lastBytes.Length} byte(s) into PID {_targetPid} ({_procName}) via {methodLabel}?{archWarn}",
             "Confirm Shellcode Injection",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning)
@@ -208,9 +249,9 @@ Public Class ShellcodeInputForm
 
         Dim result As InjectionResult
         If useApc Then
-            result = XExeAndXDll.ApcInject(_targetPid, _lastBytes)
+            result = XExeAndXDll.ApcInject(_targetPid, _lastBytes, debugAction:=_debugAction)
         Else
-            result = XExeAndXDll.InjectShellcode(_targetPid, _lastBytes)
+            result = XExeAndXDll.InjectShellcode(_targetPid, _lastBytes, debugAction:=_debugAction)
         End If
 
         If result.Succeeded Then

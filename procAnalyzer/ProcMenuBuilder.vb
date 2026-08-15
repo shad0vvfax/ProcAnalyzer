@@ -150,10 +150,14 @@ Friend Class ProcMenuBuilder
     End Function
 
     Private Function BuildInjectMenu() As ToolStripMenuItem
-        ' Arch tags reflect the target-process bitness each path currently
-        ' supports (assumes an x64 injector, which every practical build
-        ' of this tool is).  See the original comment in
-        ' Dgv1ContextMenu_Opening for the full breakdown.
+        ' Arch support summary (x64 injector, which is the only practical
+        ' build of this tool):
+        '   Inject DLL / Manual Map   — x64 host → x64 or WOW64 target
+        '   Inject EXE (spawn)        — x64 host → x64 or WOW64 target
+        '   Inject EXE (parent spoof) — arch-agnostic (no code executes in target)
+        '   Inject EXE (thread hijack)— x64 host → x64 or WOW64 target
+        '   Inject Shellcode          — either bitness; user picks in the editor
+        '   Process Hollowing         — payload and host bitness must match
         Dim m As New ToolStripMenuItem("Inject")
         m.DropDownItems.Add("Inject DLL", Nothing, AddressOf OnInjectDll)
         m.DropDownItems.Add("Inject DLL (Manual Map)", Nothing, AddressOf OnInjectDllManualMap)
@@ -348,7 +352,7 @@ Friend Class ProcMenuBuilder
     Private Sub OnVerifySignature(sender As Object, e As EventArgs)
         Dim path As String = ""
         If ExecutablePathProvider IsNot Nothing Then path = ExecutablePathProvider.Invoke()
-        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
             AppUtils.Log("No executable path available for the selected process.")
             Return
         End If
@@ -402,42 +406,42 @@ Friend Class ProcMenuBuilder
     Private Sub OnInjectDll(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ProcessActions.InjectDll(pid, ResolveProcName(), Owner, ResolveDebugLog())
+        ProcessActions.InjectDll(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
     End Sub
 
     Private Sub OnInjectDllManualMap(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ProcessActions.InjectDllManualMap(pid, ResolveProcName(), Owner, ResolveDebugLog())
+        ProcessActions.InjectDllManualMap(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
     End Sub
 
     Private Sub OnInjectExe(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ProcessActions.InjectExe(pid, ResolveProcName(), Owner, ResolveDebugLog())
+        ProcessActions.InjectExe(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
     End Sub
 
     Private Sub OnInjectExeParentSpoof(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ProcessActions.InjectExeParentSpoof(pid, ResolveProcName(), Owner, ResolveDebugLog())
+        ProcessActions.InjectExeParentSpoof(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
     End Sub
 
     Private Sub OnInjectExeThreadHijack(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ProcessActions.InjectExeThreadHijack(pid, ResolveProcName(), Owner, ResolveDebugLog())
+        ProcessActions.InjectExeThreadHijack(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
     End Sub
 
     Private Sub OnInjectShellcode(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ProcessActions.InjectShellcode(pid, ResolveProcName(), Owner)
+        ProcessActions.InjectShellcode(pid, ResolveProcName(), Owner, ResolveDebugLog())
     End Sub
 
     Private Sub OnHollowProcess(sender As Object, e As EventArgs)
         ' Hollowing spawns a new host from a picked EXE; PID is irrelevant.
-        ProcessActions.HollowProcess(Owner, ResolveDebugLog())
+        ProcessActions.HollowProcess(Owner, ResolveDebugLog()).FireAndForget()
     End Sub
 
     Private Sub OnStolenHandles(sender As Object, e As EventArgs)
