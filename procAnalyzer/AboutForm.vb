@@ -71,6 +71,7 @@ Public Class AboutForm
             .Anchor = AnchorStyles.Top Or AnchorStyles.Left Or AnchorStyles.Right Or AnchorStyles.Bottom
         }
 
+        tabs.TabPages.Add(BuildTab("Disclaimer", BuildDisclaimerText()))
         tabs.TabPages.Add(BuildTab("Third-Party Licenses", BuildLicensesText()))
         tabs.TabPages.Add(BuildTab("Build Requirements", BuildRequirementsText()))
 
@@ -98,6 +99,66 @@ Public Class AboutForm
                "A feature-packed Process and PE utility." & vbCrLf &
                "Built with Visual Studio 2026 — VB.NET on .NET 10.0" & vbCrLf &
                "By: Anthony Pallone"
+    End Function
+
+    Private Shared Function BuildDisclaimerText() As String
+        Dim sb As New Text.StringBuilder()
+
+        sb.AppendLine("INTENDED USE")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("ProcAnalyzer is provided for lawful purposes only, including:")
+        sb.AppendLine("  • software development, debugging, and reverse engineering of")
+        sb.AppendLine("    software you own or are explicitly authorized to analyze;")
+        sb.AppendLine("  • defensive security research, malware analysis in isolated")
+        sb.AppendLine("    environments, and incident-response work;")
+        sb.AppendLine("  • authorized penetration testing and red-team engagements")
+        sb.AppendLine("    conducted with written permission from the system owner;")
+        sb.AppendLine("  • education and training in operating-system internals,")
+        sb.AppendLine("    Windows internals, and low-level programming.")
+        sb.AppendLine()
+        sb.AppendLine("ProcAnalyzer includes features that inspect, modify, and inject")
+        sb.AppendLine("code into running processes. These capabilities can cause harm")
+        sb.AppendLine("if misused. You are solely responsible for how you use them.")
+        sb.AppendLine()
+        sb.AppendLine("USER RESPONSIBILITY")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("By using ProcAnalyzer or any of its bundled components, you")
+        sb.AppendLine("represent and agree that:")
+        sb.AppendLine("  • you will comply with all applicable laws and regulations,")
+        sb.AppendLine("    including but not limited to the Computer Fraud and Abuse Act")
+        sb.AppendLine("    (US) and equivalent laws in your jurisdiction;")
+        sb.AppendLine("  • you will only target systems, processes, and data you own or")
+        sb.AppendLine("    have explicit, documented authorization to access;")
+        sb.AppendLine("  • you will not use ProcAnalyzer to develop, distribute, or")
+        sb.AppendLine("    deploy malware, ransomware, unauthorized surveillance tools,")
+        sb.AppendLine("    or any code intended to cause damage or unauthorized access;")
+        sb.AppendLine("  • you accept full responsibility for any consequences arising")
+        sb.AppendLine("    from your use of this software.")
+        sb.AppendLine()
+        sb.AppendLine("NO WARRANTY, NO LIABILITY")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("PROCANALYZER AND ALL BUNDLED COMPONENTS ARE PROVIDED ""AS IS"",")
+        sb.AppendLine("WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT")
+        sb.AppendLine("NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A")
+        sb.AppendLine("PARTICULAR PURPOSE, AND NONINFRINGEMENT.")
+        sb.AppendLine()
+        sb.AppendLine("IN NO EVENT SHALL THE AUTHOR(S), CONTRIBUTORS, OR COPYRIGHT")
+        sb.AppendLine("HOLDERS OF PROCANALYZER OR ANY OF ITS BUNDLED THIRD-PARTY")
+        sb.AppendLine("COMPONENTS BE LIABLE FOR ANY CLAIM, DAMAGES, LOSS, COST, OR OTHER")
+        sb.AppendLine("LIABILITY — WHETHER DIRECT, INDIRECT, INCIDENTAL, SPECIAL,")
+        sb.AppendLine("EXEMPLARY, OR CONSEQUENTIAL — ARISING FROM, OUT OF, OR IN")
+        sb.AppendLine("CONNECTION WITH THE SOFTWARE OR ITS USE, MISUSE, OR INABILITY TO")
+        sb.AppendLine("BE USED, INCLUDING BUT NOT LIMITED TO:")
+        sb.AppendLine("  • unauthorized access to computer systems or data;")
+        sb.AppendLine("  • loss, corruption, or exfiltration of data;")
+        sb.AppendLine("  • crashes, hangs, or destabilization of target processes or")
+        sb.AppendLine("    host systems;")
+        sb.AppendLine("  • civil, criminal, or regulatory action taken against the user;")
+        sb.AppendLine("  • any harm caused to third parties.")
+        sb.AppendLine()
+        sb.AppendLine("If you do not agree to these terms, do not use this software.")
+
+        Return sb.ToString()
     End Function
 
     Private Shared Function BuildLicensesText() As String
