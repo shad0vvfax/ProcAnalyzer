@@ -16,8 +16,7 @@ Imports Microsoft.Win32
 '
 ' Path overrides that name a directory or file are only honored when that
 ' path actually exists on disk — a stale entry silently falls through to
-' auto-discovery instead of breaking downstream lookups. This mirrors how
-' the old extra_paths.txt reader validated entries.
+' auto-discovery instead of breaking downstream lookups.
 '
 ' Comments (// and /* */) are permitted in the JSON so the shipped template
 ' can explain each key inline.
@@ -86,9 +85,9 @@ Public Module AppSettings
         End Get
     End Property
 
-    ' Per-user overlay location — same directory pattern the old
-    ' extra_paths.txt reader honored, kept so per-machine and per-user
-    ' installs can each carry their own overrides.
+    ' Per-user overlay location — layered on top of the primary file so a
+    ' per-user override can win against a machine-wide / shared install
+    ' without having to edit the file next to the exe.
     Public ReadOnly Property UserOverlaySettingsFilePath As String
         Get
             Return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),

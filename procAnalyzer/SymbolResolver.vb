@@ -699,10 +699,10 @@ Public Module SymbolResolver
                         "public symbol server has never carried full parameter type info for system DLLs " &
                         "like this one — that requires a private PDB Microsoft doesn't publish. The one " &
                         "thing that would actually confirm whether a real PDB downloaded at all: check " &
-                        "Includes\symbols\ for an ntdll.pdb\<GUID>\ntdll.pdb path and look at its size — " &
-                        "tens of MB means a real PDB came down and this is just what it contains; empty or " &
-                        "missing points at the download itself failing. Everything below falls back to " &
-                        "header text and/or phnt either way.",
+                        $"the symbol cache ({AppSettings.SymbolCachePath}) for an ntdll.pdb\<GUID>\ntdll.pdb " &
+                        "path and look at its size — tens of MB means a real PDB came down and this is just " &
+                        "what it contains; empty or missing points at the download itself failing. " &
+                        "Everything below falls back to header text and/or phnt either way.",
                         debugAction)
                 End If
 
@@ -2102,11 +2102,9 @@ Public Module SymbolResolver
     ' with an in-progress ResolveFunctionParameters call on the same lock.
     Private Function StructSizeFromPdb(structName As String, dllPath As String,
                                         debugAction As Action(Of String)) As Integer
-        ' Symbol cache path — Includes\symbols is the one shared cache every
-        ' DbgHelp caller uses (ResolveFunctionParameters, LookupSymbolRva).
-        ' Earlier this fell back to %TEMP%\sym_cache when _sdkPath was null,
-        ' but the SDK's presence has nothing to do with where DbgHelp
-        ' should store downloaded PDBs — that was a legacy split.
+        ' Symbol cache path — routed through AppSettings so every DbgHelp
+        ' caller (ResolveFunctionParameters, LookupSymbolRva, this) uses
+        ' the same cache and a download by one benefits every other.
         Dim symCachePath = AppSettings.SymbolCachePath
         Try
             If Not Directory.Exists(symCachePath) Then Directory.CreateDirectory(symCachePath)
