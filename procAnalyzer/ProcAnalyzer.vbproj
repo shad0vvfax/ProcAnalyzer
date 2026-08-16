@@ -51,6 +51,7 @@
     <Compile Include="ApiHashResolverForm.vb" />
     <Compile Include="SehChainViewer.vb" />
     <Compile Include="AboutForm.vb" />
+    <Compile Include="AppSettings.vb" />
     <Compile Include="AppUtils.vb" />
     <Compile Include="JsonReportBuilder.vb" />
     <Compile Include="CompileAndRun.vb" />

@@ -32,7 +32,11 @@ Public Module MsvcLocator
     Private _vsInstallPath As String = String.Empty   ' "" means "not found"
     Private _msvcToolsetDir As String = String.Empty   ' VC\Tools\MSVC\<version>
 
-    Private Const VsWherePath As String =
+    ' vswhere.exe is the one Microsoft-guaranteed fixed path regardless of
+    ' where the user chose to install Visual Studio itself — the installer
+    ' always drops it here. AppSettings.VsWhereOverride can point elsewhere
+    ' for the rare case where even this has been moved.
+    Private Const DefaultVsWherePath As String =
         "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
 
     ' The core "Desktop development with C++" x86/x64 build-tools component —
@@ -40,21 +44,87 @@ Public Module MsvcLocator
     ' Studio's own installer and tooling use to identify it.
     Private Const VcToolsComponentId As String = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
 
+    ' Given a VS install root, resolve the MSVC toolset version directory
+    ' (VC\Tools\MSVC\<version>). Prefers the version file Microsoft's own
+    ' tooling maintains for exactly this lookup, falls back to the highest
+    ' version folder present. Empty string when nothing usable is found.
+    Private Function ResolveMsvcToolsetDir(vsInstall As String) As String
+        Dim msvcRoot = Path.Combine(vsInstall, "VC", "Tools", "MSVC")
+        Dim versionFile = Path.Combine(vsInstall, "VC", "Auxiliary", "Build",
+                                        "Microsoft.VCToolsVersion.default.txt")
+        Dim version As String = Nothing
+        If File.Exists(versionFile) Then
+            version = File.ReadAllText(versionFile).Trim()
+        End If
+        If version IsNot Nothing AndAlso Directory.Exists(Path.Combine(msvcRoot, version)) Then
+            Return Path.Combine(msvcRoot, version)
+        End If
+        If Directory.Exists(msvcRoot) Then
+            Dim best = Directory.GetDirectories(msvcRoot).OrderByDescending(Function(d) d).FirstOrDefault()
+            If best IsNot Nothing Then Return best
+        End If
+        Return String.Empty
+    End Function
+
     Private Sub EnsureLoaded(debugAction As Action(Of String))
         SyncLock _lock
             If _loaded Then Return
             _loaded = True
             Try
-                If Not File.Exists(VsWherePath) Then
+                ' 1. Explicit MSVC toolset override wins outright — bypasses
+                '    both vswhere and version discovery. Common when the
+                '    user has a custom / portable toolset install.
+                Dim toolsetOverride = AppSettings.MsvcToolsetOverride
+                If Not String.IsNullOrEmpty(toolsetOverride) Then
+                    _msvcToolsetDir = toolsetOverride
+                    ' Best-effort: derive the VS install root by walking up
+                    ' from VC\Tools\MSVC\<ver>. Not required for cl/lib/link
+                    ' lookups, but kept in sync so GetUnavailableReason etc.
+                    ' still report something meaningful.
+                    Dim maybeVs = Path.GetFullPath(Path.Combine(toolsetOverride, "..", "..", "..", ".."))
+                    If Directory.Exists(maybeVs) Then _vsInstallPath = maybeVs
                     AppUtils.DebugLog(
-                        $"[MsvcLocator] vswhere.exe not found at '{VsWherePath}' — no Visual Studio " &
-                        "/ Build Tools installation detected. Install ""Build Tools for Visual Studio"" " &
-                        "with the ""Desktop development with C++"" workload to use the Snippet tab.",
+                        $"[MsvcLocator] MSVC toolset override from settings.json: {_msvcToolsetDir}",
                         debugAction)
                     Return
                 End If
 
-                Dim psi As New ProcessStartInfo(VsWherePath,
+                ' 2. Explicit VS install override — skip vswhere, still
+                '    derive the toolset version from that install root.
+                Dim vsOverride = AppSettings.VsInstallOverride
+                If Not String.IsNullOrEmpty(vsOverride) Then
+                    _vsInstallPath = vsOverride
+                    _msvcToolsetDir = ResolveMsvcToolsetDir(vsOverride)
+                    If String.IsNullOrEmpty(_msvcToolsetDir) Then
+                        AppUtils.DebugLog(
+                            $"[MsvcLocator] VS install override '{vsOverride}' has no MSVC toolset " &
+                            "under VC\Tools\MSVC — check the override or install the C++ build tools component.",
+                            debugAction)
+                    Else
+                        AppUtils.DebugLog(
+                            $"[MsvcLocator] VS install override from settings.json: {_vsInstallPath} " &
+                            $"(toolset {_msvcToolsetDir})", debugAction)
+                    End If
+                    Return
+                End If
+
+                ' 3. Fall back to vswhere. The vswhere path itself is
+                '    overridable for the rare case Microsoft's fixed
+                '    location has been relocated.
+                Dim vsWhereOverride = AppSettings.VsWhereOverride
+                Dim vsWherePath = If(String.IsNullOrEmpty(vsWhereOverride), DefaultVsWherePath, vsWhereOverride)
+
+                If Not File.Exists(vsWherePath) Then
+                    AppUtils.DebugLog(
+                        $"[MsvcLocator] vswhere.exe not found at '{vsWherePath}' — no Visual Studio " &
+                        "/ Build Tools installation detected. Install ""Build Tools for Visual Studio"" " &
+                        "with the ""Desktop development with C++"" workload, or set vs_install_path / " &
+                        "msvc_toolset_path in Includes\settings.json to point at a non-default install.",
+                        debugAction)
+                    Return
+                End If
+
+                Dim psi As New ProcessStartInfo(vsWherePath,
                     $"-latest -products * -requires {VcToolsComponentId} -property installationPath") With {
                     .UseShellExecute = False,
                     .RedirectStandardOutput = True,
@@ -77,28 +147,11 @@ Public Module MsvcLocator
                 _vsInstallPath = output
                 AppUtils.DebugLog($"[MsvcLocator] Visual Studio / Build Tools found: {_vsInstallPath}", debugAction)
 
-                ' Prefer the exact version Microsoft's own tooling maintains
-                ' specifically for this lookup, falling back to "highest
-                ' version folder present" if that file isn't there.
-                Dim msvcRoot = Path.Combine(_vsInstallPath, "VC", "Tools", "MSVC")
-                Dim versionFile = Path.Combine(_vsInstallPath, "VC", "Auxiliary", "Build",
-                                                "Microsoft.VCToolsVersion.default.txt")
-                Dim version As String = Nothing
-                If File.Exists(versionFile) Then
-                    version = File.ReadAllText(versionFile).Trim()
-                End If
-
-                If version IsNot Nothing AndAlso Directory.Exists(Path.Combine(msvcRoot, version)) Then
-                    _msvcToolsetDir = Path.Combine(msvcRoot, version)
-                ElseIf Directory.Exists(msvcRoot) Then
-                    Dim best = Directory.GetDirectories(msvcRoot).OrderByDescending(Function(d) d).FirstOrDefault()
-                    If best IsNot Nothing Then _msvcToolsetDir = best
-                End If
-
+                _msvcToolsetDir = ResolveMsvcToolsetDir(_vsInstallPath)
                 If String.IsNullOrEmpty(_msvcToolsetDir) Then
                     AppUtils.DebugLog(
                         $"[MsvcLocator] Visual Studio found, but no MSVC toolset version folder under " &
-                        $"'{msvcRoot}'.", debugAction)
+                        $"'{Path.Combine(_vsInstallPath, "VC", "Tools", "MSVC")}'.", debugAction)
                 Else
                     AppUtils.DebugLog($"[MsvcLocator] MSVC toolset: {_msvcToolsetDir}", debugAction)
                 End If

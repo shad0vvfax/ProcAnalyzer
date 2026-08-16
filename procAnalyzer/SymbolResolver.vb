@@ -276,18 +276,6 @@ Public Module SymbolResolver
     UNDNAME_NO_MEMBER_TYPE Or
     UNDNAME_32_BIT_DECODE
 
-    Private ReadOnly _compilerInternalPatterns As String() = {
-                        "`default constructor closure'",
-                        "`scalar deleting destructor'",
-                        "`vector deleting destructor'",
-                        "`vftable'",
-                        "`vbtable'",
-                        "`vcall'",
-                        "`eh vector constructor iterator'",
-                        "`eh vector destructor iterator'",
-                        "`copy constructor closure'",
-                        "`dynamic atexit destructor for "
-                    }
     ' ── Module-level caches ────────────────────────────────────────────────────
     ' All three are populated once and reused for the process lifetime.
 
@@ -404,8 +392,8 @@ Public Module SymbolResolver
             ' rest of the one-time initialisation (fixes NOTE 2: unsynchronised flag).
             EnsureDbgHelpLoaded()
 
-            ' Read extra_paths.txt once
-            _extraDirs = ReadExtraHeaderDirectories()
+            ' Extra header dirs from settings.json (replaces the old extra_paths.txt).
+            _extraDirs = AppSettings.GetExtraHeaderDirs()
 
             ' Locate SDK (um\), UCRT (ucrt\) and phnt — filesystem search, done once per process
             _sdkPath = FindWindowsSdkIncludePath()
@@ -585,7 +573,7 @@ Public Module SymbolResolver
                                               Optional debugAction As Action(Of String) = Nothing) As List(Of ResolvedFunction)
 
         If symbolCachePath Is Nothing Then
-            symbolCachePath = Path.Combine(IncludesDir, "symbols")
+            symbolCachePath = AppSettings.SymbolCachePath
         End If
 
         Dim results As New List(Of ResolvedFunction)
@@ -607,7 +595,7 @@ Public Module SymbolResolver
             AppUtils.DebugLog($"WARNING: Could not create symbol cache directory '{symbolCachePath}': {ex.Message}", debugAction)
         End Try
 
-        Dim symPath As String = $"srv*{symbolCachePath}*https://msdl.microsoft.com/download/symbols"
+        Dim symPath As String = AppSettings.BuildSymPath(symbolCachePath)
 
         Dim hProcess As IntPtr = New IntPtr(Interlocked.Increment(_sessionCounter) + 100)
 
@@ -1390,46 +1378,32 @@ Public Module SymbolResolver
     End Function
 
     ' ── Path discovery (called once, results cached in module-level fields) ────
+    ' Search order for every locator:
+    '   1. settings.json override (only when the path exists — stale entries
+    '      silently fall through so they never break auto-discovery).
+    '   2. Auto-discovery (registry for the SDK, well-known scan for phnt).
 
-    Private Function ReadExtraHeaderDirectories() As List(Of String)
-        Dim result As New List(Of String)
-
-        ' Helper: reads one extra_paths.txt and appends valid, non-duplicate directories.
-        Dim readFile As Action(Of String) =
-            Sub(cfg As String)
-                Try
-                    If Not File.Exists(cfg) Then Return
-                    For Each line In File.ReadAllLines(cfg)
-                        Dim trimmed = line.Trim()
-                        If trimmed.Length > 0 AndAlso Not trimmed.StartsWith("#") AndAlso
-                           Directory.Exists(trimmed) AndAlso
-                           Not result.Any(Function(r) r.Equals(trimmed, StringComparison.OrdinalIgnoreCase)) Then
-                            result.Add(trimmed)
-                        End If
-                    Next
-                Catch
-                End Try
-            End Sub
-
-        ' 1. Includes\extra_paths.txt beside the exe — checked first so local overrides win.
-        Dim inc = IncludesDir
-        If Not String.IsNullOrEmpty(inc) Then
-            readFile(Path.Combine(inc, "extra_paths.txt"))
+    ' Kit-root candidates for the Windows 10/11 SDK. Consults the registry
+    ' first (SDK installer writes KitsRoot10 there regardless of where the
+    ' user chose to install) so non-default install locations Just Work,
+    ' then falls back to the Program Files hard-codes for the rare case
+    ' where the registry entry is missing or unreadable.
+    Private Iterator Function GetSdkKitRootIncludeDirs() As IEnumerable(Of String)
+        Dim regRoot = AppSettings.GetKitsRoot10FromRegistry()
+        If Not String.IsNullOrEmpty(regRoot) Then
+            Yield Path.Combine(regRoot, "Include")
         End If
-
-        ' 2. %AppData%\SymbolResolver\extra_paths.txt — legacy / user-global location.
-        readFile(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                              "SymbolResolver", "extra_paths.txt"))
-
-        Return result
+        Yield "C:\Program Files (x86)\Windows Kits\10\Include"
+        Yield "C:\Program Files\Windows Kits\10\Include"
     End Function
 
     Private Function FindWindowsSdkIncludePath() As String
-        Dim kitRoots As String() = {
-            "C:\Program Files (x86)\Windows Kits\10\Include",
-            "C:\Program Files\Windows Kits\10\Include"
-        }
-        For Each root In kitRoots
+        Dim ovr = AppSettings.SdkIncludeOverride
+        If Not String.IsNullOrEmpty(ovr) AndAlso File.Exists(Path.Combine(ovr, "um\winternl.h")) Then
+            Return ovr
+        End If
+
+        For Each root In GetSdkKitRootIncludeDirs()
             If Not Directory.Exists(root) Then Continue For
             Dim versions = Directory.GetDirectories(root).
                            Where(Function(d) File.Exists(Path.Combine(d, "um\winternl.h"))).
@@ -1440,16 +1414,17 @@ Public Module SymbolResolver
         Return Nothing
     End Function
 
-    ' Returns the ucrt\ sub-directory of the highest-version Windows SDK, which
-    ' contains the CRT headers (stdio.h, stdlib.h, string.h, math.h, etc.).
-    ' These are distinct from the um\ Win32 API headers — msvcrt.dll and
-    ' ucrtbase.dll functions are declared here.
+    ' Returns the Include\<version> folder that CONTAINS a valid ucrt\
+    ' sub-directory (stddef.h, stdio.h, string.h, math.h, etc.). These are
+    ' distinct from the um\ Win32 API headers — msvcrt.dll and ucrtbase.dll
+    ' functions are declared here.
     Private Function FindWindowsSdkUcrtPath() As String
-        Dim kitRoots As String() = {
-            "C:\Program Files (x86)\Windows Kits\10\Include",
-            "C:\Program Files\Windows Kits\10\Include"
-        }
-        For Each root In kitRoots
+        Dim ovr = AppSettings.SdkUcrtOverride
+        If Not String.IsNullOrEmpty(ovr) AndAlso File.Exists(Path.Combine(ovr, "ucrt\stdio.h")) Then
+            Return ovr
+        End If
+
+        For Each root In GetSdkKitRootIncludeDirs()
             If Not Directory.Exists(root) Then Continue For
             Dim versions = Directory.GetDirectories(root).
                            Where(Function(d) File.Exists(Path.Combine(d, "ucrt\stdio.h"))).
@@ -1462,6 +1437,15 @@ Public Module SymbolResolver
 
     Private Function FindPhntPath(extraDirs As List(Of String)) As String
         Dim sentinels As String() = {"ntnative.h", "phnt.h", "ntapi.h", "ntrtl.h"}
+
+        ' Explicit override wins, but still validated: has to actually contain
+        ' one of the sentinel headers to be treated as a phnt root.
+        Dim ovr = AppSettings.PhntOverride
+        If Not String.IsNullOrEmpty(ovr) AndAlso
+           sentinels.Any(Function(s) File.Exists(Path.Combine(ovr, s))) Then
+            Return ovr
+        End If
+
         Dim candidates As New List(Of String)
 
         ' Includes\phnt\ is the canonical bundled location — check it first.
@@ -2123,11 +2107,11 @@ Public Module SymbolResolver
         ' Earlier this fell back to %TEMP%\sym_cache when _sdkPath was null,
         ' but the SDK's presence has nothing to do with where DbgHelp
         ' should store downloaded PDBs — that was a legacy split.
-        Dim symCachePath = Path.Combine(IncludesDir, "symbols")
+        Dim symCachePath = AppSettings.SymbolCachePath
         Try
             If Not Directory.Exists(symCachePath) Then Directory.CreateDirectory(symCachePath)
         Catch : End Try
-        Dim symPath = $"srv*{symCachePath}*https://msdl.microsoft.com/download/symbols"
+        Dim symPath = AppSettings.BuildSymPath(symCachePath)
 
         ' Use a negative pseudo-handle to avoid colliding with _sessionCounter (which
         ' starts at 101).  Negative IntPtr values are valid non-NULL handles for DbgHelp.
@@ -2373,12 +2357,12 @@ Public Module SymbolResolver
 
         ' Share the same on-disk PDB cache as ResolveFunctionParameters so a
         ' download by one code path benefits every other one.
-        Dim symbolCachePath = Path.Combine(IncludesDir, "symbols")
+        Dim symbolCachePath = AppSettings.SymbolCachePath
         Try
             If Not Directory.Exists(symbolCachePath) Then Directory.CreateDirectory(symbolCachePath)
         Catch
         End Try
-        Dim symPath As String = $"srv*{symbolCachePath}*https://msdl.microsoft.com/download/symbols"
+        Dim symPath As String = AppSettings.BuildSymPath(symbolCachePath)
 
         Dim hProcess As IntPtr = New IntPtr(Interlocked.Increment(_sessionCounter) + 100)
 
@@ -2532,8 +2516,7 @@ Public Module SymbolResolver
     ' the IncludesDir + "symbols" join logic.
     Public ReadOnly Property SymbolCachePath As String
         Get
-            Dim inc = IncludesDir
-            Return If(String.IsNullOrEmpty(inc), "", Path.Combine(inc, "symbols"))
+            Return AppSettings.SymbolCachePath
         End Get
     End Property
 
@@ -2805,7 +2788,7 @@ Public Module SymbolResolver
     Public Function OpenSymbolSession(hProcess As IntPtr,
                                        Optional debugAction As Action(Of String) = Nothing) As IntPtr
         EnsureCaches(debugAction)
-        Dim symbolCachePath = Path.Combine(IncludesDir, "symbols")
+        Dim symbolCachePath = AppSettings.SymbolCachePath
         Try
             If Not Directory.Exists(symbolCachePath) Then Directory.CreateDirectory(symbolCachePath)
         Catch ex As Exception
@@ -2824,7 +2807,7 @@ Public Module SymbolResolver
         AppUtils.DebugLog($"OpenSymbolSession: bundled dbghelp.dll = {If(File.Exists(dbgPath), "present", "MISSING → using system copy")}", debugAction)
         AppUtils.DebugLog($"OpenSymbolSession: bundled symsrv.dll  = {If(File.Exists(srvPath), "present", "MISSING → PDB downloads will silently no-op")}", debugAction)
 
-        Dim symPath As String = $"srv*{symbolCachePath}*https://msdl.microsoft.com/download/symbols"
+        Dim symPath As String = AppSettings.BuildSymPath(symbolCachePath)
         If hProcess = IntPtr.Zero Then
             AppUtils.DebugLog("OpenSymbolSession: hProcess = 0; refusing to open (StackWalk64 needs a real handle)", debugAction)
             Return IntPtr.Zero

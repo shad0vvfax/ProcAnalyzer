@@ -1,0 +1,73 @@
+{
+    // ProcAnalyzer settings — all keys are OPTIONAL.
+    //
+    // Layering: this file is read first (Includes\settings.json), then
+    // %AppData%\ProcAnalyzer\settings.json is overlaid on top. Any key set
+    // in the overlay wins for that key; unset keys inherit from this file
+    // or from the built-in defaults.
+    //
+    // Path overrides are only used when the path actually exists on disk.
+    // A stale entry silently falls through to auto-discovery so it never
+    // breaks anything downstream.
+    //
+    // Delete the leading "//" on a key to enable it.
+
+
+    // ── Windows SDK ─────────────────────────────────────────────────────
+    // By default the SDK is located via the registry
+    // (HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots\KitsRoot10),
+    // then the standard Program Files locations. Set these only for a
+    // non-registered / portable SDK install.
+    //
+    // Point at the Include\<version> folder (the one whose um\ subfolder
+    // contains winternl.h and whose ucrt\ subfolder contains stdio.h).
+
+    // "sdk_include_path": "C:\\Windows Kits\\10\\Include\\10.0.26100.0",
+    // "sdk_ucrt_path":    "C:\\Windows Kits\\10\\Include\\10.0.26100.0",
+
+
+    // ── phnt headers ────────────────────────────────────────────────────
+    // The directory that contains phnt.h / ntnative.h / ntapi.h / ntrtl.h.
+    // Default is Includes\phnt\ next to the executable.
+
+    // "phnt_path": "C:\\src\\phnt",
+
+
+    // ── Extra header dirs ───────────────────────────────────────────────
+    // Additional directories parsed for function signatures and struct
+    // sizes. Replaces the old extra_paths.txt file.
+
+    // "extra_header_dirs": [
+    //     "C:\\some\\other\\headers",
+    //     "D:\\vendor\\includes"
+    // ],
+
+
+    // ── Visual Studio / MSVC toolset ────────────────────────────────────
+    // By default, vswhere.exe (at its guaranteed fixed install location)
+    // discovers Visual Studio / Build Tools and the C++ toolset. Set an
+    // override only when installed in a non-default / portable location.
+    //
+    //   vswhere_path      — full path to vswhere.exe (fallback lookup driver)
+    //   vs_install_path   — VS installation root; skips vswhere entirely
+    //   msvc_toolset_path — VC\Tools\MSVC\<version>; skips version discovery
+
+    // "vswhere_path":      "D:\\Tools\\vswhere\\vswhere.exe",
+    // "vs_install_path":   "D:\\VS2022\\Community",
+    // "msvc_toolset_path": "D:\\VS2022\\Community\\VC\\Tools\\MSVC\\14.40.33807",
+
+
+    // ── Symbol server (PDB downloads) ───────────────────────────────────
+    // URL DbgHelp/symsrv downloads PDBs from. Default is Microsoft's
+    // public server. Point at an internal mirror for corporate / offline
+    // networks, or set to "" for cache-only (no upstream fetches).
+
+    // "symbol_server_url": "https://msdl.microsoft.com/download/symbols",
+
+
+    // ── On-disk PDB cache ───────────────────────────────────────────────
+    // Where downloaded PDBs are cached. Default is Includes\symbols\
+    // next to the executable — shared by every DbgHelp-using code path.
+
+    // "symbol_cache_path": "D:\\SymbolCache"
+}

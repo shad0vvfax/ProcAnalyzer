@@ -1,0 +1,296 @@
+Option Strict On
+Option Infer On
+
+Imports System.IO
+Imports System.Text.Json
+Imports System.Text.Json.Serialization
+Imports Microsoft.Win32
+
+' Central settings store for ProcAnalyzer.
+'
+' Loads Includes\settings.json (beside the exe) with an optional overlay at
+' %AppData%\ProcAnalyzer\settings.json — user overrides win. Both files are
+' optional; every key inside them is optional. Missing / null / empty-string
+' values fall back to the built-in defaults so the app runs identically
+' without any settings file present.
+'
+' Path overrides that name a directory or file are only honored when that
+' path actually exists on disk — a stale entry silently falls through to
+' auto-discovery instead of breaking downstream lookups. This mirrors how
+' the old extra_paths.txt reader validated entries.
+'
+' Comments (// and /* */) are permitted in the JSON so the shipped template
+' can explain each key inline.
+Public Module AppSettings
+
+    ' ── Data shape ─────────────────────────────────────────────────────────
+    ' All properties nullable — missing keys stay Nothing, and the accessors
+    ' below treat Nothing / empty / non-existent paths identically.
+    Private Class SettingsData
+        <JsonPropertyName("sdk_include_path")>
+        Public Property SdkIncludePath As String
+
+        <JsonPropertyName("sdk_ucrt_path")>
+        Public Property SdkUcrtPath As String
+
+        <JsonPropertyName("phnt_path")>
+        Public Property PhntPath As String
+
+        <JsonPropertyName("extra_header_dirs")>
+        Public Property ExtraHeaderDirs As List(Of String)
+
+        <JsonPropertyName("vswhere_path")>
+        Public Property VsWherePath As String
+
+        <JsonPropertyName("vs_install_path")>
+        Public Property VsInstallPath As String
+
+        <JsonPropertyName("msvc_toolset_path")>
+        Public Property MsvcToolsetPath As String
+
+        <JsonPropertyName("symbol_server_url")>
+        Public Property SymbolServerUrl As String
+
+        <JsonPropertyName("symbol_cache_path")>
+        Public Property SymbolCachePath As String
+    End Class
+
+    Private Const DefaultSymbolServerUrl As String = "https://msdl.microsoft.com/download/symbols"
+
+    ' ── Load-once state ────────────────────────────────────────────────────
+    ' Populated on first access; guarded by the same double-check pattern
+    ' EnsureCaches uses so cold callers pay one lock, everyone else runs lock-free.
+    Private ReadOnly _lock As New Object()
+    Private _loaded As Boolean = False
+    Private _merged As SettingsData = New SettingsData()
+
+    Private ReadOnly Property ExeDir As String
+        Get
+            Return Path.GetDirectoryName(System.Reflection.Assembly.GetEntryAssembly()?.Location)
+        End Get
+    End Property
+
+    Private ReadOnly Property IncludesDir As String
+        Get
+            Dim d = ExeDir
+            Return If(d Is Nothing, String.Empty, Path.Combine(d, "Includes"))
+        End Get
+    End Property
+
+    ' Where the shipped template lives. Exposed so a "reveal config" UI
+    ' affordance (future) can point the user at the right file.
+    Public ReadOnly Property PrimarySettingsFilePath As String
+        Get
+            Dim inc = IncludesDir
+            Return If(String.IsNullOrEmpty(inc), String.Empty, Path.Combine(inc, "settings.json"))
+        End Get
+    End Property
+
+    ' Per-user overlay location — same directory pattern the old
+    ' extra_paths.txt reader honored, kept so per-machine and per-user
+    ' installs can each carry their own overrides.
+    Public ReadOnly Property UserOverlaySettingsFilePath As String
+        Get
+            Return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                                "ProcAnalyzer", "settings.json")
+        End Get
+    End Property
+
+    Private Sub EnsureLoaded()
+        If _loaded Then Return
+        SyncLock _lock
+            If _loaded Then Return
+
+            Dim primary = TryLoadFile(PrimarySettingsFilePath)
+            Dim overlay = TryLoadFile(UserOverlaySettingsFilePath)
+
+            ' Overlay wins per key. Both may be Nothing.
+            _merged = Merge(primary, overlay)
+            _loaded = True
+        End SyncLock
+    End Sub
+
+    Private Function TryLoadFile(path As String) As SettingsData
+        Try
+            If String.IsNullOrEmpty(path) OrElse Not File.Exists(path) Then Return Nothing
+            Dim opts As New JsonSerializerOptions() With {
+                .ReadCommentHandling = JsonCommentHandling.Skip,
+                .AllowTrailingCommas = True,
+                .PropertyNameCaseInsensitive = True
+            }
+            Return JsonSerializer.Deserialize(Of SettingsData)(File.ReadAllText(path), opts)
+        Catch
+            ' Malformed JSON must never break the app — a broken settings
+            ' file falls through to defaults exactly like a missing one.
+            Return Nothing
+        End Try
+    End Function
+
+    Private Function Merge(base As SettingsData, overlay As SettingsData) As SettingsData
+        Dim result As New SettingsData()
+        If base IsNot Nothing Then
+            result.SdkIncludePath = base.SdkIncludePath
+            result.SdkUcrtPath = base.SdkUcrtPath
+            result.PhntPath = base.PhntPath
+            result.ExtraHeaderDirs = base.ExtraHeaderDirs
+            result.VsWherePath = base.VsWherePath
+            result.VsInstallPath = base.VsInstallPath
+            result.MsvcToolsetPath = base.MsvcToolsetPath
+            result.SymbolServerUrl = base.SymbolServerUrl
+            result.SymbolCachePath = base.SymbolCachePath
+        End If
+        If overlay IsNot Nothing Then
+            If Not String.IsNullOrWhiteSpace(overlay.SdkIncludePath) Then result.SdkIncludePath = overlay.SdkIncludePath
+            If Not String.IsNullOrWhiteSpace(overlay.SdkUcrtPath) Then result.SdkUcrtPath = overlay.SdkUcrtPath
+            If Not String.IsNullOrWhiteSpace(overlay.PhntPath) Then result.PhntPath = overlay.PhntPath
+            If overlay.ExtraHeaderDirs IsNot Nothing AndAlso overlay.ExtraHeaderDirs.Count > 0 Then result.ExtraHeaderDirs = overlay.ExtraHeaderDirs
+            If Not String.IsNullOrWhiteSpace(overlay.VsWherePath) Then result.VsWherePath = overlay.VsWherePath
+            If Not String.IsNullOrWhiteSpace(overlay.VsInstallPath) Then result.VsInstallPath = overlay.VsInstallPath
+            If Not String.IsNullOrWhiteSpace(overlay.MsvcToolsetPath) Then result.MsvcToolsetPath = overlay.MsvcToolsetPath
+            ' SymbolServerUrl deliberately allows explicit empty string ("") through:
+            ' users setting it to "" want offline mode (no upstream), which is different
+            ' from "unset → use default".
+            If overlay.SymbolServerUrl IsNot Nothing Then result.SymbolServerUrl = overlay.SymbolServerUrl
+            If Not String.IsNullOrWhiteSpace(overlay.SymbolCachePath) Then result.SymbolCachePath = overlay.SymbolCachePath
+        End If
+        Return result
+    End Function
+
+    ' ── Accessors ──────────────────────────────────────────────────────────
+    ' Each returns the effective value after applying overrides + fallbacks.
+    ' Callers should treat "" / Nothing as "use the built-in auto-discovery"
+    ' — the accessors marked "Override" return an empty string when the user
+    ' didn't set one (or set one that doesn't exist), so the existing
+    ' auto-discovery keeps running unchanged.
+
+    Public ReadOnly Property SdkIncludeOverride As String
+        Get
+            EnsureLoaded()
+            Return ValidatedDir(_merged.SdkIncludePath)
+        End Get
+    End Property
+
+    Public ReadOnly Property SdkUcrtOverride As String
+        Get
+            EnsureLoaded()
+            Return ValidatedDir(_merged.SdkUcrtPath)
+        End Get
+    End Property
+
+    Public ReadOnly Property PhntOverride As String
+        Get
+            EnsureLoaded()
+            Return ValidatedDir(_merged.PhntPath)
+        End Get
+    End Property
+
+    Public Function GetExtraHeaderDirs() As List(Of String)
+        EnsureLoaded()
+        Dim result As New List(Of String)
+        If _merged.ExtraHeaderDirs Is Nothing Then Return result
+        For Each raw In _merged.ExtraHeaderDirs
+            If String.IsNullOrWhiteSpace(raw) Then Continue For
+            Dim trimmed = raw.Trim()
+            If Not Directory.Exists(trimmed) Then Continue For
+            If result.Any(Function(r) r.Equals(trimmed, StringComparison.OrdinalIgnoreCase)) Then Continue For
+            result.Add(trimmed)
+        Next
+        Return result
+    End Function
+
+    Public ReadOnly Property VsWhereOverride As String
+        Get
+            EnsureLoaded()
+            Return ValidatedFile(_merged.VsWherePath)
+        End Get
+    End Property
+
+    Public ReadOnly Property VsInstallOverride As String
+        Get
+            EnsureLoaded()
+            Return ValidatedDir(_merged.VsInstallPath)
+        End Get
+    End Property
+
+    Public ReadOnly Property MsvcToolsetOverride As String
+        Get
+            EnsureLoaded()
+            Return ValidatedDir(_merged.MsvcToolsetPath)
+        End Get
+    End Property
+
+    ' Symbol server URL used to build the srv*<cache>*<url> DbgHelp path.
+    ' Returns the Microsoft default when not set. An explicit empty string
+    ' means "offline / no upstream" — callers should skip the *<url> suffix
+    ' in that case, producing a cache-only srv path.
+    Public ReadOnly Property SymbolServerUrl As String
+        Get
+            EnsureLoaded()
+            If _merged.SymbolServerUrl Is Nothing Then Return DefaultSymbolServerUrl
+            Return _merged.SymbolServerUrl
+        End Get
+    End Property
+
+    ' Effective on-disk PDB cache path. Defaults to <exe>\Includes\symbols,
+    ' the same path the resolver has always used when no override is set.
+    Public ReadOnly Property SymbolCachePath As String
+        Get
+            EnsureLoaded()
+            If Not String.IsNullOrWhiteSpace(_merged.SymbolCachePath) Then
+                Return _merged.SymbolCachePath.Trim()
+            End If
+            Dim inc = IncludesDir
+            Return If(String.IsNullOrEmpty(inc), String.Empty, Path.Combine(inc, "symbols"))
+        End Get
+    End Property
+
+    ' Builds the DbgHelp symbol path string (srv*<cache>[*<url>]).
+    ' Consolidates the 4 places SymbolResolver used to hand-format this.
+    Public Function BuildSymPath(cachePath As String) As String
+        Dim url = SymbolServerUrl
+        If String.IsNullOrEmpty(url) Then
+            ' Offline mode — cache-only, no downstream fetch.
+            Return $"srv*{cachePath}"
+        End If
+        Return $"srv*{cachePath}*{url}"
+    End Function
+
+    ' ── Registry helper (SDK) ──────────────────────────────────────────────
+    ' HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots\KitsRoot10 is the
+    ' authoritative Windows 10/11 SDK install root the SDK installer writes.
+    ' Reads on the 64-bit view first, then 32-bit as a fallback so we work
+    ' regardless of process bitness. Returns Nothing on any failure.
+    Public Function GetKitsRoot10FromRegistry() As String
+        For Each view In {RegistryView.Registry64, RegistryView.Registry32}
+            Try
+                Using base = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view)
+                    Using key = base.OpenSubKey("SOFTWARE\Microsoft\Windows Kits\Installed Roots")
+                        If key Is Nothing Then Continue For
+                        Dim v = TryCast(key.GetValue("KitsRoot10"), String)
+                        If Not String.IsNullOrWhiteSpace(v) AndAlso Directory.Exists(v) Then Return v
+                    End Using
+                End Using
+            Catch
+                ' Registry access can fail on locked-down systems — treat as "not present".
+            End Try
+        Next
+        Return Nothing
+    End Function
+
+    ' ── Path validators ────────────────────────────────────────────────────
+
+    Private Function ValidatedDir(raw As String) As String
+        If String.IsNullOrWhiteSpace(raw) Then Return String.Empty
+        Dim trimmed = raw.Trim()
+        If Directory.Exists(trimmed) Then Return trimmed
+        Return String.Empty
+    End Function
+
+    Private Function ValidatedFile(raw As String) As String
+        If String.IsNullOrWhiteSpace(raw) Then Return String.Empty
+        Dim trimmed = raw.Trim()
+        If File.Exists(trimmed) Then Return trimmed
+        Return String.Empty
+    End Function
+
+End Module
