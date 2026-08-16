@@ -165,8 +165,8 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Inject EXE (Parent spoof)", Nothing, AddressOf OnInjectExeParentSpoof)
         m.DropDownItems.Add("Inject EXE (Thread hijack)", Nothing, AddressOf OnInjectExeThreadHijack)
         m.DropDownItems.Add("Inject Shellcode", Nothing, AddressOf OnInjectShellcode)
-        m.DropDownItems.Add("Build Call Snippet", Nothing, AddressOf OnRunSnippet)
         m.DropDownItems.Add("Process Hollowing", Nothing, AddressOf OnHollowProcess)
+        m.DropDownItems.Add("Build Call Snippet", Nothing, AddressOf OnRunSnippet)
         Return m
     End Function
 

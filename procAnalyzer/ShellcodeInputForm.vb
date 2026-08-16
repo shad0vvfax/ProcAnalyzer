@@ -29,7 +29,16 @@ Public Class ShellcodeInputForm
     Private WithEvents BtnInject As Button
     Private WithEvents BtnLoad As Button
     Private WithEvents CmbMethod As ComboBox
-    Private LblStatus As Label
+    Private LblMethodHint As Label
+    Private TxtStatus As RichTextBox
+
+    ' Rolling log state: transient entries (parse feedback, which re-fires on
+    ' every debounce tick) replace the previous transient line so rapid typing
+    ' doesn't drown out real events.  Persistent entries (loads, inject
+    ' results, hard errors) always append.
+    Private _statusLastLineTransient As Boolean = False
+    Private _statusLastLineStart As Integer = 0
+    Private Const STATUS_MAX_CHARS As Integer = 32768
 
     ' ── Constructor ───────────────────────────────────────────────────────────
 
@@ -52,8 +61,8 @@ Public Class ShellcodeInputForm
         Me.AutoScaleMode = AutoScaleMode.Dpi
         Me.AutoScaleDimensions = New Drawing.SizeF(96.0!, 96.0!)
 
-        ' ── Toolbar (two rows: controls on row 1, status label on row 2) ────────
-        Dim toolbar As New Panel() With {.Dock = DockStyle.Top, .Height = 70}
+        ' ── Toolbar (two rows: controls, method hint) ─────────────────────────
+        Dim toolbar As New Panel() With {.Dock = DockStyle.Top, .Height = 66}
 
         BtnLoad = New Button() With {
             .Text = "Load File...", .Width = 100, .Left = 6, .Top = 7, .Height = 28
@@ -89,16 +98,43 @@ Public Class ShellcodeInputForm
             .ForeColor = If(_targetPid > 0, Drawing.Color.White, Drawing.SystemColors.ControlText)
         }
 
-        ' Row 2: status label anchored left+right so it stretches with the form
-        LblStatus = New Label() With {
-            .Text = "Paste shellcode on the left.",
-            .Left = 6, .Top = 46, .Height = 18,
+        ' Row 2: method hint — describes whichever injection method is selected.
+        ' Kept separate from LblStatus so switching methods can't clobber the
+        ' operational feedback (parse errors, byte counts, inject results).
+        LblMethodHint = New Label() With {
+            .Left = 6, .Top = 42, .Height = 18,
             .Width = toolbar.Width - 12,
             .Anchor = AnchorStyles.Left Or AnchorStyles.Right Or AnchorStyles.Top,
-            .ForeColor = Drawing.Color.DimGray
+            .ForeColor = Drawing.Color.DimGray,
+            .Font = New Drawing.Font(Me.Font, Drawing.FontStyle.Italic)
         }
 
-        toolbar.Controls.AddRange({BtnLoad, lblBitness, CmbBitness, lblMethod, CmbMethod, BtnInject, LblStatus})
+        toolbar.Controls.AddRange({BtnLoad, lblBitness, CmbBitness, lblMethod, CmbMethod, BtnInject, LblMethodHint})
+
+        UpdateMethodHint()
+
+        ' ── Bottom status log — colored, timestamped, retains history ─────────
+        Dim statusPanel As New Panel() With {.Dock = DockStyle.Bottom, .Height = 130}
+
+        Dim lblStatusHdr As New Label() With {
+            .Text = "Status log",
+            .Dock = DockStyle.Top, .Height = 20,
+            .Font = New Drawing.Font(Me.Font, Drawing.FontStyle.Bold),
+            .Padding = New Padding(2, 2, 0, 0)
+        }
+        TxtStatus = New RichTextBox() With {
+            .Dock = DockStyle.Fill,
+            .ReadOnly = True,
+            .Multiline = True,
+            .ScrollBars = RichTextBoxScrollBars.Vertical,
+            .WordWrap = True,
+            .Font = New Drawing.Font("Consolas", 9.0F),
+            .BackColor = Drawing.Color.White,
+            .HideSelection = False,
+            .DetectUrls = False
+        }
+        statusPanel.Controls.Add(TxtStatus)
+        statusPanel.Controls.Add(lblStatusHdr)
 
         ' ── Split container ───────────────────────────────────────────────────
         Dim split As New SplitContainer() With {
@@ -146,7 +182,10 @@ Public Class ShellcodeInputForm
         split.Panel2.Controls.Add(lblDisasm)
 
         Me.Controls.Add(split)
+        Me.Controls.Add(statusPanel)
         Me.Controls.Add(toolbar)
+
+        AppendStatus("Paste shellcode on the left.", Drawing.Color.DimGray, isTransient:=True)
 
         ' ── Auto-disassemble timer (debounce 400 ms) ─────────────────────────
         _disasmTimer = New Timer() With {.Interval = 400}
@@ -204,15 +243,23 @@ Public Class ShellcodeInputForm
                 If (i + 1) Mod 16 = 0 AndAlso i < data.Length - 1 Then sb.AppendLine()
             Next
             TxtHex.Text = sb.ToString()
+            SetStatus($"Loaded {data.Length:N0} bytes from {System.IO.Path.GetFileName(ofd.FileName)}.",
+                      Drawing.Color.SteelBlue)
         End Using
     End Sub
 
     Private Sub CmbMethod_SelectedIndexChanged(sender As Object, e As EventArgs) Handles CmbMethod.SelectedIndexChanged
-        If CmbMethod.SelectedIndex = 1 Then
-            SetStatus("APC: shellcode runs when a thread enters an alertable wait.", Drawing.Color.DimGray)
-        Else
-            SetStatus("Paste shellcode on the left.", Drawing.Color.DimGray)
-        End If
+        UpdateMethodHint()
+    End Sub
+
+    Private Sub UpdateMethodHint()
+        If LblMethodHint Is Nothing OrElse CmbMethod Is Nothing Then Return
+        Select Case CmbMethod.SelectedIndex
+            Case 1
+                LblMethodHint.Text = "APC: shellcode runs when a thread enters an alertable wait."
+            Case Else
+                LblMethodHint.Text = "RWX + CreateRemoteThread: allocates RWX memory and spawns a new remote thread at the entry point."
+        End Select
     End Sub
 
     Private Sub BtnInject_Click(sender As Object, e As EventArgs) Handles BtnInject.Click
@@ -269,7 +316,7 @@ Public Class ShellcodeInputForm
         If String.IsNullOrWhiteSpace(raw) Then
             _lastBytes = {}
             TxtDisasm.Text = ""
-            SetStatus("Paste shellcode on the left.", Drawing.Color.DimGray)
+            SetTransientStatus("Paste shellcode on the left.", Drawing.Color.DimGray)
             Return
         End If
 
@@ -278,7 +325,7 @@ Public Class ShellcodeInputForm
         If Not TryParseShellcode(raw, bytes, parseErr) Then
             _lastBytes = {}
             TxtDisasm.Text = ""
-            SetStatus($"Parse error: {parseErr}", Drawing.Color.OrangeRed)
+            SetTransientStatus($"Parse error: {parseErr}", Drawing.Color.OrangeRed)
             Return
         End If
 
@@ -304,8 +351,8 @@ Public Class ShellcodeInputForm
         TxtDisasm.SelectionStart = 0
         TxtDisasm.ScrollToCaret()
 
-        SetStatus($"{bytes.Length} bytes  |  {instrs.Count} instruction(s)  |  {bitness}-bit",
-                  Drawing.Color.DimGray)
+        SetTransientStatus($"{bytes.Length} bytes  |  {instrs.Count} instruction(s)  |  {bitness}-bit",
+                           Drawing.Color.DimGray)
     End Sub
 
     ' Accepts all common shellcode hex formats:
@@ -355,10 +402,44 @@ Public Class ShellcodeInputForm
         Return True
     End Function
 
+    ' Persistent event — always appended (loads, inject results, hard errors).
     Private Sub SetStatus(msg As String, color As Drawing.Color)
-        If LblStatus Is Nothing Then Return
-        LblStatus.Text = msg
-        LblStatus.ForeColor = color
+        AppendStatus(msg, color, isTransient:=False)
+    End Sub
+
+    ' Transient event — replaces the previous transient line if one is at the
+    ' tail of the log.  Used for parse feedback that re-fires per keystroke.
+    Private Sub SetTransientStatus(msg As String, color As Drawing.Color)
+        AppendStatus(msg, color, isTransient:=True)
+    End Sub
+
+    Private Sub AppendStatus(msg As String, color As Drawing.Color, isTransient As Boolean)
+        If TxtStatus Is Nothing Then Return
+        Dim line = $"[{DateTime.Now:HH:mm:ss}] {msg}" & Environment.NewLine
+
+        ' Replace the previous transient tail line if one is pending.
+        If _statusLastLineTransient AndAlso _statusLastLineStart <= TxtStatus.TextLength Then
+            TxtStatus.Select(_statusLastLineStart, TxtStatus.TextLength - _statusLastLineStart)
+            TxtStatus.SelectedText = ""
+        End If
+
+        ' Trim from the front if the log is getting huge — keep it bounded so
+        ' a long editing session with rapid parse ticks doesn't grow forever.
+        If TxtStatus.TextLength > STATUS_MAX_CHARS Then
+            Dim trim = TxtStatus.TextLength - (STATUS_MAX_CHARS \ 2)
+            TxtStatus.Select(0, trim)
+            TxtStatus.SelectedText = ""
+        End If
+
+        _statusLastLineStart = TxtStatus.TextLength
+        TxtStatus.SelectionStart = TxtStatus.TextLength
+        TxtStatus.SelectionLength = 0
+        TxtStatus.SelectionColor = color
+        TxtStatus.AppendText(line)
+        TxtStatus.SelectionColor = TxtStatus.ForeColor
+        _statusLastLineTransient = isTransient
+        TxtStatus.SelectionStart = TxtStatus.TextLength
+        TxtStatus.ScrollToCaret()
     End Sub
 
     Protected Overrides Sub OnShown(e As EventArgs)
