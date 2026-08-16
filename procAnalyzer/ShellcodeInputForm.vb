@@ -211,30 +211,38 @@ Public Class ShellcodeInputForm
     Private Sub BtnLoad_Click(sender As Object, e As EventArgs) Handles BtnLoad.Click
         Using ofd As New OpenFileDialog()
             ofd.Title = "Load Shellcode"
-            ofd.Filter = "Binary Files (*.bin)|*.bin|All Files (*.*)|*.*"
+            ofd.Filter = "Shellcode (*.bin;*.asm;*.s)|*.bin;*.asm;*.s|Binary Files (*.bin)|*.bin|NASM Source (*.asm;*.s)|*.asm;*.s|All Files (*.*)|*.*"
             ofd.InitialDirectory = System.IO.Path.GetDirectoryName(Application.ExecutablePath) & "\Includes\shellcode"
             If ofd.ShowDialog(Me) <> DialogResult.OK Then Return
 
-            ' Cap the load up front so a mispicked multi-MB file doesn't lock the
-            ' UI in the hex formatter / Iced disassembler pipeline.
-            Try
-                Dim fi As New FileInfo(ofd.FileName)
-                If fi.Length > MAX_LOAD_BYTES Then
-                    SetStatus($"File too large ({fi.Length:N0} bytes; max {MAX_LOAD_BYTES:N0}).", Drawing.Color.OrangeRed)
-                    Return
-                End If
-            Catch ex As Exception
-                SetStatus($"Cannot stat file: {ex.Message}", Drawing.Color.OrangeRed)
-                Return
-            End Try
+            Dim path = ofd.FileName
+            Dim ext = System.IO.Path.GetExtension(path).ToLowerInvariant()
+            Dim isAsm As Boolean = (ext = ".asm" OrElse ext = ".s")
 
-            Dim data() As Byte
-            Try
-                data = File.ReadAllBytes(ofd.FileName)
-            Catch ex As Exception
-                SetStatus($"Read failed: {ex.Message}", Drawing.Color.OrangeRed)
-                Return
-            End Try
+            Dim data() As Byte = {}
+            If isAsm Then
+                If Not TryAssembleWithNasm(path, data) Then Return
+            Else
+                ' Cap the load up front so a mispicked multi-MB file doesn't lock the
+                ' UI in the hex formatter / Iced disassembler pipeline.
+                Try
+                    Dim fi As New FileInfo(path)
+                    If fi.Length > MAX_LOAD_BYTES Then
+                        SetStatus($"File too large ({fi.Length:N0} bytes; max {MAX_LOAD_BYTES:N0}).", Drawing.Color.OrangeRed)
+                        Return
+                    End If
+                Catch ex As Exception
+                    SetStatus($"Cannot stat file: {ex.Message}", Drawing.Color.OrangeRed)
+                    Return
+                End Try
+
+                Try
+                    data = File.ReadAllBytes(path)
+                Catch ex As Exception
+                    SetStatus($"Read failed: {ex.Message}", Drawing.Color.OrangeRed)
+                    Return
+                End Try
+            End If
 
             ' Format as \xNN\xNN..., 16 bytes per line
             Dim sb As New StringBuilder(data.Length * 5)
@@ -400,6 +408,122 @@ Public Class ShellcodeInputForm
 
         result = bytes
         Return True
+    End Function
+
+    ' ── NASM integration ─────────────────────────────────────────────────────
+    ' Assemble a .asm/.s source with `nasm -f bin` into the raw bytes it emits.
+    ' Returns True on success (data populated).  On failure, logs the reason
+    ' (nasm not found, non-zero exit, timeout, unreadable output) and returns
+    ' False so the caller can bail without a further status message.
+    Private Function TryAssembleWithNasm(asmPath As String, ByRef data() As Byte) As Boolean
+        data = Nothing
+
+        Dim nasm = FindNasmExe()
+        If nasm Is Nothing Then
+            SetStatus("nasm.exe not found. Install NASM (nasm.us), add it to PATH, or drop nasm.exe into Includes\.",
+                      Drawing.Color.OrangeRed)
+            Return False
+        End If
+
+        ' Emit the .bin next to the .asm so it persists as a build artifact
+        ' (same behaviour as running `nasm -f bin foo.asm -o foo.bin` by hand).
+        Dim outPath = System.IO.Path.Combine(
+            System.IO.Path.GetDirectoryName(asmPath),
+            System.IO.Path.GetFileNameWithoutExtension(asmPath) & ".bin")
+
+        Try
+            Dim psi As New Diagnostics.ProcessStartInfo(nasm) With {
+                .UseShellExecute = False,
+                .CreateNoWindow = True,
+                .RedirectStandardError = True,
+                .RedirectStandardOutput = True,
+                .WorkingDirectory = System.IO.Path.GetDirectoryName(asmPath)
+            }
+            psi.ArgumentList.Add("-f")
+            psi.ArgumentList.Add("bin")
+            psi.ArgumentList.Add("-o")
+            psi.ArgumentList.Add(outPath)
+            psi.ArgumentList.Add(asmPath)
+
+            Using p = Diagnostics.Process.Start(psi)
+                If p Is Nothing Then
+                    SetStatus("Failed to launch nasm.exe.", Drawing.Color.OrangeRed)
+                    Return False
+                End If
+                Dim stderrTask = p.StandardError.ReadToEndAsync()
+                Dim stdoutTask = p.StandardOutput.ReadToEndAsync()
+                If Not p.WaitForExit(15000) Then
+                    Try : p.Kill() : Catch : End Try
+                    SetStatus("nasm timed out (>15s).", Drawing.Color.OrangeRed)
+                    Return False
+                End If
+                Dim stderr = stderrTask.Result.Trim()
+                If p.ExitCode <> 0 Then
+                    ' NASM diagnostics on stderr already carry file:line info.
+                    Dim detail = If(String.IsNullOrEmpty(stderr), $"exit {p.ExitCode}", stderr)
+                    SetStatus($"nasm error: {detail}", Drawing.Color.OrangeRed)
+                    Return False
+                End If
+                If Not String.IsNullOrEmpty(stderr) Then
+                    ' Warnings still make it to stderr even on success — surface them.
+                    SetStatus($"nasm: {stderr}", Drawing.Color.DarkGoldenrod)
+                End If
+            End Using
+
+            Dim fi As New FileInfo(outPath)
+            If Not fi.Exists Then
+                SetStatus("nasm produced no output file.", Drawing.Color.OrangeRed)
+                Return False
+            End If
+            If fi.Length > MAX_LOAD_BYTES Then
+                SetStatus($"Assembled output too large ({fi.Length:N0} bytes; max {MAX_LOAD_BYTES:N0}).",
+                          Drawing.Color.OrangeRed)
+                Return False
+            End If
+
+            data = File.ReadAllBytes(outPath)
+            SetStatus($"Assembled → {System.IO.Path.GetFileName(outPath)} ({data.Length:N0} bytes).",
+                      Drawing.Color.SteelBlue)
+            Return True
+
+        Catch ex As Exception
+            SetStatus($"nasm invocation failed: {ex.Message}", Drawing.Color.OrangeRed)
+            Return False
+        End Try
+    End Function
+
+    ' Locate nasm.exe: bundled → PATH → common install locations.
+    Private Shared Function FindNasmExe() As String
+        Dim exeDir = System.IO.Path.GetDirectoryName(Application.ExecutablePath)
+        Dim candidates As New List(Of String) From {
+            System.IO.Path.Combine(exeDir, "Includes", "nasm.exe"),
+            System.IO.Path.Combine(exeDir, "nasm.exe")
+        }
+
+        Dim pathVar = Environment.GetEnvironmentVariable("PATH")
+        If Not String.IsNullOrEmpty(pathVar) Then
+            For Each pathDir In pathVar.Split(System.IO.Path.PathSeparator)
+                If Not String.IsNullOrWhiteSpace(pathDir) Then
+                    Try
+                        candidates.Add(System.IO.Path.Combine(pathDir.Trim(), "nasm.exe"))
+                    Catch
+                    End Try
+                End If
+            Next
+        End If
+
+        Dim pf = Environment.GetEnvironmentVariable("ProgramFiles")
+        Dim pfx86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)")
+        If Not String.IsNullOrEmpty(pf) Then candidates.Add(System.IO.Path.Combine(pf, "NASM", "nasm.exe"))
+        If Not String.IsNullOrEmpty(pfx86) Then candidates.Add(System.IO.Path.Combine(pfx86, "NASM", "nasm.exe"))
+
+        For Each c In candidates
+            Try
+                If File.Exists(c) Then Return c
+            Catch
+            End Try
+        Next
+        Return Nothing
     End Function
 
     ' Persistent event — always appended (loads, inject results, hard errors).
