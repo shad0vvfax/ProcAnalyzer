@@ -21,6 +21,26 @@ Public Class AboutForm
 "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE " &
 "SOFTWARE."
 
+    Private Const Bsd2LicenseText As String =
+"Redistribution and use in source and binary forms, with or without " &
+"modification, are permitted provided that the following conditions are met:" & vbCrLf & vbCrLf &
+"1. Redistributions of source code must retain the above copyright notice, " &
+"this list of conditions and the following disclaimer." & vbCrLf & vbCrLf &
+"2. Redistributions in binary form must reproduce the above copyright notice, " &
+"this list of conditions and the following disclaimer in the documentation " &
+"and/or other materials provided with the distribution." & vbCrLf & vbCrLf &
+"THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS ""AS IS"" " &
+"AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE " &
+"IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE " &
+"ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE " &
+"LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR " &
+"CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF " &
+"SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS " &
+"INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN " &
+"CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) " &
+"ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE " &
+"POSSIBILITY OF SUCH DAMAGES."
+
     Public Sub New()
         Text = "About ProcAnalyzer"
         FormBorderStyle = FormBorderStyle.FixedDialog
@@ -83,8 +103,8 @@ Public Class AboutForm
     Private Shared Function BuildLicensesText() As String
         Dim sb As New Text.StringBuilder()
 
-        sb.AppendLine("ProcAnalyzer uses the following third-party NuGet packages.")
-        sb.AppendLine("Each is distributed under the MIT License, reproduced below.")
+        sb.AppendLine("ProcAnalyzer uses the following third-party components.")
+        sb.AppendLine("License texts are reproduced in full below.")
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("Iced — https://github.com/icedland/iced")
@@ -100,9 +120,22 @@ Public Class AboutForm
         sb.AppendLine("License: MIT")
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine()
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("NASM — Netwide Assembler — https://www.nasm.us/")
+        sb.AppendLine("Bundled as Includes\nasm.exe; invoked by the Shellcode Editor to")
+        sb.AppendLine("assemble .asm sources on demand.")
+        sb.AppendLine("Copyright 1996-present the NASM Authors — All rights reserved.")
+        sb.AppendLine("License: BSD 2-Clause")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine()
         sb.AppendLine("MIT License")
         sb.AppendLine()
         sb.AppendLine(MitLicenseText)
+        sb.AppendLine()
+        sb.AppendLine()
+        sb.AppendLine("BSD 2-Clause License")
+        sb.AppendLine()
+        sb.AppendLine(Bsd2LicenseText)
 
         Return sb.ToString()
     End Function
@@ -126,6 +159,8 @@ Public Class AboutForm
         sb.AppendLine("    license terms. Used for symbol resolution and PDB download.")
         sb.AppendLine("  • libyara64.dll — YARA (BSD 3-Clause), used by the malware scanner.")
         sb.AppendLine("  • phnt headers — Process Hacker Native API headers (MIT).")
+        sb.AppendLine("  • nasm.exe — Netwide Assembler (BSD 2-Clause), invoked by the")
+        sb.AppendLine("    Shellcode Editor to assemble .asm sources on demand.")
         sb.AppendLine()
         sb.AppendLine("Microsoft tooling and SDK components remain the property of")
         sb.AppendLine("Microsoft Corporation and are subject to their respective license")
