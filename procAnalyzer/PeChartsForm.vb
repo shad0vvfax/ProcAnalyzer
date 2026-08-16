@@ -9,11 +9,8 @@ Imports System.Windows.Forms.DataVisualization.Charting
 '                     virtual size, with per-section entropy plotted on a
 '                     secondary axis, plus a detail grid underneath.
 '
-' This used to be a tab on Form4 (the hex editor). It's been split out here
-' because it's PE-specific (sections, entropy-per-section) rather than a
-' generic hex-editing concern, and is now reachable from Form2's "PEInfo"
-' context menu instead — any PE Info view, not just ones opened in the hex
-' editor, can get a chart.
+' Reachable from Form2's "PEInfo" context menu — any PE Info view can get a
+' chart.
 '
 ' No separate Designer.vb — built entirely in code, same approach as
 ' HexEditDialog in Form4.vb.

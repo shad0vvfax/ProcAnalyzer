@@ -111,9 +111,9 @@ Public Module PeInspector
     End Interface
 
     ' Caps how many entries of a list are expanded into individual rows before
-    ' the rest are collapsed into a single "<truncated>" row. Mirrors the limit
-    ' the old reflection-based walker used to protect the grid from huge tables
-    ' (thousands of imports/exports/resources in some packed or .NET binaries).
+    ' the rest are collapsed into a single "<truncated>" row. Protects the grid
+    ' from huge tables (thousands of imports/exports/resources in some packed
+    ' or .NET binaries).
     Private Const MaxDisplayCollectionItems As Integer = 128
 
     ' Expands a list of model objects into rows, one item at a time, via their
@@ -1216,8 +1216,7 @@ Public Module PeInspector
             rows.Add({$"{prefix}.Entropy", Entropy.ToString("F3")})
             ' PointerToRelocations/PointerToLinenumbers/NumberOfRelocations/
             ' NumberOfLinenumbers are legacy COFF object-file fields that are
-            ' always zero in image files — intentionally omitted, same as the
-            ' old reflection walker's noise filter used to do by name-matching.
+            ' always zero in image files — intentionally omitted.
         End Sub
     End Class
 
@@ -5462,14 +5461,11 @@ Public Module PeInspector
                 ' past the jmp in that last case silently re-decodes and
                 ' duplicates already-emitted code.
                 '
-                ' This used to be gated by IsLikelyTailJumpTermination, which
-                ' only stopped for a jmp crossing into a different section or
-                ' resolving to an IAT import. That's too narrow: a same-section
-                ' jmp is just as terminal as a cross-section one — neither
-                ' falls through. The conditional-jump case (Jcc) is unaffected
-                ' here; only a plain "jmp" stops the sweep, since a Jcc's
-                ' fall-through side IS real, reachable code that must continue
-                ' to be decoded.
+                ' A same-section jmp is just as terminal as a cross-section
+                ' one — neither falls through — so any unconditional jmp
+                ' stops the sweep. The conditional-jump case (Jcc) is
+                ' unaffected: its fall-through side IS real, reachable code
+                ' that must continue to be decoded.
                 If isJmp Then
                     AppUtils.DebugLog($"Stopping at unconditional JMP at RVA 0x{instr.IP:X} (function boundary — jmp never falls through).", debugAction)
                     Exit Do
@@ -6167,20 +6163,18 @@ Public Module PeInspector
     ' =========================================================
     ' Cached-instruction call-graph walk
     '
-    ' BuildModuleCallGraph used to call DisassembleFunctionAtRva for every
-    ' candidate function, which re-decodes the bytes from scratch and
-    ' re-runs every branch/import resolution call even when the caller
-    ' already has a complete, already-resolved linear disassembly of the
-    ' section those functions live in (e.g. the whole-.text sweep done by
-    ' DisassembleDotText before it builds the graph). These three functions
-    ' replay the exact same function-boundary stop rules and follow-up
-    ' passes as DisassembleFunctionAtRvaInternal, but by walking an index
-    ' into the already-decoded list instead of decoding anything — so a
-    ' node already covered by the cache costs array lookups, not a second
-    ' full Iced decode + resolve pass. Anything not covered by the cache
-    ' (different section, or a byte offset that wasn't a decoded
-    ' instruction boundary in it) transparently falls back to a fresh
-    ' decode, so correctness doesn't depend on the cache being complete.
+    ' When the caller already has a complete, already-resolved linear
+    ' disassembly of the section a candidate function lives in (e.g. the
+    ' whole-.text sweep done by DisassembleDotText before it builds the
+    ' graph), these three functions replay the exact same function-boundary
+    ' stop rules and follow-up passes as DisassembleFunctionAtRvaInternal,
+    ' but by walking an index into the already-decoded list instead of
+    ' decoding anything — so a node already covered by the cache costs
+    ' array lookups, not a full Iced decode + resolve pass. Anything not
+    ' covered by the cache (different section, or a byte offset that wasn't
+    ' a decoded instruction boundary in it) transparently falls back to a
+    ' fresh decode, so correctness doesn't depend on the cache being
+    ' complete.
     ' =========================================================
 
     ' Entry point for one call-graph node: fresh `visited` set per node,

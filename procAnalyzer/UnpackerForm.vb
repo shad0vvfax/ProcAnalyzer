@@ -128,9 +128,7 @@ Public Class UnpackerForm
         Const BtnGap As Integer = 6
 
         ' Uniform button height across every OEP action row + the terminal
-        ' Dump/Rebuild row.  Previously Auto-catch OEP/HW-BP-at-OEP were 28,
-        ' Dump/Rebuild were 32, and the Arm/Disarm/Re-arm row was default
-        ' (~23) — visually inconsistent and made the layout look scattered.
+        ' Dump/Rebuild row, so the layout doesn't look scattered.
         Const BtnH As Integer = 28
 
         _btnReArm = New Button() With {

@@ -35,9 +35,8 @@ Imports System.Diagnostics
 ' emits a compile-time SNIPPET_ASSERT_FITS(Result) check so a Result
 ' struct that's still too big fails to compile instead of overflowing
 ' into adjacent remote memory at runtime.
-' SKETCH STATUS — CompileSnippet's stdout/stderr capture still has the
-' synchronous-read simplification noted in every earlier version of this
-' file: fine for typically-small diagnostic output, not the fully
+' KNOWN LIMITATION — CompileSnippet's stdout/stderr capture uses synchronous
+' reads: fine for typically-small diagnostic output, not the fully
 ' deadlock-safe version for large output.
 Public Module CompileAndRun
 
@@ -455,9 +454,9 @@ Public Module CompileAndRun
         Const OutBufSize As UInteger = 65536UI   ' must match SNIPPET_OUTBUF_SIZE in SnippetContract.h
 
         ' Every snippet has the same entry point: Run(void* outBuf).  Manual-
-        ' mapped export resolution is the snippet's own job now (via
-        ' SnippetManualMap.h) — the host no longer passes runtime state that
-        ' depends on the caller's UI selection, so a loaded snippet behaves
+        ' mapped export resolution is the snippet's own job (via
+        ' SnippetManualMap.h) — the host passes no runtime state that depends
+        ' on the caller's UI selection, so a loaded snippet behaves
         ' identically regardless of what's highlighted in the functions list.
         Const exportName As String = "Run"
 

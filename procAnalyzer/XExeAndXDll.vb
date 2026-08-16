@@ -2990,9 +2990,10 @@ Public Module XExeAndXDll
             ' "call r11" fires with RSP 16-aligned. Both invariants must hold together:
             '   after ret: RSP = newRSP + 8, so newRSP = origRSP - 8 (unconditional).
             '   before call r11: RSP ≡ 0 mod 16, so rspAdj mod 16 = (8 - (newRSP mod 16)) mod 16.
-            ' The old code adjusted newRSP by an extra -8 when origRSP mod 16 = 8 to force
-            ' entry alignment, but that left RSP off by 8 after the stub returned — the
-            ' thread then resumed with a wrong stack pointer and crashed on the next ret.
+            ' Do NOT adjust newRSP with an extra -8 to force entry alignment: newRSP is
+            ' fixed by the RET invariant, so any extra tweak leaves RSP off by 8 after
+            ' the stub returns and the thread crashes on the next ret. Alignment must
+            ' be achieved via rspAdj instead.
             If SuspendThread(hThread) = UInteger.MaxValue Then
                 Return InjectionResult.Fail("SuspendThread failed.", Marshal.GetLastWin32Error())
             End If
@@ -4853,9 +4854,10 @@ Public Module XExeAndXDll
                                  StringComparer.Ordinal).ToArray()
     End Function
 
-    ' Wraps GetDllExportedFunctions with a friendly name for callers that used
-    ' the old ValidateDllStructure + GetDllExportedFunctionsFormatted pattern.
-    ' Validation is now handled inside ParsePe; the sort is built into GetDllExportedFunctions.
+    ' Public entry point: validation happens inside ParsePe; the sort is
+    ' built into GetDllExportedFunctions. This wrapper adds a friendly name
+    ' plus exception-to-empty conversion for callers that don't want to
+    ' handle parse failures.
     Public Function GetDllExportedFunctionsFormatted(dllPath As String, Optional debugAction As Action(Of String) = Nothing) As String()
         Try
             AppUtils.DebugLog($"Starting export parsing for DLL: {dllPath}", debugAction)
@@ -4994,15 +4996,6 @@ Public Module XExeAndXDll
     ' ResolveTypeTree / TryResolveTypeTreeByName and consumed by
     ' SnippetTemplateBuilder.vb for idiom matching and member-name hints in
     ' auto-generated snippets.
-    '
-    ' This used to also feed a generic struct-packing engine
-    ' (BuildGenericZeroedSpec / TryBuildGenericNestedSpec) for the
-    ' per-parameter UI's nested_ptr dispatch, and the ~35 hand-written
-    ' BuildXxxSpec functions before that. Both are gone now — the Snippet
-    ' tab compiles real C against real headers instead, so nothing builds
-    ' packable byte structures from this model anymore. Only the model
-    ' itself (NativeNodeKind / NativeTypeNode / NativeTypeMember below)
-    ' is still needed.
 
     Public Enum NativeNodeKind
         BaseScalar

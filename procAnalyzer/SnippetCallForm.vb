@@ -56,9 +56,8 @@ Public Class SnippetCallForm
         Public Property FunctionLabel As String = ""
         Public Property FormattedReturn As String = ""
         Public Property Succeeded As Boolean
-        ' Replaces the old per-field ParamValues dictionary: the entire
-        ' snippet source is what gets replayed/saved/loaded now, since
-        ' there's no longer a fixed set of named fields to snapshot.
+        ' The entire snippet source is what gets replayed/saved/loaded —
+        ' there's no fixed set of named fields to snapshot.
         Public Property SnippetSource As String = ""
         ' Source extension the editor was populated from — drives the temp
         ' file's extension in CallWithSnippetAsync so cl.exe picks C vs C++
@@ -102,11 +101,10 @@ Public Class SnippetCallForm
     ' =========================================================================
     ' Snippet save / load
     ' =========================================================================
-    ' Replaces the old per-field ".params" INI dump — there's nothing left to
-    ' enumerate field-by-field, so this just persists whatever C source is
-    ' currently in the editor. Plain .c files, so they're also directly
-    ' usable outside this tool (hand it to tcc.exe yourself, diff it, put it
-    ' in source control next to the real target you're reversing, etc).
+    ' Persists whatever C source is currently in the editor as a plain .c
+    ' file, so it's also directly usable outside this tool (hand it to
+    ' tcc.exe yourself, diff it, put it in source control next to the real
+    ' target you're reversing, etc).
 
     ' Maps a filename's extension to one cl.exe understands as C or C++.
     ' Anything unrecognized (blank, ".txt", weird casing) falls back to ".cpp"
@@ -368,9 +366,7 @@ Public Class SnippetCallForm
 
     ' Populates PanelResolvedParams with a single C-source editor pre-filled
     ' by SnippetTemplateBuilder from ResolvedParameters, plus a toolbar to
-    ' regenerate it. Replaces the old per-parameter control-building pass —
-    ' there's no longer a fixed set of rows to lay out; this just needs to
-    ' show one text editor and let the compiler do the rest.
+    ' regenerate it.
     Private Sub BuildSnippetTab()
         PanelResolvedParams.Controls.Clear()
         PanelResolvedParams.AutoScroll = False   ' the TextBox handles its own scrolling
@@ -784,7 +780,7 @@ Public Class SnippetCallForm
 
             ' Pre-check against runningValue in additive mode (so previously
             ' configured groups stay reflected as you browse), or against the
-            ' original field value in non-additive mode (matching old behaviour).
+            ' original field value in non-additive mode.
             Dim checkAgainst As Long = If(chkAdditive.Checked, runningValue, current)
             For Each f In grp.Entries
                 Dim item As New FlagItem With {

@@ -8,8 +8,8 @@ Imports System.Threading
 Public Module SymbolResolver
 
     ' ── Includes\ folder ───────────────────────────────────────────────
-    ' Computed once from the entry-assembly location.  All file/folder lookups
-    ' that previously searched the application root now search here first.
+    ' Computed once from the entry-assembly location.  All bundled-file
+    ' lookups (dbghelp, symsrv, symbol cache, etc.) are rooted here.
     Private ReadOnly Property IncludesDir As String
         Get
             Dim exeDir = Path.GetDirectoryName(System.Reflection.Assembly.GetEntryAssembly()?.Location)
@@ -2372,9 +2372,7 @@ Public Module SymbolResolver
         EnsureCaches(debugAction)
 
         ' Share the same on-disk PDB cache as ResolveFunctionParameters so a
-        ' download by one code path benefits every other one.  Previously this
-        ' used Path.GetTempPath()\ProcAnalyzer_SymCache, which was completely
-        ' separate — every LookupSymbolRva call re-downloaded from Microsoft.
+        ' download by one code path benefits every other one.
         Dim symbolCachePath = Path.Combine(IncludesDir, "symbols")
         Try
             If Not Directory.Exists(symbolCachePath) Then Directory.CreateDirectory(symbolCachePath)

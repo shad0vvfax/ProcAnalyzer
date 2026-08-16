@@ -2591,9 +2591,8 @@ Public Module HandleEnumerator
             AppUtils.DebugLog($"[Handles] Total system handles: {totalHandleCount}", debugAction)
 
             ' ── STEP 4 (single pass): collect handle metadata for the target PID ─
-            ' The old code did two passes: one to count (to pre-size the list) and one
-            ' to collect. The count pass walked the entire system handle table twice.
-            ' Now we do one pass with a reasonably-sized initial capacity.
+            ' Single pass with a reasonably-sized initial capacity — avoids a
+            ' separate count pass over the entire system handle table.
             Dim handleList As New List(Of HandleData)(512)
             Dim parseFailures As Integer = 0
             Const MaxParseFailures As Integer = 8

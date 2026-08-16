@@ -160,10 +160,10 @@ Public Class HexEditorForm
             .Columns("Offset").DividerWidth = 1
             .Columns($"Byte{BytesPerRow - 1}").DividerWidth = 1
 
-            ' We no longer rely on the grid's own selection model for the
-            ' highlight (see DataGridView1_CellPainting) — only for click/drag
-            ' hit-testing — so disable its native multi-cell rectangle select
-            ' to avoid two competing visuals.
+            ' The highlight is painted by DataGridView1_CellPainting; the grid's
+            ' own selection model is used only for click/drag hit-testing.
+            ' Disable native multi-cell rectangle select to avoid two competing
+            ' visuals.
             .SelectionMode = DataGridViewSelectionMode.CellSelect
             .MultiSelect = False
 
@@ -630,11 +630,6 @@ End Class
 ' Shown as one multi-line TextBox of space-separated hex pairs, pre-filled
 ' with the current bytes. The byte count may be changed by adding/removing
 ' pairs. On OK, the parsed bytes are exposed via EditedBytes.
-'
-' This used to show one TextBox per selected row (selection was whole-row
-' only). Now that Form4 tracks a continuous byte range instead of whole rows,
-' a single textbox is simpler and more natural — there's no row structure
-' left to mirror.
 ' ---------------------------------------------------------------------------
 Public Class HexEditDialog
     Inherits Form
