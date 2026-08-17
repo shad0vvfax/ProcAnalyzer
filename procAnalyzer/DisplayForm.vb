@@ -595,7 +595,6 @@ Public Class DisplayForm
             For Each rule In fileInfo.Rules
                 faResults &= $"{rule.AceType,-6} {rule.AccountName,-30} {rule.FriendlySummary} ({rule.AccessMaskHex})" & vbCrLf
             Next
-            AppUtils.Log("[GetFileAccessInfo results]" & vbCrLf & faResults)
             ShowValuePreviewPopup($"File Access Info — {fileInfo.FilePath}", faResults)
         Else
             AppUtils.Log($"[-] GetFileAccessInfo failed: {fileInfo.ErrorMessage}")
