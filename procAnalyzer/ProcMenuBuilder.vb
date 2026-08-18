@@ -115,6 +115,11 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Job / Container / PPL", Nothing, AddressOf OnViewSecurity)
         m.DropDownItems.Add("Process Mitigations", Nothing, AddressOf OnViewMitigations)
         m.DropDownItems.Add(New ToolStripSeparator())
+        m.DropDownItems.Add("PEB LDR Walk (vs. Toolhelp)", Nothing, AddressOf OnPebLdrWalk)
+        m.DropDownItems.Add("AMSI / ETW-TI Patch Scan", Nothing, AddressOf OnAmsiEtwPatch)
+        m.DropDownItems.Add("Anti-Debug Technique Scan", Nothing, AddressOf OnAntiDebug)
+        m.DropDownItems.Add("Sleep-Obfuscation Detector", Nothing, AddressOf OnSleepObf)
+        m.DropDownItems.Add(New ToolStripSeparator())
         m.DropDownItems.Add("Vectored Exception Handlers", Nothing, AddressOf OnVeh)
         m.DropDownItems.Add("SEH Function Tables", Nothing, AddressOf OnSehTables)
         m.DropDownItems.Add("Syscalls (SSN Table)", Nothing, AddressOf OnViewSyscalls)
@@ -307,6 +312,30 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ProcessActions.ShowSyscallViewer(pid, Owner)
+    End Sub
+
+    Private Sub OnPebLdrWalk(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewPebLdrWalk(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnAmsiEtwPatch(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewAmsiEtwPatchScan(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnAntiDebug(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewAntiDebugScan(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnSleepObf(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewSleepObfuscationScan(pid).FireAndForget()
     End Sub
 
     Private Sub OnModuleIntegrity(sender As Object, e As EventArgs)

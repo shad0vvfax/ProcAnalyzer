@@ -4480,6 +4480,20 @@ Public Module HandleEnumerator
     Private Function PrintWindow(hWnd As IntPtr, hdcBlt As IntPtr, nFlags As UInteger) As Boolean
     End Function
 
+    ' WM_SETTEXT is the cross-process-safe way to rename a window: SetWindowTextW
+    ' bails for windows owned by another process, but the WM_SETTEXT path is
+    ' handled by win32k which marshals the string into the target's address
+    ' space itself.  IsWindow() gates on stale HWNDs and the return of
+    ' SendMessage is either the app's own WM_SETTEXT reply (TRUE on success)
+    ' or 0 if the target refused.
+    <DllImport("user32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function SendMessageW(hWnd As IntPtr, Msg As UInteger, wParam As IntPtr, lParam As String) As IntPtr
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function IsWindow(hWnd As IntPtr) As Boolean
+    End Function
+
     Private Delegate Function EnumWindowsProc(hWnd As IntPtr, lParam As IntPtr) As Boolean
 
     <StructLayout(LayoutKind.Sequential)>
@@ -4574,6 +4588,21 @@ Public Module HandleEnumerator
         Const WM_CLOSE As UInteger = &H10UI
         If Not PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero) Then
             Return $"PostMessage failed (err {Marshal.GetLastWin32Error()})"
+        End If
+        Return ""
+    End Function
+
+    Public Function SetWindowTitle(hwndHex As String, newTitle As String) As String
+        Dim hWnd = ParseHwnd(hwndHex)
+        If hWnd = IntPtr.Zero Then Return $"Could not parse HWND: {hwndHex}"
+        If Not IsWindow(hWnd) Then Return "Window no longer exists."
+        Const WM_SETTEXT As UInteger = &HCUI
+        Marshal.SetLastSystemError(0)
+        Dim rc = SendMessageW(hWnd, WM_SETTEXT, IntPtr.Zero, If(newTitle, ""))
+        If rc = IntPtr.Zero Then
+            Dim err = Marshal.GetLastWin32Error()
+            If err <> 0 Then Return $"WM_SETTEXT failed (err {err})"
+            Return "WM_SETTEXT was rejected by the target window."
         End If
         Return ""
     End Function

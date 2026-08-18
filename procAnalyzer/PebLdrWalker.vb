@@ -1,0 +1,465 @@
+Option Strict Off
+Option Infer On
+
+Imports System.Runtime.InteropServices
+Imports System.Text
+
+' Walks PEB → Ldr → InLoadOrder/InMemoryOrder/InInitializationOrder module
+' lists in the target and cross-checks against CreateToolhelp32Snapshot,
+' which is the loader-owned view of the same data.  Modules present in
+' one source but missing from another are flagged — the classic tell for
+' rootkit / manual-mapper unlink tricks:
+'
+'   • Manual-mapped DLLs never enter any of the three PEB lists (they're
+'     just RX private memory with a valid PE header).  They also don't
+'     show in Toolhelp.  Those get picked up by the memory-region /
+'     module-integrity scanners, not here.
+'
+'   • Classic "unlink from PEB.Ldr" rootkits remove the module from one
+'     or more of the three lists, hoping tools only check the one they
+'     don't cover.  Any list-inconsistency row here is worth attention.
+'
+'   • Toolhelp32 walks the loader's private state and can occasionally
+'     see modules the PEB lists don't (transient LoadLibrary/FreeLibrary
+'     racing the walk).  These normally reconcile on re-scan.
+'
+' Only x64 hosts and x64 targets are supported.  A WOW64 target's real
+' Ldr sits behind PEB32, and we don't have a WOW64-safe reader in this
+' build; the walker reports IsWow64 so the caller can surface a message.
+Public Module PebLdrWalker
+
+    Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
+    Private Const PROCESS_VM_READ As UInteger = &H10UI
+    Private Const ProcessBasicInformation As Integer = 0
+
+    ' x64 layouts (stable since Vista; the fields we touch never move).
+    Private Const PEB_ImageBaseAddress_x64 As Integer = &H10
+    Private Const PEB_Ldr_x64 As Integer = &H18
+    Private Const PEB_LDR_InLoadOrderModuleList_x64 As Integer = &H10
+    Private Const PEB_LDR_InMemoryOrderModuleList_x64 As Integer = &H20
+    Private Const PEB_LDR_InInitializationOrderModuleList_x64 As Integer = &H30
+
+    ' LDR_DATA_TABLE_ENTRY offsets on x64
+    Private Const LDR_InLoadOrderLinks As Integer = &H0
+    Private Const LDR_InMemoryOrderLinks As Integer = &H10
+    Private Const LDR_InInitOrderLinks As Integer = &H20
+    Private Const LDR_DllBase As Integer = &H30
+    Private Const LDR_EntryPoint As Integer = &H38
+    Private Const LDR_SizeOfImage As Integer = &H40
+    Private Const LDR_FullDllName As Integer = &H48
+    Private Const LDR_BaseDllName As Integer = &H58
+
+    ' Safety cap — real processes rarely exceed 300 loaded modules; if
+    ' the walk goes past this we're chasing a corrupted or hostile list.
+    Private Const MaxListWalk As Integer = 4096
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure PROCESS_BASIC_INFO
+        Public ExitStatus As IntPtr
+        Public PebBaseAddress As IntPtr
+        Public AffinityMask As IntPtr
+        Public BasePriority As IntPtr
+        Public UniqueProcessId As IntPtr
+        Public InheritedFromUniqueProcessId As IntPtr
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure MODULEENTRY32W
+        Public dwSize As UInteger
+        Public th32ModuleID As UInteger
+        Public th32ProcessID As UInteger
+        Public GlblcntUsage As UInteger
+        Public ProccntUsage As UInteger
+        Public modBaseAddr As IntPtr
+        Public modBaseSize As UInteger
+        Public hModule As IntPtr
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=256)>
+        Public szModule As String
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=260)>
+        Public szExePath As String
+    End Structure
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function OpenProcess(access As UInteger, inherit As Boolean, pid As UInteger) As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll")>
+    Private Function CloseHandle(h As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function ReadProcessMemory(hProc As IntPtr, baseAddr As IntPtr, buffer As Byte(), size As IntPtr, ByRef bytesRead As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function IsWow64Process(hProc As IntPtr, ByRef wow64Process As Boolean) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function CreateToolhelp32Snapshot(dwFlags As UInteger, th32ProcessID As UInteger) As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="Module32FirstW", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function Module32FirstW(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32W) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="Module32NextW", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function Module32NextW(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32W) As Boolean
+    End Function
+
+    ' psapi EnumProcessModulesEx works for packaged / AppContainer targets
+    ' where Toolhelp32 refuses; we fall back to it when Toolhelp comes
+    ' back empty.  GetModuleFileNameExW resolves each module's path.
+    Private Const LIST_MODULES_ALL As UInteger = &H3UI
+
+    <DllImport("psapi.dll", SetLastError:=True)>
+    Private Function EnumProcessModulesEx(hProc As IntPtr, lphModule As IntPtr(), cb As UInteger, ByRef lpcbNeeded As UInteger, filterFlag As UInteger) As Boolean
+    End Function
+
+    <DllImport("psapi.dll", CharSet:=CharSet.Unicode, SetLastError:=True, EntryPoint:="GetModuleFileNameExW")>
+    Private Function GetModuleFileNameExW(hProc As IntPtr, hModule As IntPtr, lpFilename As System.Text.StringBuilder, nSize As UInteger) As UInteger
+    End Function
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure MODULEINFO
+        Public lpBaseOfDll As IntPtr
+        Public SizeOfImage As UInteger
+        Public EntryPoint As IntPtr
+    End Structure
+
+    <DllImport("psapi.dll", SetLastError:=True)>
+    Private Function GetModuleInformation(hProc As IntPtr, hModule As IntPtr, ByRef lpmodinfo As MODULEINFO, cb As UInteger) As Boolean
+    End Function
+
+    <DllImport("ntdll.dll")>
+    Private Function NtQueryInformationProcess(hProc As IntPtr, infoClass As Integer, ByRef info As PROCESS_BASIC_INFO, infoLen As Integer, ByRef returnLen As Integer) As Integer
+    End Function
+
+    Private Const INVALID_HANDLE_VALUE As Long = -1
+    Private Const TH32CS_SNAPMODULE As UInteger = &H8UI
+    Private Const TH32CS_SNAPMODULE32 As UInteger = &H10UI
+
+    Public Class LdrEntry
+        Public Property BaseAddress As ULong
+        Public Property Size As UInteger
+        Public Property EntryPoint As ULong
+        Public Property BaseName As String = ""
+        Public Property FullName As String = ""
+        Public Property InLoadOrder As Boolean
+        Public Property InMemoryOrder As Boolean
+        Public Property InInitOrder As Boolean
+        Public Property InToolhelp As Boolean
+        ' Set on the module whose base equals PEB.ImageBaseAddress.
+        ' The main EXE is legitimately absent from InInitializationOrder
+        ' (that list only contains modules whose DllMain ran for
+        ' DLL_PROCESS_ATTACH — the EXE has an entry point, not a DllMain).
+        ' Callers exempt it from the "missing from InInit" check.
+        Public Property IsMainExecutable As Boolean
+    End Class
+
+    Public Class Result
+        Public Property Entries As New List(Of LdrEntry)
+        Public Property ErrorMessage As String = ""
+        Public Property IsWow64 As Boolean
+        ' Per-source availability.  A source that failed (typically
+        ' Toolhelp on a SYSTEM / PPL target when we're not elevated) is
+        ' excluded from the Suspicious check so we don't flag every row
+        ' as "missing from Toolhelp" when in reality we just couldn't
+        ' query it.
+        Public Property LoadOrderAvailable As Boolean = True
+        Public Property MemoryOrderAvailable As Boolean = True
+        Public Property InitOrderAvailable As Boolean = True
+        Public Property ToolhelpAvailable As Boolean = True
+
+        ' Suspicious = missing from at least one *available* source AND
+        ' present in at least one other.  If only one source succeeded
+        ' at all, we can't reason about missingness — nothing is flagged.
+        '
+        ' Exemption: the main EXE is expected to be absent from
+        ' InInitializationOrder, so we skip that list when scoring it.
+        Public Function IsSuspicious(e As LdrEntry) As Boolean
+            Dim present As New List(Of Boolean)
+            If LoadOrderAvailable Then present.Add(e.InLoadOrder)
+            If MemoryOrderAvailable Then present.Add(e.InMemoryOrder)
+            If InitOrderAvailable AndAlso Not e.IsMainExecutable Then present.Add(e.InInitOrder)
+            If ToolhelpAvailable Then present.Add(e.InToolhelp)
+            If present.Count < 2 Then Return False
+            Return present.Any(Function(b) b) AndAlso present.Any(Function(b) Not b)
+        End Function
+    End Class
+
+    Public Function Walk(pid As Integer) As Result
+        Dim r As New Result
+        If pid <= 0 Then
+            r.ErrorMessage = "Invalid PID."
+            Return r
+        End If
+
+        Dim h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        If h = IntPtr.Zero Then
+            r.ErrorMessage = $"OpenProcess Win32 error {Marshal.GetLastWin32Error()}"
+            Return r
+        End If
+
+        Try
+            Dim isWow As Boolean = False
+            IsWow64Process(h, isWow)
+            r.IsWow64 = isWow
+            If isWow Then
+                r.ErrorMessage = "WOW64 targets not supported in this build."
+                Return r
+            End If
+
+            ' Merge everything into a single dictionary keyed by base
+            ' address — that's the only field guaranteed identical across
+            ' Toolhelp and all three LDR list walks.
+            Dim byBase As New Dictionary(Of ULong, LdrEntry)()
+
+            r.LoadOrderAvailable = WalkOneLdrList(h, pid, byBase,
+                           listOffsetInPebLdr:=PEB_LDR_InLoadOrderModuleList_x64,
+                           linkOffsetInEntry:=LDR_InLoadOrderLinks,
+                           mark:=Sub(ent) ent.InLoadOrder = True,
+                           err:=r)
+            r.MemoryOrderAvailable = WalkOneLdrList(h, pid, byBase,
+                           listOffsetInPebLdr:=PEB_LDR_InMemoryOrderModuleList_x64,
+                           linkOffsetInEntry:=LDR_InMemoryOrderLinks,
+                           mark:=Sub(ent) ent.InMemoryOrder = True,
+                           err:=r)
+            r.InitOrderAvailable = WalkOneLdrList(h, pid, byBase,
+                           listOffsetInPebLdr:=PEB_LDR_InInitializationOrderModuleList_x64,
+                           linkOffsetInEntry:=LDR_InInitOrderLinks,
+                           mark:=Sub(ent) ent.InInitOrder = True,
+                           err:=r)
+
+            r.ToolhelpAvailable = MergeExternalModules(h, pid, byBase)
+
+            ' Tag the main executable so the suspicious-check can exempt
+            ' its expected InInitOrder absence.  PEB.ImageBaseAddress is
+            ' authoritative and doesn't depend on the InLoadOrder walk
+            ' having reached the first entry.
+            Dim imageBase = ResolveImageBase(h)
+            If imageBase <> 0UL Then
+                Dim mainEnt As LdrEntry = Nothing
+                If byBase.TryGetValue(imageBase, mainEnt) Then mainEnt.IsMainExecutable = True
+            End If
+
+            r.Entries = byBase.Values.OrderBy(Function(e) e.BaseAddress).ToList()
+            Return r
+        Catch ex As Exception
+            r.ErrorMessage = $"Exception: {ex.Message}"
+            Return r
+        Finally
+            CloseHandle(h)
+        End Try
+    End Function
+
+    ' Walks a single LDR list (the caller picks which of the three by
+    ' passing the right offset into PEB_LDR_DATA and the corresponding
+    ' LIST_ENTRY offset inside LDR_DATA_TABLE_ENTRY).  Each entry gets
+    ' upserted into byBase; the caller's `mark` delegate flips the
+    ' per-list bit on the merged record.
+    ' Returns True when the walk actually reached the LDR list.  A False
+    ' return means the source is unavailable for this target and callers
+    ' should NOT treat "no entries came from this walker" as evidence
+    ' that any given module was unlinked.
+    Private Function WalkOneLdrList(h As IntPtr, pid As Integer,
+                                byBase As Dictionary(Of ULong, LdrEntry),
+                                listOffsetInPebLdr As Integer,
+                                linkOffsetInEntry As Integer,
+                                mark As Action(Of LdrEntry),
+                                err As Result) As Boolean
+        Dim pbi As New PROCESS_BASIC_INFO()
+        Dim retLen As Integer = 0
+        Dim status = NtQueryInformationProcess(h, ProcessBasicInformation, pbi,
+                                               Marshal.SizeOf(Of PROCESS_BASIC_INFO)(), retLen)
+        If status < 0 OrElse pbi.PebBaseAddress = IntPtr.Zero Then
+            If String.IsNullOrEmpty(err.ErrorMessage) Then
+                err.ErrorMessage = $"NtQueryInformationProcess status 0x{status:X8}"
+            End If
+            Return False
+        End If
+
+        Dim pebLdr = ReadPtr(h, IntPtr.Add(pbi.PebBaseAddress, PEB_Ldr_x64))
+        If pebLdr = IntPtr.Zero Then Return False
+
+        ' The head LIST_ENTRY sits inside PEB_LDR_DATA.  Flink initially
+        ' points to the first module entry; the entry list is a circular
+        ' doubly-linked list, so we stop when we come back to head.
+        Dim listHead As IntPtr = IntPtr.Add(pebLdr, listOffsetInPebLdr)
+        Dim first = ReadPtr(h, listHead)
+        Dim cursor = first
+        Dim safety = 0
+
+        Do While cursor <> IntPtr.Zero AndAlso cursor <> listHead
+            safety += 1
+            If safety > MaxListWalk Then
+                If String.IsNullOrEmpty(err.ErrorMessage) Then
+                    err.ErrorMessage = "LDR list walk exceeded safety cap — list may be corrupted."
+                End If
+                Exit Do
+            End If
+
+            ' cursor points at the LIST_ENTRY field embedded inside the
+            ' LDR_DATA_TABLE_ENTRY struct; back up to the struct base.
+            Dim ldrEntryAddr As IntPtr = IntPtr.Subtract(cursor, linkOffsetInEntry)
+            Dim dllBase = ReadPtr(h, IntPtr.Add(ldrEntryAddr, LDR_DllBase))
+            Dim entryPoint = ReadPtr(h, IntPtr.Add(ldrEntryAddr, LDR_EntryPoint))
+            Dim size = ReadUInt32(h, IntPtr.Add(ldrEntryAddr, LDR_SizeOfImage))
+            Dim fullName = ReadUnicodeString(h, IntPtr.Add(ldrEntryAddr, LDR_FullDllName))
+            Dim baseName = ReadUnicodeString(h, IntPtr.Add(ldrEntryAddr, LDR_BaseDllName))
+
+            Dim baseAddr = CULng(dllBase.ToInt64())
+            If baseAddr <> 0UL Then
+                Dim ent As LdrEntry = Nothing
+                If Not byBase.TryGetValue(baseAddr, ent) Then
+                    ent = New LdrEntry With {
+                        .BaseAddress = baseAddr,
+                        .Size = size,
+                        .EntryPoint = CULng(entryPoint.ToInt64()),
+                        .BaseName = baseName,
+                        .FullName = fullName
+                    }
+                    byBase(baseAddr) = ent
+                Else
+                    ' Later walkers may fill in fields the first walker
+                    ' saw as blank (unusual, but harmless).
+                    If ent.Size = 0 Then ent.Size = size
+                    If ent.EntryPoint = 0 Then ent.EntryPoint = CULng(entryPoint.ToInt64())
+                    If String.IsNullOrEmpty(ent.BaseName) Then ent.BaseName = baseName
+                    If String.IsNullOrEmpty(ent.FullName) Then ent.FullName = fullName
+                End If
+                mark(ent)
+            End If
+
+            cursor = ReadPtr(h, cursor)   ' Flink of the current LIST_ENTRY
+        Loop
+        Return True
+    End Function
+
+    ' External module enumeration — Toolhelp32 first, then psapi
+    ' (EnumProcessModulesEx) as a fallback.  Toolhelp fails on some
+    ' packaged / AppContainer / protected targets even from an elevated
+    ' + SeDebug caller; psapi typically still works there because it
+    ' walks the loader tables through the already-opened process handle
+    ' rather than doing its own snapshot ioctl.
+    Private Function MergeExternalModules(hProc As IntPtr, pid As Integer, byBase As Dictionary(Of ULong, LdrEntry)) As Boolean
+        If TryMergeToolhelp(pid, byBase) Then Return True
+        Return TryMergePsapi(hProc, byBase)
+    End Function
+
+    Private Function TryMergeToolhelp(pid As Integer, byBase As Dictionary(Of ULong, LdrEntry)) As Boolean
+        Dim snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(pid))
+        If snap = New IntPtr(INVALID_HANDLE_VALUE) Then Return False
+        Try
+            Dim modEnt As New MODULEENTRY32W()
+            modEnt.dwSize = CUInt(Marshal.SizeOf(Of MODULEENTRY32W)())
+            If Not Module32FirstW(snap, modEnt) Then Return False
+            Dim any = False
+            Do
+                Dim baseAddr = CULng(modEnt.modBaseAddr.ToInt64())
+                If baseAddr = 0UL Then Continue Do
+                MergeOne(byBase, baseAddr, modEnt.modBaseSize, modEnt.szModule, modEnt.szExePath)
+                any = True
+            Loop While Module32NextW(snap, modEnt)
+            Return any
+        Finally
+            CloseHandle(snap)
+        End Try
+    End Function
+
+    Private Function TryMergePsapi(hProc As IntPtr, byBase As Dictionary(Of ULong, LdrEntry)) As Boolean
+        Dim needed As UInteger = 0UI
+        ' First call gets the required buffer size.  We pass a 1-slot
+        ' throwaway array because passing Nothing/IntPtr.Zero would
+        ' need a second P/Invoke overload; the wasted 8 bytes are fine.
+        Dim probe(0) As IntPtr
+        If Not EnumProcessModulesEx(hProc, probe, CUInt(IntPtr.Size), needed, LIST_MODULES_ALL) Then
+            ' First call frequently "fails" with ERROR_PARTIAL_COPY but
+            ' still fills in `needed` correctly — trust the reported
+            ' size if it's non-zero.
+            If needed = 0UI Then Return False
+        End If
+        If needed = 0UI Then Return False
+
+        Dim count As Integer = CInt(needed) \ IntPtr.Size
+        Dim mods(count - 1) As IntPtr
+        If Not EnumProcessModulesEx(hProc, mods, needed, needed, LIST_MODULES_ALL) Then Return False
+
+        Dim any = False
+        For i = 0 To count - 1
+            Dim hMod = mods(i)
+            If hMod = IntPtr.Zero Then Continue For
+            Dim mi As New MODULEINFO()
+            If Not GetModuleInformation(hProc, hMod, mi, CUInt(Marshal.SizeOf(Of MODULEINFO)())) Then Continue For
+            Dim baseAddr = CULng(mi.lpBaseOfDll.ToInt64())
+            If baseAddr = 0UL Then Continue For
+            Dim sb As New Text.StringBuilder(1024)
+            Dim n = GetModuleFileNameExW(hProc, hMod, sb, CUInt(sb.Capacity))
+            Dim fullPath = If(n > 0UI, sb.ToString(), "")
+            Dim baseName = If(String.IsNullOrEmpty(fullPath), "", IO.Path.GetFileName(fullPath))
+            MergeOne(byBase, baseAddr, mi.SizeOfImage, baseName, fullPath)
+            any = True
+        Next
+        Return any
+    End Function
+
+    Private Sub MergeOne(byBase As Dictionary(Of ULong, LdrEntry), baseAddr As ULong, size As UInteger, baseName As String, fullPath As String)
+        Dim ent As LdrEntry = Nothing
+        If Not byBase.TryGetValue(baseAddr, ent) Then
+            ent = New LdrEntry With {
+                .BaseAddress = baseAddr,
+                .Size = size,
+                .BaseName = baseName,
+                .FullName = fullPath
+            }
+            byBase(baseAddr) = ent
+        Else
+            If String.IsNullOrEmpty(ent.BaseName) Then ent.BaseName = baseName
+            If String.IsNullOrEmpty(ent.FullName) Then ent.FullName = fullPath
+            If ent.Size = 0 Then ent.Size = size
+        End If
+        ent.InToolhelp = True
+    End Sub
+
+    Private Function ResolveImageBase(hProc As IntPtr) As ULong
+        Dim pbi As New PROCESS_BASIC_INFO()
+        Dim retLen As Integer = 0
+        Dim status = NtQueryInformationProcess(hProc, ProcessBasicInformation, pbi,
+                                               Marshal.SizeOf(Of PROCESS_BASIC_INFO)(), retLen)
+        If status < 0 OrElse pbi.PebBaseAddress = IntPtr.Zero Then Return 0UL
+        Dim p = ReadPtr(hProc, IntPtr.Add(pbi.PebBaseAddress, PEB_ImageBaseAddress_x64))
+        Return CULng(p.ToInt64())
+    End Function
+
+    Private Function ReadPtr(h As IntPtr, addr As IntPtr) As IntPtr
+        Dim buf(7) As Byte
+        Dim got As IntPtr = IntPtr.Zero
+        If Not ReadProcessMemory(h, addr, buf, New IntPtr(8), got) OrElse got.ToInt32() < 8 Then
+            Return IntPtr.Zero
+        End If
+        Return New IntPtr(BitConverter.ToInt64(buf, 0))
+    End Function
+
+    Private Function ReadUInt32(h As IntPtr, addr As IntPtr) As UInteger
+        Dim buf(3) As Byte
+        Dim got As IntPtr = IntPtr.Zero
+        If Not ReadProcessMemory(h, addr, buf, New IntPtr(4), got) OrElse got.ToInt32() < 4 Then Return 0UI
+        Return BitConverter.ToUInt32(buf, 0)
+    End Function
+
+    ' Reads a UNICODE_STRING at `addr` (Length:2, MaximumLength:2, pad:4,
+    ' Buffer:8), then dereferences Buffer for Length bytes.
+    Private Function ReadUnicodeString(h As IntPtr, addr As IntPtr) As String
+        Dim hdr(15) As Byte
+        Dim got As IntPtr = IntPtr.Zero
+        If Not ReadProcessMemory(h, addr, hdr, New IntPtr(16), got) OrElse got.ToInt32() < 16 Then Return ""
+        Dim length As UShort = BitConverter.ToUInt16(hdr, 0)
+        Dim buffer As IntPtr = New IntPtr(BitConverter.ToInt64(hdr, 8))
+        If length = 0 OrElse buffer = IntPtr.Zero Then Return ""
+        If length > 32768US Then length = 32768US    ' sanity cap
+        Dim strBuf(length - 1) As Byte
+        If Not ReadProcessMemory(h, buffer, strBuf, New IntPtr(length), got) OrElse got.ToInt32() < length Then Return ""
+        Return Encoding.Unicode.GetString(strBuf, 0, length)
+    End Function
+
+End Module

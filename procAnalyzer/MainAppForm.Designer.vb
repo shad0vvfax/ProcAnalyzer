@@ -47,6 +47,7 @@ Partial Class MainAppForm
         ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
         ToolStripMenuItemBatchScan = New ToolStripMenuItem()
         ToolStripMenuItemJsonToHtml = New ToolStripMenuItem()
+        ToolStripMenuItemObjectNamespace = New ToolStripMenuItem()
         ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripButtonAsAdmin = New ToolStripMenuItem()
         ToolStripMenuItemReloadYaraRules = New ToolStripMenuItem()
@@ -193,7 +194,7 @@ Partial Class MainAppForm
         ' ToolStripDropDownButtonMore
         ' 
         ToolStripDropDownButtonMore.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripButtonHexView, ToolStripMenuItemDiffFiles, ToolStripButtonDis, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
+        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripButtonHexView, ToolStripMenuItemDiffFiles, ToolStripButtonDis, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml, ToolStripMenuItemObjectNamespace, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
         ToolStripDropDownButtonMore.Image = CType(resources.GetObject("ToolStripDropDownButtonMore.Image"), Image)
         ToolStripDropDownButtonMore.ImageTransparentColor = Color.Magenta
         ToolStripDropDownButtonMore.Name = "ToolStripDropDownButtonMore"
@@ -241,7 +242,13 @@ Partial Class MainAppForm
         ToolStripMenuItemJsonToHtml.Name = "ToolStripMenuItemJsonToHtml"
         ToolStripMenuItemJsonToHtml.Size = New Size(349, 34)
         ToolStripMenuItemJsonToHtml.Text = "HTML Report from JSON Files"
-        ' 
+        '
+        ' ToolStripMenuItemObjectNamespace
+        '
+        ToolStripMenuItemObjectNamespace.Name = "ToolStripMenuItemObjectNamespace"
+        ToolStripMenuItemObjectNamespace.Size = New Size(349, 34)
+        ToolStripMenuItemObjectNamespace.Text = "Object Namespace Browser"
+        '
         ' ToolStripSeparator4
         ' 
         ToolStripSeparator4.Name = "ToolStripSeparator4"
@@ -410,6 +417,7 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemPktMonCapture As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemBatchScan As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemJsonToHtml As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemObjectNamespace As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemReloadYaraRules As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemYaraDebug As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemAbout As ToolStripMenuItem

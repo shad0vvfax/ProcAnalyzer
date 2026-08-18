@@ -479,6 +479,7 @@ Public Class DisplayForm
                     Dim isVisible = If(winRow.Cells("colVisible").Value?.ToString(), "") = "Yes"
                     menu.Items.Add(If(isVisible, "Hide Window", "Show Window"), Nothing, AddressOf WindowsMenu_ToggleVisible)
                     menu.Items.Add("Bring To Front", Nothing, AddressOf WindowsMenu_BringToFront)
+                    menu.Items.Add("Rename Window Title…", Nothing, AddressOf WindowsMenu_RenameTitle)
                     menu.Items.Add("Send WM_CLOSE", Nothing, AddressOf WindowsMenu_SendClose)
                     menu.Items.Add("Screenshot Window", Nothing, AddressOf WindowsMenu_Screenshot)
                     menu.Items.Add(New ToolStripSeparator())
@@ -3947,6 +3948,307 @@ Public Class DisplayForm
     End Function
 
     ' =========================================================================
+    ' PEB LDR walk — cross-checks the three in-loader lists against Toolhelp
+    ' =========================================================================
+    ' Any module missing from at least one source but present in another
+    ' means somebody unlinked it — the classic rootkit / DLL-hide trick.
+    ' Fully consistent rows aren't hidden; they render normal so the
+    ' operator can eyeball the full module set.
+    Public Async Function ViewPebLdrWalk(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"PEB LDR Walk — PID {pid}  [walking...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "PebLdr"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBase", .HeaderText = "Base", .Width = 160})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSize", .HeaderText = "Size", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .Width = 200})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLoad", .HeaderText = "InLoadOrder", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMem", .HeaderText = "InMemoryOrder", .Width = 110})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colInit", .HeaderText = "InInitOrder", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTh", .HeaderText = "Toolhelp", .Width = 90})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPath", .HeaderText = "Path", .Width = 500})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r = Await Task.Run(Function() PebLdrWalker.Walk(pid))
+
+            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+                AppUtils.Log($"ViewPebLdrWalk: {r.ErrorMessage}")
+                Me.Text = $"PEB LDR Walk — PID {pid}  |  {r.ErrorMessage}"
+                Return
+            End If
+
+            ' Unavailable sources show "n/a" instead of "—" so the operator
+            ' can tell "wasn't in this list" from "we couldn't query this
+            ' list" — the former is a real signal, the latter is a
+            ' privilege / target-protection story.
+            Dim naOrTick = Function(available As Boolean, present As Boolean) _
+                If(Not available, "n/a", If(present, "✓", "—"))
+
+            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            Dim rowList As New List(Of DataGridViewRow)
+            Dim suspiciousCount = 0
+            For Each ent In r.Entries
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                $"0x{ent.BaseAddress:X}",
+                                $"0x{ent.Size:X}",
+                                If(String.IsNullOrEmpty(ent.BaseName), "(unnamed)", ent.BaseName),
+                                naOrTick(r.LoadOrderAvailable, ent.InLoadOrder),
+                                naOrTick(r.MemoryOrderAvailable, ent.InMemoryOrder),
+                                naOrTick(r.InitOrderAvailable, ent.InInitOrder),
+                                naOrTick(r.ToolhelpAvailable, ent.InToolhelp),
+                                ent.FullName)
+                If r.IsSuspicious(ent) Then
+                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    row.DefaultCellStyle.Font = boldFont
+                    suspiciousCount += 1
+                End If
+                rowList.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Dim unavailable As New List(Of String)
+            If Not r.LoadOrderAvailable Then unavailable.Add("InLoadOrder")
+            If Not r.MemoryOrderAvailable Then unavailable.Add("InMemoryOrder")
+            If Not r.InitOrderAvailable Then unavailable.Add("InInitOrder")
+            If Not r.ToolhelpAvailable Then unavailable.Add("Toolhelp")
+            Dim unavailNote = If(unavailable.Count > 0,
+                                 $"  |  unavailable: {String.Join(", ", unavailable)} (elevate to enable)",
+                                 "")
+            Me.Text = $"PEB LDR Walk — PID {pid}  |  {r.Entries.Count} module(s)  |  {suspiciousCount} list-inconsistency{unavailNote}"
+        Catch ex As Exception
+            AppUtils.Log($"ViewPebLdrWalk error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' AMSI / ETW-TI patch scan — bytes-vs-disk diff on well-known choke
+    ' points.  Patched rows render Firebrick + bold like ScanForHooks.
+    Public Async Function ViewAmsiEtwPatchScan(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"AMSI / ETW-TI Patch Scan — PID {pid}  [scanning...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "AmsiEtwPatch"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colModule", .HeaderText = "Module", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFunction", .HeaderText = "Function", .Width = 200})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVA", .HeaderText = "VA", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 100})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPatch", .HeaderText = "Patch Pattern", .Width = 240})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLive", .HeaderText = "Live Bytes", .Width = 320})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDisk", .HeaderText = "Disk Bytes", .Width = 320})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r = Await Task.Run(Function() AmsiEtwPatchScanner.Scan(pid))
+            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+                AppUtils.Log($"ViewAmsiEtwPatchScan: {r.ErrorMessage}")
+                Me.Text = $"AMSI / ETW-TI Patch Scan — PID {pid}  |  {r.ErrorMessage}"
+                Return
+            End If
+
+            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            Dim rowList As New List(Of DataGridViewRow)
+            Dim patchedCount = 0
+            For Each f In r.Findings
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                f.ModuleName,
+                                f.FunctionName,
+                                If(f.VA = 0UL, "-", $"0x{f.VA:X}"),
+                                f.Status,
+                                f.PatchType,
+                                f.LiveBytes,
+                                f.DiskBytes)
+                If f.IsPatched Then
+                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    row.DefaultCellStyle.Font = boldFont
+                    patchedCount += 1
+                End If
+                rowList.Add(row)
+            Next
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Me.Text = $"AMSI / ETW-TI Patch Scan — PID {pid}  |  {patchedCount} patched / {r.Findings.Count} checked"
+        Catch ex As Exception
+            AppUtils.Log($"ViewAmsiEtwPatchScan error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' Anti-debug scan — PEB live state + IAT / delay-import watch list.
+    ' High rows are red+bold; Medium is amber; Low is default.
+    Public Async Function ViewAntiDebugScan(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Anti-Debug Scan — PID {pid}  [scanning...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "AntiDebug"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSev", .HeaderText = "Severity", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colCat", .HeaderText = "Category", .Width = 110})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMod", .HeaderText = "Module", .Width = 200})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSys", .HeaderText = "System?", .Width = 70})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDetail", .HeaderText = "Detail", .Width = 300})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNote", .HeaderText = "Note", .Width = 500})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r = Await Task.Run(Function() AntiDebugScanner.Scan(pid))
+            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+                AppUtils.Log($"ViewAntiDebugScan: {r.ErrorMessage}")
+                Me.Text = $"Anti-Debug Scan — PID {pid}  |  {r.ErrorMessage}"
+                Return
+            End If
+
+            ' Order: PEB rows first (state matters most), then High → Medium
+            ' → Low imports, non-system modules first inside each severity.
+            Dim sev = New Dictionary(Of String, Integer) From {{"High", 0}, {"Medium", 1}, {"Low", 2}}
+            Dim ordered = r.Findings.OrderBy(Function(f) If(f.Category = "PEB State", 0, 1)) _
+                                    .ThenBy(Function(f) sev(f.Severity)) _
+                                    .ThenBy(Function(f) f.IsSystemModule) _
+                                    .ThenBy(Function(f) f.ModuleName, StringComparer.OrdinalIgnoreCase) _
+                                    .ThenBy(Function(f) f.Detail, StringComparer.OrdinalIgnoreCase) _
+                                    .ToList()
+
+            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            Dim rowList As New List(Of DataGridViewRow)
+            Dim highCount = 0, medCount = 0
+            For Each f In ordered
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                f.Severity,
+                                f.Category,
+                                f.ModuleName,
+                                If(f.Category = "PEB State", "-", If(f.IsSystemModule, "yes", "no")),
+                                f.Detail,
+                                f.Note)
+                Select Case f.Severity
+                    Case "High"
+                        row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                        row.DefaultCellStyle.Font = boldFont
+                        highCount += 1
+                    Case "Medium"
+                        row.DefaultCellStyle.ForeColor = Drawing.Color.DarkGoldenrod
+                        medCount += 1
+                End Select
+                rowList.Add(row)
+            Next
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Me.Text = $"Anti-Debug Scan — PID {pid}  |  {highCount} high  |  {medCount} medium  |  {r.Findings.Count} total findings"
+        Catch ex As Exception
+            AppUtils.Log($"ViewAntiDebugScan error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' Sleep-obfuscation detector — three heuristic signals (unbacked RX,
+    ' non-image thread starts, Ekko/Foliage import combos).  Any single
+    ' row is worth investigating; two-plus at the same address is a
+    ' near-certain beacon.
+    Public Async Function ViewSleepObfuscationScan(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Sleep-Obfuscation Scan — PID {pid}  [scanning...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "SleepObf"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSev", .HeaderText = "Severity", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSig", .HeaderText = "Signal", .Width = 60})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colAddr", .HeaderText = "Address", .Width = 160})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMod", .HeaderText = "Module / Thread", .Width = 160})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDetail", .HeaderText = "Detail", .Width = 280})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNote", .HeaderText = "Note", .Width = 500})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r = Await Task.Run(Function() SleepObfuscationScanner.Scan(pid))
+            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+                AppUtils.Log($"ViewSleepObfuscationScan: {r.ErrorMessage}")
+                Me.Text = $"Sleep-Obfuscation Scan — PID {pid}  |  {r.ErrorMessage}"
+                Return
+            End If
+
+            Dim sev = New Dictionary(Of String, Integer) From {{"High", 0}, {"Medium", 1}, {"Low", 2}}
+            Dim ordered = r.Findings.OrderBy(Function(f) sev(f.Severity)) _
+                                    .ThenBy(Function(f) f.Signal) _
+                                    .ThenBy(Function(f) f.Address) _
+                                    .ToList()
+
+            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            Dim rowList As New List(Of DataGridViewRow)
+            Dim highCount = 0, medCount = 0
+            For Each f In ordered
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                f.Severity,
+                                f.Signal,
+                                $"0x{f.Address:X}",
+                                f.ModuleOrThread,
+                                f.Detail,
+                                f.Note)
+                Select Case f.Severity
+                    Case "High"
+                        row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                        row.DefaultCellStyle.Font = boldFont
+                        highCount += 1
+                    Case "Medium"
+                        row.DefaultCellStyle.ForeColor = Drawing.Color.DarkGoldenrod
+                        medCount += 1
+                End Select
+                rowList.Add(row)
+            Next
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Me.Text = $"Sleep-Obfuscation Scan — PID {pid}  |  {highCount} high  |  {medCount} medium  |  {r.Findings.Count} total findings"
+        Catch ex As Exception
+            AppUtils.Log($"ViewSleepObfuscationScan error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
     ' VEH view — target's vectored exception / continue handlers
     ' =========================================================================
     ' Backing enumeration is VehViewer.EnumerateVeh; this function only owns
@@ -5105,6 +5407,29 @@ Public Class DisplayForm
         Dim hwnd = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "")
         HandleEnumerator.BringWindowToFront(hwnd)
         AppUtils.Log($"[+] Brought window {hwnd} to front")
+    End Sub
+
+    Private Sub WindowsMenu_RenameTitle(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim hwnd = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "")
+        Dim oldTitle = If(Dgv2.CurrentRow.Cells("colTitle").Value?.ToString(), "")
+
+        Dim newTitle = Microsoft.VisualBasic.Interaction.InputBox(
+            "New window title (blank to clear):",
+            $"Rename Window {hwnd}",
+            oldTitle)
+        ' InputBox returns "" for both Cancel and an explicitly cleared field.
+        ' Treat the two the same: bail unless the value actually changed.
+        If newTitle = oldTitle Then Return
+
+        Dim err = HandleEnumerator.SetWindowTitle(hwnd, newTitle)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Renamed window {hwnd}: ""{oldTitle}"" → ""{newTitle}""")
+            ViewWindowList(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] Rename window {hwnd} failed: {err}")
+            MessageBox.Show(err, "Rename Window Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
     End Sub
 
     Private Sub WindowsMenu_SendClose(sender As Object, e As EventArgs)

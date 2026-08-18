@@ -12,6 +12,7 @@ Public Class ProcessTreeForm
     Private _tree As TreeView
     Private _lblStatus As Label
     Private _btnRefresh As Button
+    Private _btnKillTree As Button
     Private _selectedFont As Font
 
     Public Sub New(pid As Integer)
@@ -66,6 +67,14 @@ Public Class ProcessTreeForm
         }
         AddHandler _btnRefresh.Click, Sub(s, e) LoadTree()
         bottom.Controls.Add(_btnRefresh)
+
+        _btnKillTree = New Button() With {
+            .Text = "Terminate Tree…",
+            .AutoSize = True,
+            .Margin = New Padding(0, 0, 6, 0)
+        }
+        AddHandler _btnKillTree.Click, Sub(s, e) TerminateTree()
+        bottom.Controls.Add(_btnKillTree)
     End Sub
 
     Private Sub LoadTree()
@@ -194,6 +203,130 @@ Public Class ProcessTreeForm
         Next
         Return total
     End Function
+
+    ' Kill the selected process and every descendant.  Re-enumerates at
+    ' click time because the tree in the UI may be stale — children can
+    ' have exited (or been forked) between the last Refresh and now.
+    ' We walk leaves-first so a parent that supervises its children
+    ' doesn't get a chance to respawn them from its exit handler.
+    Private Sub TerminateTree()
+        Dim procs = HandleEnumerator.EnumerateProcessesNative(
+            includeFullPath:=False,
+            includePriorityClass:=False,
+            includeCommandLine:=False,
+            includeOwner:=False)
+
+        Dim byPid As New Dictionary(Of Integer, HandleEnumerator.NativeProcessInfo)()
+        For Each p In procs
+            If p IsNot Nothing Then byPid(p.ProcessId) = p
+        Next
+
+        Dim root As HandleEnumerator.NativeProcessInfo = Nothing
+        If Not byPid.TryGetValue(_pid, root) Then
+            MessageBox.Show(Me, $"PID {_pid} is no longer running.", "Terminate Tree",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            LoadTree()
+            Return
+        End If
+
+        Dim childrenByParent As New Dictionary(Of Integer, List(Of HandleEnumerator.NativeProcessInfo))()
+        For Each p In procs
+            If p Is Nothing Then Continue For
+            Dim parentPid = p.ParentProcessId
+            If parentPid <= 0 Then Continue For
+            Dim parentProc As HandleEnumerator.NativeProcessInfo = Nothing
+            If Not byPid.TryGetValue(parentPid, parentProc) Then Continue For
+            If Not IsRealParent(parentProc, p) Then Continue For
+
+            Dim list As List(Of HandleEnumerator.NativeProcessInfo) = Nothing
+            If Not childrenByParent.TryGetValue(parentPid, list) Then
+                list = New List(Of HandleEnumerator.NativeProcessInfo)()
+                childrenByParent(parentPid) = list
+            End If
+            list.Add(p)
+        Next
+
+        ' Post-order walk: descendants first, root last.  Duplicate PIDs
+        ' can't appear because visited gates each PID once.
+        Dim ordered As New List(Of HandleEnumerator.NativeProcessInfo)()
+        Dim visited As New HashSet(Of Integer)()
+        CollectPostOrder(root, childrenByParent, visited, ordered)
+
+        Dim myPid = Environment.ProcessId
+        Dim skippingSelf = ordered.Any(Function(p) p.ProcessId = myPid)
+        If skippingSelf Then
+            ordered.RemoveAll(Function(p) p.ProcessId = myPid)
+        End If
+
+        If ordered.Count = 0 Then
+            MessageBox.Show(Me, "Nothing to terminate.", "Terminate Tree",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim preview As New StringBuilder()
+        preview.AppendLine($"About to terminate {ordered.Count} process(es):")
+        preview.AppendLine()
+        Dim previewLimit = 20
+        For i = 0 To Math.Min(previewLimit, ordered.Count) - 1
+            preview.AppendLine($"  [{ordered(i).ProcessId}] {ordered(i).ImageName}")
+        Next
+        If ordered.Count > previewLimit Then
+            preview.AppendLine($"  … and {ordered.Count - previewLimit} more")
+        End If
+        If skippingSelf Then
+            preview.AppendLine()
+            preview.AppendLine($"(procAnalyzer itself — PID {myPid} — will be skipped.)")
+        End If
+        preview.AppendLine()
+        preview.AppendLine("Continue?")
+
+        Dim confirm = MessageBox.Show(Me, preview.ToString(), "Confirm Terminate Tree",
+                                      MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                                      MessageBoxDefaultButton.Button2)
+        If confirm <> DialogResult.Yes Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim killed = 0
+            Dim failed = 0
+            For Each p In ordered
+                Try
+                    Using proc = Process.GetProcessById(p.ProcessId)
+                        proc.Kill()
+                        killed += 1
+                        AppUtils.Log($"[+] Terminated PID {p.ProcessId} ({p.ImageName})")
+                    End Using
+                Catch ex As ArgumentException
+                    ' Process already exited between enumeration and Kill —
+                    ' that's the goal here anyway, not a failure.
+                Catch ex As Exception
+                    failed += 1
+                    AppUtils.Log($"[-] Failed to terminate PID {p.ProcessId} ({p.ImageName}): {ex.Message}")
+                End Try
+            Next
+            AppUtils.Log($"Terminate Tree: {killed} killed, {failed} failed{If(skippingSelf, " (self skipped)", "")}.")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        LoadTree()
+    End Sub
+
+    Private Sub CollectPostOrder(node As HandleEnumerator.NativeProcessInfo,
+                                 childrenByParent As Dictionary(Of Integer, List(Of HandleEnumerator.NativeProcessInfo)),
+                                 visited As HashSet(Of Integer),
+                                 sink As List(Of HandleEnumerator.NativeProcessInfo))
+        If node Is Nothing Then Return
+        If Not visited.Add(node.ProcessId) Then Return
+        Dim kids As List(Of HandleEnumerator.NativeProcessInfo) = Nothing
+        If childrenByParent.TryGetValue(node.ProcessId, kids) Then
+            For Each c In kids
+                CollectPostOrder(c, childrenByParent, visited, sink)
+            Next
+        End If
+        sink.Add(node)
+    End Sub
 
     Private Function MakeNode(p As HandleEnumerator.NativeProcessInfo) As TreeNode
         Dim node As New TreeNode($"[{p.ProcessId}] {p.ImageName}") With {.Tag = p.ProcessId}

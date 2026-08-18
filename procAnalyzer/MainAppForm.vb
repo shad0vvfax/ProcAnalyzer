@@ -626,6 +626,14 @@ Public Class MainAppForm
         ProcessActions.ShowApiHashResolver(Me)
     End Sub
 
+    Private Sub ToolStripMenuItemObjectNamespace_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemObjectNamespace.Click
+        Dim frm As New ObjectNamespaceForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        frm.Show()
+    End Sub
+
     ' Batch scan and YARA reload live here (rather than in DisplayForm's More
     ' dropdown) because neither one has anything to do with the currently-
     ' selected process — batch scanning a folder is a global-file-triage
