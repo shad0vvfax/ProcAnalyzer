@@ -29,9 +29,6 @@ Public Module AntiDebugScanner
 
     Private Const PROCESS_VM_READ As UInteger = &H10UI
     Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
-    Private Const TH32CS_SNAPMODULE As UInteger = &H8UI
-    Private Const TH32CS_SNAPMODULE32 As UInteger = &H10UI
-    Private Const INVALID_HANDLE_VALUE As Long = -1
 
     Private Const ProcessBasicInformation As Integer = 0
     Private Const ProcessDebugPort As Integer = 7
@@ -52,22 +49,6 @@ Public Module AntiDebugScanner
         Public InheritedFromUniqueProcessId As IntPtr
     End Structure
 
-    <StructLayout(LayoutKind.Sequential)>
-    Private Structure MODULEENTRY32W
-        Public dwSize As UInteger
-        Public th32ModuleID As UInteger
-        Public th32ProcessID As UInteger
-        Public GlblcntUsage As UInteger
-        Public ProccntUsage As UInteger
-        Public modBaseAddr As IntPtr
-        Public modBaseSize As UInteger
-        Public hModule As IntPtr
-        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=256)>
-        Public szModule As String
-        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=260)>
-        Public szExePath As String
-    End Structure
-
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function OpenProcess(access As UInteger, inherit As Boolean, pid As UInteger) As IntPtr
     End Function
@@ -78,18 +59,6 @@ Public Module AntiDebugScanner
 
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function ReadProcessMemory(hProc As IntPtr, baseAddr As IntPtr, buffer As Byte(), size As IntPtr, ByRef bytesRead As IntPtr) As Boolean
-    End Function
-
-    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function CreateToolhelp32Snapshot(dwFlags As UInteger, th32ProcessID As UInteger) As IntPtr
-    End Function
-
-    <DllImport("kernel32.dll", EntryPoint:="Module32FirstW", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function Module32FirstW(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32W) As Boolean
-    End Function
-
-    <DllImport("kernel32.dll", EntryPoint:="Module32NextW", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function Module32NextW(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32W) As Boolean
     End Function
 
     <DllImport("ntdll.dll")>
@@ -188,9 +157,9 @@ Public Module AntiDebugScanner
         Try
             ReadLiveDebugState(hProc, r)
 
-            Dim modules = SnapshotModules(pid)
-            For Each me_ In modules
-                Dim path = me_.szExePath
+            Dim modules = ProcessModuleSnapshot.Enumerate(pid, hProc)
+            For Each m In modules
+                Dim path = m.FullPath
                 If String.IsNullOrEmpty(path) OrElse Not File.Exists(path) Then Continue For
                 Dim isSystem = IsSystemPath(path)
 
@@ -201,7 +170,7 @@ Public Module AntiDebugScanner
                 End Try
                 If pe Is Nothing OrElse Not pe.IsValidPe Then Continue For
 
-                ScanImportsInto(r.Findings, pe, me_.szModule, isSystem)
+                ScanImportsInto(r.Findings, pe, m.Name, isSystem)
             Next
 
             Return r
@@ -288,33 +257,47 @@ Public Module AntiDebugScanner
         End If
     End Sub
 
+    ' Delegates to ProcessModuleSnapshot.IsSystemPath — shared with the
+    ' sleep-obfuscation scanner so both agree on what counts as
+    ' Microsoft-shipped code and shouldn't score High/Medium.
     Private Function IsSystemPath(path As String) As Boolean
-        Dim winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
-        If String.IsNullOrEmpty(winDir) Then Return False
-        Dim lower = path.ToLowerInvariant()
-        Dim winLower = winDir.ToLowerInvariant()
-        Return lower.StartsWith(winLower & "\system32\", StringComparison.Ordinal) OrElse
-               lower.StartsWith(winLower & "\syswow64\", StringComparison.Ordinal) OrElse
-               lower.StartsWith(winLower & "\winsxs\", StringComparison.Ordinal)
+        Return ProcessModuleSnapshot.IsSystemPath(path)
+    End Function
+
+    ' Cap system-module hits at "Low" regardless of what the watchlist
+    ' says.  A system DLL importing IsDebuggerPresent is not evidence of
+    ' anti-debug — it's just how those DLLs are put together.  The
+    ' original watchlist severity still applies to non-system modules
+    ' (user-brought-in code), which is where a real anti-debug loop
+    ' would actually live.
+    Private Function EffectiveSeverity(watchSeverity As String, isSystem As Boolean) As String
+        If Not isSystem Then Return watchSeverity
+        Return "Low"
     End Function
 
     Private Sub ScanImportsInto(sink As List(Of Finding), pe As PeInspector.PeFileInfo, modName As String, isSystem As Boolean)
+        ' Dedupe (Detail-DllName-collapsed, Function) per module: many
+        ' modules import the same function via both KERNEL32 and the
+        ' api-ms-win-* stub — same syscall in the end, one row per pair
+        ' is enough.  We keep the first occurrence's descriptor.
+        Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+
         If pe.ImportDescriptors IsNot Nothing Then
             For Each desc In pe.ImportDescriptors
                 If desc.Functions Is Nothing Then Continue For
                 For Each fn In desc.Functions
                     If String.IsNullOrEmpty(fn.Name) Then Continue For
                     Dim hit As (Severity As String, Note As String) = Nothing
-                    If WatchByName.TryGetValue(fn.Name, hit) Then
-                        sink.Add(New Finding With {
-                            .Severity = hit.Severity,
-                            .Category = "Import",
-                            .ModuleName = modName,
-                            .IsSystemModule = isSystem,
-                            .Detail = $"{desc.DllName}!{fn.Name}",
-                            .Note = hit.Note
-                        })
-                    End If
+                    If Not WatchByName.TryGetValue(fn.Name, hit) Then Continue For
+                    If Not seen.Add(fn.Name) Then Continue For
+                    sink.Add(New Finding With {
+                        .Severity = EffectiveSeverity(hit.Severity, isSystem),
+                        .Category = "Import",
+                        .ModuleName = modName,
+                        .IsSystemModule = isSystem,
+                        .Detail = $"{desc.DllName}!{fn.Name}",
+                        .Note = hit.Note
+                    })
                 Next
             Next
         End If
@@ -325,36 +308,19 @@ Public Module AntiDebugScanner
                 For Each fn In desc.Functions
                     If String.IsNullOrEmpty(fn.Name) Then Continue For
                     Dim hit As (Severity As String, Note As String) = Nothing
-                    If WatchByName.TryGetValue(fn.Name, hit) Then
-                        sink.Add(New Finding With {
-                            .Severity = hit.Severity,
-                            .Category = "Delay Import",
-                            .ModuleName = modName,
-                            .IsSystemModule = isSystem,
-                            .Detail = $"{desc.DllName}!{fn.Name}",
-                            .Note = hit.Note
-                        })
-                    End If
+                    If Not WatchByName.TryGetValue(fn.Name, hit) Then Continue For
+                    If Not seen.Add(fn.Name) Then Continue For
+                    sink.Add(New Finding With {
+                        .Severity = EffectiveSeverity(hit.Severity, isSystem),
+                        .Category = "Delay Import",
+                        .ModuleName = modName,
+                        .IsSystemModule = isSystem,
+                        .Detail = $"{desc.DllName}!{fn.Name}",
+                        .Note = hit.Note
+                    })
                 Next
             Next
         End If
     End Sub
-
-    Private Function SnapshotModules(pid As Integer) As List(Of MODULEENTRY32W)
-        Dim list As New List(Of MODULEENTRY32W)()
-        Dim snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(pid))
-        If snap = New IntPtr(INVALID_HANDLE_VALUE) Then Return list
-        Try
-            Dim modEnt As New MODULEENTRY32W()
-            modEnt.dwSize = CUInt(Marshal.SizeOf(Of MODULEENTRY32W)())
-            If Not Module32FirstW(snap, modEnt) Then Return list
-            Do
-                list.Add(modEnt)
-            Loop While Module32NextW(snap, modEnt)
-        Finally
-            CloseHandle(snap)
-        End Try
-        Return list
-    End Function
 
 End Module

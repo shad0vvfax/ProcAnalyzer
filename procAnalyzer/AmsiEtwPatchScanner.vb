@@ -28,26 +28,7 @@ Public Module AmsiEtwPatchScanner
 
     Private Const PROCESS_VM_READ As UInteger = &H10UI
     Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
-    Private Const TH32CS_SNAPMODULE As UInteger = &H8UI
-    Private Const TH32CS_SNAPMODULE32 As UInteger = &H10UI
-    Private Const INVALID_HANDLE_VALUE As Long = -1
     Private Const CheckBytes As Integer = 16
-
-    <StructLayout(LayoutKind.Sequential)>
-    Private Structure MODULEENTRY32W
-        Public dwSize As UInteger
-        Public th32ModuleID As UInteger
-        Public th32ProcessID As UInteger
-        Public GlblcntUsage As UInteger
-        Public ProccntUsage As UInteger
-        Public modBaseAddr As IntPtr
-        Public modBaseSize As UInteger
-        Public hModule As IntPtr
-        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=256)>
-        Public szModule As String
-        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=260)>
-        Public szExePath As String
-    End Structure
 
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function OpenProcess(access As UInteger, inherit As Boolean, pid As UInteger) As IntPtr
@@ -59,18 +40,6 @@ Public Module AmsiEtwPatchScanner
 
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function ReadProcessMemory(hProc As IntPtr, baseAddr As IntPtr, buffer As Byte(), size As IntPtr, ByRef bytesRead As IntPtr) As Boolean
-    End Function
-
-    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function CreateToolhelp32Snapshot(dwFlags As UInteger, th32ProcessID As UInteger) As IntPtr
-    End Function
-
-    <DllImport("kernel32.dll", EntryPoint:="Module32FirstW", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function Module32FirstW(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32W) As Boolean
-    End Function
-
-    <DllImport("kernel32.dll", EntryPoint:="Module32NextW", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function Module32NextW(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32W) As Boolean
     End Function
 
     Public Class PatchFinding
@@ -117,21 +86,19 @@ Public Module AmsiEtwPatchScanner
         End If
 
         Try
-            Dim loaded = SnapshotModules(pid)
+            Dim loaded = ProcessModuleSnapshot.Enumerate(pid, hProc)
             ' Group by module so we only re-parse each PE once.
             Dim byModule = Targets.GroupBy(Function(t) t.Module_, StringComparer.OrdinalIgnoreCase)
             For Each grp In byModule
-                Dim modLower = grp.Key.ToLowerInvariant()
-                Dim modInfo As MODULEENTRY32W? = Nothing
+                Dim modInfo As ProcessModuleSnapshot.ModuleRecord = Nothing
                 For Each m In loaded
-                    If String.Equals(m.szModule, grp.Key, StringComparison.OrdinalIgnoreCase) OrElse
-                       String.Equals(m.szModule.ToLowerInvariant(), modLower, StringComparison.OrdinalIgnoreCase) Then
+                    If String.Equals(m.Name, grp.Key, StringComparison.OrdinalIgnoreCase) Then
                         modInfo = m
                         Exit For
                     End If
                 Next
 
-                If Not modInfo.HasValue Then
+                If modInfo Is Nothing Then
                     For Each t In grp
                         r.Findings.Add(New PatchFinding With {
                             .ModuleName = t.Module_,
@@ -143,11 +110,10 @@ Public Module AmsiEtwPatchScanner
                     Continue For
                 End If
 
-                Dim me_ = modInfo.Value
                 Dim pe As PeInspector.PeFileInfo = Nothing
                 Try
-                    If File.Exists(me_.szExePath) Then
-                        pe = PeInspector.ParsePe(me_.szExePath)
+                    If File.Exists(modInfo.FullPath) Then
+                        pe = PeInspector.ParsePe(modInfo.FullPath)
                     End If
                 Catch
                     pe = Nothing
@@ -166,7 +132,7 @@ Public Module AmsiEtwPatchScanner
                 End If
 
                 For Each t In grp
-                    r.Findings.Add(CheckOne(hProc, me_, pe, t.Func))
+                    r.Findings.Add(CheckOne(hProc, modInfo, pe, t.Func))
                 Next
             Next
 
@@ -176,26 +142,9 @@ Public Module AmsiEtwPatchScanner
         End Try
     End Function
 
-    Private Function SnapshotModules(pid As Integer) As List(Of MODULEENTRY32W)
-        Dim list As New List(Of MODULEENTRY32W)()
-        Dim snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(pid))
-        If snap = New IntPtr(INVALID_HANDLE_VALUE) Then Return list
-        Try
-            Dim modEnt As New MODULEENTRY32W()
-            modEnt.dwSize = CUInt(Marshal.SizeOf(Of MODULEENTRY32W)())
-            If Not Module32FirstW(snap, modEnt) Then Return list
-            Do
-                list.Add(modEnt)
-            Loop While Module32NextW(snap, modEnt)
-        Finally
-            CloseHandle(snap)
-        End Try
-        Return list
-    End Function
-
-    Private Function CheckOne(hProc As IntPtr, me_ As MODULEENTRY32W, pe As PeInspector.PeFileInfo, funcName As String) As PatchFinding
+    Private Function CheckOne(hProc As IntPtr, modInfo As ProcessModuleSnapshot.ModuleRecord, pe As PeInspector.PeFileInfo, funcName As String) As PatchFinding
         Dim f As New PatchFinding With {
-            .ModuleName = me_.szModule,
+            .ModuleName = modInfo.Name,
             .FunctionName = funcName
         }
 
@@ -209,7 +158,7 @@ Public Module AmsiEtwPatchScanner
             Return f
         End If
 
-        Dim va As ULong = CULng(me_.modBaseAddr.ToInt64()) + exp.FunctionRva
+        Dim va As ULong = CULng(modInfo.BaseAddress.ToInt64()) + exp.FunctionRva
         f.VA = va
 
         Dim diskOff = pe.RvaToOffset(exp.FunctionRva)

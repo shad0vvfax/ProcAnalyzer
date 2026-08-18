@@ -117,6 +117,7 @@
     <Compile Include="ProcessMonitorForm.vb" />
     <Compile Include="ProcessTreeForm.vb" />
     <Compile Include="ObjectNamespaceForm.vb" />
+    <Compile Include="ProcessModuleSnapshot.vb" />
     <Compile Include="PebLdrWalker.vb" />
     <Compile Include="AmsiEtwPatchScanner.vb" />
     <Compile Include="AntiDebugScanner.vb" />

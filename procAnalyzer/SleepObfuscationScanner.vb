@@ -34,9 +34,6 @@ Public Module SleepObfuscationScanner
 
     Private Const PROCESS_VM_READ As UInteger = &H10UI
     Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
-    Private Const TH32CS_SNAPMODULE As UInteger = &H8UI
-    Private Const TH32CS_SNAPMODULE32 As UInteger = &H10UI
-    Private Const INVALID_HANDLE_VALUE As Long = -1
 
     Private Const MEM_COMMIT As UInteger = &H1000UI
     Private Const MEM_PRIVATE As UInteger = &H20000UI
@@ -51,22 +48,6 @@ Public Module SleepObfuscationScanner
     Private ReadOnly ExecMask As UInteger =
         PAGE_EXECUTE Or PAGE_EXECUTE_READ Or PAGE_EXECUTE_READWRITE Or PAGE_EXECUTE_WRITECOPY
 
-    <StructLayout(LayoutKind.Sequential)>
-    Private Structure MODULEENTRY32W
-        Public dwSize As UInteger
-        Public th32ModuleID As UInteger
-        Public th32ProcessID As UInteger
-        Public GlblcntUsage As UInteger
-        Public ProccntUsage As UInteger
-        Public modBaseAddr As IntPtr
-        Public modBaseSize As UInteger
-        Public hModule As IntPtr
-        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=256)>
-        Public szModule As String
-        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=260)>
-        Public szExePath As String
-    End Structure
-
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function OpenProcess(access As UInteger, inherit As Boolean, pid As UInteger) As IntPtr
     End Function
@@ -77,18 +58,6 @@ Public Module SleepObfuscationScanner
 
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function ReadProcessMemory(hProc As IntPtr, baseAddr As IntPtr, buffer As Byte(), size As IntPtr, ByRef bytesRead As IntPtr) As Boolean
-    End Function
-
-    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function CreateToolhelp32Snapshot(dwFlags As UInteger, th32ProcessID As UInteger) As IntPtr
-    End Function
-
-    <DllImport("kernel32.dll", EntryPoint:="Module32FirstW", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function Module32FirstW(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32W) As Boolean
-    End Function
-
-    <DllImport("kernel32.dll", EntryPoint:="Module32NextW", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Function Module32NextW(hSnapshot As IntPtr, ByRef lpme As MODULEENTRY32W) As Boolean
     End Function
 
     <DllImport("kernel32.dll")>
@@ -139,18 +108,30 @@ Public Module SleepObfuscationScanner
         End If
 
         Try
-            Dim modules = SnapshotModules(pid)
+            Dim modules = ProcessModuleSnapshot.Enumerate(pid, hProc)
             Dim mods As New List(Of ModuleRange)()
-            For Each me_ In modules
+            For Each m In modules
+                Dim baseAddr = CULng(m.BaseAddress.ToInt64())
                 mods.Add(New ModuleRange With {
-                    .Base = CULng(me_.modBaseAddr.ToInt64()),
-                    .End = CULng(me_.modBaseAddr.ToInt64()) + me_.modBaseSize,
-                    .Name = me_.szModule,
-                    .Path = me_.szExePath,
-                    .IsSystem = IsSystemPath(me_.szExePath)
+                    .Base = baseAddr,
+                    .End = baseAddr + m.Size,
+                    .Name = m.Name,
+                    .Path = m.FullPath,
+                    .IsSystem = IsSystemPath(m.FullPath)
                 })
             Next
             mods.Sort(Function(a, b) a.Base.CompareTo(b.Base))
+
+            ' A managed process (CLR loaded) fills its address space with
+            ' anonymous RX private allocations for JIT stubs, IL thunks,
+            ' method tables, and codegen heaps.  Every one of those trips
+            ' signal A but none of them are beacons.  When we know the
+            ' target hosts a runtime we cap signal A at Low with an
+            ' explanatory note; the beacon-shaped tell in a .NET target
+            ' will still come through cleanly on signal B (unbacked
+            ' *thread start address*), which JIT-hosted managed code
+            ' never triggers because managed threads start inside clr!.
+            Dim managed = ProcessModuleSnapshot.IsManagedProcess(modules)
 
             ' Signal A: unbacked RX private-committed regions.
             Dim unbacked = EnumerateUnbackedExec(hProc, mods)
@@ -158,12 +139,17 @@ Public Module SleepObfuscationScanner
                 Dim protLabel = ProtName(rg.Protect)
                 Dim sig = ClassifyBytes(rg.FirstBytes)
                 Dim size = rg.Size
-                ' Beacon shellcode is typically 20 KB – 2 MB; extreme sizes
-                ' are more likely JIT heaps (small) or CLR pools (huge).
                 Dim inBeaconRange = size >= 8UL * 1024UL AndAlso size <= 4UL * 1024UL * 1024UL
                 Dim sev = "Low"
                 If inBeaconRange Then sev = "Medium"
                 If sig.StartsWith("PE header") OrElse rg.Protect = PAGE_EXECUTE_READWRITE Then sev = "High"
+
+                Dim note = $"{FormatSize(size)}   first bytes: {sig}"
+                If managed Then
+                    sev = "Low"
+                    note &= "   (managed target — likely JIT/stub allocation)"
+                End If
+
                 r.Findings.Add(New Finding With {
                     .Severity = sev,
                     .Signal = "A",
@@ -171,7 +157,7 @@ Public Module SleepObfuscationScanner
                     .Size = size,
                     .ModuleOrThread = "-",
                     .Detail = $"unbacked {protLabel} region",
-                    .Note = $"{FormatSize(size)}   first bytes: {sig}"
+                    .Note = note
                 })
             Next
 
@@ -369,31 +355,7 @@ Public Module SleepObfuscationScanner
     End Function
 
     Private Function IsSystemPath(path As String) As Boolean
-        If String.IsNullOrEmpty(path) Then Return False
-        Dim winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
-        If String.IsNullOrEmpty(winDir) Then Return False
-        Dim lower = path.ToLowerInvariant()
-        Dim winLower = winDir.ToLowerInvariant()
-        Return lower.StartsWith(winLower & "\system32\", StringComparison.Ordinal) OrElse
-               lower.StartsWith(winLower & "\syswow64\", StringComparison.Ordinal) OrElse
-               lower.StartsWith(winLower & "\winsxs\", StringComparison.Ordinal)
-    End Function
-
-    Private Function SnapshotModules(pid As Integer) As List(Of MODULEENTRY32W)
-        Dim list As New List(Of MODULEENTRY32W)()
-        Dim snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(pid))
-        If snap = New IntPtr(INVALID_HANDLE_VALUE) Then Return list
-        Try
-            Dim modEnt As New MODULEENTRY32W()
-            modEnt.dwSize = CUInt(Marshal.SizeOf(Of MODULEENTRY32W)())
-            If Not Module32FirstW(snap, modEnt) Then Return list
-            Do
-                list.Add(modEnt)
-            Loop While Module32NextW(snap, modEnt)
-        Finally
-            CloseHandle(snap)
-        End Try
-        Return list
+        Return ProcessModuleSnapshot.IsSystemPath(path)
     End Function
 
 End Module
