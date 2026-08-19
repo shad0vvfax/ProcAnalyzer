@@ -4175,6 +4175,83 @@ Public Class DisplayForm
     End Function
 
     ' =========================================================================
+    ' Managed-runtime view — CLR runtimes, AppDomains, and loaded
+    ' assemblies via ClrMD.  Zero rows on a native-only target
+    ' (message in the title bar).  Dynamic (Reflection.Emit) modules
+    ' get a distinct label so the operator can eyeball them.
+    Public Async Function ViewManagedRuntime(pid As Integer) As Task
+        If Not VerifyProcExists(pid) Then Return
+
+        Me.Text = $"Managed Runtime — PID {pid}  [attaching...]"
+        Me.CurrentProcessId = pid
+        Me.CurrentViewMode = "ManagedRuntime"
+
+        Me.Dgv2.Columns.Clear()
+        Me.Dgv2.Rows.Clear()
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colRt", .HeaderText = "Runtime", .Width = 110})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFlav", .HeaderText = "Flavor", .Width = 70})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDom", .HeaderText = "Domain", .Width = 200})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colAsm", .HeaderText = "Assembly", .Width = 260})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBase", .HeaderText = "Image Base", .Width = 150})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSize", .HeaderText = "Size", .Width = 90})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colType", .HeaderText = "Type", .Width = 80})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPath", .HeaderText = "Path", .Width = 500})
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim r = Await Task.Run(Function() ClrRuntimeScanner.Scan(pid))
+            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+                AppUtils.Log($"ViewManagedRuntime: {r.ErrorMessage}")
+                Me.Text = $"Managed Runtime — PID {pid}  |  {r.ErrorMessage}"
+                Return
+            End If
+
+            ' Dedupe (domain-id, image-base) so an assembly that ClrMD
+            ' happens to expose in both AppDomains and SharedDomain
+            ' doesn't render twice.  ImageBase=0 is a dynamic module —
+            ' those legitimately don't collide.
+            Dim seen As New HashSet(Of String)()
+            Dim rowList As New List(Of DataGridViewRow)
+            Dim dynamicFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Italic)
+            Dim dynamicCount = 0
+            For Each a In r.Rows
+                Dim dedupKey = $"{a.DomainId}:{a.ImageBase:X}:{a.ModulePath}"
+                If a.ImageBase <> 0UL AndAlso Not seen.Add(dedupKey) Then Continue For
+
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv2,
+                                a.RuntimeVersion,
+                                a.RuntimeFlavor,
+                                If(a.DomainId = 0, a.DomainName, $"[{a.DomainId}] {a.DomainName}"),
+                                If(String.IsNullOrEmpty(a.AssemblyName), "(unnamed)", a.AssemblyName),
+                                If(a.ImageBase = 0UL, "—", $"0x{a.ImageBase:X}"),
+                                If(a.Size = 0UL, "—", $"0x{a.Size:X}"),
+                                If(a.IsDynamic, "Dynamic", If(a.IsPEFile, "PE", "?")),
+                                a.ModulePath)
+                If a.IsDynamic Then
+                    row.DefaultCellStyle.ForeColor = Drawing.Color.DarkGoldenrod
+                    row.DefaultCellStyle.Font = dynamicFont
+                    dynamicCount += 1
+                End If
+                rowList.Add(row)
+            Next
+
+            Me.Dgv2.SuspendLayout()
+            Try
+                If rowList.Count > 0 Then Me.Dgv2.Rows.AddRange(rowList.ToArray())
+            Finally
+                Me.Dgv2.ResumeLayout()
+            End Try
+
+            Me.Text = $"Managed Runtime — PID {pid}  |  {r.RuntimeCount} runtime(s)  |  {r.DomainCount} domain(s)  |  {rowList.Count} assemblies  |  {dynamicCount} dynamic"
+        Catch ex As Exception
+            AppUtils.Log($"ViewManagedRuntime error: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    ' =========================================================================
     ' Sleep-obfuscation detector — three heuristic signals (unbacked RX,
     ' non-image thread starts, Ekko/Foliage import combos).  Any single
     ' row is worth investigating; two-plus at the same address is a

@@ -31,8 +31,9 @@
 
   <ItemGroup>
     <PackageReference Include="Iced" Version="1.21.0" />
+    <PackageReference Include="Microsoft.Diagnostics.Runtime" Version="4.0.732401" />
     <PackageReference Include="WinForms.DataVisualization" Version="1.10.2" />
-    <PackageReference Include="System.ServiceProcess.ServiceController" Version="9.0.0" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.11" />
   </ItemGroup>
   <ItemGroup>
     <Import Include="Microsoft.VisualBasic" />
@@ -122,6 +123,7 @@
     <Compile Include="AmsiEtwPatchScanner.vb" />
     <Compile Include="AntiDebugScanner.vb" />
     <Compile Include="SleepObfuscationScanner.vb" />
+    <Compile Include="ClrRuntimeScanner.vb" />
     <Compile Include="XExeAndXDll.vb" />
     <Compile Include="MalwareScanner.vb" />
     <Compile Include="MalwareScanReportForm.vb" />

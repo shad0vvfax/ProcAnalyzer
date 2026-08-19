@@ -116,6 +116,7 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Process Mitigations", Nothing, AddressOf OnViewMitigations)
         m.DropDownItems.Add(New ToolStripSeparator())
         m.DropDownItems.Add("PEB LDR Walk (vs. Toolhelp)", Nothing, AddressOf OnPebLdrWalk)
+        m.DropDownItems.Add("Managed Runtime (.NET)", Nothing, AddressOf OnManagedRuntime)
         m.DropDownItems.Add("AMSI / ETW-TI Patch Scan", Nothing, AddressOf OnAmsiEtwPatch)
         m.DropDownItems.Add("Anti-Debug Technique Scan", Nothing, AddressOf OnAntiDebug)
         m.DropDownItems.Add("Sleep-Obfuscation Detector", Nothing, AddressOf OnSleepObf)
@@ -318,6 +319,12 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ObtainDisplayForm().ViewPebLdrWalk(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnManagedRuntime(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ObtainDisplayForm().ViewManagedRuntime(pid).FireAndForget()
     End Sub
 
     Private Sub OnAmsiEtwPatch(sender As Object, e As EventArgs)
