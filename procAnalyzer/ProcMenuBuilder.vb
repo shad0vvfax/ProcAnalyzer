@@ -50,9 +50,10 @@ Friend Class ProcMenuBuilder
 
         items.Add(BuildProcessMenu())
         items.Add(New ToolStripSeparator())
-        items.Add(BuildInspectMenu())
+        items.Add(BuildStateMenu())
+        items.Add(BuildRuntimeInternalsMenu())
         items.Add(BuildModulesMemoryMenu())
-        items.Add(BuildAnalyzeMenu())
+        items.Add(BuildThreatScansMenu())
         items.Add(BuildCaptureTraceMenu())
         items.Add(New ToolStripSeparator())
         items.Add(BuildInjectMenu())
@@ -105,22 +106,28 @@ Friend Class ProcMenuBuilder
         Return m
     End Function
 
-    Private Function BuildInspectMenu() As ToolStripMenuItem
-        Dim m As New ToolStripMenuItem("Inspect")
+    ' Passive "show me what this process holds" enumerations.  Nothing
+    ' here mutates the target; nothing here hunts for anomalies (those
+    ' live under Threat Scans).  Kept to ≤ 8 items so it stays legible.
+    Private Function BuildStateMenu() As ToolStripMenuItem
+        Dim m As New ToolStripMenuItem("State")
         m.DropDownItems.Add("Token Info", Nothing, AddressOf OnViewToken)
         m.DropDownItems.Add("Windows", Nothing, AddressOf OnViewWindows)
-        m.DropDownItems.Add("Heap Blocks", Nothing, AddressOf OnViewHeap)
-        m.DropDownItems.Add("Named Pipes (system)", Nothing, AddressOf OnViewSystemPipes)
         m.DropDownItems.Add("Environment Block", Nothing, AddressOf OnViewEnvironment)
+        m.DropDownItems.Add("Named Pipes (system)", Nothing, AddressOf OnViewSystemPipes)
         m.DropDownItems.Add("Job / Container / PPL", Nothing, AddressOf OnViewSecurity)
         m.DropDownItems.Add("Process Mitigations", Nothing, AddressOf OnViewMitigations)
-        m.DropDownItems.Add(New ToolStripSeparator())
-        m.DropDownItems.Add("PEB LDR Walk (vs. Toolhelp)", Nothing, AddressOf OnPebLdrWalk)
         m.DropDownItems.Add("Managed Runtime (.NET)", Nothing, AddressOf OnManagedRuntime)
-        m.DropDownItems.Add("AMSI / ETW-TI Patch Scan", Nothing, AddressOf OnAmsiEtwPatch)
-        m.DropDownItems.Add("Anti-Debug Technique Scan", Nothing, AddressOf OnAntiDebug)
-        m.DropDownItems.Add("Sleep-Obfuscation Detector", Nothing, AddressOf OnSleepObf)
-        m.DropDownItems.Add(New ToolStripSeparator())
+        m.DropDownItems.Add("Heap Blocks", Nothing, AddressOf OnViewHeap)
+        Return m
+    End Function
+
+    ' Loader / runtime data structures — the "how the OS organized this
+    ' process" view.  These are structural facts (not scans, not state),
+    ' so they get their own bucket rather than being mixed into either.
+    Private Function BuildRuntimeInternalsMenu() As ToolStripMenuItem
+        Dim m As New ToolStripMenuItem("Runtime Internals")
+        m.DropDownItems.Add("PEB LDR Walk (vs. Toolhelp)", Nothing, AddressOf OnPebLdrWalk)
         m.DropDownItems.Add("Vectored Exception Handlers", Nothing, AddressOf OnVeh)
         m.DropDownItems.Add("SEH Function Tables", Nothing, AddressOf OnSehTables)
         m.DropDownItems.Add("Syscalls (SSN Table)", Nothing, AddressOf OnViewSyscalls)
@@ -131,15 +138,22 @@ Friend Class ProcMenuBuilder
         Dim m As New ToolStripMenuItem("Modules && Memory")
         m.DropDownItems.Add("Open in Hex Editor", Nothing, AddressOf OnOpenInHexEditor)
         m.DropDownItems.Add("Open in Disassembler", Nothing, AddressOf OnOpenInDisassembler)
-        m.DropDownItems.Add(New ToolStripSeparator())
-        m.DropDownItems.Add("Module Integrity Check", Nothing, AddressOf OnModuleIntegrity)
         m.DropDownItems.Add("Dump Process (MiniDump)…", Nothing, AddressOf OnMiniDump)
         Return m
     End Function
 
-    Private Function BuildAnalyzeMenu() As ToolStripMenuItem
-        Dim m As New ToolStripMenuItem("Analyze")
+    ' Anomaly / IOC hunting.  Rule of thumb: if the item's job is to
+    ' answer "is anything wrong here?", it belongs here.  Items are
+    ' grouped into "in-memory tampering scans" (top) and "file / trust
+    ' scans" (bottom) with a separator between.
+    Private Function BuildThreatScansMenu() As ToolStripMenuItem
+        Dim m As New ToolStripMenuItem("Threat Scans")
         m.DropDownItems.Add("Scan for Hooks (IAT / Inline)", Nothing, AddressOf OnScanHooks)
+        m.DropDownItems.Add("AMSI / ETW-TI Patch Scan", Nothing, AddressOf OnAmsiEtwPatch)
+        m.DropDownItems.Add("Anti-Debug Technique Scan", Nothing, AddressOf OnAntiDebug)
+        m.DropDownItems.Add("Sleep-Obfuscation Detector", Nothing, AddressOf OnSleepObf)
+        m.DropDownItems.Add(New ToolStripSeparator())
+        m.DropDownItems.Add("Module Integrity Check", Nothing, AddressOf OnModuleIntegrity)
         m.DropDownItems.Add("Scan For Malware Indicators", Nothing, AddressOf OnScanMalware)
         m.DropDownItems.Add("Verify Signature (Authenticode)", Nothing, AddressOf OnVerifySignature)
         Return m
