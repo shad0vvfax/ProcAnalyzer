@@ -162,6 +162,8 @@ Friend Class ProcMenuBuilder
     Private Function BuildCaptureTraceMenu() As ToolStripMenuItem
         Dim m As New ToolStripMenuItem("Capture && Trace")
         m.DropDownItems.Add("Debug Strings (OutputDebugString)", Nothing, AddressOf OnDebugStrings)
+        m.DropDownItems.Add("Console Buffer Capture", Nothing, AddressOf OnConsoleBuffer)
+        m.DropDownItems.Add("Delta Tracker (handles/threads/modules)", Nothing, AddressOf OnDeltaTracker)
         m.DropDownItems.Add("Live Network Trace (ETW)", Nothing, AddressOf OnLivePacketCapture)
         m.DropDownItems.Add("Live API Tracer", Nothing, AddressOf OnLiveApiTracer)
         m.DropDownItems.Add("Attach Debugger", Nothing, AddressOf OnAttachDebugger)
@@ -432,6 +434,18 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ProcessActions.ShowDebugStringCapture(pid)
+    End Sub
+
+    Private Sub OnDeltaTracker(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowDeltaTracker(pid, ResolveProcName(), Owner)
+    End Sub
+
+    Private Sub OnConsoleBuffer(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowConsoleBuffer(pid, ResolveProcName(), Owner)
     End Sub
 
     Private Sub OnLivePacketCapture(sender As Object, e As EventArgs)

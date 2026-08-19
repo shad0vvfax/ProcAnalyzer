@@ -124,6 +124,8 @@
     <Compile Include="AntiDebugScanner.vb" />
     <Compile Include="SleepObfuscationScanner.vb" />
     <Compile Include="ClrRuntimeScanner.vb" />
+    <Compile Include="DeltaTrackerForm.vb" />
+    <Compile Include="ConsoleBufferForm.vb" />
     <Compile Include="XExeAndXDll.vb" />
     <Compile Include="MalwareScanner.vb" />
     <Compile Include="MalwareScanReportForm.vb" />

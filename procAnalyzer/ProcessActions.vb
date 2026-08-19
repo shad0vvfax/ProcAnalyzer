@@ -209,6 +209,30 @@ Friend Module ProcessActions
         f.Show()
     End Sub
 
+    Friend Sub ShowDeltaTracker(pid As Integer, procName As String, owner As Form)
+        If pid <= 0 Then
+            AppUtils.Log("No process selected.")
+            Return
+        End If
+        Dim f As New DeltaTrackerForm(pid, procName) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(owner.Left + 60, owner.Top - 100)
+        }
+        f.Show()
+    End Sub
+
+    Friend Sub ShowConsoleBuffer(pid As Integer, procName As String, owner As Form)
+        If pid <= 0 Then
+            AppUtils.Log("No process selected.")
+            Return
+        End If
+        Dim f As New ConsoleBufferForm(pid, procName) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(owner.Left + 60, owner.Top - 100)
+        }
+        f.Show()
+    End Sub
+
     Friend Async Function HollowProcess(owner As Form, debugAction As Action(Of String)) As Task
         Dim system32 = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32")
