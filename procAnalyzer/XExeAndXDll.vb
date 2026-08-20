@@ -6514,54 +6514,132 @@ Public Module XExeAndXDll
         End If
 
         ' Try named export first, then ordinal 1.  Ordinal-1 fallback
-        ' covers stripped/renamed DLLs that don't export a "CBTProc".
-        Dim hookProc As IntPtr = GetProcAddress(hModule, "CBTProc")
+        ' covers stripped/renamed DLLs that don't export a common hook-
+        ' proc name.  GetMsgProc is the natural name for WH_GETMESSAGE,
+        ' but any exported function address works — SetWindowsHookEx
+        ' doesn't validate the signature.
+        Dim hookProc As IntPtr = GetProcAddress(hModule, "GetMsgProc")
+        If hookProc = IntPtr.Zero Then hookProc = GetProcAddress(hModule, "CBTProc")
         If hookProc = IntPtr.Zero Then hookProc = GetProcAddress(hModule, "HookProc")
         If hookProc = IntPtr.Zero Then hookProc = GetProcAddressOrdinal(hModule, 1)
         If hookProc = IntPtr.Zero Then
             FreeLibrary(hModule)
-            Return InjectionResult.Fail("DLL exports no ""CBTProc"", no ""HookProc"", and no ordinal 1 — cannot register as a hook procedure.")
+            Return InjectionResult.Fail("DLL exports no ""GetMsgProc"", ""CBTProc"", ""HookProc"", and no ordinal 1 — cannot register as a hook procedure.")
         End If
 
-        ' Find a GUI thread in the target.  A thread has a message queue
-        ' only after it has called a user32 function that creates one
-        ' (basically any that touches a window).  GetGUIThreadInfo lets
-        ' us test cheaply.
-        Dim guiTid As UInteger = FindGuiThread(processId)
-        If guiTid = 0UI Then
+        ' AppContainer / packaged-UWP targets are the single most common
+        ' reason a hook installs cleanly but no DLL ever appears in the
+        ' target: the AppContainer sandbox restricts which paths a
+        ' process is allowed to load DLLs from, and arbitrary user
+        ' paths (Downloads, source repos, Desktop) are not on that
+        ' list.  Bail up front with an actionable message instead of
+        ' making the operator wait for the 2-second poll to time out
+        ' on something that was never going to work.
+        Dim sandbox = ProcessSecurityInfo.GetSandboxLabel(processId)
+        If Not String.IsNullOrEmpty(sandbox) AndAlso sandbox.StartsWith("AppContainer") Then
             FreeLibrary(hModule)
-            Return InjectionResult.Fail("Target has no GUI thread — SetWindowsHookEx cannot deliver messages to it (console-only or headless service?).")
+            Return InjectionResult.Fail(
+                $"Target is {sandbox} — SetWindowsHookEx-based injection can install the hook but the AppContainer sandbox will refuse to LoadLibrary the DLL from a user path. Try a classic Win32 target (mspaint.exe, calc.exe from Server SKU, or a self-built test app).")
         End If
 
-        Const WH_CBT As Integer = 5
-        Dim hHook As IntPtr = SetWindowsHookExW(WH_CBT, hookProc, hModule, guiTid)
-        If hHook = IntPtr.Zero Then
-            Dim err = Marshal.GetLastWin32Error()
+        ' Enumerate every GUI-capable thread of the target.  A single
+        ' snapshot is unreliable — the "active" thread in
+        ' GetGUIThreadInfo might not be the same thread that runs the
+        ' primary message pump, and a hook on the wrong thread never
+        ' fires.  Installing the hook on every candidate + posting
+        ' WM_NULL to each covers the case where the actual pump lives
+        ' on a thread we'd have otherwise missed.
+        Dim guiThreads = CollectGuiThreads(processId)
+        If guiThreads.Count = 0 Then
             FreeLibrary(hModule)
-            Return InjectionResult.Fail("SetWindowsHookExW failed.", err)
+            Return InjectionResult.Fail("Target has no threads GetGUIThreadInfo can identify — SetWindowsHookEx has nothing to attach to (console-only or headless service?).")
         End If
 
-        ' Nudge the target thread with a benign message so it processes
-        ' the hook chain right now — otherwise the DLL only loads on
-        ' the next window operation the target happens to perform.
-        ' WM_NULL (0) does nothing observable but forces GetMessage to
-        ' return, walking the hook chain.
-        PostThreadMessage(guiTid, 0UI, IntPtr.Zero, IntPtr.Zero)
-        AppUtils.DebugLog($"WH_CBT hook posted to TID {guiTid}; nudged with WM_NULL", debugAction)
+        ' WH_GETMESSAGE fires on EVERY message the target pumps —
+        ' including the WM_NULL we're about to post — so the hook
+        ' chain walks immediately and the DLL loads inside the target
+        ' within a message-loop iteration.  WH_CBT would only fire on
+        ' window create / activate / focus events, which a background
+        ' idle Notepad doesn't spontaneously produce.
+        '
+        ' We try candidate threads one at a time rather than installing
+        ' on all of them at once.  Every hook-chain walk INVOKES the
+        ' hook proc, and the hook proc address we pass is a user
+        ' export of the payload DLL — for payloads that do observable
+        ' work in that function (MessageBox, etc.), installing on all
+        ' 12 threads at once produces one call per message per thread.
+        ' Sequential try + fast poll + immediate-unhook-on-load caps
+        ' the noise at one hook fire per attempt in the best case.
+        Const WH_GETMESSAGE As Integer = 3
+        Const PerThreadTimeoutMs As Integer = 400
+        Const PollIntervalMs As Integer = 10
 
-        ' Give the target a moment to process the message and load the
-        ' DLL, then unhook.  We DON'T FreeLibrary the local copy — that
-        ' would decrement the same-name refcount if the target used
-        ' KnownDlls, but the DLL is already independently mapped in
-        ' the target.  Better to keep our local mapping alive to avoid
-        ' any observable side effect.
-        System.Threading.Thread.Sleep(200)
-        UnhookWindowsHookEx(hHook)
+        Dim dllName = IO.Path.GetFileName(dllPath)
+        Dim tried As New List(Of UInteger)
+        Dim postedOk As New List(Of UInteger)
 
+        For Each tid In guiThreads
+            Dim hHook As IntPtr = SetWindowsHookExW(WH_GETMESSAGE, hookProc, hModule, tid)
+            If hHook = IntPtr.Zero Then Continue For
+            tried.Add(tid)
+
+            ' PostThreadMessage returns FALSE if the thread has no
+            ' message queue (never called user32 in a way that would
+            ' create one).  Those threads can't drive the hook chain.
+            Dim posted = PostThreadMessage(tid, 0UI, IntPtr.Zero, IntPtr.Zero)
+            If posted Then postedOk.Add(tid)
+
+            Dim loaded = WaitForModuleInTarget(processId, dllName,
+                                               timeoutMs:=PerThreadTimeoutMs,
+                                               pollMs:=PollIntervalMs)
+            UnhookWindowsHookEx(hHook)
+
+            If loaded Then
+                AppUtils.DebugLog(
+                    $"WH_GETMESSAGE hook succeeded on TID {tid} (tried {tried.Count} thread(s) total)",
+                    debugAction)
+                Return New InjectionResult With {
+                    .Succeeded = True,
+                    .Message = $"{dllName} loaded into target via WH_GETMESSAGE hook on TID {tid}."
+                }
+            End If
+        Next
+
+        FreeLibrary(hModule)
+
+        If tried.Count = 0 Then
+            Return InjectionResult.Fail("SetWindowsHookExW failed on every candidate thread.",
+                                        Marshal.GetLastWin32Error())
+        End If
+
+        Dim postDiag = If(postedOk.Count = 0,
+                          "no thread accepted WM_NULL (no message queue)",
+                          $"{postedOk.Count}/{tried.Count} accepted WM_NULL")
         Return New InjectionResult With {
-            .Succeeded = True,
-            .Message = $"WH_CBT hook installed for TID {guiTid}; DLL should be mapped into target on message processing."
+            .Succeeded = False,
+            .Message = $"Tried WH_GETMESSAGE hooks on {tried.Count} thread(s); {postDiag}; {dllName} never appeared in the target's module list. Possible causes: target's mitigations (BinarySignature / ImageLoad restrictions), DLL bitness mismatch, or the target has no thread actually pumping messages. Try nudging the target's window (click / focus) and retry."
         }
+    End Function
+
+    ' Poll ProcessModuleSnapshot for the given file name in the target
+    ' every pollMs up to timeoutMs.  Returns True on first sighting,
+    ' False on timeout.  Case-insensitive filename compare so
+    ' "kernel32.dll" matches "KERNEL32.DLL".
+    Private Function WaitForModuleInTarget(pid As Integer,
+                                            moduleName As String,
+                                            timeoutMs As Integer,
+                                            Optional pollMs As Integer = 50) As Boolean
+        Dim deadline = Environment.TickCount + timeoutMs
+        Do
+            Try
+                For Each m In ProcessModuleSnapshot.Enumerate(pid)
+                    If String.Equals(m.Name, moduleName, StringComparison.OrdinalIgnoreCase) Then Return True
+                Next
+            Catch
+            End Try
+            If Environment.TickCount >= deadline Then Return False
+            System.Threading.Thread.Sleep(pollMs)
+        Loop
     End Function
 
     ' Section-injection helpers  ─────────────────────────────────────────
@@ -6647,7 +6725,8 @@ Public Module XExeAndXDll
     Private Function LoadLibraryExW(lpLibFileName As String, hFile As IntPtr, dwFlags As UInteger) As IntPtr
     End Function
 
-    ' Enumerate the target's own threads and pick one that looks GUI.
+    ' Enumerate every thread of the target that GetGUIThreadInfo
+    ' identifies as GUI-capable.
     '
     ' The obvious "EnumWindows + GetWindowThreadProcessId" approach
     ' looks right but is wrong for modern UWP-hosted apps: Notepad,
@@ -6657,34 +6736,38 @@ Public Module XExeAndXDll
     ' asking GetGUIThreadInfo per-thread sidesteps that entirely —
     ' GetGUIThreadInfo works system-wide on any TID.
     '
-    ' Fallback: if no thread has visible GUI state (thread has a
-    ' message queue but no active window yet), return the first thread
-    ' of the target.  SetWindowsHookExW will reject cleanly if the
-    ' thread really isn't UI-capable.
-    Private Function FindGuiThread(pid As Integer) As UInteger
+    ' Returns every candidate so the caller can install a hook on each
+    ' — a single-thread install misses when the picked thread isn't
+    ' the actual message-pump thread.  If none are visibly GUI, we
+    ' still include the first thread of the target as a last-resort
+    ' candidate.
+    Private Function CollectGuiThreads(pid As Integer) As List(Of UInteger)
+        Dim gui As New List(Of UInteger)
+        Dim firstInTarget As UInteger = 0UI
+
         Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
-        If snap = New IntPtr(-1) Then Return 0UI
+        If snap = New IntPtr(-1) Then Return gui
         Try
             Dim te As New THREADENTRY32()
             te.dwSize = CUInt(Marshal.SizeOf(te))
-            If Not Thread32First(snap, te) Then Return 0UI
+            If Not Thread32First(snap, te) Then Return gui
 
-            Dim firstInTarget As UInteger = 0UI
             Do
                 If te.th32OwnerProcessID = CUInt(pid) Then
                     If firstInTarget = 0UI Then firstInTarget = te.th32ThreadID
                     Dim gti As New GUITHREADINFO()
                     gti.cbSize = CUInt(Marshal.SizeOf(Of GUITHREADINFO)())
                     If GetGUIThreadInfo(te.th32ThreadID, gti) Then
-                        Return te.th32ThreadID
+                        gui.Add(te.th32ThreadID)
                     End If
                 End If
             Loop While Thread32Next(snap, te)
-
-            Return firstInTarget
         Finally
             CloseHandle(snap)
         End Try
+
+        If gui.Count = 0 AndAlso firstInTarget <> 0UI Then gui.Add(firstInTarget)
+        Return gui
     End Function
 
     ' GetProcAddress via ordinal.  A small integer in the low 16 bits

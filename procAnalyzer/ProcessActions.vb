@@ -154,8 +154,8 @@ Friend Module ProcessActions
             initialDir:=Nothing,
             promptForCommandLine:=False,
             confirmBody:=Function(filePath, warn) _
-                $"Register {Path.GetFileName(filePath)} as WH_CBT hook against a GUI thread in PID {pid} ({procName})?" &
-                $"{vbCrLf}{vbCrLf}Target must have a UI thread.  DLL must export CBTProc, HookProc, or ordinal 1." &
+                $"Register {Path.GetFileName(filePath)} as WH_GETMESSAGE hook against a GUI thread in PID {pid} ({procName})?" &
+                $"{vbCrLf}{vbCrLf}Target must have a UI thread.  DLL must export GetMsgProc, CBTProc, HookProc, or ordinal 1." &
                 $"{vbCrLf}DLL bitness must match ProcAnalyzer's own bitness AND the target's.{warn}",
             confirmTitle:="Confirm Hook-Based DLL Injection",
             confirmIcon:=MessageBoxIcon.Question,
