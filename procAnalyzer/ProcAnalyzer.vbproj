@@ -122,8 +122,9 @@
     <Compile Include="PebLdrWalker.vb" />
     <Compile Include="AmsiEtwPatchScanner.vb" />
     <Compile Include="AntiDebugScanner.vb" />
-    <Compile Include="SleepObfuscationScanner.vb" />
     <Compile Include="ClrRuntimeScanner.vb" />
+    <Compile Include="SuspiciousMemoryEngine.vb" />
+    <Compile Include="SuspiciousMemoryScanner.vb" />
     <Compile Include="DeltaTrackerForm.vb" />
     <Compile Include="ConsoleBufferForm.vb" />
     <Compile Include="XExeAndXDll.vb" />

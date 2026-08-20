@@ -151,7 +151,7 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Scan for Hooks (IAT / Inline)", Nothing, AddressOf OnScanHooks)
         m.DropDownItems.Add("AMSI / ETW-TI Patch Scan", Nothing, AddressOf OnAmsiEtwPatch)
         m.DropDownItems.Add("Anti-Debug Technique Scan", Nothing, AddressOf OnAntiDebug)
-        m.DropDownItems.Add("Sleep-Obfuscation Detector", Nothing, AddressOf OnSleepObf)
+        m.DropDownItems.Add("Suspicious Executable Memory", Nothing, AddressOf OnSuspiciousMemory)
         m.DropDownItems.Add(New ToolStripSeparator())
         m.DropDownItems.Add("Module Integrity Check", Nothing, AddressOf OnModuleIntegrity)
         m.DropDownItems.Add("Scan For Malware Indicators", Nothing, AddressOf OnScanMalware)
@@ -365,10 +365,10 @@ Friend Class ProcMenuBuilder
         ObtainDisplayForm().ViewAntiDebugScan(pid).FireAndForget()
     End Sub
 
-    Private Sub OnSleepObf(sender As Object, e As EventArgs)
+    Private Sub OnSuspiciousMemory(sender As Object, e As EventArgs)
         Dim pid = ResolvePid()
         If pid = -1 Then Return
-        ObtainDisplayForm().ViewSleepObfuscationScan(pid).FireAndForget()
+        ObtainDisplayForm().ViewSuspiciousMemoryScan(pid).FireAndForget()
     End Sub
 
     Private Sub OnModuleIntegrity(sender As Object, e As EventArgs)

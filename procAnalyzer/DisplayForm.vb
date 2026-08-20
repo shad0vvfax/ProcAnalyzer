@@ -4252,38 +4252,40 @@ Public Class DisplayForm
     End Function
 
     ' =========================================================================
-    ' Sleep-obfuscation detector — three heuristic signals (unbacked RX,
-    ' non-image thread starts, Ekko/Foliage import combos).  Any single
-    ' row is worth investigating; two-plus at the same address is a
-    ' near-certain beacon.
-    Public Async Function ViewSleepObfuscationScan(pid As Integer) As Task
+    ' Suspicious executable memory — unified in-memory threat scan.
+    ' Combines PE-in-memory detection (reflective/manual-map/sRDI),
+    ' named loader prologues, thread starts in unbacked memory, and
+    ' Ekko/Foliage sleep-obfuscation import combos.  Signal column
+    ' tells the operator which pattern hit; Address correlates rows
+    ' across signal types.  Managed targets get JIT-noise downgraded.
+    Public Async Function ViewSuspiciousMemoryScan(pid As Integer) As Task
         If Not VerifyProcExists(pid) Then Return
 
-        Me.Text = $"Sleep-Obfuscation Scan — PID {pid}  [scanning...]"
+        Me.Text = $"Suspicious Executable Memory — PID {pid}  [scanning...]"
         Me.CurrentProcessId = pid
-        Me.CurrentViewMode = "SleepObf"
+        Me.CurrentViewMode = "SuspiciousMem"
 
         Me.Dgv2.Columns.Clear()
         Me.Dgv2.Rows.Clear()
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSev", .HeaderText = "Severity", .Width = 80})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSig", .HeaderText = "Signal", .Width = 60})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSig", .HeaderText = "Signal", .Width = 110})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colAddr", .HeaderText = "Address", .Width = 160})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colProt", .HeaderText = "Protection", .Width = 180})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMod", .HeaderText = "Module / Thread", .Width = 160})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDetail", .HeaderText = "Detail", .Width = 280})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDetail", .HeaderText = "Detail", .Width = 320})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNote", .HeaderText = "Note", .Width = 500})
 
         Me.Cursor = Cursors.WaitCursor
         Try
-            Dim r = Await Task.Run(Function() SleepObfuscationScanner.Scan(pid))
+            Dim r = Await Task.Run(Function() SuspiciousMemoryScanner.Scan(pid))
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"ViewSleepObfuscationScan: {r.ErrorMessage}")
-                Me.Text = $"Sleep-Obfuscation Scan — PID {pid}  |  {r.ErrorMessage}"
+                AppUtils.Log($"ViewSuspiciousMemoryScan: {r.ErrorMessage}")
+                Me.Text = $"Suspicious Executable Memory — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
 
             Dim sev = New Dictionary(Of String, Integer) From {{"High", 0}, {"Medium", 1}, {"Low", 2}}
             Dim ordered = r.Findings.OrderBy(Function(f) sev(f.Severity)) _
-                                    .ThenBy(Function(f) f.Signal) _
                                     .ThenBy(Function(f) f.Address) _
                                     .ToList()
 
@@ -4294,8 +4296,9 @@ Public Class DisplayForm
                 Dim row As New DataGridViewRow()
                 row.CreateCells(Dgv2,
                                 f.Severity,
-                                f.Signal,
+                                f.SignalName,
                                 $"0x{f.Address:X}",
+                                f.Protect,
                                 f.ModuleOrThread,
                                 f.Detail,
                                 f.Note)
@@ -4317,9 +4320,10 @@ Public Class DisplayForm
                 Me.Dgv2.ResumeLayout()
             End Try
 
-            Me.Text = $"Sleep-Obfuscation Scan — PID {pid}  |  {highCount} high  |  {medCount} medium  |  {r.Findings.Count} total findings"
+            Dim managedNote = If(r.TargetIsManaged, "  |  managed target (JIT noise downgraded)", "")
+            Me.Text = $"Suspicious Executable Memory — PID {pid}  |  {highCount} high  |  {medCount} medium  |  {r.RegionsScanned} unbacked RX region(s) scanned{managedNote}"
         Catch ex As Exception
-            AppUtils.Log($"ViewSleepObfuscationScan error: {ex.Message}")
+            AppUtils.Log($"ViewSuspiciousMemoryScan error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -5351,14 +5355,43 @@ Public Class DisplayForm
     Private Sub MemRegMenu_HighlightAnomalousRx(sender As Object, e As EventArgs)
         Dim flagged As Integer = 0
         Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+
+        ' Use the shared engine's module-coverage view so "anomalous"
+        ' means "PRV + EXECUTE AND not backed by any loaded module".
+        ' The prior version trusted only the PRV token, which sometimes
+        ' lit up on regions that are actually image-backed views (rare
+        ' but possible for section-mapped code).  If the engine can't
+        ' open the process we fall back to the token-only heuristic so
+        ' the button still works at reduced fidelity.
+        Dim backedBases As New HashSet(Of ULong)()
+        Dim engineOk As Boolean = False
+        Try
+            Dim regions = SuspiciousMemoryEngine.EnumerateExecRegions(CurrentProcessId, headReadBytes:=64)
+            For Each rg In regions
+                If rg.IsBackedByModule Then backedBases.Add(rg.BaseAddress)
+            Next
+            engineOk = True
+        Catch
+        End Try
+
         For Each row As DataGridViewRow In Dgv2.Rows
             Dim tType As String = If(row.Cells("colType").Value?.ToString(), "")
             Dim tProt As String = If(row.Cells("colProt").Value?.ToString(), "")
-            If tType = "PRV" AndAlso tProt.Contains("EXECUTE") Then
-                row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                row.DefaultCellStyle.Font = boldFont
-                flagged += 1
+            If tType <> "PRV" OrElse Not tProt.Contains("EXECUTE") Then Continue For
+
+            If engineOk Then
+                Dim baseText = If(row.Cells("colBase").Value?.ToString(), "").Trim().TrimStart("0"c).TrimStart("x"c, "X"c)
+                Dim baseAddr As ULong
+                If ULong.TryParse(baseText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr) Then
+                    ' Backed regions can't be anomalous even if the
+                    ' PRV token disagrees — skip.
+                    If backedBases.Contains(baseAddr) Then Continue For
+                End If
             End If
+
+            row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+            row.DefaultCellStyle.Font = boldFont
+            flagged += 1
         Next
         AppUtils.Log(
             $"Flagged {flagged} MEM_PRIVATE region(s) with executable protection — " &
@@ -6126,24 +6159,11 @@ Public Class DisplayForm
     Private Sub MemRegMenu_ScanAllExecForShellcode(sender As Object, e As EventArgs)
         If CurrentProcessId <= 0 Then Return
 
-        Dim sigs = New(Label As String, Bytes As Byte(), Mask As Boolean())() {
-            ("MSFVenom stub (fc 48 83 e4 f0)",
-                New Byte() {&HFC, &H48, &H83, &HE4, &HF0},
-                New Boolean() {True, True, True, True, True}),
-            ("x64 std prologue (48 89 5C 24 ?? 48 83 EC ??)",
-                New Byte() {&H48, &H89, &H5C, &H24, 0, &H48, &H83, &HEC, 0},
-                New Boolean() {True, True, True, True, False, True, True, True, False}),
-            ("x64 alt prologue (4C 8B DC 48 83 EC)",
-                New Byte() {&H4C, &H8B, &HDC, &H48, &H83, &HEC},
-                New Boolean() {True, True, True, True, True, True}),
-            ("Syscall stub (4C 8B D1 B8 ?? ?? ?? ??)",
-                New Byte() {&H4C, &H8B, &HD1, &HB8, 0, 0, 0, 0},
-                New Boolean() {True, True, True, True, False, False, False, False}),
-            ("Direct-syscall stub (0F 05 C3)",
-                New Byte() {&HF, &H5, &HC3},
-                New Boolean() {True, True, True})
-        }
-
+        ' Routes through SuspiciousMemoryEngine.Classify so the pattern
+        ' table lives in exactly one place — additions there automatically
+        ' flow into the process-wide "Suspicious Executable Memory" scan
+        ' and this per-row scan.  Prior version had its own hard-coded
+        ' signature list that drifted from the scanner's over time.
         Dim hits As New List(Of String)
         Me.Cursor = Cursors.WaitCursor
         Try
@@ -6156,33 +6176,21 @@ Public Class DisplayForm
                 Dim baseAddr As ULong
                 If Not ULong.TryParse(baseText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr) Then Continue For
 
-                ' colSize is "0x1000 (4 KB)" — grab the hex token
-                ' before the first space, matching GetMemRegionSizeBytes.
                 Dim sizeRaw = If(row.Cells("colSize").Value?.ToString(), "").Trim()
                 Dim sizeHex = sizeRaw.Split(" "c)(0).TrimStart("0"c).TrimStart("x"c, "X"c)
                 Dim sizeLong As Long = 0
                 If Not Long.TryParse(sizeHex, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, sizeLong) Then Continue For
                 If sizeLong <= 0L OrElse sizeLong > Integer.MaxValue Then Continue For
-                Dim size = CInt(sizeLong)
-                If size > 8 * 1024 * 1024 Then Continue For
 
-                Dim bytes = HandleEnumerator.ReadModuleImage(CUInt(CurrentProcessId), baseAddr, CUInt(size))
+                ' Head-only read matches the engine's default: enough
+                ' to catch every real prologue + embedded PE header
+                ' without paying to slurp multi-MB code sections.
+                Dim readLen = CInt(Math.Min(CLng(SuspiciousMemoryEngine.DefaultHeadReadBytes), sizeLong))
+                Dim bytes = HandleEnumerator.ReadModuleImage(CUInt(CurrentProcessId), baseAddr, CUInt(readLen))
                 If bytes Is Nothing OrElse bytes.Length = 0 Then Continue For
 
-                For Each sig In sigs
-                    For i As Integer = 0 To bytes.Length - sig.Bytes.Length
-                        Dim ok = True
-                        For j = 0 To sig.Bytes.Length - 1
-                            If sig.Mask(j) AndAlso bytes(i + j) <> sig.Bytes(j) Then
-                                ok = False
-                                Exit For
-                            End If
-                        Next
-                        If ok Then
-                            hits.Add($"  VA 0x{baseAddr + CULng(i):X}  ({sig.Label})")
-                            Exit For
-                        End If
-                    Next
+                For Each s In SuspiciousMemoryEngine.Classify(bytes)
+                    hits.Add($"  VA 0x{baseAddr + CULng(s.Offset):X}  ({s.Label})")
                 Next
             Next
         Finally
@@ -6190,14 +6198,14 @@ Public Class DisplayForm
         End Try
 
         Dim sb As New Text.StringBuilder()
-        sb.AppendLine($"Scanned executable regions for {sigs.Length} shellcode signatures.")
+        sb.AppendLine($"Scanned executable regions via SuspiciousMemoryEngine.")
         sb.AppendLine($"Hits: {hits.Count}")
         sb.AppendLine()
         For Each h In hits.Take(500)
             sb.AppendLine(h)
         Next
         If hits.Count > 500 Then sb.AppendLine($"  ... and {hits.Count - 500} more.")
-        ShowValuePreviewPopup("Shellcode Prologue Scan", sb.ToString())
+        ShowValuePreviewPopup("Shellcode / Loader Prologue Scan", sb.ToString())
     End Sub
 
     ' Network view: reverse DNS resolves an IP → hostname via the OS
