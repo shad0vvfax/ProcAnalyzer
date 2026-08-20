@@ -6194,6 +6194,515 @@ Public Module XExeAndXDll
     End Function
 
     ' =========================================================================
+    ' APC injection — DLL variant
+    ' =========================================================================
+    ' Same shape as the shellcode ApcInject, but the "payload" is just a
+    ' UTF-16 DLL path and the APC pointer we queue is LoadLibraryW in the
+    ' target's kernel32.  When an alertable thread wakes, it calls
+    ' LoadLibraryW(pathBuffer) and DllMain runs inside the target.
+    '
+    ' Advantages over CreateRemoteThread-at-LoadLibraryW:
+    '   • No new thread appears in the target — the load happens on an
+    '     existing thread's next alertable wait.  Fools tools that only
+    '     watch for anomalous CreateRemoteThread activity.
+    '   • Works on some sandbox / mitigated targets that block
+    '     CreateRemoteThread but leave QueueUserAPC available.
+    '
+    ' Caveats:
+    '   • Runs only when the target thread enters an alertable wait
+    '     (SleepEx / WaitForSingleObjectEx / etc.).  A busy CPU-bound
+    '     thread will never fire the APC.  Queueing to every thread in
+    '     the process maximises the chance one of them alertable-waits.
+    '   • The path buffer is allocated RW (no execute), so this method
+    '     doesn't create any RWX region.  Freed on failure.
+    Public Function InjectDllViaApc(processId As Integer,
+                                     dllPath As String,
+                                     Optional targetThreadId As UInteger = 0,
+                                     Optional debugAction As Action(Of String) = Nothing) As InjectionResult
+        If String.IsNullOrWhiteSpace(dllPath) Then Return InjectionResult.Fail("DLL path is null or empty.")
+        If Not IO.File.Exists(dllPath) Then Return InjectionResult.Fail($"DLL not found on disk: ""{dllPath}""")
+
+        ' Bitness cross-check: mismatched payload would fail inside the
+        ' target with LoadLibraryW returning 0 (no way to observe from
+        ' here since the APC runs asynchronously), so bail up front.
+        Dim targetIs32 As Boolean = IsRemoteProcess32Bit(processId)
+        If Not IsCurrentProcess64Bit() AndAlso Not targetIs32 Then
+            Return InjectionResult.Fail("32-bit host cannot inject into a 64-bit target — use the x64 build.")
+        End If
+        Dim payloadPe = PeInspector.ParsePe(dllPath)
+        If payloadPe Is Nothing OrElse Not payloadPe.IsValidPe Then
+            Return InjectionResult.Fail($"Invalid PE: {If(payloadPe?.ParseError, "unknown")}")
+        End If
+        If payloadPe.IsPe32Plus AndAlso targetIs32 Then
+            Return InjectionResult.Fail("64-bit DLL cannot be injected into a 32-bit (WOW64) target.")
+        End If
+        If Not payloadPe.IsPe32Plus AndAlso Not targetIs32 Then
+            Return InjectionResult.Fail("32-bit DLL cannot be injected into a 64-bit target.")
+        End If
+
+        Dim loadLibraryAddr As IntPtr = GetRemoteFunctionAddress(processId, "kernel32.dll", "LoadLibraryW", debugAction)
+        If loadLibraryAddr = IntPtr.Zero Then
+            Dim sameBitness As Boolean = IsCurrentProcess64Bit() = Not targetIs32
+            If sameBitness Then
+                loadLibraryAddr = GetProcAddress(GetModuleHandle("kernel32.dll"), "LoadLibraryW")
+            End If
+            If loadLibraryAddr = IntPtr.Zero Then
+                Return InjectionResult.Fail("Could not resolve LoadLibraryW in kernel32.dll.", Marshal.GetLastWin32Error())
+            End If
+        End If
+
+        Dim access As UInteger =
+            PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_OPERATION Or
+            PROCESS_VM_WRITE Or PROCESS_VM_READ
+        Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
+            Return InjectionResult.Fail("OpenProcess failed.", Marshal.GetLastWin32Error())
+        End If
+
+        Dim pathBytes = System.Text.Encoding.Unicode.GetBytes(dllPath & ChrW(0))
+        Dim remoteAddr As IntPtr = IntPtr.Zero
+        Dim bufferHandedOff As Boolean = False
+        Try
+            remoteAddr = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(pathBytes.Length),
+                                        MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
+            If remoteAddr = IntPtr.Zero Then
+                Return InjectionResult.Fail("VirtualAllocEx (RW path buffer) failed.", Marshal.GetLastWin32Error())
+            End If
+
+            ' Same WoW64 4-GB truncation guard the shellcode ApcInject uses:
+            ' QueueUserAPC on a WoW64 thread interprets its arg as a 32-bit
+            ' value, so a high allocation would read as garbage.  Rare in
+            ' practice for a small RW buffer, but cheap to check.
+            If targetIs32 AndAlso CULng(remoteAddr.ToInt64()) > &HFFFFFFFFUL Then
+                Return InjectionResult.Fail(
+                    $"Allocated path buffer at 0x{remoteAddr.ToInt64():X} is above 4 GB; unusable as a WoW64 APC argument.")
+            End If
+
+            Dim written As UInteger = 0
+            If Not WriteProcessMemory(hProcess, remoteAddr, pathBytes, CUInt(pathBytes.Length), written) Then
+                Return InjectionResult.Fail("WriteProcessMemory (path) failed.", Marshal.GetLastWin32Error())
+            End If
+            AppUtils.DebugLog($"APC-DLL path buffer @ 0x{remoteAddr.ToInt64():X} ({pathBytes.Length} bytes)", debugAction)
+
+            Dim threadIds As New List(Of UInteger)
+            If targetThreadId <> 0 Then
+                threadIds.Add(targetThreadId)
+            Else
+                Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
+                If snap <> New IntPtr(-1) Then
+                    Try
+                        Dim te As New THREADENTRY32()
+                        te.dwSize = CUInt(Marshal.SizeOf(te))
+                        If Thread32First(snap, te) Then
+                            Do
+                                If te.th32OwnerProcessID = CUInt(processId) Then
+                                    threadIds.Add(te.th32ThreadID)
+                                End If
+                            Loop While Thread32Next(snap, te)
+                        End If
+                    Finally
+                        CloseHandle(snap)
+                    End Try
+                End If
+            End If
+            If threadIds.Count = 0 Then Return InjectionResult.Fail("No threads found in target process.")
+
+            Dim queued As Integer = 0
+            For Each tid In threadIds
+                Dim hThread As IntPtr = OpenThread(THREAD_SET_CONTEXT, False, tid)
+                If hThread <> IntPtr.Zero Then
+                    If QueueUserAPC(loadLibraryAddr, hThread, New UIntPtr(CULng(remoteAddr.ToInt64()))) <> 0 Then
+                        queued += 1
+                        AppUtils.DebugLog($"APC-DLL queued to TID {tid}", debugAction)
+                    End If
+                    CloseHandle(hThread)
+                End If
+            Next
+
+            bufferHandedOff = queued > 0
+            Return New InjectionResult With {
+                .Succeeded = queued > 0,
+                .Message = If(queued > 0,
+                              $"LoadLibraryW APC queued to {queued}/{threadIds.Count} thread(s). DLL will load when a thread enters alertable wait.",
+                              "QueueUserAPC succeeded on 0 threads — target may have no alertable threads.")
+            }
+        Finally
+            If remoteAddr <> IntPtr.Zero AndAlso Not bufferHandedOff Then
+                VirtualFreeEx(hProcess, remoteAddr, 0UI, MEM_RELEASE)
+            End If
+            CloseHandle(hProcess)
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' Section-view shellcode injection
+    ' =========================================================================
+    ' Stealth alternative to VirtualAllocEx + WriteProcessMemory:  create
+    ' a shared section, map it into ourselves as RW, memcpy the payload
+    ' locally, then map the same section into the target as RX.  The
+    ' target never sees a VirtualAllocEx or WriteProcessMemory call —
+    ' from its side, the region just appears as a mapped view.
+    '
+    ' Detection differences vs. the classic path:
+    '   • No PROCESS_VM_WRITE required on the target handle — READ +
+    '     OPERATION is enough (we still need CREATE_THREAD to execute).
+    '   • No RWX in target — the remote view is RX only; we write via
+    '     our own RW mapping and unmap it after.
+    '   • The section object shows up in the target's handle table (as
+    '     a Section handle we still hold), which is the trade-off.
+    Public Function InjectShellcodeViaSection(processId As Integer,
+                                               shellcode() As Byte,
+                                               Optional debugAction As Action(Of String) = Nothing) As InjectionResult
+        If shellcode Is Nothing OrElse shellcode.Length = 0 Then
+            Return InjectionResult.Fail("Shellcode is null or empty.")
+        End If
+
+        Dim targetIs32 As Boolean = IsRemoteProcess32Bit(processId)
+        If targetIs32 <> Not IsCurrentProcess64Bit() Then
+            AppUtils.DebugLog(
+                $"InjectShellcodeViaSection: target is {(If(targetIs32, "32-bit (WOW64)", "64-bit"))} but host is " &
+                $"{(If(IsCurrentProcess64Bit(), "64-bit", "32-bit"))} — shellcode arch must match TARGET, not host.",
+                debugAction)
+        End If
+
+        Dim access As UInteger =
+            PROCESS_CREATE_THREAD Or PROCESS_QUERY_LIMITED_INFORMATION Or
+            PROCESS_VM_OPERATION Or PROCESS_VM_READ
+        Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
+            Return InjectionResult.Fail("OpenProcess failed.", Marshal.GetLastWin32Error())
+        End If
+
+        Dim hSection As IntPtr = IntPtr.Zero
+        Dim localView As IntPtr = IntPtr.Zero
+        Dim remoteView As IntPtr = IntPtr.Zero
+        Dim remoteViewLen As IntPtr = IntPtr.Zero
+        Try
+            ' NtCreateSection with PAGE_EXECUTE_READWRITE for maximum
+            ' flexibility across the local (RW) and remote (RX) mappings.
+            ' The maximum protection on the section object caps what any
+            ' view can request; RX cannot be granted from a section
+            ' created with just PAGE_READWRITE.
+            Dim maxSize As Long = shellcode.Length
+            Dim status = NtCreateSection(hSection,
+                                         SECTION_ALL_ACCESS,
+                                         IntPtr.Zero,
+                                         maxSize,
+                                         PAGE_EXECUTE_READWRITE,
+                                         SEC_COMMIT,
+                                         IntPtr.Zero)
+            If status <> 0 Then
+                Return InjectionResult.Fail($"NtCreateSection failed (NTSTATUS 0x{status:X8}).")
+            End If
+
+            ' Local RW map — where we drop the payload bytes.  ViewSize
+            ' is inout: pass a variable of the desired size, kernel
+            ' rounds up to page.
+            Dim localViewLen As IntPtr = New IntPtr(shellcode.Length)
+            status = NtMapViewOfSection(hSection, GetCurrentProcess(), localView,
+                                        UIntPtr.Zero, UIntPtr.Zero, IntPtr.Zero,
+                                        localViewLen, ViewShare_2, 0UI, PAGE_READWRITE)
+            If status <> 0 Then
+                Return InjectionResult.Fail($"NtMapViewOfSection (local) failed (NTSTATUS 0x{status:X8}).")
+            End If
+            Marshal.Copy(shellcode, 0, localView, shellcode.Length)
+
+            ' Remote RX map — the target sees this as a mapped view of a
+            ' section it never asked for.  ViewShare (2) means both
+            ' mappings share the same physical pages.
+            remoteViewLen = New IntPtr(shellcode.Length)
+            status = NtMapViewOfSection(hSection, hProcess, remoteView,
+                                        UIntPtr.Zero, UIntPtr.Zero, IntPtr.Zero,
+                                        remoteViewLen, ViewShare_2, 0UI, PAGE_EXECUTE_READ)
+            If status <> 0 Then
+                Return InjectionResult.Fail($"NtMapViewOfSection (remote) failed (NTSTATUS 0x{status:X8}).")
+            End If
+            AppUtils.DebugLog($"Section-view shellcode @ 0x{remoteView.ToInt64():X} (local write @ 0x{localView.ToInt64():X}, {shellcode.Length} bytes)", debugAction)
+
+            ' Local view no longer needed — unmap now so we don't hold
+            ' a dangling RW alias to executable memory in our own space.
+            NtUnmapViewOfSection(GetCurrentProcess(), localView)
+            localView = IntPtr.Zero
+
+            Dim tid As UInteger = 0
+            Dim hThread As IntPtr = CreateRemoteThread(hProcess, IntPtr.Zero, 0UI,
+                                                       remoteView, IntPtr.Zero, 0UI, tid)
+            If hThread = IntPtr.Zero Then
+                Return InjectionResult.Fail("CreateRemoteThread failed.", Marshal.GetLastWin32Error())
+            End If
+            CloseHandle(hThread)
+
+            Return New InjectionResult With {
+                .Succeeded = True,
+                .Message = $"Section mapped @ 0x{remoteView.ToInt64():X} in target, thread {tid} started."
+            }
+        Finally
+            If localView <> IntPtr.Zero Then NtUnmapViewOfSection(GetCurrentProcess(), localView)
+            ' Remote view stays alive — the running thread is executing
+            ' from it.  Unmapping it here would ruin the day for the
+            ' running shellcode.  It goes away when the target exits.
+            If hSection <> IntPtr.Zero Then CloseHandle(hSection)
+            CloseHandle(hProcess)
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' SetWindowsHookEx DLL injection
+    ' =========================================================================
+    ' Load the payload DLL into ProcAnalyzer, resolve any exported
+    ' function to use as the WH_CBT hook procedure, then register that
+    ' hook against a single target thread.  On the target's next window-
+    ' message operation, user32 loads OUR DLL into the target's address
+    ' space to call the hook — DllMain runs at that point.
+    '
+    ' Constraints:
+    '   • Target must have a UI thread (has a message pump).  Console-
+    '     only or service processes with no window messaging won't fire
+    '     the hook; the call succeeds but nothing loads.  We detect and
+    '     report by picking a GUI thread from the target.
+    '   • Bitness must match ProcAnalyzer's own bitness (we load the DLL
+    '     locally to resolve the hook proc) AND the target's bitness.
+    '     Cross-bitness use is not supported here.
+    '   • The DLL doesn't have to export anything named specifically; we
+    '     try "CBTProc" first, then fall back to ordinal 1.  The hook
+    '     proc gets called with CBT parameters on every message — most
+    '     "load and do stuff in DllMain" payloads ignore the proc call
+    '     and it works out fine.
+    Public Function InjectDllViaWindowsHook(processId As Integer,
+                                             dllPath As String,
+                                             Optional debugAction As Action(Of String) = Nothing) As InjectionResult
+        If String.IsNullOrWhiteSpace(dllPath) Then Return InjectionResult.Fail("DLL path is null or empty.")
+        If Not IO.File.Exists(dllPath) Then Return InjectionResult.Fail($"DLL not found: ""{dllPath}""")
+
+        Dim targetIs32 As Boolean = IsRemoteProcess32Bit(processId)
+        Dim payloadPe = PeInspector.ParsePe(dllPath)
+        If payloadPe Is Nothing OrElse Not payloadPe.IsValidPe Then
+            Return InjectionResult.Fail($"Invalid PE: {If(payloadPe?.ParseError, "unknown")}")
+        End If
+        Dim payloadIs64 = payloadPe.IsPe32Plus
+        Dim hostIs64 = IsCurrentProcess64Bit()
+        If payloadIs64 <> hostIs64 Then
+            Return InjectionResult.Fail("SetWindowsHookEx injection requires the DLL bitness to match the ProcAnalyzer host (we load the DLL locally to resolve the hook proc).")
+        End If
+        If payloadIs64 = targetIs32 Then
+            Return InjectionResult.Fail($"DLL bitness ({If(payloadIs64, "x64", "x86")}) does not match target ({If(targetIs32, "x86", "x64")}).")
+        End If
+
+        ' DONT_RESOLVE_DLL_REFERENCES loads the module into our address
+        ' space without running DllMain or any TLS callbacks — critical,
+        ' because we only need GetProcAddress to work here.  Actually
+        ' *running* the payload inside ProcAnalyzer is a nasty side
+        ' effect (surprise MessageBoxes, hooks installed against us,
+        ' etc.).  SetWindowsHookEx only uses this hMod to identify the
+        ' DLL for LoadLibrary in the target — where DllMain then runs
+        ' normally in the target process, not us.
+        Const DONT_RESOLVE_DLL_REFERENCES As UInteger = &H1UI
+        Dim hModule As IntPtr = LoadLibraryExW(dllPath, IntPtr.Zero, DONT_RESOLVE_DLL_REFERENCES)
+        If hModule = IntPtr.Zero Then
+            ' Last-ditch fallback so a DLL with dependency quirks still
+            ' has a chance to load — log the fact that DllMain will fire
+            ' in us so the operator isn't blindsided.
+            hModule = LoadLibraryW(dllPath)
+            If hModule <> IntPtr.Zero Then
+                AppUtils.DebugLog(
+                    "SetWindowsHookEx: DONT_RESOLVE_DLL_REFERENCES load failed, fell back to LoadLibraryW — payload DllMain / TLS callbacks fired in ProcAnalyzer.",
+                    debugAction)
+            End If
+        End If
+        If hModule = IntPtr.Zero Then
+            Return InjectionResult.Fail("LoadLibrary (local, for GetProcAddress) failed.", Marshal.GetLastWin32Error())
+        End If
+
+        ' Try named export first, then ordinal 1.  Ordinal-1 fallback
+        ' covers stripped/renamed DLLs that don't export a "CBTProc".
+        Dim hookProc As IntPtr = GetProcAddress(hModule, "CBTProc")
+        If hookProc = IntPtr.Zero Then hookProc = GetProcAddress(hModule, "HookProc")
+        If hookProc = IntPtr.Zero Then hookProc = GetProcAddressOrdinal(hModule, 1)
+        If hookProc = IntPtr.Zero Then
+            FreeLibrary(hModule)
+            Return InjectionResult.Fail("DLL exports no ""CBTProc"", no ""HookProc"", and no ordinal 1 — cannot register as a hook procedure.")
+        End If
+
+        ' Find a GUI thread in the target.  A thread has a message queue
+        ' only after it has called a user32 function that creates one
+        ' (basically any that touches a window).  GetGUIThreadInfo lets
+        ' us test cheaply.
+        Dim guiTid As UInteger = FindGuiThread(processId)
+        If guiTid = 0UI Then
+            FreeLibrary(hModule)
+            Return InjectionResult.Fail("Target has no GUI thread — SetWindowsHookEx cannot deliver messages to it (console-only or headless service?).")
+        End If
+
+        Const WH_CBT As Integer = 5
+        Dim hHook As IntPtr = SetWindowsHookExW(WH_CBT, hookProc, hModule, guiTid)
+        If hHook = IntPtr.Zero Then
+            Dim err = Marshal.GetLastWin32Error()
+            FreeLibrary(hModule)
+            Return InjectionResult.Fail("SetWindowsHookExW failed.", err)
+        End If
+
+        ' Nudge the target thread with a benign message so it processes
+        ' the hook chain right now — otherwise the DLL only loads on
+        ' the next window operation the target happens to perform.
+        ' WM_NULL (0) does nothing observable but forces GetMessage to
+        ' return, walking the hook chain.
+        PostThreadMessage(guiTid, 0UI, IntPtr.Zero, IntPtr.Zero)
+        AppUtils.DebugLog($"WH_CBT hook posted to TID {guiTid}; nudged with WM_NULL", debugAction)
+
+        ' Give the target a moment to process the message and load the
+        ' DLL, then unhook.  We DON'T FreeLibrary the local copy — that
+        ' would decrement the same-name refcount if the target used
+        ' KnownDlls, but the DLL is already independently mapped in
+        ' the target.  Better to keep our local mapping alive to avoid
+        ' any observable side effect.
+        System.Threading.Thread.Sleep(200)
+        UnhookWindowsHookEx(hHook)
+
+        Return New InjectionResult With {
+            .Succeeded = True,
+            .Message = $"WH_CBT hook installed for TID {guiTid}; DLL should be mapped into target on message processing."
+        }
+    End Function
+
+    ' Section-injection helpers  ─────────────────────────────────────────
+    Private Const SECTION_ALL_ACCESS As UInteger = &HF001FUI
+    Private Const SEC_COMMIT As UInteger = &H8000000UI
+    Private Const ViewShare_2 As Integer = 2   ' SECTION_INHERIT.ViewShare
+
+    <DllImport("ntdll.dll")>
+    Private Function NtCreateSection(ByRef SectionHandle As IntPtr,
+                                     DesiredAccess As UInteger,
+                                     ObjectAttributes As IntPtr,
+                                     ByRef MaximumSize As Long,
+                                     SectionPageProtection As UInteger,
+                                     AllocationAttributes As UInteger,
+                                     FileHandle As IntPtr) As Integer
+    End Function
+
+    <DllImport("ntdll.dll")>
+    Private Function NtMapViewOfSection(SectionHandle As IntPtr,
+                                        ProcessHandle As IntPtr,
+                                        ByRef BaseAddress As IntPtr,
+                                        ZeroBits As UIntPtr,
+                                        CommitSize As UIntPtr,
+                                        SectionOffset As IntPtr,
+                                        ByRef ViewSize As IntPtr,
+                                        InheritDisposition As Integer,
+                                        AllocationType As UInteger,
+                                        Win32Protect As UInteger) As Integer
+    End Function
+
+    ' NtUnmapViewOfSection is already declared earlier in this file as
+    ' (hProcess, lpBaseAddress); reusing that declaration.
+
+    <DllImport("kernel32.dll")>
+    Private Function GetCurrentProcess() As IntPtr
+    End Function
+
+    ' Hook-injection helpers  ────────────────────────────────────────────
+    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function LoadLibraryW(lpLibFileName As String) As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function FreeLibrary(hModule As IntPtr) As Boolean
+    End Function
+
+    <DllImport("user32.dll", EntryPoint:="SetWindowsHookExW", SetLastError:=True)>
+    Private Function SetWindowsHookExW(idHook As Integer, lpfn As IntPtr, hMod As IntPtr, dwThreadId As UInteger) As IntPtr
+    End Function
+
+    <DllImport("user32.dll", SetLastError:=True)>
+    Private Function UnhookWindowsHookEx(hhk As IntPtr) As Boolean
+    End Function
+
+    ' PostThreadMessage is already declared earlier in this file with
+    ' the same signature; reusing that declaration.
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure GUITHREADINFO
+        Public cbSize As UInteger
+        Public flags As UInteger
+        Public hwndActive As IntPtr
+        Public hwndFocus As IntPtr
+        Public hwndCapture As IntPtr
+        Public hwndMenuOwner As IntPtr
+        Public hwndMoveSize As IntPtr
+        Public hwndCaret As IntPtr
+        Public rcCaret_left As Integer
+        Public rcCaret_top As Integer
+        Public rcCaret_right As Integer
+        Public rcCaret_bottom As Integer
+    End Structure
+
+    <DllImport("user32.dll", SetLastError:=True)>
+    Private Function GetGUIThreadInfo(idThread As UInteger, ByRef lpgui As GUITHREADINFO) As Boolean
+    End Function
+
+    ' LoadLibraryExW with DONT_RESOLVE_DLL_REFERENCES lets us map the
+    ' payload for GetProcAddress without running its DllMain / TLS in
+    ' ProcAnalyzer.  Kept separate from the plain LoadLibraryW declared
+    ' further up so both signatures stay explicit.
+    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function LoadLibraryExW(lpLibFileName As String, hFile As IntPtr, dwFlags As UInteger) As IntPtr
+    End Function
+
+    ' Enumerate the target's own threads and pick one that looks GUI.
+    '
+    ' The obvious "EnumWindows + GetWindowThreadProcessId" approach
+    ' looks right but is wrong for modern UWP-hosted apps: Notepad,
+    ' Calculator, Terminal etc. run inside ApplicationFrameHost.exe,
+    ' so top-level windows report ApplicationFrameHost's PID, not the
+    ' target's.  Iterating target-owned threads via Toolhelp32 and
+    ' asking GetGUIThreadInfo per-thread sidesteps that entirely —
+    ' GetGUIThreadInfo works system-wide on any TID.
+    '
+    ' Fallback: if no thread has visible GUI state (thread has a
+    ' message queue but no active window yet), return the first thread
+    ' of the target.  SetWindowsHookExW will reject cleanly if the
+    ' thread really isn't UI-capable.
+    Private Function FindGuiThread(pid As Integer) As UInteger
+        Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
+        If snap = New IntPtr(-1) Then Return 0UI
+        Try
+            Dim te As New THREADENTRY32()
+            te.dwSize = CUInt(Marshal.SizeOf(te))
+            If Not Thread32First(snap, te) Then Return 0UI
+
+            Dim firstInTarget As UInteger = 0UI
+            Do
+                If te.th32OwnerProcessID = CUInt(pid) Then
+                    If firstInTarget = 0UI Then firstInTarget = te.th32ThreadID
+                    Dim gti As New GUITHREADINFO()
+                    gti.cbSize = CUInt(Marshal.SizeOf(Of GUITHREADINFO)())
+                    If GetGUIThreadInfo(te.th32ThreadID, gti) Then
+                        Return te.th32ThreadID
+                    End If
+                End If
+            Loop While Thread32Next(snap, te)
+
+            Return firstInTarget
+        Finally
+            CloseHandle(snap)
+        End Try
+    End Function
+
+    ' GetProcAddress via ordinal.  A small integer in the low 16 bits
+    ' with the high bits zero is a MAKEINTRESOURCE, which GetProcAddress
+    ' interprets as an ordinal lookup.  Distinct P/Invoke managed name
+    ' (GetProcAddressByOrdinal) so it doesn't collide with the existing
+    ' string-taking GetProcAddress declaration further up the file —
+    ' VB.NET doesn't cleanly allow two Private DllImport methods of the
+    ' same managed name in the same module.
+    Private Function GetProcAddressOrdinal(hModule As IntPtr, ordinal As UShort) As IntPtr
+        Return GetProcAddressByOrdinal(hModule, New IntPtr(CInt(ordinal)))
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="GetProcAddress", SetLastError:=True)>
+    Private Function GetProcAddressByOrdinal(hModule As IntPtr, procName As IntPtr) As IntPtr
+    End Function
+
+    ' =========================================================================
     ' Process hollowing (#14)
     ' =========================================================================
     ' Creates targetExePath as a suspended process, unmaps its original image,

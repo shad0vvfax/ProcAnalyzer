@@ -87,7 +87,7 @@ Public Class ShellcodeInputForm
             .Left = 308, .Top = 8, .Width = 180, .Height = 28,
             .DropDownStyle = ComboBoxStyle.DropDownList
         }
-        CmbMethod.Items.AddRange({"RWX + CreateRemoteThread", "APC (QueueUserAPC)"})
+        CmbMethod.Items.AddRange({"RWX + CreateRemoteThread", "APC (QueueUserAPC)", "Section View (NtCreate/MapView)"})
         CmbMethod.SelectedIndex = 0
 
         BtnInject = New Button() With {
@@ -265,6 +265,8 @@ Public Class ShellcodeInputForm
         Select Case CmbMethod.SelectedIndex
             Case 1
                 LblMethodHint.Text = "APC: shellcode runs when a thread enters an alertable wait."
+            Case 2
+                LblMethodHint.Text = "Section View: no VirtualAllocEx / WriteProcessMemory in the target; view is RX only."
             Case Else
                 LblMethodHint.Text = "RWX + CreateRemoteThread: allocates RWX memory and spawns a new remote thread at the entry point."
         End Select
@@ -276,8 +278,17 @@ Public Class ShellcodeInputForm
             Return
         End If
 
-        Dim useApc = CmbMethod.SelectedIndex = 1
-        Dim methodLabel = If(useApc, "APC (QueueUserAPC)", "RWX + CreateRemoteThread")
+        Dim methodIdx = CmbMethod.SelectedIndex
+        Dim useApc = methodIdx = 1
+        Dim useSection = methodIdx = 2
+        Dim methodLabel As String
+        If useApc Then
+            methodLabel = "APC (QueueUserAPC)"
+        ElseIf useSection Then
+            methodLabel = "Section View (NtCreate/MapView)"
+        Else
+            methodLabel = "RWX + CreateRemoteThread"
+        End If
 
         ' Arch sanity check — an x86 blob queued into a WOW64 thread (or an
         ' x64 blob into a 32-bit target) faults the moment execution reaches
@@ -305,6 +316,8 @@ Public Class ShellcodeInputForm
         Dim result As InjectionResult
         If useApc Then
             result = XExeAndXDll.ApcInject(_targetPid, _lastBytes, debugAction:=_debugAction)
+        ElseIf useSection Then
+            result = XExeAndXDll.InjectShellcodeViaSection(_targetPid, _lastBytes, debugAction:=_debugAction)
         Else
             result = XExeAndXDll.InjectShellcode(_targetPid, _lastBytes, debugAction:=_debugAction)
         End If

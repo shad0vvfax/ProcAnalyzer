@@ -121,6 +121,50 @@ Friend Module ProcessActions
             failLabel:="DLL injection")
     End Function
 
+    ' Same shape as InjectDll but routes through QueueUserAPC — no
+    ' CreateRemoteThread involved; DllMain runs on an existing thread's
+    ' next alertable wait.
+    Friend Function InjectDllViaApc(pid As Integer, procName As String, owner As Form,
+                                    debugAction As Action(Of String)) As Task
+        Return PickAndInjectAsync(owner,
+            dialogTitle:="Select DLL to Inject via APC",
+            filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
+            initialDir:=Nothing,
+            promptForCommandLine:=False,
+            confirmBody:=Function(filePath, warn) _
+                $"Queue LoadLibraryW APC for {Path.GetFileName(filePath)} in PID {pid} ({procName})?" &
+                $"{vbCrLf}{vbCrLf}The DLL loads when an existing thread enters an alertable wait." &
+                $"{vbCrLf}No new remote thread is created.{warn}",
+            confirmTitle:="Confirm APC DLL Injection",
+            confirmIcon:=MessageBoxIcon.Question,
+            adminWarnPhrase:="APC-injecting into",
+            inject:=Function(filePath, cmd) XExeAndXDll.InjectDllViaApc(pid, filePath, debugAction:=debugAction),
+            successFmt:=Function(r) $"APC queued. {r.Message}",
+            failLabel:="APC DLL injection")
+    End Function
+
+    ' Same shape as InjectDll but registers a WH_CBT hook against a GUI
+    ' thread in the target.  Requires target to have a UI thread and the
+    ' DLL bitness to match the ProcAnalyzer host.
+    Friend Function InjectDllViaWindowsHook(pid As Integer, procName As String, owner As Form,
+                                            debugAction As Action(Of String)) As Task
+        Return PickAndInjectAsync(owner,
+            dialogTitle:="Select DLL to Inject via SetWindowsHookEx",
+            filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
+            initialDir:=Nothing,
+            promptForCommandLine:=False,
+            confirmBody:=Function(filePath, warn) _
+                $"Register {Path.GetFileName(filePath)} as WH_CBT hook against a GUI thread in PID {pid} ({procName})?" &
+                $"{vbCrLf}{vbCrLf}Target must have a UI thread.  DLL must export CBTProc, HookProc, or ordinal 1." &
+                $"{vbCrLf}DLL bitness must match ProcAnalyzer's own bitness AND the target's.{warn}",
+            confirmTitle:="Confirm Hook-Based DLL Injection",
+            confirmIcon:=MessageBoxIcon.Question,
+            adminWarnPhrase:="hook-injecting into",
+            inject:=Function(filePath, cmd) XExeAndXDll.InjectDllViaWindowsHook(pid, filePath, debugAction:=debugAction),
+            successFmt:=Function(r) r.Message,
+            failLabel:="Hook DLL injection")
+    End Function
+
     ' Same as InjectDll but routes to the manual-mapping path — no LoadLibrary
     ' in the target, no PEB.Ldr entry.  Marked with a Warning icon since the
     ' operation is less reversible (no ejection support).

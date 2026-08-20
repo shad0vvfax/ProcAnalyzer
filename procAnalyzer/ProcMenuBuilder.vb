@@ -174,18 +174,28 @@ Friend Class ProcMenuBuilder
         ' Arch support summary (x64 injector, which is the only practical
         ' build of this tool):
         '   Inject DLL / Manual Map   — x64 host → x64 or WOW64 target
+        '   Inject DLL (APC)          — x64 host → x64 or WOW64 target;
+        '                                fires when target thread enters
+        '                                alertable wait
+        '   Inject DLL (WindowsHook)  — DLL bitness must match BOTH host
+        '                                and target; target must have GUI
         '   Inject EXE (spawn)        — x64 host → x64 or WOW64 target
         '   Inject EXE (parent spoof) — arch-agnostic (no code executes in target)
         '   Inject EXE (thread hijack)— x64 host → x64 or WOW64 target
-        '   Inject Shellcode          — either bitness; user picks in the editor
+        '   Inject Shellcode          — either bitness; user picks in the editor,
+        '                                editor also picks RWX / APC / Section
         '   Build Call Snippet        — compiles C++ per target bitness; runs via injected thread
         '   Process Hollowing         — payload and host bitness must match
         Dim m As New ToolStripMenuItem("Inject")
         m.DropDownItems.Add("Inject DLL", Nothing, AddressOf OnInjectDll)
         m.DropDownItems.Add("Inject DLL (Manual Map)", Nothing, AddressOf OnInjectDllManualMap)
+        m.DropDownItems.Add("Inject DLL (APC)", Nothing, AddressOf OnInjectDllApc)
+        m.DropDownItems.Add("Inject DLL (SetWindowsHookEx)", Nothing, AddressOf OnInjectDllWindowsHook)
+        m.DropDownItems.Add(New ToolStripSeparator())
         m.DropDownItems.Add("Inject EXE (Spawn via target)", Nothing, AddressOf OnInjectExe)
         m.DropDownItems.Add("Inject EXE (Parent spoof)", Nothing, AddressOf OnInjectExeParentSpoof)
         m.DropDownItems.Add("Inject EXE (Thread hijack)", Nothing, AddressOf OnInjectExeThreadHijack)
+        m.DropDownItems.Add(New ToolStripSeparator())
         m.DropDownItems.Add("Inject Shellcode", Nothing, AddressOf OnInjectShellcode)
         m.DropDownItems.Add("Process Hollowing", Nothing, AddressOf OnHollowProcess)
         m.DropDownItems.Add("Build Call Snippet", Nothing, AddressOf OnRunSnippet)
@@ -478,6 +488,18 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ProcessActions.InjectDllManualMap(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
+    End Sub
+
+    Private Sub OnInjectDllApc(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectDllViaApc(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
+    End Sub
+
+    Private Sub OnInjectDllWindowsHook(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectDllViaWindowsHook(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
     End Sub
 
     Private Sub OnInjectExe(sender As Object, e As EventArgs)
