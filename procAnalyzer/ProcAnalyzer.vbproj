@@ -115,6 +115,7 @@
     <Compile Include="EtwManifestSession.vb" />
     <Compile Include="EtwProviderExplorerForm.vb" />
     <Compile Include="ProcMenuBuilder.vb" />
+    <Compile Include="ContextMenuFeatures.vb" />
     <Compile Include="ProcessMonitorForm.vb" />
     <Compile Include="ProcessTreeForm.vb" />
     <Compile Include="ObjectNamespaceForm.vb" />

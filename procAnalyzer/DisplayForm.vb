@@ -309,8 +309,10 @@ Public Class DisplayForm
                 menu.Items.Add("Disassemble .text Section", Nothing, AddressOf DisassembleDotTextFromDgv)
                 menu.Items.Add("Open in Hex Editor", Nothing, AddressOf ViewAsHex)
                 menu.Items.Add("Diff Live vs On-Disk", Nothing, AddressOf ModuleMenu_DiffLiveVsDisk)
+                menu.Items.Add("Show Hashes (MD5 / SHA1 / SHA256 / ssdeep)", Nothing, AddressOf ModuleMenu_ShowHashes)
                 menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromModule)
                 menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ResolveApiHashForModuleFromDgv)
+                menu.Items.Add("View .NET Metadata (if CLR)", Nothing, AddressOf ModuleMenu_ViewDotNetMetadata)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Eject DLL", Nothing, AddressOf EjectDllFromDgv)
 
@@ -350,6 +352,9 @@ Public Class DisplayForm
                 menu.Items.Add("Open In Hex Editor", Nothing, AddressOf ViewPeAsHex)
                 menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromPe)
                 menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Diff Against Microsoft Symbol Server", Nothing, AddressOf PeInfoMenu_DiffAgainstMsSymbolServer)
+                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf PeInfoMenu_ViewCertChain)
+                menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Open a PE File...", Nothing, AddressOf OpenPeFileFromMenu)
 
             Case "Handle"
@@ -369,7 +374,9 @@ Public Class DisplayForm
                 End If
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Duplicate Handle (source keeps handle)", Nothing, AddressOf DuplicateHandleFromDgv)
+                menu.Items.Add("Duplicate Handle With Custom Access…", Nothing, AddressOf HandleMenu_DuplicateWithCustomAccess)
                 menu.Items.Add("Steal Handle (close in source)", Nothing, AddressOf StealHandleFromDgv)
+                menu.Items.Add("Show Handle Graph (all processes referencing this object)", Nothing, AddressOf HandleMenu_ShowGraph)
                 menu.Items.Add("Close Handle", Nothing, AddressOf CloseAHandle)
 
             Case "MemRegion"
@@ -411,6 +418,19 @@ Public Class DisplayForm
                 menu.Items.Add("Show Wait Chain", Nothing, AddressOf ThreadMenu_ShowWaitChain)
                 menu.Items.Add("Show SEH Chain", Nothing, AddressOf ThreadMenu_ShowSehChain)
                 menu.Items.Add("Dump Stack (Unwind)", Nothing, AddressOf ThreadMenu_DumpStack)
+                menu.Items.Add("Show TLS Slot Values", Nothing, AddressOf ThreadMenu_ShowTlsSlots)
+                menu.Items.Add(New ToolStripSeparator())
+                Dim priMenu As New ToolStripMenuItem("Set Priority")
+                For Each choice In ThreadContextFeatures.PriorityChoices
+                    Dim label = choice.Name
+                    Dim value = choice.Value
+                    Dim mi As New ToolStripMenuItem(label)
+                    AddHandler mi.Click, Sub(s, ea) ThreadMenu_SetPriorityValue(value)
+                    priMenu.DropDownItems.Add(mi)
+                Next
+                menu.Items.Add(priMenu)
+                menu.Items.Add("Set Affinity…", Nothing, AddressOf ThreadMenu_SetAffinity)
+                menu.Items.Add("Set Description…", Nothing, AddressOf ThreadMenu_SetDescription)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Suspend Thread", Nothing, AddressOf ThreadMenu_Suspend)
                 menu.Items.Add("Resume Thread", Nothing, AddressOf ThreadMenu_Resume)
@@ -420,9 +440,14 @@ Public Class DisplayForm
                 Dim netRow = Dgv2.CurrentRow
                 If netRow IsNot Nothing Then
                     Dim remoteIp = If(netRow.Cells("colRemoteAddr").Value?.ToString(), "")
-                    If Not String.IsNullOrWhiteSpace(remoteIp) AndAlso remoteIp <> "—" Then
+                    Dim remotePort = If(netRow.Cells("colRemotePort").Value?.ToString(), "")
+                    If Not String.IsNullOrWhiteSpace(remoteIp) AndAlso remoteIp <> "—" AndAlso remoteIp <> "*" Then
                         menu.Items.Add("Copy Remote IP", Nothing, AddressOf NetworkMenu_CopyRemoteIp)
                         menu.Items.Add("Block With Windows Firewall", Nothing, AddressOf NetworkMenu_BlockFirewall)
+                        menu.Items.Add("Whois Lookup", Nothing, AddressOf NetworkMenu_Whois)
+                        If Not String.IsNullOrWhiteSpace(remotePort) AndAlso remotePort <> "*" Then
+                            menu.Items.Add("Fetch TLS Certificate Chain", Nothing, AddressOf NetworkMenu_FetchTlsCert)
+                        End If
                         menu.Items.Add(New ToolStripSeparator())
                     End If
                 End If
@@ -430,6 +455,9 @@ Public Class DisplayForm
                 menu.Items.Add("Reverse DNS Lookup", Nothing, AddressOf NetworkMenu_ReverseDns)
                 menu.Items.Add("Lookup ISP / Location (ip-api.com)", Nothing, AddressOf LookupIpInfoFromDgv)
                 menu.Items.Add("Trace Route (tracert)", Nothing, AddressOf NetworkMenu_TraceRoute)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Block Local Port (firewall)", Nothing, AddressOf NetworkMenu_BlockLocalPort)
+                menu.Items.Add("Unblock Local Port (remove rule)", Nothing, AddressOf NetworkMenu_UnblockLocalPort)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Close Connection", Nothing, AddressOf CloseAConnection)
 
@@ -479,9 +507,14 @@ Public Class DisplayForm
                     Dim isVisible = If(winRow.Cells("colVisible").Value?.ToString(), "") = "Yes"
                     menu.Items.Add(If(isVisible, "Hide Window", "Show Window"), Nothing, AddressOf WindowsMenu_ToggleVisible)
                     menu.Items.Add("Bring To Front", Nothing, AddressOf WindowsMenu_BringToFront)
+                    menu.Items.Add("Toggle Topmost", Nothing, AddressOf WindowsMenu_ToggleTopmost)
+                    menu.Items.Add("Set Opacity…", Nothing, AddressOf WindowsMenu_SetOpacity)
                     menu.Items.Add("Rename Window Title…", Nothing, AddressOf WindowsMenu_RenameTitle)
                     menu.Items.Add("Send WM_CLOSE", Nothing, AddressOf WindowsMenu_SendClose)
                     menu.Items.Add("Screenshot Window", Nothing, AddressOf WindowsMenu_Screenshot)
+                    menu.Items.Add(New ToolStripSeparator())
+                    menu.Items.Add("Enumerate Child Controls", Nothing, AddressOf WindowsMenu_EnumerateChildren)
+                    menu.Items.Add("Snapshot Message Queue / Window State", Nothing, AddressOf WindowsMenu_SnapshotMessageQueue)
                     menu.Items.Add(New ToolStripSeparator())
                 End If
                 menu.Items.Add("Decode Style Flags", Nothing, AddressOf WindowsMenu_DecodeStyle)
@@ -570,8 +603,11 @@ Public Class DisplayForm
                         If tokenValue = "Enabled" OrElse tokenValue = "Default-Enabled" Then
                             menu.Items.Add("Disable Privilege", Nothing, AddressOf TokenMenu_DisablePrivilege)
                         End If
+                        menu.Items.Add(New ToolStripSeparator())
                     End If
                 End If
+                menu.Items.Add("Show Linked Token", Nothing, AddressOf TokenMenu_ShowLinkedToken)
+                menu.Items.Add("Impersonate & Spawn Child…", Nothing, AddressOf TokenMenu_ImpersonateAndSpawn)
 
         End Select
 
@@ -6370,5 +6406,630 @@ Public Class DisplayForm
     <Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint:="IsWow64Process", SetLastError:=True)>
     Private Shared Function StackDump_IsWow64Native(hProc As IntPtr, ByRef isWow As Boolean) As Boolean
     End Function
+
+    ' =========================================================================
+    ' Thread view — Set Priority / Affinity / Description, Show TLS slots
+    ' =========================================================================
+    Private Sub ThreadMenu_SetPriorityValue(priority As Integer)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI Then Return
+        Dim err = ThreadContextFeatures.SetPriority(tid, priority)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Set priority of TID {tid} to {priority}.")
+            ViewThreads(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] Set priority TID {tid}: {err}")
+            MessageBox.Show(err, "Set Thread Priority Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub ThreadMenu_SetAffinity(sender As Object, e As EventArgs)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI Then Return
+        Dim cpuCount As Integer = Math.Min(Environment.ProcessorCount, 64)
+        Dim prompt As String =
+            $"Affinity mask (hex, bit N = CPU N) for TID {tid}." & vbCrLf &
+            $"System has {cpuCount} logical CPU(s). Examples:" & vbCrLf &
+            "  1     → CPU 0 only" & vbCrLf &
+            "  3     → CPU 0 and CPU 1" & vbCrLf &
+            $"  {((1UL << cpuCount) - 1UL):X}  → all CPUs"
+        Dim input = Microsoft.VisualBasic.Interaction.InputBox(prompt, "Set Thread Affinity",
+                                                               ((1UL << cpuCount) - 1UL).ToString("X"))
+        If String.IsNullOrWhiteSpace(input) Then Return
+        Dim clean = input.Trim()
+        If clean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then clean = clean.Substring(2)
+        Dim maskUL As ULong
+        If Not ULong.TryParse(clean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, maskUL) OrElse maskUL = 0UL Then
+            AppUtils.Log($"[-] Invalid or zero affinity mask '{input}'.")
+            Return
+        End If
+        Dim r = ThreadContextFeatures.SetAffinityMask(tid, New UIntPtr(maskUL))
+        If String.IsNullOrEmpty(r.Err) Then
+            AppUtils.Log($"[+] Set affinity of TID {tid} to 0x{maskUL:X} (was 0x{r.Previous.ToUInt64():X}).")
+        Else
+            AppUtils.Log($"[-] Set affinity TID {tid}: {r.Err}")
+            MessageBox.Show(r.Err, "Set Thread Affinity Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub ThreadMenu_SetDescription(sender As Object, e As EventArgs)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI Then Return
+        Dim desc = Microsoft.VisualBasic.Interaction.InputBox(
+            $"Set description for TID {tid} (SetThreadDescription).  Leave blank to clear.",
+            "Set Thread Description", "")
+        If desc Is Nothing Then Return   ' user hit Cancel
+        Dim err = ThreadContextFeatures.SetDescription(tid, desc)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] TID {tid} description set to ""{desc}"".")
+        Else
+            AppUtils.Log($"[-] Set description TID {tid}: {err}")
+            MessageBox.Show(err, "Set Thread Description Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub ThreadMenu_ShowTlsSlots(sender As Object, e As EventArgs)
+        Dim tid = GetSelectedTid()
+        If tid = 0UI OrElse CurrentProcessId <= 0 Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim snap As ThreadContextFeatures.TlsSnapshot = Nothing
+        Try
+            snap = ThreadContextFeatures.ReadTlsSlots(CurrentProcessId, tid)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Thread {tid}  (PID {CurrentProcessId})")
+        sb.AppendLine($"TEB base : 0x{snap.TebAddress:X}  ({If(snap.Is64, "x64", "x86")} layout)")
+        sb.AppendLine()
+        If Not String.IsNullOrEmpty(snap.ErrorMessage) Then
+            sb.AppendLine($"(Read failed: {snap.ErrorMessage})")
+        Else
+            Dim nonZero = snap.Slots.Where(Function(s) s.Value <> 0UL).ToList()
+            sb.AppendLine($"Slots read : {snap.Slots.Count}    Non-zero: {nonZero.Count}")
+            sb.AppendLine()
+            If nonZero.Count = 0 Then
+                sb.AppendLine("(All TLS slots are zero — no TlsSetValue has run on this thread, or all values are null.)")
+            Else
+                sb.AppendLine("Idx    Region      Value")
+                For Each s In nonZero
+                    Dim tag = If(s.IsExpansion, "expansion", "inline")
+                    sb.AppendLine($"{s.Index,4}   {tag,-9}   0x{s.Value:X16}")
+                Next
+            End If
+        End If
+        ShowValuePreviewPopup($"TLS Slots — TID {tid}", sb.ToString())
+    End Sub
+
+    ' =========================================================================
+    ' Handle view — Handle Graph, Duplicate With Custom Access
+    ' =========================================================================
+    Private Sub HandleMenu_ShowGraph(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing OrElse CurrentProcessId <= 0 Then Return
+        Dim handleText = If(Dgv2.CurrentRow.Cells(0).Value?.ToString(), "").Trim()
+        If handleText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then handleText = handleText.Substring(2)
+        Dim hVal As Long
+        If Not Long.TryParse(handleText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, hVal) Then
+            AppUtils.Log($"[-] Handle graph: could not parse handle '{handleText}'.")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim g As HandleContextFeatures.HandleGraph = Nothing
+        Try
+            g = HandleContextFeatures.BuildGraph(CurrentProcessId, hVal)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Source     : PID {CurrentProcessId} handle 0x{hVal:X}")
+        If Not String.IsNullOrEmpty(g.ErrorMessage) Then
+            sb.AppendLine($"(Error: {g.ErrorMessage})")
+        Else
+            sb.AppendLine($"Object     : 0x{g.ObjectAddress:X}   (type index {g.TypeIndex})")
+            sb.AppendLine($"References : {g.Refs.Count}")
+            sb.AppendLine()
+            sb.AppendLine("     PID  Process                            Handle       Access")
+            For Each ref_ In g.Refs.OrderBy(Function(r) r.Pid)
+                sb.AppendLine($"  {ref_.Pid,6}  {ref_.ProcessName,-32}   0x{ref_.Handle,-10:X}   0x{ref_.GrantedAccess:X8}")
+            Next
+        End If
+        ShowValuePreviewPopup($"Handle Graph — 0x{g.ObjectAddress:X}", sb.ToString())
+    End Sub
+
+    Private Sub HandleMenu_DuplicateWithCustomAccess(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing OrElse CurrentProcessId <= 0 Then Return
+        Dim handleText = If(Dgv2.CurrentRow.Cells(0).Value?.ToString(), "").Trim()
+        Dim typeName = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "Unknown")
+        Dim currentAccess = If(Dgv2.CurrentRow.Cells(2).Value?.ToString(), "0x0")
+        Dim handleName = If(Dgv2.CurrentRow.Cells(3).Value?.ToString(), "")
+
+        If handleText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then handleText = handleText.Substring(2)
+        Dim hVal As Long
+        If Not Long.TryParse(handleText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, hVal) Then
+            AppUtils.Log($"[-] Bad handle '{handleText}'.")
+            Return
+        End If
+
+        Dim prompt =
+            $"Handle : 0x{hVal:X}" & vbCrLf &
+            $"Type   : {typeName}" & vbCrLf &
+            $"Access : {currentAccess}" & vbCrLf & vbCrLf &
+            "Enter the desired access mask (hex).  Windows only lets us duplicate" & vbCrLf &
+            "a mask that's a SUBSET of the source handle's granted access — use this" & vbCrLf &
+            "to REVOKE rights (produce a weaker duplicate).  ""Granting"" rights the" & vbCrLf &
+            "source doesn't have is not possible without SeCreateToken / kernel help." & vbCrLf & vbCrLf &
+            "Leave blank to cancel."
+        Dim input = Microsoft.VisualBasic.Interaction.InputBox(prompt, "Duplicate Handle With Custom Access", currentAccess)
+        If String.IsNullOrWhiteSpace(input) Then Return
+        Dim clean = input.Trim()
+        If clean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then clean = clean.Substring(2)
+        Dim mask As UInteger
+        If Not UInteger.TryParse(clean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, mask) Then
+            AppUtils.Log($"[-] Bad access mask '{input}'.")
+            Return
+        End If
+
+        Dim r = HandleContextFeatures.DuplicateWithAccess(CUInt(CurrentProcessId), hVal, mask)
+        If r.Ok Then
+            AppUtils.Log(
+                $"[+] Duplicated PID {CurrentProcessId} handle 0x{hVal:X} → local 0x{r.Local.ToInt64():X} " &
+                $"with access 0x{mask:X8}. (Not tracked in the stolen-handles registry — this is a raw dup.)")
+        Else
+            AppUtils.Log($"[-] Custom-access duplicate failed: {r.Err}")
+            MessageBox.Show(r.Err, "Duplicate Handle Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    ' =========================================================================
+    ' Network view — Whois, TLS certificate fetch, block/unblock local port
+    ' =========================================================================
+    Private Async Sub NetworkMenu_Whois(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr").Value?.ToString(), "").Trim()
+        If String.IsNullOrWhiteSpace(ip) OrElse ip = "—" OrElse ip = "*" Then Return
+
+        AppUtils.Log($"[Whois] Querying {ip}…")
+        Me.Cursor = Cursors.WaitCursor
+        Dim text As String
+        Try
+            text = Await NetworkContextFeatures.WhoisAsync(ip)
+        Catch ex As Exception
+            text = $"(whois failed: {ex.Message})"
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        ShowValuePreviewPopup($"Whois — {ip}", text)
+    End Sub
+
+    Private Async Sub NetworkMenu_FetchTlsCert(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr").Value?.ToString(), "").Trim()
+        Dim portText = If(Dgv2.CurrentRow.Cells("colRemotePort").Value?.ToString(), "").Trim()
+        If String.IsNullOrWhiteSpace(ip) OrElse ip = "—" OrElse ip = "*" Then Return
+        Dim port As Integer
+        If Not Integer.TryParse(portText, port) OrElse port <= 0 Then
+            AppUtils.Log($"[TLS] Bad remote port '{portText}'.")
+            Return
+        End If
+
+        Dim sni = Microsoft.VisualBasic.Interaction.InputBox(
+            $"SNI hostname for the TLS handshake to {ip}:{port}." & vbCrLf &
+            "Leave the IP if the server doesn't need SNI.",
+            "TLS Certificate Fetch", ip)
+        If sni Is Nothing Then Return
+        If String.IsNullOrWhiteSpace(sni) Then sni = ip
+
+        AppUtils.Log($"[TLS] Handshaking with {ip}:{port} (SNI={sni})…")
+        Me.Cursor = Cursors.WaitCursor
+        Dim r As NetworkContextFeatures.TlsCertResult
+        Try
+            r = Await NetworkContextFeatures.FetchTlsCertChainAsync(ip, port, sni)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Target   : {ip}:{port}")
+        sb.AppendLine($"SNI      : {r.SniHost}")
+        If Not String.IsNullOrEmpty(r.NegotiatedProtocol) Then
+            sb.AppendLine($"Protocol : {r.NegotiatedProtocol}")
+        End If
+        If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+            sb.AppendLine($"(Error: {r.ErrorMessage})")
+        End If
+        sb.AppendLine($"Certs    : {r.Certificates.Count}")
+        sb.AppendLine()
+        For i As Integer = 0 To r.Certificates.Count - 1
+            Dim c = r.Certificates(i)
+            sb.AppendLine($"─── [{i}] ───")
+            sb.AppendLine($"Subject      : {c.Subject}")
+            sb.AppendLine($"Issuer       : {c.Issuer}")
+            sb.AppendLine($"Thumbprint   : {c.Thumbprint}")
+            sb.AppendLine($"Serial       : {c.SerialNumber}")
+            sb.AppendLine($"NotBefore    : {c.NotBefore:u}")
+            sb.AppendLine($"NotAfter     : {c.NotAfter:u}")
+            sb.AppendLine($"SigAlgorithm : {c.SignatureAlgorithm.FriendlyName}")
+            sb.AppendLine()
+        Next
+        ShowValuePreviewPopup($"TLS Certificate Chain — {ip}:{port}", sb.ToString())
+    End Sub
+
+    Private Sub NetworkMenu_BlockLocalPort(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim protocol = If(Dgv2.CurrentRow.Cells("colProtocol").Value?.ToString(), "TCP")
+        Dim portText = If(Dgv2.CurrentRow.Cells("colLocalPort").Value?.ToString(), "").Trim()
+        Dim port As Integer
+        If Not Integer.TryParse(portText, port) OrElse port <= 0 Then
+            AppUtils.Log($"[Firewall] Bad local port '{portText}'.")
+            Return
+        End If
+        Dim confirm = MessageBox.Show(
+            $"Add a Windows Firewall inbound block rule for {protocol} local port {port}?",
+            "Block Local Port", MessageBoxButtons.YesNo, MessageBoxIcon.Question)
+        If confirm <> DialogResult.Yes Then Return
+
+        Dim ruleName = $"ProcAnalyzer_Port_{protocol}_{port}"
+        Dim err = NetworkContextFeatures.BlockPort(port, protocol, "in", ruleName)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Firewall rule '{ruleName}' added.")
+        Else
+            AppUtils.Log($"[-] netsh block failed: {err}")
+            MessageBox.Show(err, "Block Port Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub NetworkMenu_UnblockLocalPort(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim protocol = If(Dgv2.CurrentRow.Cells("colProtocol").Value?.ToString(), "TCP")
+        Dim portText = If(Dgv2.CurrentRow.Cells("colLocalPort").Value?.ToString(), "").Trim()
+        Dim port As Integer
+        If Not Integer.TryParse(portText, port) OrElse port <= 0 Then Return
+        Dim ruleName = $"ProcAnalyzer_Port_{protocol}_{port}"
+        Dim err = NetworkContextFeatures.UnblockPort(ruleName)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Firewall rule '{ruleName}' removed (if it existed).")
+        Else
+            AppUtils.Log($"[-] netsh delete failed: {err}")
+            MessageBox.Show(err, "Unblock Port Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    ' =========================================================================
+    ' Windows view — Topmost / Opacity / Child enumeration / Message snapshot
+    ' =========================================================================
+    Private Function GetSelectedHwnd() As IntPtr
+        If Dgv2.CurrentRow Is Nothing Then Return IntPtr.Zero
+        Dim s = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "").Trim()
+        If s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then s = s.Substring(2)
+        Dim v As Long
+        If Long.TryParse(s, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, v) Then
+            Return New IntPtr(v)
+        End If
+        Return IntPtr.Zero
+    End Function
+
+    Private Sub WindowsMenu_ToggleTopmost(sender As Object, e As EventArgs)
+        Dim hwnd = GetSelectedHwnd()
+        If hwnd = IntPtr.Zero Then Return
+        Dim exStr = If(Dgv2.CurrentRow.Cells("colExStyle").Value?.ToString(), "0x0").Trim()
+        If exStr.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then exStr = exStr.Substring(2)
+        Dim exVal As Long : Long.TryParse(exStr, Globalization.NumberStyles.HexNumber, Nothing, exVal)
+        Dim wasTopmost = (exVal And &H8L) <> 0    ' WS_EX_TOPMOST = 0x8
+        Dim err = WindowsContextFeatures.SetTopmost(hwnd, Not wasTopmost)
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Window 0x{hwnd.ToInt64():X} topmost -> {Not wasTopmost}.")
+            ViewWindowList(CurrentProcessId).FireAndForget()
+        Else
+            AppUtils.Log($"[-] Topmost toggle failed: {err}")
+        End If
+    End Sub
+
+    Private Sub WindowsMenu_SetOpacity(sender As Object, e As EventArgs)
+        Dim hwnd = GetSelectedHwnd()
+        If hwnd = IntPtr.Zero Then Return
+        Dim input = Microsoft.VisualBasic.Interaction.InputBox(
+            "Opacity (0-255).  255 = fully opaque.",
+            $"Set Window Opacity — 0x{hwnd.ToInt64():X}", "255")
+        If String.IsNullOrWhiteSpace(input) Then Return
+        Dim alpha As Integer
+        If Not Integer.TryParse(input, alpha) OrElse alpha < 0 OrElse alpha > 255 Then
+            AppUtils.Log($"[-] Bad alpha '{input}'.")
+            Return
+        End If
+        Dim err = WindowsContextFeatures.SetOpacity(hwnd, CByte(alpha))
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Window 0x{hwnd.ToInt64():X} opacity set to {alpha}/255.")
+        Else
+            AppUtils.Log($"[-] Set opacity failed: {err}")
+        End If
+    End Sub
+
+    Private Sub WindowsMenu_EnumerateChildren(sender As Object, e As EventArgs)
+        Dim hwnd = GetSelectedHwnd()
+        If hwnd = IntPtr.Zero Then Return
+        Me.Cursor = Cursors.WaitCursor
+        Dim kids As List(Of WindowsContextFeatures.ChildWindowInfo) = Nothing
+        Try
+            kids = WindowsContextFeatures.EnumerateChildren(hwnd)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Parent   : 0x{hwnd.ToInt64():X}")
+        sb.AppendLine($"Children : {kids.Count}")
+        sb.AppendLine()
+        For Each c In kids.OrderBy(Function(k) k.Depth).ThenBy(Function(k) k.Handle.ToInt64())
+            Dim indent = New String(" "c, c.Depth * 2)
+            Dim txt = If(String.IsNullOrEmpty(c.Text), "", $"  ""{c.Text}""")
+            sb.AppendLine($"{indent}0x{c.Handle.ToInt64():X}  [{c.ClassName}]{txt}")
+        Next
+        ShowValuePreviewPopup($"Child Controls — 0x{hwnd.ToInt64():X}", sb.ToString())
+    End Sub
+
+    Private Sub WindowsMenu_SnapshotMessageQueue(sender As Object, e As EventArgs)
+        Dim hwnd = GetSelectedHwnd()
+        If hwnd = IntPtr.Zero Then Return
+        Me.Cursor = Cursors.WaitCursor
+        Dim snap As WindowsContextFeatures.MsgSnapshot = Nothing
+        Try
+            snap = WindowsContextFeatures.SnapshotWindowState(hwnd)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"Target HWND : 0x{hwnd.ToInt64():X}")
+        sb.AppendLine($"Class       : {snap.TargetClass}")
+        sb.AppendLine($"Text        : {snap.TargetText}")
+        sb.AppendLine($"Owner PID   : {snap.TargetPid}")
+        sb.AppendLine($"Owner TID   : {snap.TargetThreadId}")
+        If Not String.IsNullOrEmpty(snap.ErrorMessage) Then
+            sb.AppendLine($"(Error: {snap.ErrorMessage})")
+        End If
+        sb.AppendLine()
+        sb.AppendLine("─── GUI thread queue state (GetGUIThreadInfo) ───")
+        sb.AppendLine($"  Active      : 0x{snap.ActiveWindow.ToInt64():X}")
+        sb.AppendLine($"  Focus       : 0x{snap.FocusWindow.ToInt64():X}")
+        sb.AppendLine($"  Capture     : 0x{snap.CaptureWindow.ToInt64():X}")
+        sb.AppendLine($"  MenuOwner   : 0x{snap.MenuOwner.ToInt64():X}")
+        sb.AppendLine($"  Caret       : 0x{snap.CaretWindow.ToInt64():X}")
+        sb.AppendLine($"  MoveSize    : 0x{snap.MoveSizeWindow.ToInt64():X}")
+        sb.AppendLine()
+        sb.AppendLine("─── Message probes (SendMessageTimeout) ───")
+        For Each line In snap.CapturedMessages
+            sb.AppendLine(line)
+        Next
+        sb.AppendLine()
+        sb.AppendLine("Note: a full WH_CALLWNDPROC hook of every message on the target thread")
+        sb.AppendLine("requires a payload DLL loaded inside the target process (user32 needs to")
+        sb.AppendLine("call our hook proc there).  See XExeAndXDll.InjectDllViaWindowsHook for")
+        sb.AppendLine("the DLL-injection path; the snapshot above is the no-injection subset the")
+        sb.AppendLine("OS surfaces to any external caller.")
+        ShowValuePreviewPopup($"Window Message Snapshot — 0x{hwnd.ToInt64():X}", sb.ToString())
+    End Sub
+
+    ' =========================================================================
+    ' Module view — Show Hashes, .NET Metadata
+    ' =========================================================================
+    Private Async Sub ModuleMenu_ShowHashes(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("[-] Module path unavailable or file missing.")
+            Return
+        End If
+        Me.Cursor = Cursors.WaitCursor
+        Dim r As ModuleContextFeatures.HashResult = Nothing
+        Try
+            r = Await Task.Run(Function() ModuleContextFeatures.HashFile(path))
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"File   : {r.FilePath}")
+        sb.AppendLine($"Size   : {r.FileSize:N0} bytes")
+        sb.AppendLine()
+        If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+            sb.AppendLine($"(Error: {r.ErrorMessage})")
+        Else
+            sb.AppendLine($"MD5    : {r.Md5}")
+            sb.AppendLine($"SHA1   : {r.Sha1}")
+            sb.AppendLine($"SHA256 : {r.Sha256}")
+            sb.AppendLine($"SHA512 : {r.Sha512}")
+            If Not String.IsNullOrEmpty(r.Ssdeep) Then sb.AppendLine($"ssdeep : {r.Ssdeep}")
+        End If
+        ShowValuePreviewPopup($"Hashes — {IO.Path.GetFileName(path)}", sb.ToString())
+    End Sub
+
+    Private Async Sub ModuleMenu_ViewDotNetMetadata(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("[-] Module path unavailable or file missing.")
+            Return
+        End If
+        Me.Cursor = Cursors.WaitCursor
+        Dim m As ModuleContextFeatures.DotNetMetadata = Nothing
+        Try
+            m = Await Task.Run(Function() ModuleContextFeatures.ReadDotNetMetadata(path))
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"File : {path}")
+        sb.AppendLine()
+        If Not String.IsNullOrEmpty(m.ErrorMessage) Then
+            sb.AppendLine($"(Error: {m.ErrorMessage})")
+        Else
+            sb.AppendLine($"Assembly        : {m.AssemblyName} v{m.AssemblyVersion}")
+            sb.AppendLine($"Runtime version : {m.RuntimeVersion}")
+            sb.AppendLine($"Types           : {m.TypeCount}")
+            sb.AppendLine($"Methods         : {m.MethodCount}")
+            sb.AppendLine($"Fields          : {m.FieldCount}")
+            sb.AppendLine()
+            For Each t In m.Types.OrderBy(Function(x) x.FullName)
+                sb.AppendLine($"── {t.FullName}  ({t.Attributes})   methods={t.MethodCount} fields={t.FieldCount}")
+                For Each mn In t.Methods
+                    sb.AppendLine($"     {mn}")
+                Next
+            Next
+        End If
+        ShowValuePreviewPopup($".NET Metadata — {IO.Path.GetFileName(path)}", sb.ToString())
+    End Sub
+
+    ' =========================================================================
+    ' PEInfo view — MS symbol server diff, cert chain graph
+    ' =========================================================================
+    Private Async Sub PeInfoMenu_DiffAgainstMsSymbolServer(sender As Object, e As EventArgs)
+        If String.IsNullOrWhiteSpace(_peInfoPath) OrElse Not IO.File.Exists(_peInfoPath) Then
+            AppUtils.Log("[-] No PE currently loaded.")
+            Return
+        End If
+        Me.Cursor = Cursors.WaitCursor
+        Dim pe As PeInspector.PeFileInfo = Nothing
+        Dim d As PeInfoContextFeatures.SymbolServerDiff = Nothing
+        Try
+            pe = GetOrParsePe(_peInfoPath)
+            d = Await PeInfoContextFeatures.DiffAgainstMsSymbolServer(pe)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"File : {_peInfoPath}")
+        sb.AppendLine($"URL  : {d.Url}")
+        sb.AppendLine()
+        If Not String.IsNullOrEmpty(d.ErrorMessage) Then
+            sb.AppendLine($"(Error: {d.ErrorMessage})")
+        Else
+            sb.AppendLine($"Local  size : {d.LocalSize:N0}   SHA256 : {d.LocalSha256}")
+            sb.AppendLine($"Remote size : {d.RemoteSize:N0}   SHA256 : {d.RemoteSha256}")
+            sb.AppendLine()
+            sb.AppendLine(If(d.Match,
+                             "MATCH — local file is byte-for-byte identical to Microsoft's copy.",
+                             "MISMATCH — local file differs from the copy Microsoft's symbol server serves."))
+        End If
+        ShowValuePreviewPopup($"MS Symbol Server Diff — {IO.Path.GetFileName(_peInfoPath)}", sb.ToString())
+    End Sub
+
+    Private Sub PeInfoMenu_ViewCertChain(sender As Object, e As EventArgs)
+        If String.IsNullOrWhiteSpace(_peInfoPath) OrElse Not IO.File.Exists(_peInfoPath) Then
+            AppUtils.Log("[-] No PE currently loaded.")
+            Return
+        End If
+        Me.Cursor = Cursors.WaitCursor
+        Dim r As PeInfoContextFeatures.CertChainResult = Nothing
+        Try
+            r = PeInfoContextFeatures.BuildCertChain(_peInfoPath, revocationOnline:=False)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"File   : {_peInfoPath}")
+        If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+            sb.AppendLine($"(Error: {r.ErrorMessage})")
+        Else
+            sb.AppendLine($"Chain overall status : {r.OverallStatus}")
+            sb.AppendLine($"Chain length         : {r.Nodes.Count}")
+            sb.AppendLine()
+            For i As Integer = 0 To r.Nodes.Count - 1
+                Dim n = r.Nodes(i)
+                Dim connector = If(i = 0, "ROOT",
+                                    If(i = r.Nodes.Count - 1, "LEAF ", $"MID{i,2}"))
+                sb.AppendLine($"── [{connector}] {n.Subject}")
+                sb.AppendLine($"     Issuer     : {n.Issuer}")
+                sb.AppendLine($"     Thumbprint : {n.Thumbprint}")
+                sb.AppendLine($"     Serial     : {n.SerialNumber}")
+                sb.AppendLine($"     Validity   : {n.NotBefore:u} → {n.NotAfter:u}")
+                sb.AppendLine($"     SigAlg     : {n.SignatureAlgorithm}")
+                sb.AppendLine($"     Status     : {n.StatusFlags}")
+                sb.AppendLine($"     SelfSigned : {n.IsSelfSigned}")
+                sb.AppendLine()
+            Next
+        End If
+        ShowValuePreviewPopup($"Code-Signing Chain — {IO.Path.GetFileName(_peInfoPath)}", sb.ToString())
+    End Sub
+
+    ' =========================================================================
+    ' Token view — Linked Token, Impersonate & Spawn
+    ' =========================================================================
+    Private Sub TokenMenu_ShowLinkedToken(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then Return
+        Me.Cursor = Cursors.WaitCursor
+        Dim r As TokenContextFeatures.LinkedTokenInfo = Nothing
+        Try
+            r = TokenContextFeatures.ReadLinkedToken(CurrentProcessId)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"PID              : {CurrentProcessId}")
+        sb.AppendLine($"Elevation Type   : {r.ElevationType}")
+        If Not String.IsNullOrEmpty(r.ErrorMessage) Then
+            sb.AppendLine($"(Error: {r.ErrorMessage})")
+        ElseIf Not r.HasLinkedToken Then
+            sb.AppendLine()
+            sb.AppendLine("(No linked token — this process is not part of a UAC-split token pair,")
+            sb.AppendLine(" or the query returned NULL / access denied.)")
+        Else
+            sb.AppendLine()
+            sb.AppendLine("─── Linked Token ───")
+            sb.AppendLine($"User        : {r.LinkedUser}")
+            sb.AppendLine($"SID         : {r.LinkedSid}")
+            sb.AppendLine($"Integrity   : {r.LinkedIntegrity}")
+            sb.AppendLine($"Token Type  : {r.LinkedTokenType}")
+            sb.AppendLine($"IsElevated  : {r.LinkedIsElevated}")
+        End If
+        ShowValuePreviewPopup($"Linked Token — PID {CurrentProcessId}", sb.ToString())
+    End Sub
+
+    Private Sub TokenMenu_ImpersonateAndSpawn(sender As Object, e As EventArgs)
+        If CurrentProcessId <= 0 Then Return
+        Dim exePath As String = ""
+        Using ofd As New OpenFileDialog()
+            ofd.Title = "Executable to run under target's token"
+            ofd.Filter = "Executables (*.exe)|*.exe|All files (*.*)|*.*"
+            ofd.CheckFileExists = True
+            If ofd.ShowDialog(Me) <> DialogResult.OK Then Return
+            exePath = ofd.FileName
+        End Using
+        Dim args = Microsoft.VisualBasic.Interaction.InputBox(
+            "Additional command line (optional).  The executable path is prepended automatically.",
+            "Impersonate & Spawn", "")
+
+        Dim cmd As String = ""
+        If Not String.IsNullOrWhiteSpace(args) Then
+            cmd = $"""{exePath}"" {args}"
+        End If
+        Dim confirm = MessageBox.Show(
+            $"Spawn ""{exePath}"" impersonating PID {CurrentProcessId}'s token?" & vbCrLf & vbCrLf &
+            "Requires SeImpersonatePrivilege (typically an elevated ProcAnalyzer).  The new" & vbCrLf &
+            "process runs on the current interactive desktop with the target's primary token.",
+            "Confirm Impersonate & Spawn", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+        If confirm <> DialogResult.Yes Then Return
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim err As String
+        Try
+            err = TokenContextFeatures.ImpersonateAndSpawn(CurrentProcessId, exePath, cmd, _log)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        If String.IsNullOrEmpty(err) Then
+            AppUtils.Log($"[+] Spawned {exePath} with PID {CurrentProcessId}'s token.")
+        Else
+            AppUtils.Log($"[-] Impersonate/spawn failed: {err}")
+            MessageBox.Show(err, "Impersonate & Spawn Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
 
 End Class
