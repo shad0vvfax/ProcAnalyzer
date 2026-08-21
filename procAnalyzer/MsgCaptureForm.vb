@@ -48,11 +48,16 @@ Public Class MsgCaptureForm
     End Sub
 
     Private Sub BuildLayout()
+        ' Top row: buttons + checkboxes only.  WrapContents=False so the
+        ' row can never grow taller than the fixed toolbar height —
+        ' anything that doesn't fit gets clipped horizontally instead of
+        ' hiding behind a taller row.
         Dim toolbar As New FlowLayoutPanel() With {
             .Dock = DockStyle.Top,
             .Height = 40,
             .Padding = New Padding(6, 6, 6, 6),
             .AutoSize = False,
+            .WrapContents = False,
             .FlowDirection = FlowDirection.LeftToRight
         }
 
@@ -66,14 +71,31 @@ Public Class MsgCaptureForm
         ' the target and hooks each one.
         _chkAllThreads = New CheckBox() With {.Text = "All threads", .Checked = True, .AutoSize = True, .Margin = New Padding(10, 6, 0, 0)}
         _chkAutoScroll = New CheckBox() With {.Text = "Auto-scroll", .Checked = True, .AutoSize = True, .Margin = New Padding(10, 6, 0, 0)}
-        _lblStatus = New Label() With {.Text = "Idle.", .AutoSize = True, .Margin = New Padding(20, 8, 0, 0)}
 
         AddHandler _btnStart.Click, AddressOf OnStart
         AddHandler _btnStop.Click, AddressOf OnStop
         AddHandler _btnClear.Click, AddressOf OnClear
 
-        toolbar.Controls.AddRange({_btnStart, _btnStop, _btnClear, _chkAllThreads, _chkAutoScroll, _lblStatus})
+        toolbar.Controls.AddRange({_btnStart, _btnStop, _btnClear, _chkAllThreads, _chkAutoScroll})
         Me.Controls.Add(toolbar)
+
+        ' Status label lives on its own bottom bar so a long
+        ' diagnostic string can never push the DGV or hide behind the
+        ' toolbar's wrap point.  AutoEllipsis so it trims cleanly if
+        ' the window is narrower than the text.
+        Dim statusBar As New Panel() With {
+            .Dock = DockStyle.Bottom,
+            .Height = 26,
+            .Padding = New Padding(8, 4, 8, 4)
+        }
+        _lblStatus = New Label() With {
+            .Dock = DockStyle.Fill,
+            .Text = "Idle.",
+            .AutoEllipsis = True,
+            .TextAlign = ContentAlignment.MiddleLeft
+        }
+        statusBar.Controls.Add(_lblStatus)
+        Me.Controls.Add(statusBar)
 
         _dgv = New DataGridView() With {
             .Dock = DockStyle.Fill,

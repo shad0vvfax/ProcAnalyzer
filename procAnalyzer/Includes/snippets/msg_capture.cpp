@@ -94,8 +94,6 @@ static HHOOK    g_getmsg_hooks[MAX_HOOKS_PER_TYPE];
 static uint32_t g_callwnd_count = 0;
 static uint32_t g_getmsg_count = 0;
 
-extern "C" IMAGE_DOS_HEADER __ImageBase;
-
 static void ensure_ring(void) {
     if (g_ring) return;
     WCHAR name[128];
@@ -153,16 +151,22 @@ static LRESULT CALLBACK MsgHook_GetMessage(int nCode, WPARAM wParam, LPARAM lPar
 // Installs both hooks against one thread; slot-fills the arrays.  Returns
 // a bitmask of which hook types SUCCEEDED (bit 0 = CALLWNDPROC, bit 1 =
 // GETMESSAGE).  Caller aggregates across all hooked threads.
+//
+// hMod is intentionally NULL — we're calling from a thread in the same
+// process as the hook proc (our injected DLL runs inside the target),
+// which is the exact case MSDN's SetWindowsHookExW docs specify NULL is
+// required.  Passing a valid HINSTANCE here routes user32 through the
+// cross-process DLL-relay path and the hook installs but never fires.
 static uint32_t install_hooks_on_thread(uint32_t tid) {
     uint32_t ok_mask = 0;
     if (g_callwnd_count < MAX_HOOKS_PER_TYPE) {
         HHOOK h = SetWindowsHookExW(WH_CALLWNDPROC, MsgHook_CallWndProc,
-                                     (HINSTANCE)&__ImageBase, tid);
+                                     NULL, tid);
         if (h) { g_callwnd_hooks[g_callwnd_count++] = h; ok_mask |= 0x1u; }
     }
     if (g_getmsg_count < MAX_HOOKS_PER_TYPE) {
         HHOOK h = SetWindowsHookExW(WH_GETMESSAGE, MsgHook_GetMessage,
-                                     (HINSTANCE)&__ImageBase, tid);
+                                     NULL, tid);
         if (h) { g_getmsg_hooks[g_getmsg_count++] = h; ok_mask |= 0x2u; }
     }
     return ok_mask;

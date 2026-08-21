@@ -4455,6 +4455,11 @@ Public Module HandleEnumerator
     Private Function EnumWindows(lpEnumFunc As EnumWindowsProc, lParam As IntPtr) As Boolean
     End Function
 
+    <DllImport("user32.dll", CharSet:=CharSet.Unicode)>
+    Private Function FindWindowExW(hwndParent As IntPtr, hwndChildAfter As IntPtr,
+                                    lpszClass As String, lpszWindow As String) As IntPtr
+    End Function
+
     <DllImport("user32.dll")>
     Private Function GetWindowThreadProcessId(hWnd As IntPtr, ByRef lpdwProcessId As UInteger) As UInteger
     End Function
@@ -4534,48 +4539,101 @@ Public Module HandleEnumerator
         Public Property IsVisible As Boolean
         Public Property Style As String = ""
         Public Property ExStyle As String = ""
+        ' True when this window's parent is HWND_MESSAGE (the message-only
+        ' namespace).  Qt / Chromium / most desktop frameworks lean heavily
+        ' on these for internal event dispatch (socket notifiers, timers
+        ' that don't want a taskbar footprint, cross-thread post targets),
+        ' and EnumWindows completely skips them.  We include them in a
+        ' second pass so their owning threads are visible to the operator
+        ' — those threads are frequently the productive hook targets for
+        ' MsgCapture on apps whose top-level HWNDs are stashed off-screen
+        ' or minimized to the tray.
+        Public Property IsMessageOnly As Boolean
     End Class
 
     Public Function EnumerateProcessWindows(processId As Integer,
                                              Optional debugAction As Action(Of String) = Nothing) As List(Of ProcessWindowInfo)
         Dim results As New List(Of ProcessWindowInfo)()
 
-        Dim callback As EnumWindowsProc = Function(hWnd As IntPtr, lParam As IntPtr) As Boolean
-                                              Dim pid As UInteger = 0
-                                              GetWindowThreadProcessId(hWnd, pid)
-                                              If CInt(pid) <> processId Then Return True
-
-                                              Dim titleSb As New System.Text.StringBuilder(512)
-                                              Dim classSb As New System.Text.StringBuilder(256)
-                                              GetWindowTextW(hWnd, titleSb, 512)
-                                              GetClassNameW(hWnd, classSb, 256)
-
-                                              Dim rc As WINDOW_RECT
-                                              GetWindowRect(hWnd, rc)
-
-                                              Dim GWL_STYLE As Integer = -16
-                                              Dim GWL_EXSTYLE As Integer = -20
-                                              Dim style As IntPtr = GetWindowLongPtrW(hWnd, GWL_STYLE)
-                                              Dim exStyle As IntPtr = GetWindowLongPtrW(hWnd, GWL_EXSTYLE)
-
-                                              results.Add(New ProcessWindowInfo With {
-                .Handle = $"0x{hWnd.ToInt64():X}",
-                .Title = titleSb.ToString(),
-                .ClassName = classSb.ToString(),
-                .X = rc.Left,
-                .Y = rc.Top,
-                .Width = rc.Right - rc.Left,
-                .Height = rc.Bottom - rc.Top,
-                .IsVisible = IsWindowVisible(hWnd),
-                .Style = $"0x{style.ToInt64():X8}",
-                .ExStyle = $"0x{exStyle.ToInt64():X8}"
-            })
-                                              Return True
-                                          End Function
-
+        ' Pass 1 — top-level windows (direct desktop children).
+        Dim callback As EnumWindowsProc =
+            Function(hWnd As IntPtr, lParam As IntPtr) As Boolean
+                Dim pid As UInteger = 0
+                GetWindowThreadProcessId(hWnd, pid)
+                If CInt(pid) <> processId Then Return True
+                Dim info = BuildWindowInfo(hWnd, isMessageOnly:=False)
+                If info IsNot Nothing Then results.Add(info)
+                Return True
+            End Function
         EnumWindows(callback, IntPtr.Zero)
-        AppUtils.DebugLog($"EnumerateProcessWindows: {results.Count} window(s) for PID {processId}", debugAction)
+        Dim topLevelCount = results.Count
+
+        ' Pass 2 — message-only windows (parented to HWND_MESSAGE = -3).
+        ' FindWindowExW iterates message-only children when the parent
+        ' argument is HWND_MESSAGE; walk the list with FindWindowExW's
+        ' hwndChildAfter parameter until we run out.
+        Dim HWND_MESSAGE As New IntPtr(-3)
+        Dim child As IntPtr = IntPtr.Zero
+        Dim guard As Integer = 0
+        Do
+            child = FindWindowExW(HWND_MESSAGE, child, Nothing, Nothing)
+            If child = IntPtr.Zero Then Exit Do
+            Dim pid As UInteger = 0
+            GetWindowThreadProcessId(child, pid)
+            If CInt(pid) = processId Then
+                Dim info = BuildWindowInfo(child, isMessageOnly:=True)
+                If info IsNot Nothing Then results.Add(info)
+            End If
+            ' Belt-and-suspenders bound so a bad HWND handle chain can't
+            ' loop forever.  The message-only namespace on a real system
+            ' has at most a few thousand windows in total across every
+            ' process; per-process is much smaller.
+            guard += 1
+            If guard > 20000 Then
+                AppUtils.DebugLog("EnumerateProcessWindows: message-only walk hit iteration cap; aborting sweep.", debugAction)
+                Exit Do
+            End If
+        Loop
+        Dim msgOnlyCount = results.Count - topLevelCount
+
+        AppUtils.DebugLog(
+            $"EnumerateProcessWindows: {results.Count} window(s) for PID {processId}  " &
+            $"({topLevelCount} top-level, {msgOnlyCount} message-only)",
+            debugAction)
         Return results
+    End Function
+
+    ' Fills a ProcessWindowInfo from a single HWND.  Extracted from the
+    ' top-level EnumWindows callback so the message-only sweep can share
+    ' the same field-population code; the only per-source difference is
+    ' the IsMessageOnly flag.
+    Private Function BuildWindowInfo(hWnd As IntPtr, isMessageOnly As Boolean) As ProcessWindowInfo
+        Dim titleSb As New System.Text.StringBuilder(512)
+        Dim classSb As New System.Text.StringBuilder(256)
+        GetWindowTextW(hWnd, titleSb, 512)
+        GetClassNameW(hWnd, classSb, 256)
+
+        Dim rc As WINDOW_RECT
+        GetWindowRect(hWnd, rc)
+
+        Const GWL_STYLE As Integer = -16
+        Const GWL_EXSTYLE As Integer = -20
+        Dim style As IntPtr = GetWindowLongPtrW(hWnd, GWL_STYLE)
+        Dim exStyle As IntPtr = GetWindowLongPtrW(hWnd, GWL_EXSTYLE)
+
+        Return New ProcessWindowInfo With {
+            .Handle = $"0x{hWnd.ToInt64():X}",
+            .Title = titleSb.ToString(),
+            .ClassName = classSb.ToString(),
+            .X = rc.Left,
+            .Y = rc.Top,
+            .Width = rc.Right - rc.Left,
+            .Height = rc.Bottom - rc.Top,
+            .IsVisible = IsWindowVisible(hWnd),
+            .Style = $"0x{style.ToInt64():X8}",
+            .ExStyle = $"0x{exStyle.ToInt64():X8}",
+            .IsMessageOnly = isMessageOnly
+        }
     End Function
 
     Private Function ParseHwnd(hwndHex As String) As IntPtr

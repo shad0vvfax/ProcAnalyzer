@@ -642,11 +642,15 @@ Public Module WindowsContextFeatures
                 Dim sb As New StringBuilder(256)
                 GetClassNameW(h, sb, sb.Capacity)
                 Dim cls = sb.ToString()
-                Dim len = SendMessageTimeoutW(h, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 200, Nothing).ToInt32()
+                Dim lenResult As IntPtr
+                SendMessageTimeoutW(h, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 200, lenResult)
+                Dim len As Integer = lenResult.ToInt32()
                 Dim text As String = ""
                 If len > 0 AndAlso len < 4096 Then
                     Dim buf As New StringBuilder(len + 1)
-                    SendMessageBuf(h, WM_GETTEXT, New IntPtr(buf.Capacity), buf)
+                    Dim textResult As IntPtr
+                    SendMessageTimeoutBuf(h, WM_GETTEXT, New IntPtr(buf.Capacity), buf,
+                                          SMTO_ABORTIFHUNG, 200, textResult)
                     text = buf.ToString()
                 End If
                 Dim depth As Integer = 0
@@ -677,107 +681,12 @@ Public Module WindowsContextFeatures
         Return If(ok, "", $"SetLayeredWindowAttributes failed (err {Marshal.GetLastWin32Error()}).")
     End Function
 
-    Public Class MsgSnapshot
-        Public Property ErrorMessage As String = ""
-        Public Property ActiveWindow As IntPtr
-        Public Property FocusWindow As IntPtr
-        Public Property CaptureWindow As IntPtr
-        Public Property MenuOwner As IntPtr
-        Public Property CaretWindow As IntPtr
-        Public Property MoveSizeWindow As IntPtr
-        Public Property TargetClass As String = ""
-        Public Property TargetText As String = ""
-        Public Property TargetProcessDpiAware As Boolean
-        Public Property TargetThreadId As UInteger
-        Public Property TargetPid As UInteger
-        Public Property CapturedMessages As New List(Of String)
-    End Class
-
-    ' Best-effort "what's this window doing right now" snapshot.  A true
-    ' WH_CALLWNDPROC capture across process boundaries needs a payload DLL
-    ' loaded into the target — see XExeAndXDll.InjectDllViaWindowsHook for
-    ' the mechanics.  Here we settle for GetGUIThreadInfo (queue state
-    ' the OS surfaces to any caller) plus a probe pass of WM_GETTEXT /
-    ' WM_GETICON / GetClassName so the operator sees something useful
-    ' without touching the target.
-    Public Function SnapshotWindowState(hwnd As IntPtr) As MsgSnapshot
-        Dim r As New MsgSnapshot()
-        Dim pid As UInteger = 0
-        Dim tid As UInteger = GetWindowThreadProcessId(hwnd, pid)
-        r.TargetPid = pid
-        r.TargetThreadId = tid
-        If tid = 0UI Then
-            r.ErrorMessage = "GetWindowThreadProcessId returned 0."
-            Return r
-        End If
-
-        Dim gti As GUITHREADINFO
-        gti.cbSize = CUInt(Marshal.SizeOf(Of GUITHREADINFO)())
-        If GetGUIThreadInfo(tid, gti) Then
-            r.ActiveWindow = gti.hwndActive
-            r.FocusWindow = gti.hwndFocus
-            r.CaptureWindow = gti.hwndCapture
-            r.MenuOwner = gti.hwndMenuOwner
-            r.CaretWindow = gti.hwndCaret
-            r.MoveSizeWindow = gti.hwndMoveSize
-        Else
-            r.CapturedMessages.Add($"(GetGUIThreadInfo failed — err {Marshal.GetLastWin32Error()})")
-        End If
-
-        Dim clsSb As New StringBuilder(256)
-        GetClassNameW(hwnd, clsSb, clsSb.Capacity)
-        r.TargetClass = clsSb.ToString()
-
-        Dim txtSb As New StringBuilder(512)
-        SendMessageBuf(hwnd, WM_GETTEXT, New IntPtr(txtSb.Capacity), txtSb)
-        r.TargetText = txtSb.ToString()
-
-        ' Probe a handful of standard messages so the "snapshot" still
-        ' returns evidence about the window even for non-caret / non-focus
-        ' windows.  SendMessageTimeout stops us from hanging on a wedged
-        ' target thread.
-        Dim probes As (Name As String, Msg As UInteger, wParam As IntPtr)() = {
-            ("WM_GETICON(ICON_SMALL)", &H7FUI, IntPtr.Zero),
-            ("WM_GETICON(ICON_BIG)", &H7FUI, New IntPtr(1)),
-            ("WM_QUERYENDSESSION", &H11UI, IntPtr.Zero)
-        }
-        For Each probe In probes
-            Dim res As IntPtr
-            Dim ok = SendMessageTimeoutW(hwnd, probe.Msg, probe.wParam, IntPtr.Zero,
-                                         SMTO_ABORTIFHUNG Or SMTO_BLOCK, 250, res)
-            r.CapturedMessages.Add($"  {probe.Name} → {If(ok = IntPtr.Zero, "no response / timeout", $"0x{res.ToInt64():X}")}")
-        Next
-        Return r
-    End Function
-
     ' P/Invoke ────────────────────────────────────────────────────────────
     Private Delegate Function EnumWindowsProc(hwnd As IntPtr, lParam As IntPtr) As Boolean
 
     Private Const WM_GETTEXT As UInteger = &HD
     Private Const WM_GETTEXTLENGTH As UInteger = &HE
     Private Const SMTO_ABORTIFHUNG As UInteger = &H2
-    Private Const SMTO_BLOCK As UInteger = &H1
-
-    <StructLayout(LayoutKind.Sequential)>
-    Private Structure GUITHREADINFO
-        Public cbSize As UInteger
-        Public flags As UInteger
-        Public hwndActive As IntPtr
-        Public hwndFocus As IntPtr
-        Public hwndCapture As IntPtr
-        Public hwndMenuOwner As IntPtr
-        Public hwndMoveSize As IntPtr
-        Public hwndCaret As IntPtr
-        Public rcCaret As RECT
-    End Structure
-
-    <StructLayout(LayoutKind.Sequential)>
-    Private Structure RECT
-        Public Left As Integer
-        Public Top As Integer
-        Public Right As Integer
-        Public Bottom As Integer
-    End Structure
 
     <DllImport("user32.dll")>
     Private Function EnumChildWindows(hwndParent As IntPtr, lpEnumFunc As EnumWindowsProc, lParam As IntPtr) As Boolean
@@ -787,13 +696,16 @@ Public Module WindowsContextFeatures
     Private Function GetClassNameW(hWnd As IntPtr, lpClassName As StringBuilder, nMaxCount As Integer) As Integer
     End Function
 
-    <DllImport("user32.dll", CharSet:=CharSet.Unicode, EntryPoint:="SendMessageW")>
-    Private Function SendMessageBuf(hwnd As IntPtr, msg As UInteger, wParam As IntPtr, lParam As StringBuilder) As IntPtr
-    End Function
-
     <DllImport("user32.dll", CharSet:=CharSet.Unicode, EntryPoint:="SendMessageTimeoutW")>
     Private Function SendMessageTimeoutW(hwnd As IntPtr, msg As UInteger, wParam As IntPtr, lParam As IntPtr,
                                          fuFlags As UInteger, uTimeout As UInteger, ByRef lpdwResult As IntPtr) As IntPtr
+    End Function
+
+    ' StringBuilder overload for WM_GETTEXT-style probes — same entry
+    ' point as SendMessageTimeoutW, different marshalled lParam.
+    <DllImport("user32.dll", CharSet:=CharSet.Unicode, EntryPoint:="SendMessageTimeoutW")>
+    Private Function SendMessageTimeoutBuf(hwnd As IntPtr, msg As UInteger, wParam As IntPtr, lParam As StringBuilder,
+                                           fuFlags As UInteger, uTimeout As UInteger, ByRef lpdwResult As IntPtr) As IntPtr
     End Function
 
     <DllImport("user32.dll")>
@@ -815,14 +727,6 @@ Public Module WindowsContextFeatures
 
     <DllImport("user32.dll", SetLastError:=True)>
     Private Function SetLayeredWindowAttributes(hwnd As IntPtr, crKey As UInteger, bAlpha As Byte, dwFlags As UInteger) As Boolean
-    End Function
-
-    <DllImport("user32.dll", SetLastError:=True)>
-    Private Function GetWindowThreadProcessId(hwnd As IntPtr, ByRef lpdwProcessId As UInteger) As UInteger
-    End Function
-
-    <DllImport("user32.dll")>
-    Private Function GetGUIThreadInfo(idThread As UInteger, ByRef lpgui As GUITHREADINFO) As Boolean
     End Function
 
 End Module

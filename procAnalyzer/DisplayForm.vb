@@ -514,7 +514,7 @@ Public Class DisplayForm
                     menu.Items.Add("Screenshot Window", Nothing, AddressOf WindowsMenu_Screenshot)
                     menu.Items.Add(New ToolStripSeparator())
                     menu.Items.Add("Enumerate Child Controls", Nothing, AddressOf WindowsMenu_EnumerateChildren)
-                    menu.Items.Add("Snapshot Message Queue / Window State", Nothing, AddressOf WindowsMenu_SnapshotMessageQueue)
+                    menu.Items.Add("Capture Message Queue (Inject)…", Nothing, AddressOf WindowsMenu_CaptureMessageQueue)
                     menu.Items.Add(New ToolStripSeparator())
                 End If
                 menu.Items.Add("Decode Style Flags", Nothing, AddressOf WindowsMenu_DecodeStyle)
@@ -5112,6 +5112,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Clear()
         Me.Dgv2.Rows.Clear()
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHwnd", .HeaderText = "HWND", .Width = 120})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colKind", .HeaderText = "Kind", .Width = 90})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTitle", .HeaderText = "Title", .Width = 220})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colClass", .HeaderText = "Class", .Width = 180})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVisible", .HeaderText = "Visible", .Width = 70})
@@ -5128,6 +5129,7 @@ Public Class DisplayForm
                 Dim r As New DataGridViewRow()
                 r.CreateCells(Dgv2,
                     w.Handle,
+                    If(w.IsMessageOnly, "msg-only", "top-level"),
                     w.Title,
                     w.ClassName,
                     If(w.IsVisible, "Yes", "No"),
@@ -5135,6 +5137,14 @@ Public Class DisplayForm
                     $"({w.X}, {w.Y})",
                     w.Style,
                     w.ExStyle)
+                ' Dim the message-only rows a shade so the visible /
+                ' interactable top-level windows still lead the eye —
+                ' operators picking a target for MsgCapture usually want
+                ' one of the top-level rows, and only fall back to the
+                ' message-only list when nothing there is pumping.
+                If w.IsMessageOnly Then
+                    r.DefaultCellStyle.ForeColor = Drawing.Color.DimGray
+                End If
                 rowList.Add(r)
             Next
 
@@ -5144,7 +5154,9 @@ Public Class DisplayForm
             Finally
                 Me.Dgv2.ResumeLayout()
             End Try
-            Me.Text = $"Windows — PID {pid}  |  {windows.Count} window(s)"
+            Dim topLevel = windows.Where(Function(w) Not w.IsMessageOnly).Count()
+            Dim msgOnly = windows.Count - topLevel
+            Me.Text = $"Windows — PID {pid}  |  {windows.Count} window(s)  ({topLevel} top-level, {msgOnly} message-only)"
         Catch ex As Exception
             AppUtils.Log($"ViewWindowList error: {ex.Message}")
         Finally
@@ -6738,156 +6750,49 @@ Public Class DisplayForm
         ShowValuePreviewPopup($"Child Controls — 0x{hwnd.ToInt64():X}", sb.ToString())
     End Sub
 
-    Private Sub WindowsMenu_SnapshotMessageQueue(sender As Object, e As EventArgs)
+    ' Menu item: opens the injection-based message-queue capture window
+    ' directly.  The previous two-stage flow (snapshot popup → button)
+    ' was cut because GetGUIThreadInfo + probe messages return all zeros
+    ' whenever ProcAnalyzer isn't the target's own process (which is
+    ' every real cross-process case), so the popup carried no signal and
+    ' just delayed the user by a click.  We read the target's PID/TID
+    ' from the row directly and hand them straight to MsgCaptureForm.
+    Private Sub WindowsMenu_CaptureMessageQueue(sender As Object, e As EventArgs)
         Dim hwnd = GetSelectedHwnd()
-        If hwnd = IntPtr.Zero Then Return
-        Me.Cursor = Cursors.WaitCursor
-        Dim snap As WindowsContextFeatures.MsgSnapshot = Nothing
-        Try
-            snap = WindowsContextFeatures.SnapshotWindowState(hwnd)
-        Finally
-            Me.Cursor = Cursors.Default
-        End Try
+        If hwnd = IntPtr.Zero OrElse CurrentProcessId <= 0 Then Return
 
-        Dim sb As New Text.StringBuilder()
-        sb.AppendLine($"Target HWND : 0x{hwnd.ToInt64():X}")
-        sb.AppendLine($"Class       : {snap.TargetClass}")
-        sb.AppendLine($"Text        : {snap.TargetText}")
-        sb.AppendLine($"Owner PID   : {snap.TargetPid}")
-        sb.AppendLine($"Owner TID   : {snap.TargetThreadId}")
-        If Not String.IsNullOrEmpty(snap.ErrorMessage) Then
-            sb.AppendLine($"(Error: {snap.ErrorMessage})")
+        Dim pid As UInteger = 0
+        Dim tid As UInteger = GetWindowThreadProcessId_Native(hwnd, pid)
+        If pid = 0UI OrElse tid = 0UI Then
+            AppUtils.Log($"[MsgCapture] Could not resolve owning PID/TID for HWND 0x{hwnd.ToInt64():X}.")
+            Return
         End If
-        sb.AppendLine()
-        sb.AppendLine("─── GUI thread queue state (GetGUIThreadInfo) ───")
-        sb.AppendLine($"  Active      : 0x{snap.ActiveWindow.ToInt64():X}")
-        sb.AppendLine($"  Focus       : 0x{snap.FocusWindow.ToInt64():X}")
-        sb.AppendLine($"  Capture     : 0x{snap.CaptureWindow.ToInt64():X}")
-        sb.AppendLine($"  MenuOwner   : 0x{snap.MenuOwner.ToInt64():X}")
-        sb.AppendLine($"  Caret       : 0x{snap.CaretWindow.ToInt64():X}")
-        sb.AppendLine($"  MoveSize    : 0x{snap.MoveSizeWindow.ToInt64():X}")
-        sb.AppendLine()
-        sb.AppendLine("─── Message probes (SendMessageTimeout) ───")
-        For Each line In snap.CapturedMessages
-            sb.AppendLine(line)
-        Next
-        sb.AppendLine()
-        sb.AppendLine("The snapshot above is what the OS surfaces to any external caller — no")
-        sb.AppendLine("injection required.  Click ""Full Capture (Inject)…"" below to compile and")
-        sb.AppendLine("inject msg_capture.cpp — a WH_CALLWNDPROC hook DLL that logs every")
-        sb.AppendLine("message dispatched on the target thread into a shared ring the host")
-        sb.AppendLine("drains at ~20 Hz.  Same delivery mechanism as the API tracer.")
-        ShowMessageSnapshotPopup(hwnd, snap.TargetPid, snap.TargetThreadId, sb.ToString())
+
+        Dim classText As String = If(Dgv2.CurrentRow?.Cells("colClass").Value?.ToString(), "")
+        Dim titleText As String = If(Dgv2.CurrentRow?.Cells("colTitle").Value?.ToString(), "")
+
+        Dim confirm = MessageBox.Show(Me,
+            $"Compile msg_capture.cpp and inject into PID {pid}?" & vbCrLf & vbCrLf &
+            $"HWND  : 0x{hwnd.ToInt64():X}" & vbCrLf &
+            $"Class : {classText}" & vbCrLf &
+            $"Title : {titleText}" & vbCrLf & vbCrLf &
+            "The DLL installs WH_CALLWNDPROC + WH_GETMESSAGE hooks from inside" & vbCrLf &
+            "the target.  ""All threads"" mode (default) hooks every thread in the" & vbCrLf &
+            $"target and enumerates them via Toolhelp.  Clicked TID {tid} is used" & vbCrLf &
+            "as a hint only; uncheck ""All threads"" in the capture window to hook" & vbCrLf &
+            "just that one." & vbCrLf & vbCrLf &
+            "Message volume can be high — use Stop to remove the hooks and eject" & vbCrLf &
+            "the DLL.  x64 targets only.",
+            "Capture Message Queue", MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
+        If confirm <> DialogResult.OK Then Return
+
+        Dim f As New MsgCaptureForm(CInt(pid), tid)
+        f.Show(Me)
     End Sub
 
-    ' Custom popup for the Window Message Snapshot result — same shape as
-    ' ShowValuePreviewPopup (read-only Consolas textbox + Copy / Close) but
-    ' with a "Full Capture (Inject)…" button that launches MsgCaptureForm
-    ' against the target's owning thread.  Kept scoped to this handler
-    ' because no other caller needs an injection button.
-    Private Sub ShowMessageSnapshotPopup(hwnd As IntPtr, pid As UInteger, tid As UInteger, body As String)
-        Dim dpiScale As Single = Me.DeviceDpi / 96.0!
-        Dim dlgW As Integer = CInt(Math.Round(720 * dpiScale))
-        Dim dlgH As Integer = CInt(Math.Round(480 * dpiScale))
-
-        Dim dlg As New Form() With {
-            .Text = $"Window Message Snapshot — 0x{hwnd.ToInt64():X}",
-            .Size = New Drawing.Size(dlgW, dlgH),
-            .MinimumSize = New Drawing.Size(CInt(Math.Round(400 * dpiScale)), CInt(Math.Round(300 * dpiScale))),
-            .StartPosition = FormStartPosition.CenterParent,
-            .FormBorderStyle = FormBorderStyle.Sizable,
-            .MaximizeBox = True,
-            .MinimizeBox = False
-        }
-
-        Dim tbl As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 1,
-            .RowCount = 2,
-            .Padding = New Padding(8)
-        }
-        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
-        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-        dlg.Controls.Add(tbl)
-
-        Dim txt As New TextBox() With {
-            .Dock = DockStyle.Fill,
-            .Multiline = True,
-            .ReadOnly = True,
-            .WordWrap = True,
-            .ScrollBars = ScrollBars.Vertical,
-            .Font = New Drawing.Font("Consolas", 9.0!),
-            .Text = body,
-            .Margin = New Padding(0, 0, 0, 6)
-        }
-        tbl.Controls.Add(txt, 0, 0)
-
-        Dim btnW As Integer = CInt(Math.Round(88 * dpiScale))
-        Dim btnH As Integer = CInt(Math.Round(30 * dpiScale))
-        Dim btnInjectW As Integer = CInt(Math.Round(200 * dpiScale))
-
-        Dim btnBar As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 4,
-            .RowCount = 1,
-            .AutoSize = True,
-            .AutoSizeMode = AutoSizeMode.GrowAndShrink
-        }
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        btnBar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-
-        Dim btnInject As New Button() With {
-            .Text = "Full Capture (Inject)…",
-            .Size = New Drawing.Size(btnInjectW, btnH),
-            .Margin = New Padding(0, 0, 6, 0),
-            .Enabled = (pid > 0UI AndAlso tid > 0UI)
-        }
-        Dim btnCopy As New Button() With {
-            .Text = "Copy",
-            .Size = New Drawing.Size(btnW, btnH),
-            .Margin = New Padding(0, 0, 6, 0)
-        }
-        Dim btnClose As New Button() With {
-            .Text = "Close",
-            .Size = New Drawing.Size(btnW, btnH),
-            .DialogResult = DialogResult.Cancel
-        }
-        btnBar.Controls.Add(btnInject, 0, 0)
-        btnBar.Controls.Add(btnCopy, 2, 0)
-        btnBar.Controls.Add(btnClose, 3, 0)
-        tbl.Controls.Add(btnBar, 0, 1)
-
-        dlg.CancelButton = btnClose
-        dlg.AcceptButton = btnClose
-
-        AddHandler btnCopy.Click, Sub(cs As Object, ce As EventArgs)
-                                      If Not String.IsNullOrEmpty(txt.Text) Then Clipboard.SetText(txt.Text)
-                                  End Sub
-
-        AddHandler btnInject.Click, Sub(cs As Object, ce As EventArgs)
-                                        Dim confirm = MessageBox.Show(dlg,
-                                            $"Compile msg_capture.cpp and inject into PID {pid}?" & vbCrLf & vbCrLf &
-                                            "The DLL installs WH_CALLWNDPROC + WH_GETMESSAGE hooks from inside" & vbCrLf &
-                                            "the target — same delivery as the API tracer.  By default the" & vbCrLf &
-                                            "capture window hooks EVERY thread in the target (needed for WinUI /" & vbCrLf &
-                                            "XAML apps where the HWND-owning TID isn't the message pump).  " & vbCrLf &
-                                            $"Clicked TID {tid} is used as a hint only; uncheck ""All threads""" & vbCrLf &
-                                            "in the capture window to hook just that one." & vbCrLf & vbCrLf &
-                                            "Message volume can be high — use Stop to remove the hooks and" & vbCrLf &
-                                            "eject the DLL.  x64 targets only.",
-                                            "Inject Message Capture", MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
-                                        If confirm <> DialogResult.OK Then Return
-                                        dlg.Close()
-                                        Dim f As New MsgCaptureForm(CInt(pid), tid)
-                                        f.Show(Me)
-                                    End Sub
-
-        dlg.ShowDialog(Me)
-    End Sub
+    <Runtime.InteropServices.DllImport("user32.dll", EntryPoint:="GetWindowThreadProcessId")>
+    Private Shared Function GetWindowThreadProcessId_Native(hwnd As IntPtr, ByRef lpdwProcessId As UInteger) As UInteger
+    End Function
 
     ' =========================================================================
     ' Module view — Show Hashes, .NET Metadata
