@@ -146,7 +146,7 @@ Public Class DebugStringCaptureForm
             .Font = New Drawing.Font("Courier New", 9.0F),
             .WordWrap = False,
             .BackColor = Drawing.Color.Black,
-            .ForeColor = Drawing.Color.LimeGreen
+            .ForeColor = Drawing.Color.White
         }
 
         Me.Controls.Add(TxtLog)

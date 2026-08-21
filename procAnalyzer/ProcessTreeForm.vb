@@ -61,9 +61,13 @@ Public Class ProcessTreeForm
         }
         tbl.Controls.Add(bottom, 0, 2)
 
+        ' Explicit (0,0,0,0) margins on both — Control's default
+        ' (3,3,3,3) makes any button that inherits it render 3 px
+        ' lower than its siblings in a FlowLayoutPanel row.
         _btnRefresh = New Button() With {
             .Text = "Refresh",
-            .AutoSize = True
+            .AutoSize = True,
+            .Margin = New Padding(0, 0, 0, 0)
         }
         AddHandler _btnRefresh.Click, Sub(s, e) LoadTree()
         bottom.Controls.Add(_btnRefresh)

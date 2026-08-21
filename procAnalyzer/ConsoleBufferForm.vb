@@ -115,7 +115,8 @@ Public Class ConsoleBufferForm
             .ScrollBars = ScrollBars.Both,
             .Font = New Font("Consolas", 10.0!),
             .Dock = DockStyle.Fill,
-            .BackColor = SystemColors.Window
+            .BackColor = Drawing.Color.Black,
+            .ForeColor = Drawing.Color.White
         }
         tbl.Controls.Add(_txt, 0, 1)
 
