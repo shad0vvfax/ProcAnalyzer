@@ -116,6 +116,8 @@
     <Compile Include="EtwProviderExplorerForm.vb" />
     <Compile Include="ProcMenuBuilder.vb" />
     <Compile Include="ContextMenuFeatures.vb" />
+    <Compile Include="MsgCaptureSession.vb" />
+    <Compile Include="MsgCaptureForm.vb" />
     <Compile Include="ProcessMonitorForm.vb" />
     <Compile Include="ProcessTreeForm.vb" />
     <Compile Include="ObjectNamespaceForm.vb" />

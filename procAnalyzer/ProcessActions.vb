@@ -609,22 +609,10 @@ Friend Module ProcessActions
         Next
         tbl.Controls.Add(clb, 0, 1)
 
-        Dim btnBar As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 4,
-            .RowCount = 1,
-            .AutoSize = True
-        }
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        btnBar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-
         Dim btnAll As New Button() With {.Text = "All", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
         Dim btnNone As New Button() With {.Text = "None", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
-        Dim btnOk As New Button() With {.Text = "OK", .AutoSize = True, .DialogResult = DialogResult.OK}
-        Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(4, 0, 0, 0)}
+        Dim btnOk As New Button() With {.Text = "OK", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(4, 0, 4, 0)}
+        Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
 
         AddHandler btnAll.Click, Sub()
                                      For i As Integer = 0 To clb.Items.Count - 1
@@ -637,18 +625,23 @@ Friend Module ProcessActions
                                       Next
                                   End Sub
 
+        Dim btnBar As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 5,
+            .RowCount = 1,
+            .AutoSize = True,
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink
+        }
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' All
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' None
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))   ' spacer
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' OK
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' Cancel
+        btnBar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
         btnBar.Controls.Add(btnAll, 0, 0)
         btnBar.Controls.Add(btnNone, 1, 0)
-
-        Dim rightPanel As New FlowLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .FlowDirection = FlowDirection.RightToLeft,
-            .AutoSize = True
-        }
-        rightPanel.Controls.Add(btnCancel)
-        rightPanel.Controls.Add(btnOk)
-        btnBar.Controls.Add(rightPanel, 2, 0)
-        btnBar.SetColumnSpan(rightPanel, 2)
+        btnBar.Controls.Add(btnOk, 3, 0)
+        btnBar.Controls.Add(btnCancel, 4, 0)
 
         tbl.Controls.Add(btnBar, 0, 2)
 
@@ -972,5 +965,332 @@ Friend Module ProcessActions
             AppUtils.Log($"JumpTo dispatch failed: {ex.Message}")
         End Try
     End Sub
+
+    ' Thread-level analogue of ShowAffinityDialog above.  Same
+    ' CheckedListBox + All/None layout, but the initial mask comes from
+    ' ThreadContextFeatures.GetAffinityMask instead of ProcessControl, and
+    ' the OK path routes back through ThreadContextFeatures.SetAffinityMask.
+    ' The system mask (which CPUs are actually available to the process
+    ' this thread belongs to) is read once from the owning process's
+    ' affinity call — a thread's affinity can only be a subset of that.
+    Friend Sub ShowThreadAffinityDialog(pid As Integer, tid As UInteger, owner As Form)
+        If tid = 0UI Then Return
+
+        Dim procMask As ULong = 0UL
+        Dim sysMask As ULong = 0UL
+        Dim rq = ProcessControl.GetAffinity(pid, procMask, sysMask)
+        If Not rq.Succeeded Then
+            AppUtils.Log($"Failed to read process affinity for PID {pid}: {rq.Message}")
+            Return
+        End If
+
+        Dim currentThreadMask As ULong = 0UL
+        Dim readErr = ThreadContextFeatures.GetAffinityMask(tid, currentThreadMask)
+        If Not String.IsNullOrEmpty(readErr) Then
+            ' Non-fatal — fall back to the process mask so every allowed
+            ' CPU starts checked and the user can whittle down from there.
+            AppUtils.Log($"[Affinity] Could not read current TID {tid} mask ({readErr}); showing process mask instead.")
+            currentThreadMask = procMask
+        End If
+
+        Dim dpiScale As Single = owner.DeviceDpi / 96.0!
+        Dim dlgW As Integer = CInt(Math.Round(360 * dpiScale))
+        Dim dlgH As Integer = CInt(Math.Round(460 * dpiScale))
+
+        Dim dlg As New Form() With {
+            .Text = $"Thread Affinity — TID {tid} (PID {pid})",
+            .Size = New Size(dlgW, dlgH),
+            .MinimumSize = New Size(dlgW, dlgH),
+            .StartPosition = FormStartPosition.CenterParent,
+            .FormBorderStyle = FormBorderStyle.Sizable,
+            .MaximizeBox = False,
+            .MinimizeBox = False
+        }
+
+        Dim tbl As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 1,
+            .RowCount = 3,
+            .Padding = New Padding(8)
+        }
+        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        dlg.Controls.Add(tbl)
+
+        Dim lbl As New Label() With {
+            .Dock = DockStyle.Fill,
+            .AutoSize = True,
+            .Text = "Select the CPUs this thread may run on.  Disabled CPUs are not part of the owning process's affinity mask."
+        }
+        tbl.Controls.Add(lbl, 0, 0)
+
+        Dim clb As New CheckedListBox() With {
+            .Dock = DockStyle.Fill,
+            .CheckOnClick = True,
+            .Font = New Font("Consolas", 9.0!),
+            .IntegralHeight = False
+        }
+        Dim listIdxToBit As New List(Of Integer)
+        For i As Integer = 0 To 63
+            Dim bit = 1UL << i
+            If (procMask And bit) = 0UL Then Continue For
+            clb.Items.Add($"CPU {i}", (currentThreadMask And bit) <> 0UL)
+            listIdxToBit.Add(i)
+        Next
+        tbl.Controls.Add(clb, 0, 1)
+
+        Dim btnAll As New Button() With {.Text = "All", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
+        Dim btnNone As New Button() With {.Text = "None", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
+        Dim btnOk As New Button() With {.Text = "OK", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(4, 0, 4, 0)}
+        Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
+
+        AddHandler btnAll.Click, Sub()
+                                     For i As Integer = 0 To clb.Items.Count - 1
+                                         clb.SetItemChecked(i, True)
+                                     Next
+                                 End Sub
+        AddHandler btnNone.Click, Sub()
+                                      For i As Integer = 0 To clb.Items.Count - 1
+                                          clb.SetItemChecked(i, False)
+                                      Next
+                                  End Sub
+
+        Dim btnBar As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 5,
+            .RowCount = 1,
+            .AutoSize = True,
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink
+        }
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' All
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' None
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))   ' spacer
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' OK
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' Cancel
+        btnBar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        btnBar.Controls.Add(btnAll, 0, 0)
+        btnBar.Controls.Add(btnNone, 1, 0)
+        btnBar.Controls.Add(btnOk, 3, 0)
+        btnBar.Controls.Add(btnCancel, 4, 0)
+
+        tbl.Controls.Add(btnBar, 0, 2)
+
+        dlg.AcceptButton = btnOk
+        dlg.CancelButton = btnCancel
+
+        If dlg.ShowDialog(owner) <> DialogResult.OK Then Return
+
+        Dim newMask As ULong = 0UL
+        For i As Integer = 0 To clb.Items.Count - 1
+            If clb.GetItemChecked(i) Then newMask = newMask Or (1UL << listIdxToBit(i))
+        Next
+
+        If newMask = 0UL Then
+            MessageBox.Show(owner, "At least one CPU must remain enabled.", "Invalid Affinity",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Dim r = ThreadContextFeatures.SetAffinityMask(tid, New UIntPtr(newMask))
+        If String.IsNullOrEmpty(r.Err) Then
+            AppUtils.Log($"TID {tid} affinity → 0x{newMask:X}  (was 0x{r.Previous.ToUInt64():X})")
+        Else
+            AppUtils.Log($"Failed to set affinity on TID {tid}: {r.Err}")
+            MessageBox.Show(owner, r.Err, "Set Thread Affinity Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    ' Access-mask picker for handle duplication.  Two grouped
+    ' CheckedListBoxes — standard rights (universal across every object
+    ' type) up top, object-type-specific rights below — plus a live
+    ' preview of the assembled hex mask.  Returns the picked mask, or
+    ' Nothing if the user cancelled.
+    '
+    ' currentMask pre-checks the boxes for bits the source handle
+    ' already has; the operator can only uncheck (Windows requires the
+    ' duplicated mask be a subset of the source's granted access), which
+    ' matches how "revoke rights on a duplicate" is used in practice.
+    Friend Function ShowAccessMaskPickerDialog(owner As Form,
+                                               handleHex As String,
+                                               typeName As String,
+                                               currentMask As UInteger) As UInteger?
+        Dim std = HandleEnumerator.GetStandardAccessBits()
+        Dim typ = HandleEnumerator.GetTypeSpecificAccessBits(typeName)
+        Dim hasTypeBits = typ.Bits IsNot Nothing AndAlso typ.Bits.Length > 0
+
+        Dim dpiScale As Single = owner.DeviceDpi / 96.0!
+        Dim dlgW = CInt(Math.Round(560 * dpiScale))
+        Dim dlgH = CInt(Math.Round(560 * dpiScale))
+
+        Dim dlg As New Form() With {
+            .Text = $"Duplicate Handle {handleHex} — Access Rights",
+            .Size = New Size(dlgW, dlgH),
+            .MinimumSize = New Size(CInt(Math.Round(420 * dpiScale)), CInt(Math.Round(400 * dpiScale))),
+            .StartPosition = FormStartPosition.CenterParent,
+            .FormBorderStyle = FormBorderStyle.Sizable,
+            .MaximizeBox = False,
+            .MinimizeBox = False
+        }
+
+        Dim tbl As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 2,
+            .RowCount = 4,
+            .Padding = New Padding(8)
+        }
+        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 50.0!))
+        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 50.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))            ' header
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))     ' lists
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))            ' preview
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))            ' buttons
+        dlg.Controls.Add(tbl)
+
+        Dim header As New Label() With {
+            .Dock = DockStyle.Fill,
+            .AutoSize = True,
+            .Text = $"Handle : {handleHex}    Type : {typeName}    Current : 0x{currentMask:X8}" & vbCrLf &
+                    "Windows only allows duplicating a SUBSET of the source's rights.  Uncheck bits to revoke; " &
+                    "checked bits absent from the source are reported at Apply time."
+        }
+        tbl.Controls.Add(header, 0, 0)
+        tbl.SetColumnSpan(header, 2)
+
+        Dim clbStandard As New CheckedListBox() With {
+            .Dock = DockStyle.Fill,
+            .CheckOnClick = True,
+            .Font = New Font("Consolas", 9.0!),
+            .IntegralHeight = False
+        }
+        For i As Integer = 0 To std.Bits.Length - 1
+            Dim b = std.Bits(i) : Dim n = std.Names(i)
+            clbStandard.Items.Add($"{n}   (0x{b:X8})", (currentMask And b) = b)
+        Next
+        Dim panelStd As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 2, .Margin = New Padding(0, 4, 4, 0)
+        }
+        panelStd.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        panelStd.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        panelStd.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
+        panelStd.Controls.Add(New Label() With {.Text = "Standard / Generic Rights", .AutoSize = True, .Font = New Font(dlg.Font, FontStyle.Bold)}, 0, 0)
+        panelStd.Controls.Add(clbStandard, 0, 1)
+        tbl.Controls.Add(panelStd, 0, 1)
+
+        Dim clbType As New CheckedListBox() With {
+            .Dock = DockStyle.Fill,
+            .CheckOnClick = True,
+            .Font = New Font("Consolas", 9.0!),
+            .IntegralHeight = False
+        }
+        For i As Integer = 0 To typ.Bits.Length - 1
+            Dim b = typ.Bits(i) : Dim n = typ.Names(i)
+            clbType.Items.Add($"{n}   (0x{b:X8})", (currentMask And b) = b)
+        Next
+        Dim panelType As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 2, .Margin = New Padding(4, 4, 0, 0)
+        }
+        panelType.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        panelType.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        panelType.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
+        Dim typeHeader = If(hasTypeBits, $"'{typeName}'-Specific Rights", $"'{typeName}' — no documented bit table")
+        panelType.Controls.Add(New Label() With {.Text = typeHeader, .AutoSize = True, .Font = New Font(dlg.Font, FontStyle.Bold)}, 0, 0)
+        panelType.Controls.Add(clbType, 0, 1)
+        tbl.Controls.Add(panelType, 0, 1)   ' placeholder; move to col 1 next line
+        tbl.SetColumn(panelType, 1)
+
+        Dim previewLbl As New Label() With {
+            .Dock = DockStyle.Fill,
+            .AutoSize = True,
+            .Font = New Font("Consolas", 10.0!, FontStyle.Bold),
+            .Text = $"Result mask : 0x{currentMask:X8}    Rights : {std.Bits.Length + typ.Bits.Length}",
+            .Margin = New Padding(0, 8, 0, 8)
+        }
+        tbl.Controls.Add(previewLbl, 0, 2)
+        tbl.SetColumnSpan(previewLbl, 2)
+
+        Dim computeMask As Func(Of UInteger) =
+            Function() As UInteger
+                Dim m As UInteger = 0UI
+                For i As Integer = 0 To clbStandard.Items.Count - 1
+                    If clbStandard.GetItemChecked(i) Then m = m Or std.Bits(i)
+                Next
+                For i As Integer = 0 To clbType.Items.Count - 1
+                    If clbType.GetItemChecked(i) Then m = m Or typ.Bits(i)
+                Next
+                Return m
+            End Function
+
+        Dim refreshPreview As Action =
+            Sub()
+                Dim m = computeMask()
+                Dim bitsSet = 0
+                Dim tmp = m
+                While tmp <> 0UI
+                    If (tmp And 1UI) <> 0UI Then bitsSet += 1
+                    tmp = tmp >> 1
+                End While
+                previewLbl.Text = $"Result mask : 0x{m:X8}    Rights checked : {bitsSet}"
+            End Sub
+
+        AddHandler clbStandard.ItemCheck, Sub() dlg.BeginInvoke(refreshPreview)
+        AddHandler clbType.ItemCheck, Sub() dlg.BeginInvoke(refreshPreview)
+
+        Dim btnAll As New Button() With {.Text = "All", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
+        Dim btnNone As New Button() With {.Text = "None", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
+        Dim btnCurrent As New Button() With {.Text = "Source", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
+        AddHandler btnAll.Click, Sub()
+                                     For i As Integer = 0 To clbStandard.Items.Count - 1 : clbStandard.SetItemChecked(i, True) : Next
+                                     For i As Integer = 0 To clbType.Items.Count - 1 : clbType.SetItemChecked(i, True) : Next
+                                     refreshPreview()
+                                 End Sub
+        AddHandler btnNone.Click, Sub()
+                                      For i As Integer = 0 To clbStandard.Items.Count - 1 : clbStandard.SetItemChecked(i, False) : Next
+                                      For i As Integer = 0 To clbType.Items.Count - 1 : clbType.SetItemChecked(i, False) : Next
+                                      refreshPreview()
+                                  End Sub
+        AddHandler btnCurrent.Click, Sub()
+                                         For i As Integer = 0 To clbStandard.Items.Count - 1
+                                             clbStandard.SetItemChecked(i, (currentMask And std.Bits(i)) = std.Bits(i))
+                                         Next
+                                         For i As Integer = 0 To clbType.Items.Count - 1
+                                             clbType.SetItemChecked(i, (currentMask And typ.Bits(i)) = typ.Bits(i))
+                                         Next
+                                         refreshPreview()
+                                     End Sub
+
+        Dim btnOk As New Button() With {.Text = "Duplicate", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(4, 0, 4, 0)}
+        Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
+
+        Dim btnBar As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 6,
+            .RowCount = 1,
+            .AutoSize = True,
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink
+        }
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' All
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' None
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' Source
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))   ' spacer
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' Duplicate
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' Cancel
+        btnBar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        btnBar.Controls.Add(btnAll, 0, 0)
+        btnBar.Controls.Add(btnNone, 1, 0)
+        btnBar.Controls.Add(btnCurrent, 2, 0)
+        btnBar.Controls.Add(btnOk, 4, 0)
+        btnBar.Controls.Add(btnCancel, 5, 0)
+
+        tbl.Controls.Add(btnBar, 0, 3)
+        tbl.SetColumnSpan(btnBar, 2)
+
+        dlg.AcceptButton = btnOk
+        dlg.CancelButton = btnCancel
+
+        If dlg.ShowDialog(owner) <> DialogResult.OK Then Return Nothing
+        Return computeMask()
+    End Function
 
 End Module

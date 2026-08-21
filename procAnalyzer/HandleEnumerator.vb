@@ -3682,6 +3682,25 @@ Public Module HandleEnumerator
                TypeSpecificAccessTables.ContainsKey(typeNorm)
     End Function
 
+    ' Public accessors for the standard + per-type access-bit tables so
+    ' UI code can build "pick which rights to include" dialogs without
+    ' redefining the bit → name mapping.  Standard bits come from every
+    ' object type; per-type bits are keyed on the same names Handle-view
+    ' rows carry in their Type column.
+    Public Function GetStandardAccessBits() As (Bits As UInteger(), Names As String())
+        Return (KnownStandardAccessBits, KnownStandardAccessNames)
+    End Function
+
+    Public Function GetTypeSpecificAccessBits(objectTypeName As String) As (Bits As UInteger(), Names As String())
+        Dim typeNorm As String = If(objectTypeName, "").Trim()
+        If typeNorm.Equals("File", StringComparison.OrdinalIgnoreCase) Then
+            Return (KnownFileAccessBits, KnownFileAccessNames)
+        End If
+        Dim table As (Bits As UInteger(), Names As String()) = Nothing
+        If TypeSpecificAccessTables.TryGetValue(typeNorm, table) Then Return table
+        Return (New UInteger() {}, New String() {})
+    End Function
+
     Public Function DecodeAccessMaskDetailed(mask As UInteger, objectTypeName As String) As List(Of String)
         Dim typeNorm As String = If(objectTypeName, "").Trim()
 

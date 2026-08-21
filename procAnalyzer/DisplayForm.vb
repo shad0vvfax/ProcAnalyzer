@@ -6425,31 +6425,9 @@ Public Class DisplayForm
 
     Private Sub ThreadMenu_SetAffinity(sender As Object, e As EventArgs)
         Dim tid = GetSelectedTid()
-        If tid = 0UI Then Return
-        Dim cpuCount As Integer = Math.Min(Environment.ProcessorCount, 64)
-        Dim prompt As String =
-            $"Affinity mask (hex, bit N = CPU N) for TID {tid}." & vbCrLf &
-            $"System has {cpuCount} logical CPU(s). Examples:" & vbCrLf &
-            "  1     → CPU 0 only" & vbCrLf &
-            "  3     → CPU 0 and CPU 1" & vbCrLf &
-            $"  {((1UL << cpuCount) - 1UL):X}  → all CPUs"
-        Dim input = Microsoft.VisualBasic.Interaction.InputBox(prompt, "Set Thread Affinity",
-                                                               ((1UL << cpuCount) - 1UL).ToString("X"))
-        If String.IsNullOrWhiteSpace(input) Then Return
-        Dim clean = input.Trim()
-        If clean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then clean = clean.Substring(2)
-        Dim maskUL As ULong
-        If Not ULong.TryParse(clean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, maskUL) OrElse maskUL = 0UL Then
-            AppUtils.Log($"[-] Invalid or zero affinity mask '{input}'.")
-            Return
-        End If
-        Dim r = ThreadContextFeatures.SetAffinityMask(tid, New UIntPtr(maskUL))
-        If String.IsNullOrEmpty(r.Err) Then
-            AppUtils.Log($"[+] Set affinity of TID {tid} to 0x{maskUL:X} (was 0x{r.Previous.ToUInt64():X}).")
-        Else
-            AppUtils.Log($"[-] Set affinity TID {tid}: {r.Err}")
-            MessageBox.Show(r.Err, "Set Thread Affinity Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
-        End If
+        If tid = 0UI OrElse CurrentProcessId <= 0 Then Return
+        ProcessActions.ShowThreadAffinityDialog(CurrentProcessId, tid, Me)
+        ViewThreads(CurrentProcessId).FireAndForget()
     End Sub
 
     Private Sub ThreadMenu_SetDescription(sender As Object, e As EventArgs)
@@ -6544,34 +6522,23 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing OrElse CurrentProcessId <= 0 Then Return
         Dim handleText = If(Dgv2.CurrentRow.Cells(0).Value?.ToString(), "").Trim()
         Dim typeName = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "Unknown")
-        Dim currentAccess = If(Dgv2.CurrentRow.Cells(2).Value?.ToString(), "0x0")
-        Dim handleName = If(Dgv2.CurrentRow.Cells(3).Value?.ToString(), "")
+        Dim currentAccessText = If(Dgv2.CurrentRow.Cells(2).Value?.ToString(), "0x0")
 
-        If handleText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then handleText = handleText.Substring(2)
+        Dim handleClean = handleText
+        If handleClean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then handleClean = handleClean.Substring(2)
         Dim hVal As Long
-        If Not Long.TryParse(handleText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, hVal) Then
+        If Not Long.TryParse(handleClean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, hVal) Then
             AppUtils.Log($"[-] Bad handle '{handleText}'.")
             Return
         End If
+        Dim currentMaskClean = currentAccessText.Trim()
+        If currentMaskClean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then currentMaskClean = currentMaskClean.Substring(2)
+        Dim currentMask As UInteger = 0UI
+        UInteger.TryParse(currentMaskClean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, currentMask)
 
-        Dim prompt =
-            $"Handle : 0x{hVal:X}" & vbCrLf &
-            $"Type   : {typeName}" & vbCrLf &
-            $"Access : {currentAccess}" & vbCrLf & vbCrLf &
-            "Enter the desired access mask (hex).  Windows only lets us duplicate" & vbCrLf &
-            "a mask that's a SUBSET of the source handle's granted access — use this" & vbCrLf &
-            "to REVOKE rights (produce a weaker duplicate).  ""Granting"" rights the" & vbCrLf &
-            "source doesn't have is not possible without SeCreateToken / kernel help." & vbCrLf & vbCrLf &
-            "Leave blank to cancel."
-        Dim input = Microsoft.VisualBasic.Interaction.InputBox(prompt, "Duplicate Handle With Custom Access", currentAccess)
-        If String.IsNullOrWhiteSpace(input) Then Return
-        Dim clean = input.Trim()
-        If clean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then clean = clean.Substring(2)
-        Dim mask As UInteger
-        If Not UInteger.TryParse(clean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, mask) Then
-            AppUtils.Log($"[-] Bad access mask '{input}'.")
-            Return
-        End If
+        Dim picked = ProcessActions.ShowAccessMaskPickerDialog(Me, handleText, typeName, currentMask)
+        If Not picked.HasValue Then Return
+        Dim mask = picked.Value
 
         Dim r = HandleContextFeatures.DuplicateWithAccess(CUInt(CurrentProcessId), hVal, mask)
         If r.Ok Then
@@ -6805,12 +6772,121 @@ Public Class DisplayForm
             sb.AppendLine(line)
         Next
         sb.AppendLine()
-        sb.AppendLine("Note: a full WH_CALLWNDPROC hook of every message on the target thread")
-        sb.AppendLine("requires a payload DLL loaded inside the target process (user32 needs to")
-        sb.AppendLine("call our hook proc there).  See XExeAndXDll.InjectDllViaWindowsHook for")
-        sb.AppendLine("the DLL-injection path; the snapshot above is the no-injection subset the")
-        sb.AppendLine("OS surfaces to any external caller.")
-        ShowValuePreviewPopup($"Window Message Snapshot — 0x{hwnd.ToInt64():X}", sb.ToString())
+        sb.AppendLine("The snapshot above is what the OS surfaces to any external caller — no")
+        sb.AppendLine("injection required.  Click ""Full Capture (Inject)…"" below to compile and")
+        sb.AppendLine("inject msg_capture.cpp — a WH_CALLWNDPROC hook DLL that logs every")
+        sb.AppendLine("message dispatched on the target thread into a shared ring the host")
+        sb.AppendLine("drains at ~20 Hz.  Same delivery mechanism as the API tracer.")
+        ShowMessageSnapshotPopup(hwnd, snap.TargetPid, snap.TargetThreadId, sb.ToString())
+    End Sub
+
+    ' Custom popup for the Window Message Snapshot result — same shape as
+    ' ShowValuePreviewPopup (read-only Consolas textbox + Copy / Close) but
+    ' with a "Full Capture (Inject)…" button that launches MsgCaptureForm
+    ' against the target's owning thread.  Kept scoped to this handler
+    ' because no other caller needs an injection button.
+    Private Sub ShowMessageSnapshotPopup(hwnd As IntPtr, pid As UInteger, tid As UInteger, body As String)
+        Dim dpiScale As Single = Me.DeviceDpi / 96.0!
+        Dim dlgW As Integer = CInt(Math.Round(720 * dpiScale))
+        Dim dlgH As Integer = CInt(Math.Round(480 * dpiScale))
+
+        Dim dlg As New Form() With {
+            .Text = $"Window Message Snapshot — 0x{hwnd.ToInt64():X}",
+            .Size = New Drawing.Size(dlgW, dlgH),
+            .MinimumSize = New Drawing.Size(CInt(Math.Round(400 * dpiScale)), CInt(Math.Round(300 * dpiScale))),
+            .StartPosition = FormStartPosition.CenterParent,
+            .FormBorderStyle = FormBorderStyle.Sizable,
+            .MaximizeBox = True,
+            .MinimizeBox = False
+        }
+
+        Dim tbl As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 1,
+            .RowCount = 2,
+            .Padding = New Padding(8)
+        }
+        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
+        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        dlg.Controls.Add(tbl)
+
+        Dim txt As New TextBox() With {
+            .Dock = DockStyle.Fill,
+            .Multiline = True,
+            .ReadOnly = True,
+            .WordWrap = True,
+            .ScrollBars = ScrollBars.Vertical,
+            .Font = New Drawing.Font("Consolas", 9.0!),
+            .Text = body,
+            .Margin = New Padding(0, 0, 0, 6)
+        }
+        tbl.Controls.Add(txt, 0, 0)
+
+        Dim btnW As Integer = CInt(Math.Round(88 * dpiScale))
+        Dim btnH As Integer = CInt(Math.Round(30 * dpiScale))
+        Dim btnInjectW As Integer = CInt(Math.Round(200 * dpiScale))
+
+        Dim btnBar As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill,
+            .ColumnCount = 4,
+            .RowCount = 1,
+            .AutoSize = True,
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink
+        }
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+        btnBar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+
+        Dim btnInject As New Button() With {
+            .Text = "Full Capture (Inject)…",
+            .Size = New Drawing.Size(btnInjectW, btnH),
+            .Margin = New Padding(0, 0, 6, 0),
+            .Enabled = (pid > 0UI AndAlso tid > 0UI)
+        }
+        Dim btnCopy As New Button() With {
+            .Text = "Copy",
+            .Size = New Drawing.Size(btnW, btnH),
+            .Margin = New Padding(0, 0, 6, 0)
+        }
+        Dim btnClose As New Button() With {
+            .Text = "Close",
+            .Size = New Drawing.Size(btnW, btnH),
+            .DialogResult = DialogResult.Cancel
+        }
+        btnBar.Controls.Add(btnInject, 0, 0)
+        btnBar.Controls.Add(btnCopy, 2, 0)
+        btnBar.Controls.Add(btnClose, 3, 0)
+        tbl.Controls.Add(btnBar, 0, 1)
+
+        dlg.CancelButton = btnClose
+        dlg.AcceptButton = btnClose
+
+        AddHandler btnCopy.Click, Sub(cs As Object, ce As EventArgs)
+                                      If Not String.IsNullOrEmpty(txt.Text) Then Clipboard.SetText(txt.Text)
+                                  End Sub
+
+        AddHandler btnInject.Click, Sub(cs As Object, ce As EventArgs)
+                                        Dim confirm = MessageBox.Show(dlg,
+                                            $"Compile msg_capture.cpp and inject into PID {pid}?" & vbCrLf & vbCrLf &
+                                            "The DLL installs WH_CALLWNDPROC + WH_GETMESSAGE hooks from inside" & vbCrLf &
+                                            "the target — same delivery as the API tracer.  By default the" & vbCrLf &
+                                            "capture window hooks EVERY thread in the target (needed for WinUI /" & vbCrLf &
+                                            "XAML apps where the HWND-owning TID isn't the message pump).  " & vbCrLf &
+                                            $"Clicked TID {tid} is used as a hint only; uncheck ""All threads""" & vbCrLf &
+                                            "in the capture window to hook just that one." & vbCrLf & vbCrLf &
+                                            "Message volume can be high — use Stop to remove the hooks and" & vbCrLf &
+                                            "eject the DLL.  x64 targets only.",
+                                            "Inject Message Capture", MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
+                                        If confirm <> DialogResult.OK Then Return
+                                        dlg.Close()
+                                        Dim f As New MsgCaptureForm(CInt(pid), tid)
+                                        f.Show(Me)
+                                    End Sub
+
+        dlg.ShowDialog(Me)
     End Sub
 
     ' =========================================================================

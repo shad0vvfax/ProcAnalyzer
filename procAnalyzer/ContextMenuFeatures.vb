@@ -59,6 +59,36 @@ Public Module ThreadContextFeatures
         End Try
     End Function
 
+    ' Reads the thread's current affinity mask via a two-step
+    ' SetThreadAffinityMask(currentMask) round-trip — Windows returns the
+    ' *previous* mask, which is the value we want, and we immediately put
+    ' the same mask back so the call is observationally a no-op.  There's
+    ' no direct "GetThreadAffinityMask", which is why this dance exists.
+    Public Function GetAffinityMask(tid As UInteger, ByRef mask As ULong) As String
+        mask = 0UL
+        Dim h = OpenThread(THREAD_SET_INFORMATION Or THREAD_QUERY_LIMITED_INFORMATION, False, tid)
+        If h = IntPtr.Zero Then Return $"OpenThread failed (err {Marshal.GetLastWin32Error()})."
+        Try
+            ' Use the process affinity mask as the "probe" so the round-trip
+            ' can't accidentally shrink the thread onto CPUs the process
+            ' isn't allowed to run on.
+            Dim probe As New UIntPtr(&HFFFFFFFFFFFFFFFFUL)
+            Dim prev = SetThreadAffinityMask(h, probe)
+            If prev = UIntPtr.Zero Then
+                Return $"SetThreadAffinityMask(probe) failed (err {Marshal.GetLastWin32Error()})."
+            End If
+            ' Restore
+            Dim restored = SetThreadAffinityMask(h, prev)
+            If restored = UIntPtr.Zero Then
+                Return $"SetThreadAffinityMask(restore) failed (err {Marshal.GetLastWin32Error()})."
+            End If
+            mask = prev.ToUInt64()
+            Return ""
+        Finally
+            CloseHandle(h)
+        End Try
+    End Function
+
     Public Function SetAffinityMask(tid As UInteger, mask As UIntPtr) As (Previous As UIntPtr, Err As String)
         Dim h = OpenThread(THREAD_SET_INFORMATION Or THREAD_QUERY_LIMITED_INFORMATION, False, tid)
         If h = IntPtr.Zero Then Return (UIntPtr.Zero, $"OpenThread failed (err {Marshal.GetLastWin32Error()}).")
@@ -154,8 +184,8 @@ Public Module ThreadContextFeatures
             End If
             For i As Integer = 0 To 63
                 Dim v As ULong = If(snap.Is64,
-                                    CULng(BitConverter.ToInt64(inlineBuf, i * 8)),
-                                    CULng(CUInt(BitConverter.ToInt32(inlineBuf, i * 4))))
+                                    BitConverter.ToUInt64(inlineBuf, i * 8),
+                                    CULng(BitConverter.ToUInt32(inlineBuf, i * 4)))
                 snap.Slots.Add(New TlsSlot With {.Index = i, .Value = v, .IsExpansion = False})
             Next
 
@@ -166,8 +196,8 @@ Public Module ThreadContextFeatures
             If ReadProcessMemory(hProc, New IntPtr(CLng(snap.TebAddress + CULng(tlsExpansionOff))),
                                  ptrBuf, New IntPtr(ptrBuf.Length), bytesRead) Then
                 Dim expPtr As ULong = If(snap.Is64,
-                                         CULng(BitConverter.ToInt64(ptrBuf, 0)),
-                                         CULng(CUInt(BitConverter.ToInt32(ptrBuf, 0))))
+                                         BitConverter.ToUInt64(ptrBuf, 0),
+                                         CULng(BitConverter.ToUInt32(ptrBuf, 0)))
                 If expPtr <> 0UL Then
                     Dim expBuf(1024 * slotSize - 1) As Byte
                     If ReadProcessMemory(hProc, New IntPtr(CLng(expPtr)),
@@ -175,8 +205,8 @@ Public Module ThreadContextFeatures
                         Dim expCount As Integer = CInt(bytesRead.ToInt64()) \ slotSize
                         For i As Integer = 0 To expCount - 1
                             Dim v As ULong = If(snap.Is64,
-                                                CULng(BitConverter.ToInt64(expBuf, i * 8)),
-                                                CULng(CUInt(BitConverter.ToInt32(expBuf, i * 4))))
+                                                BitConverter.ToUInt64(expBuf, i * 8),
+                                                CULng(BitConverter.ToUInt32(expBuf, i * 4)))
                             snap.Slots.Add(New TlsSlot With {.Index = 64 + i, .Value = v, .IsExpansion = True})
                         Next
                     End If
@@ -317,7 +347,7 @@ Public Module HandleContextFeatures
                 Dim entry = IntPtr.Add(entryBase, CInt(i * CLng(EntrySize)))
                 If Marshal.ReadInt64(entry, EntryOffPid) <> CLng(targetPid) Then Continue For
                 If Marshal.ReadInt64(entry, EntryOffHandle) <> targetHandle Then Continue For
-                targetObject = CULng(Marshal.ReadInt64(entry, EntryOffObject))
+                targetObject = ReadU64(entry, EntryOffObject)
                 targetTypeIdx = CUShort(Marshal.ReadInt16(entry, EntryOffTypeIdx))
                 Exit For
             Next
@@ -332,7 +362,7 @@ Public Module HandleContextFeatures
             Dim pidNames As New Dictionary(Of Integer, String)
             For i As Long = 0 To total - 1
                 Dim entry = IntPtr.Add(entryBase, CInt(i * CLng(EntrySize)))
-                Dim obj As ULong = CULng(Marshal.ReadInt64(entry, EntryOffObject))
+                Dim obj As ULong = ReadU64(entry, EntryOffObject)
                 If obj <> targetObject Then Continue For
                 Dim pid As Integer = CInt(Marshal.ReadInt64(entry, EntryOffPid))
                 Dim hv As Long = Marshal.ReadInt64(entry, EntryOffHandle)
@@ -388,6 +418,16 @@ Public Module HandleContextFeatures
         Finally
             CloseHandle(hSource)
         End Try
+    End Function
+
+    ' Bit-preserving Int64 → UInt64 read.  Marshal.ReadInt64 returns a
+    ' signed Long; feeding a kernel-side pointer (high bit set) through
+    ' CULng throws OverflowException because CULng is a checked conversion.
+    ' Round-tripping through BitConverter keeps the raw 64 bits intact.
+    Private Function ReadU64(ptr As IntPtr, offset As Integer) As ULong
+        Dim buf(7) As Byte
+        Marshal.Copy(New IntPtr(ptr.ToInt64() + offset), buf, 0, 8)
+        Return BitConverter.ToUInt64(buf, 0)
     End Function
 
     <DllImport("ntdll.dll")>
