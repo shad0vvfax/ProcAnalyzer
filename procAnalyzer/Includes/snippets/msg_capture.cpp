@@ -4,38 +4,38 @@
 // Compiled through CompileAndRun.CompileSnippet like every other snippet.
 // Injected into the target process by MsgCaptureSession (which mirrors
 // ApiTracer's start/stop/poll shape), then Install(target_thread_id) is
-// called from ProcAnalyzer via CallRemoteFunctionMultiArg.  The DLL sets
-// two thread-scoped hooks from INSIDE the target — user32 requires the
-// hook proc to live in the hooked thread's own address space, so the
-// hooks have to be installed from within the target rather than from
-// the host process.
+// called from ProcAnalyzer via CallRemoteFunctionMultiArg.
 //
-// Thread scope:
-//   * target_thread_id == 0  → hook every thread in the current process
-//     (enumerated via CreateToolhelp32Snapshot).  This is the default;
-//     modern UI frameworks (WinUI 3, WPF, Electron, XAML islands) run
-//     message pumps on threads that don't own the top-level HWND, so
-//     hooking a single window-owner TID often catches nothing.  Belt
-//     and suspenders is the only reliable posture.
-//   * target_thread_id != 0  → hook only that thread.
+// ── Hook-owner-thread design ────────────────────────────────────────────────
+// Thread-scoped WH_* hooks in Win32 are owned by the thread that called
+// SetWindowsHookEx.  When that thread exits, win32k's per-thread cleanup
+// (xxxDestroyThreadInfo) walks its owned-hook list and unregisters each
+// one.  ProcAnalyzer's injection path creates a short-lived remote thread
+// that runs Install() and then exits — which used to take our hooks down
+// with it, so the very first user interaction after Install returned
+// found no hooks to fire against.  Symptom: one WH_GETMESSAGE fire from
+// the self-test WM_NULL (processed in the tiny window while the remote
+// thread was still alive), then zero fires forever after.
 //
-// Two hook types, because either one alone misses half the traffic:
-//   * WH_CALLWNDPROC fires immediately before the window procedure is
-//     invoked for messages the target receives — SendMessage traffic
-//     plus a subset of DispatchMessage.
-//   * WH_GETMESSAGE fires when the target's own pump pulls a posted
-//     message off its queue.  Gated on wParam == PM_REMOVE so peek-
-//     then-remove pairs don't count twice.
+// Fix: Install() spawns a persistent worker thread inside the DLL, the
+// worker calls SetWindowsHookExW (so the hooks are owned by IT), and the
+// worker parks on a Wait-for-stop event until Uninstall() signals it.
+// Because the worker never exits until Uninstall says so, win32k has no
+// reason to reap the hook records mid-capture.
 //
-// The ring header carries dedicated hook-fire counters plus install
-// counts so the host can tell "hook never called" from "hook called
-// but nothing to display" from "hook install itself failed on the
-// target thread" — the difference matters when triaging a silent
-// capture.
+// Two hook types, because either alone misses half the traffic:
+//   * WH_CALLWNDPROC — pre-wndproc for messages the target receives
+//     (SendMessage from other threads, plus DispatchMessage dispatches).
+//   * WH_GETMESSAGE  — the target's pump pulling posted messages off its
+//     queue.  Gated on wParam == PM_REMOVE so peek-then-remove pairs
+//     don't count twice.
 //
-// The ring layout mirrors api_tracer.cpp's header (writer_index /
-// reader_index / buffer_size / dropped) so the VB reader shape is a
-// smaller clone of ApiTracer.PollEvents — see MsgCaptureSession.vb.
+// hMod is intentionally NULL on every SetWindowsHookExW call — we're
+// in the same process as the hooked threads, and MSDN's docs say NULL
+// is required in that case.  A valid HINSTANCE routes user32 through
+// its cross-process DLL-relay path and the hook installs but never fires.
+//
+// Ring layout mirrors api_tracer.cpp's header — see MsgCaptureSession.vb.
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -48,7 +48,7 @@
 #endif
 
 #define MSG_CAPTURE_MAX_EVENTS 4096
-#define MAX_HOOKS_PER_TYPE     256   // hard cap: real processes have <100 UI threads
+#define MAX_HOOKS_PER_TYPE     256
 
 #pragma pack(push, 8)
 typedef struct {
@@ -74,25 +74,36 @@ typedef struct {
     volatile uint64_t callwnd_fires;
     volatile uint64_t getmsg_fires;
 
-    // Install counters populated by Install() so the host can display
-    // "hooks on N threads" without having to guess whether the target
-    // had any real pumps.  Static after Install returns.
+    // Install counters populated by the owner thread so the host can
+    // display "hooks on N threads" without guessing.
     uint32_t          callwnd_hooks_installed;
     uint32_t          getmsg_hooks_installed;
     uint32_t          threads_seen;
-    uint32_t          reserved32;
-    // Header total = 64 bytes.
+    // Self-test: owner thread posts WM_NULL to every hooked thread
+    // right after registering its hooks.  Each accepted PostThreadMessage
+    // increments selftest_posted; every one processed by the target's
+    // pump bumps getmsg_fires.  Baselines "does the hook mechanism work
+    // at all" against "is the target dispatching real traffic".
+    uint32_t          selftest_posted;
     MsgEvent          events[MSG_CAPTURE_MAX_EVENTS];
 } MsgRing;
 #pragma pack(pop)
 
 // ── Global state ────────────────────────────────────────────────────────────
-static HANDLE   g_map = NULL;
-static MsgRing* g_ring = NULL;
+static HANDLE   g_map           = NULL;
+static MsgRing* g_ring          = NULL;
 static HHOOK    g_callwnd_hooks[MAX_HOOKS_PER_TYPE];
 static HHOOK    g_getmsg_hooks[MAX_HOOKS_PER_TYPE];
 static uint32_t g_callwnd_count = 0;
 static uint32_t g_getmsg_count = 0;
+
+// Owner-thread plumbing.  All access to these is serialized between
+// Install (main injection thread) and the owner thread via CreateEvent
+// signaling, so no explicit lock is needed on the pointers themselves.
+static HANDLE   g_owner_thread     = NULL;
+static HANDLE   g_owner_ready_evt  = NULL;   // owner → Install: "hooks installed"
+static HANDLE   g_owner_stop_evt   = NULL;   // Uninstall → owner: "exit now"
+static uint32_t g_owner_target_tid = 0;      // Install → owner: what to hook
 
 static void ensure_ring(void) {
     if (g_ring) return;
@@ -148,28 +159,81 @@ static LRESULT CALLBACK MsgHook_GetMessage(int nCode, WPARAM wParam, LPARAM lPar
     return CallNextHookEx(NULL, nCode, wParam, lParam);
 }
 
-// Installs both hooks against one thread; slot-fills the arrays.  Returns
-// a bitmask of which hook types SUCCEEDED (bit 0 = CALLWNDPROC, bit 1 =
-// GETMESSAGE).  Caller aggregates across all hooked threads.
-//
-// hMod is intentionally NULL — we're calling from a thread in the same
-// process as the hook proc (our injected DLL runs inside the target),
-// which is the exact case MSDN's SetWindowsHookExW docs specify NULL is
-// required.  Passing a valid HINSTANCE here routes user32 through the
-// cross-process DLL-relay path and the hook installs but never fires.
-static uint32_t install_hooks_on_thread(uint32_t tid) {
-    uint32_t ok_mask = 0;
+// Installs both hooks against one thread, slot-fills the arrays, and
+// posts a WM_NULL self-test to that thread.  Called ONLY from the owner
+// thread, which is why we don't need to serialize access to g_*_count.
+static void install_hooks_on_thread(uint32_t tid) {
     if (g_callwnd_count < MAX_HOOKS_PER_TYPE) {
-        HHOOK h = SetWindowsHookExW(WH_CALLWNDPROC, MsgHook_CallWndProc,
-                                     NULL, tid);
-        if (h) { g_callwnd_hooks[g_callwnd_count++] = h; ok_mask |= 0x1u; }
+        HHOOK h = SetWindowsHookExW(WH_CALLWNDPROC, MsgHook_CallWndProc, NULL, tid);
+        if (h) g_callwnd_hooks[g_callwnd_count++] = h;
     }
     if (g_getmsg_count < MAX_HOOKS_PER_TYPE) {
-        HHOOK h = SetWindowsHookExW(WH_GETMESSAGE, MsgHook_GetMessage,
-                                     NULL, tid);
-        if (h) { g_getmsg_hooks[g_getmsg_count++] = h; ok_mask |= 0x2u; }
+        HHOOK h = SetWindowsHookExW(WH_GETMESSAGE, MsgHook_GetMessage, NULL, tid);
+        if (h) {
+            g_getmsg_hooks[g_getmsg_count++] = h;
+            PostThreadMessageW(tid, WM_NULL, 0, 0);
+            if (g_ring) g_ring->selftest_posted++;
+        }
     }
-    return ok_mask;
+}
+
+// The persistent hook-owner.  Installs every requested hook, signals
+// Install() that setup is done, then parks on g_owner_stop_evt.  While
+// this thread is alive, win32k's per-thread hook-cleanup path leaves our
+// hook records alone — that's the whole point of running the install
+// from a persistent thread rather than the ephemeral injection thread.
+static DWORD WINAPI HookOwnerThread(LPVOID param) {
+    (void)param;
+
+    if (g_owner_target_tid != 0) {
+        if (g_ring) g_ring->threads_seen = 1;
+        install_hooks_on_thread(g_owner_target_tid);
+    } else {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            DWORD self_pid = GetCurrentProcessId();
+            THREADENTRY32 te; te.dwSize = sizeof(te);
+            uint32_t threads_seen = 0;
+            BOOL ok = Thread32First(snap, &te);
+            while (ok) {
+                if (te.th32OwnerProcessID == self_pid) {
+                    threads_seen++;
+                    install_hooks_on_thread(te.th32ThreadID);
+                }
+                ok = Thread32Next(snap, &te);
+            }
+            CloseHandle(snap);
+            if (g_ring) g_ring->threads_seen = threads_seen;
+        }
+    }
+
+    if (g_ring) {
+        g_ring->callwnd_hooks_installed = g_callwnd_count;
+        g_ring->getmsg_hooks_installed  = g_getmsg_count;
+    }
+
+    // Announce readiness to Install() so it can return to the host with
+    // a fully-populated ring header, then park until Uninstall says stop.
+    if (g_owner_ready_evt) SetEvent(g_owner_ready_evt);
+
+    if (g_owner_stop_evt) WaitForSingleObject(g_owner_stop_evt, INFINITE);
+
+    // Unhook everything BEFORE the owner thread exits.  Doing it here
+    // (rather than in Uninstall's main-thread context) keeps the hook
+    // record's OwnerTid == our TID, which matches the tid that installed
+    // — Windows can't refuse UnhookWindowsHookEx just because a different
+    // thread is doing the tear-down, but this way we're consistent.
+    for (uint32_t i = 0; i < g_callwnd_count; i++) {
+        if (g_callwnd_hooks[i]) UnhookWindowsHookEx(g_callwnd_hooks[i]);
+        g_callwnd_hooks[i] = NULL;
+    }
+    for (uint32_t i = 0; i < g_getmsg_count; i++) {
+        if (g_getmsg_hooks[i]) UnhookWindowsHookEx(g_getmsg_hooks[i]);
+        g_getmsg_hooks[i] = NULL;
+    }
+    g_callwnd_count = 0;
+    g_getmsg_count = 0;
+    return 0;
 }
 
 // ── Exports ─────────────────────────────────────────────────────────────────
@@ -183,61 +247,45 @@ static uint32_t install_hooks_on_thread(uint32_t tid) {
 //   0x01 = ring buffer allocation failed (fatal)
 //   0x02 = every WH_CALLWNDPROC hook attempt failed
 //   0x04 = every WH_GETMESSAGE  hook attempt failed
-//   0x08 = thread enumeration failed (all-threads mode only)
-//
-// Actual per-type install counts land in the ring header (see MsgRing above)
-// so the host can display "hooks on N/M threads".
+//   0x10 = event / thread creation failed (fatal — capture cannot start)
+//   0x20 = owner thread didn't signal ready inside the timeout
 SNIPPET_EXPORT ULONG Install(uint32_t target_thread_id) {
-    if (g_callwnd_count != 0 || g_getmsg_count != 0) return 0;   // already installed
+    if (g_owner_thread) return 0;   // already installed
     ensure_ring();
     if (!g_ring) return 0x01;
 
-    ULONG status = 0;
+    g_owner_target_tid = target_thread_id;
+    g_owner_ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_owner_stop_evt  = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_owner_ready_evt || !g_owner_stop_evt) return 0x10;
 
-    if (target_thread_id != 0) {
-        g_ring->threads_seen = 1;
-        uint32_t ok = install_hooks_on_thread(target_thread_id);
-        if (!(ok & 0x1u)) status |= 0x02;
-        if (!(ok & 0x2u)) status |= 0x04;
-    } else {
-        // All-threads mode.
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap == INVALID_HANDLE_VALUE) return status | 0x08;
+    g_owner_thread = CreateThread(NULL, 0, HookOwnerThread, NULL, 0, NULL);
+    if (!g_owner_thread) return 0x10;
 
-        DWORD self_pid = GetCurrentProcessId();
-        THREADENTRY32 te; te.dwSize = sizeof(te);
-        uint32_t threads_seen = 0;
-        BOOL ok = Thread32First(snap, &te);
-        while (ok) {
-            if (te.th32OwnerProcessID == self_pid) {
-                threads_seen++;
-                install_hooks_on_thread(te.th32ThreadID);
-            }
-            ok = Thread32Next(snap, &te);
-        }
-        CloseHandle(snap);
-
-        g_ring->threads_seen = threads_seen;
-        if (g_callwnd_count == 0 && threads_seen > 0) status |= 0x02;
-        if (g_getmsg_count == 0 && threads_seen > 0) status |= 0x04;
+    // Block until the owner has installed everything and populated the
+    // ring header — otherwise Install returns to the host with counts
+    // still at zero, which would produce a bogus "installed 0" log line
+    // right before the counters actually get their real values.
+    if (WaitForSingleObject(g_owner_ready_evt, 5000) != WAIT_OBJECT_0) {
+        return 0x20;
     }
 
-    g_ring->callwnd_hooks_installed = g_callwnd_count;
-    g_ring->getmsg_hooks_installed  = g_getmsg_count;
+    ULONG status = 0;
+    if (g_callwnd_count == 0 && g_ring->threads_seen > 0) status |= 0x02;
+    if (g_getmsg_count == 0 && g_ring->threads_seen > 0) status |= 0x04;
     return status;
 }
 
 SNIPPET_EXPORT ULONG Uninstall(void) {
-    for (uint32_t i = 0; i < g_callwnd_count; i++) {
-        if (g_callwnd_hooks[i]) UnhookWindowsHookEx(g_callwnd_hooks[i]);
-        g_callwnd_hooks[i] = NULL;
+    if (g_owner_thread) {
+        if (g_owner_stop_evt) SetEvent(g_owner_stop_evt);
+        WaitForSingleObject(g_owner_thread, 5000);
+        CloseHandle(g_owner_thread);
+        g_owner_thread = NULL;
     }
-    for (uint32_t i = 0; i < g_getmsg_count; i++) {
-        if (g_getmsg_hooks[i]) UnhookWindowsHookEx(g_getmsg_hooks[i]);
-        g_getmsg_hooks[i] = NULL;
-    }
-    g_callwnd_count = 0;
-    g_getmsg_count = 0;
+    if (g_owner_ready_evt) { CloseHandle(g_owner_ready_evt); g_owner_ready_evt = NULL; }
+    if (g_owner_stop_evt)  { CloseHandle(g_owner_stop_evt);  g_owner_stop_evt = NULL; }
+
     if (g_ring) { UnmapViewOfFile(g_ring); g_ring = NULL; }
     if (g_map)  { CloseHandle(g_map); g_map = NULL; }
     return 0;

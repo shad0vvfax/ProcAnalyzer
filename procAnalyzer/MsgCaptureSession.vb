@@ -40,6 +40,7 @@ Public Module MsgCaptureSession
     Public Const OffCallWndHooksInstalled As Integer = 48
     Public Const OffGetMsgHooksInstalled As Integer = 52
     Public Const OffThreadsSeen As Integer = 56
+    Public Const OffSelftestPosted As Integer = 60
 
     <StructLayout(LayoutKind.Sequential, Pack:=8)>
     Public Structure MsgEvent
@@ -144,9 +145,18 @@ Public Module MsgCaptureSession
             ' other one installed cleanly (the capture is still useful
             ' with just one of the two hooks — no reason to bail).
             Dim status As ULong = CULng(call1.ReturnValue)
-            If Not call1.Succeeded OrElse (status And &H1UL) <> 0UL Then
-                Dim reason As String = If(Not call1.Succeeded, "remote call failed",
-                                          If((status And &H1UL) <> 0UL, "ring buffer allocation failed", "unknown"))
+            Dim fatalBits As ULong = &H1UL Or &H10UL Or &H20UL
+            If Not call1.Succeeded OrElse (status And fatalBits) <> 0UL Then
+                Dim reason As String = "unknown"
+                If Not call1.Succeeded Then
+                    reason = "remote call failed"
+                ElseIf (status And &H1UL) <> 0UL Then
+                    reason = "ring buffer allocation failed"
+                ElseIf (status And &H10UL) <> 0UL Then
+                    reason = "owner-thread creation failed"
+                ElseIf (status And &H20UL) <> 0UL Then
+                    reason = "owner thread didn't signal ready inside timeout"
+                End If
                 AppUtils.DebugLog(
                     $"MsgCapture: Install fatal — status=0x{status:X} ({reason}), " &
                     $"LastError=0x{call1.LastError:X}", debugAction)
@@ -155,12 +165,12 @@ Public Module MsgCaptureSession
             End If
             If (status And &H2UL) <> 0UL Then
                 AppUtils.DebugLog(
-                    $"MsgCapture: WH_CALLWNDPROC hook failed (LastError=0x{call1.LastError:X}); " &
+                    $"MsgCapture: WH_CALLWNDPROC hook failed on every thread (LastError=0x{call1.LastError:X}); " &
                     "continuing with WH_GETMESSAGE only.", debugAction)
             End If
             If (status And &H4UL) <> 0UL Then
                 AppUtils.DebugLog(
-                    $"MsgCapture: WH_GETMESSAGE hook failed (LastError=0x{call1.LastError:X}); " &
+                    $"MsgCapture: WH_GETMESSAGE hook failed on every thread (LastError=0x{call1.LastError:X}); " &
                     "continuing with WH_CALLWNDPROC only.", debugAction)
             End If
         Finally
@@ -179,7 +189,8 @@ Public Module MsgCaptureSession
                        $"single-thread mode (TID {targetThreadId})")
         AppUtils.DebugLog(
             $"MsgCapture: capturing PID {pid} — {scope}; " &
-            $"WH_CALLWNDPROC hooks {counts.CallWndHooks}, WH_GETMESSAGE hooks {counts.GetMsgHooks}.",
+            $"WH_CALLWNDPROC hooks {counts.CallWndHooks}, WH_GETMESSAGE hooks {counts.GetMsgHooks}, " &
+            $"selftest WM_NULL posts {counts.SelftestPosted}.",
             debugAction)
         Return s
     End Function
@@ -256,12 +267,13 @@ Public Module MsgCaptureSession
     ' which threads in the target actually accept a hook — Protected /
     ' PPL threads (system, MediaFoundation workers, etc.) legitimately
     ' refuse SetWindowsHookEx.
-    Public Function ReadInstallCounts(session As CaptureSession) As (CallWndHooks As UInteger, GetMsgHooks As UInteger, ThreadsSeen As UInteger)
-        If session Is Nothing OrElse session._readerView = IntPtr.Zero Then Return (0UI, 0UI, 0UI)
+    Public Function ReadInstallCounts(session As CaptureSession) As (CallWndHooks As UInteger, GetMsgHooks As UInteger, ThreadsSeen As UInteger, SelftestPosted As UInteger)
+        If session Is Nothing OrElse session._readerView = IntPtr.Zero Then Return (0UI, 0UI, 0UI, 0UI)
         Dim cwp = BitConverter.ToUInt32(ReadHeaderBytes(session, OffCallWndHooksInstalled, 4), 0)
         Dim gm = BitConverter.ToUInt32(ReadHeaderBytes(session, OffGetMsgHooksInstalled, 4), 0)
         Dim ts = BitConverter.ToUInt32(ReadHeaderBytes(session, OffThreadsSeen, 4), 0)
-        Return (cwp, gm, ts)
+        Dim st = BitConverter.ToUInt32(ReadHeaderBytes(session, OffSelftestPosted, 4), 0)
+        Return (cwp, gm, ts, st)
     End Function
 
     Private Function ReadHeaderBytes(session As CaptureSession, offset As Integer, len As Integer) As Byte()

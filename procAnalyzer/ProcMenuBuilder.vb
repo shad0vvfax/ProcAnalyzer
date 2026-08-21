@@ -166,6 +166,7 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Delta Tracker (handles/threads/modules)", Nothing, AddressOf OnDeltaTracker)
         m.DropDownItems.Add("Live Network Trace (ETW)", Nothing, AddressOf OnLivePacketCapture)
         m.DropDownItems.Add("Live API Tracer", Nothing, AddressOf OnLiveApiTracer)
+        m.DropDownItems.Add("Message Queue Capture (WH_CALLWNDPROC/GETMESSAGE)", Nothing, AddressOf OnMsgCapture)
         m.DropDownItems.Add("Attach Debugger", Nothing, AddressOf OnAttachDebugger)
         Return m
     End Function
@@ -470,6 +471,12 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ProcessActions.ShowLiveApiTracer(pid, Owner)
+    End Sub
+
+    Private Sub OnMsgCapture(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.ShowMsgCapture(pid, Owner)
     End Sub
 
     Private Sub OnAttachDebugger(sender As Object, e As EventArgs)

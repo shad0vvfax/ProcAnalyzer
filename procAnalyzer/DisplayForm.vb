@@ -514,7 +514,6 @@ Public Class DisplayForm
                     menu.Items.Add("Screenshot Window", Nothing, AddressOf WindowsMenu_Screenshot)
                     menu.Items.Add(New ToolStripSeparator())
                     menu.Items.Add("Enumerate Child Controls", Nothing, AddressOf WindowsMenu_EnumerateChildren)
-                    menu.Items.Add("Capture Message Queue (Inject)…", Nothing, AddressOf WindowsMenu_CaptureMessageQueue)
                     menu.Items.Add(New ToolStripSeparator())
                 End If
                 menu.Items.Add("Decode Style Flags", Nothing, AddressOf WindowsMenu_DecodeStyle)
@@ -6749,50 +6748,6 @@ Public Class DisplayForm
         Next
         ShowValuePreviewPopup($"Child Controls — 0x{hwnd.ToInt64():X}", sb.ToString())
     End Sub
-
-    ' Menu item: opens the injection-based message-queue capture window
-    ' directly.  The previous two-stage flow (snapshot popup → button)
-    ' was cut because GetGUIThreadInfo + probe messages return all zeros
-    ' whenever ProcAnalyzer isn't the target's own process (which is
-    ' every real cross-process case), so the popup carried no signal and
-    ' just delayed the user by a click.  We read the target's PID/TID
-    ' from the row directly and hand them straight to MsgCaptureForm.
-    Private Sub WindowsMenu_CaptureMessageQueue(sender As Object, e As EventArgs)
-        Dim hwnd = GetSelectedHwnd()
-        If hwnd = IntPtr.Zero OrElse CurrentProcessId <= 0 Then Return
-
-        Dim pid As UInteger = 0
-        Dim tid As UInteger = GetWindowThreadProcessId_Native(hwnd, pid)
-        If pid = 0UI OrElse tid = 0UI Then
-            AppUtils.Log($"[MsgCapture] Could not resolve owning PID/TID for HWND 0x{hwnd.ToInt64():X}.")
-            Return
-        End If
-
-        Dim classText As String = If(Dgv2.CurrentRow?.Cells("colClass").Value?.ToString(), "")
-        Dim titleText As String = If(Dgv2.CurrentRow?.Cells("colTitle").Value?.ToString(), "")
-
-        Dim confirm = MessageBox.Show(Me,
-            $"Compile msg_capture.cpp and inject into PID {pid}?" & vbCrLf & vbCrLf &
-            $"HWND  : 0x{hwnd.ToInt64():X}" & vbCrLf &
-            $"Class : {classText}" & vbCrLf &
-            $"Title : {titleText}" & vbCrLf & vbCrLf &
-            "The DLL installs WH_CALLWNDPROC + WH_GETMESSAGE hooks from inside" & vbCrLf &
-            "the target.  ""All threads"" mode (default) hooks every thread in the" & vbCrLf &
-            $"target and enumerates them via Toolhelp.  Clicked TID {tid} is used" & vbCrLf &
-            "as a hint only; uncheck ""All threads"" in the capture window to hook" & vbCrLf &
-            "just that one." & vbCrLf & vbCrLf &
-            "Message volume can be high — use Stop to remove the hooks and eject" & vbCrLf &
-            "the DLL.  x64 targets only.",
-            "Capture Message Queue", MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
-        If confirm <> DialogResult.OK Then Return
-
-        Dim f As New MsgCaptureForm(CInt(pid), tid)
-        f.Show(Me)
-    End Sub
-
-    <Runtime.InteropServices.DllImport("user32.dll", EntryPoint:="GetWindowThreadProcessId")>
-    Private Shared Function GetWindowThreadProcessId_Native(hwnd As IntPtr, ByRef lpdwProcessId As UInteger) As UInteger
-    End Function
 
     ' =========================================================================
     ' Module view — Show Hashes, .NET Metadata

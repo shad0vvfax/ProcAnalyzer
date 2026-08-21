@@ -335,6 +335,19 @@ Friend Module ProcessActions
         f.Show()
     End Sub
 
+    Friend Sub ShowMsgCapture(pid As Integer, owner As Form)
+        ' Called from the Capture & Trace menu, so no specific HWND is
+        ' selected — pass 0 as the hint TID.  MsgCaptureForm defaults to
+        ' "All threads" mode anyway, so the hint is only used as a UI
+        ' label; single-thread mode from this entry point would need a
+        ' TID picker we don't have here.
+        Dim f As New MsgCaptureForm(pid, 0UI) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(owner.Left + 60, owner.Top - 100)
+        }
+        f.Show()
+    End Sub
+
     Friend Sub ShowSyscallViewer(pid As Integer, owner As Form)
         Dim f As New SyscallViewerForm(pid) With {
             .StartPosition = FormStartPosition.Manual,
