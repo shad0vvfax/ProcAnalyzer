@@ -420,7 +420,13 @@ Friend Class ProcMenuBuilder
             AppUtils.Log("No executable path available for the selected process.")
             Return
         End If
-        ObtainDisplayForm().ViewAuthenticode(path, ResolveProcName()).FireAndForget()
+        ' Forward the PID (when we have one) so the spawned DisplayForm's
+        ' CurrentProcessId is set — otherwise every More… menu item after
+        ' Verify Signature logs "No process selected" because the Authenticode
+        ' view alone doesn't seed a PID from its file-path input.
+        Dim pid As Integer = If(PidProvider IsNot Nothing, PidProvider.Invoke(), 0)
+        If pid < 0 Then pid = 0
+        ObtainDisplayForm().ViewAuthenticode(path, ResolveProcName(), pid).FireAndForget()
     End Sub
 
     Private Async Sub OnScanMalware(sender As Object, e As EventArgs)

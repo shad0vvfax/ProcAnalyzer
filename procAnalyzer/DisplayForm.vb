@@ -3766,13 +3766,23 @@ Public Class DisplayForm
     ' same shape as ViewSecurityInfo — the on-demand online revocation
     ' check is exposed via the Dgv2 right-click menu when this view
     ' mode is active, not as a form button.
-    Public Async Function ViewAuthenticode(path As String, procName As String) As Task
+    '
+    ' pid is optional so callers that only have a file path (a standalone
+    ' PE open, a file-handle "View PE Info" path) can leave it at 0.
+    ' When pid > 0, CurrentProcessId is set so the DisplayForm's More…
+    ' menu can drive process-scoped actions afterward — matches every
+    ' other View* function's contract.  Without this, a fresh DisplayForm
+    ' spawned by OnVerifySignature had CurrentProcessId = 0 and every
+    ' subsequent More… item logged "No process selected".
+    Public Async Function ViewAuthenticode(path As String, procName As String,
+                                           Optional pid As Integer = 0) As Task
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
             AppUtils.Log("Verify Signature: no executable path available.")
             Return
         End If
 
         Me.Text = $"Authenticode — {IO.Path.GetFileName(path)}  [checking...]"
+        If pid > 0 Then Me.CurrentProcessId = pid
         Me.CurrentViewMode = "Authenticode"
 
         Me.Dgv2.Columns.Clear()
