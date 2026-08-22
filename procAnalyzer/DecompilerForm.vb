@@ -2,11 +2,13 @@ Option Strict Off
 Option Infer On
 
 Imports System.Collections
+Imports System.Collections.Concurrent
 Imports System.Drawing
 Imports System.Drawing.Imaging
 Imports System.IO
 Imports System.Reflection.Metadata
 Imports System.Reflection.Metadata.Ecma335
+Imports System.Reflection.PortableExecutable
 Imports System.Resources
 Imports System.Resources.Extensions
 Imports System.Runtime.InteropServices
@@ -77,6 +79,22 @@ Public Class DecompilerForm
     ' Kept as a field so we don't rebuild it per resource entry (which
     ' would re-scan the GAC / probing path every time).
     Private _bamlResolver As UniversalAssemblyResolver
+
+    ' LRU-ish cache of decompiled output keyed by (view mode, full type
+    ' name).  Clicking a type, then clicking away, then clicking back
+    ' used to re-run the decompiler; with the cache it's instant.  The
+    ' Queue tracks insertion order for FIFO eviction — not strict LRU
+    ' but close enough and much simpler.  Cap of 64 entries keeps
+    ' memory bounded at maybe a few MB of C# text on typical types.
+    Private ReadOnly _decompileCache As New Dictionary(Of String, String)()
+    Private ReadOnly _cacheOrder As New Queue(Of String)()
+    Private Const CacheCap As Integer = 64
+
+    ' Any single decompiled result larger than this is dumped to disk
+    ' rather than shoved into the WinForms TextBox — setting .Text on
+    ' 5+ MB of text freezes the UI for seconds and there's no
+    ' virtualised text control in stock WinForms.
+    Private Const WholeDisplayCap As Integer = 2 * 1024 * 1024
 
     Private Const ModeCSharp As String = "C#"
     Private Const ModeIL As String = "IL"
@@ -336,6 +354,13 @@ Public Class DecompilerForm
     ' Public entry point so callers elsewhere in the app (e.g. a right-click
     ' "Decompile" item on a managed module in the process/module views) can
     ' open the form pre-loaded on a specific file.
+    '
+    ' Load runs off the UI thread — for large assemblies the PEFile parse,
+    ' CSharpDecompiler construction, and the type-system enumeration used
+    ' to build the tree can each take a couple hundred ms; doing them on
+    ' the UI thread freezes the whole app until the tree appears.  We
+    ' build a lightweight DTO tree on the background thread and only
+    ' touch the actual TreeView (which is UI-thread-only) at the end.
     Public Sub LoadAssembly(path As String)
         If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
             MessageBox.Show(Me, $"File not found:{Environment.NewLine}{path}", "Decompiler",
@@ -345,34 +370,72 @@ Public Class DecompilerForm
 
         Try
             DisposeCurrent()
+        Catch
+        End Try
 
-            ' PEFile is what the disassembler needs; CSharpDecompiler builds
-            ' its own type system internally from the same path.  Keeping
-            ' both around means we can flip between C# and IL views without
-            ' re-parsing the file every time the mode toggle changes.
-            _peFile = New PEFile(path)
-            _decompiler = New CSharpDecompiler(path, New DecompilerSettings() With {
+        _asmPath = path
+        ClearCache()
+        Me.Text = $"Decompiler — {IO.Path.GetFileName(path)}"
+        _tsStatus.Text = $"Loading {IO.Path.GetFileName(path)}..."
+        SetPaneText("")
+
+        ' Disable interactive buttons until the load completes; the load
+        ' itself replaces _peFile / _decompiler, so any button clicked
+        ' mid-load would run against half-built state.
+        _tsWhole.Enabled = False
+        _tsSave.Enabled = False
+        _tsFindStrings.Enabled = False
+        _tsRefs.Enabled = False
+        _tsExtractRes.Enabled = False
+        _tree.Nodes.Clear()
+
+        Task.Run(Function() DoLoad(path)).
+            ContinueWith(Sub(t)
+                             Dim r = t.Result
+                             If r.Error IsNot Nothing Then
+                                 AppUtils.Log($"Decompiler: failed to load {path}: {r.Error.Message}")
+                                 _tsStatus.Text = $"Load failed: {r.Error.Message}"
+                                 MessageBox.Show(Me,
+                                     $"Failed to load assembly:{Environment.NewLine}{r.Error.Message}",
+                                     "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Error)
+                                 Return
+                             End If
+
+                             _peFile = r.PEFile
+                             _decompiler = r.Decompiler
+                             ApplyTreeDto(r.Dto)
+
+                             _tsWhole.Enabled = True
+                             _tsSave.Enabled = True
+                             _tsFindStrings.Enabled = True
+                             _tsRefs.Enabled = True
+                             _tsExtractRes.Enabled = True
+                             _searchBox.Text = ""
+                             HideSearchBar()
+                             _tsStatus.Text = IO.Path.GetFileName(path)
+                         End Sub, TaskScheduler.FromCurrentSynchronizationContext())
+    End Sub
+
+    Private Shared Function DoLoad(path As String) As LoadResult
+        Dim r As New LoadResult()
+        Try
+            r.PEFile = New PEFile(path)
+            r.Decompiler = New CSharpDecompiler(path, New DecompilerSettings() With {
                 .ThrowOnAssemblyResolveErrors = False
             })
-            _asmPath = path
-
-            PopulateTree()
-            _tsWhole.Enabled = True
-            _tsSave.Enabled = True
-            _tsFindStrings.Enabled = True
-            _tsRefs.Enabled = True
-            _tsExtractRes.Enabled = True
-            _searchBox.Text = ""
-            HideSearchBar()
-            _tsStatus.Text = IO.Path.GetFileName(path)
-            Me.Text = $"Decompiler — {IO.Path.GetFileName(path)}"
-            SetPaneText("")
+            r.Dto = BuildTreeDto(r.Decompiler, path)
         Catch ex As Exception
-            AppUtils.Log($"Decompiler: failed to load {path}: {ex.Message}")
-            MessageBox.Show(Me, $"Failed to load assembly:{Environment.NewLine}{ex.Message}",
-                            "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            r.Error = ex
+            Try
+                r.PEFile?.Dispose()
+            Catch
+            End Try
+            r.PEFile = Nothing
+            r.Decompiler = Nothing
+            r.Dto = Nothing
         End Try
-    End Sub
+        Return r
+    End Function
 
     Private Sub OnOpenClick(sender As Object, e As EventArgs)
         Using ofd As New OpenFileDialog()
@@ -383,53 +446,112 @@ Public Class DecompilerForm
         End Using
     End Sub
 
-    Private Sub PopulateTree()
+    ' ── Off-thread tree build ──────────────────────────────────────────
+    ' Enumerating TypeSystem.TypeDefinitions, grouping by namespace,
+    ' sorting, and recursing into nested types is O(types+nested) and
+    ' runs at CLR speed but adds up for large assemblies.  Materialising
+    ' into DTOs off the UI thread means the WinForms message pump stays
+    ' responsive and only the final TreeNode instantiation happens on-UI.
+
+    Private Shared Function BuildTreeDto(decompiler As CSharpDecompiler, path As String) As TreeDto
+        Dim dto As New TreeDto With {
+            .AssemblyLabel = $"{decompiler.TypeSystem.MainModule.AssemblyName}  ({IO.Path.GetFileName(path)})",
+            .Namespaces = New List(Of NsDto)()
+        }
+
+        ' Group top-level types by namespace so the tree lines up with
+        ' how source code is organized rather than the flat metadata
+        ' order.  Nested types hang under their declaring type, not
+        ' their namespace.
+        Dim byNs = decompiler.TypeSystem.MainModule.TypeDefinitions.
+            Where(Function(t) t.DeclaringType Is Nothing).
+            GroupBy(Function(t) If(String.IsNullOrEmpty(t.Namespace), "<global>", t.Namespace)).
+            OrderBy(Function(g) g.Key, StringComparer.Ordinal)
+
+        For Each grp In byNs
+            Dim ns As New NsDto With {.Name = grp.Key, .Types = New List(Of TypeDto)()}
+            For Each t In grp.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
+                ns.Types.Add(BuildTypeDto(t))
+            Next
+            dto.Namespaces.Add(ns)
+        Next
+        Return dto
+    End Function
+
+    Private Shared Function BuildTypeDto(t As ITypeDefinition) As TypeDto
+        Dim dto As New TypeDto With {
+            .Label = t.Name & If(t.TypeParameterCount > 0, $"<{t.TypeParameterCount}>", ""),
+            .FullName = t.FullTypeName,
+            .Nested = New List(Of TypeDto)()
+        }
+        For Each nested In t.NestedTypes.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
+            dto.Nested.Add(BuildTypeDto(nested))
+        Next
+        Return dto
+    End Function
+
+    Private Sub ApplyTreeDto(dto As TreeDto)
+        If dto Is Nothing Then Return
         _tree.BeginUpdate()
         Try
             _tree.Nodes.Clear()
-            If _decompiler Is Nothing Then Return
-
-            Dim asmName = _decompiler.TypeSystem.MainModule.AssemblyName
-            Dim root As New TreeNode($"{asmName}  ({IO.Path.GetFileName(_asmPath)})") With {
+            Dim root As New TreeNode(dto.AssemblyLabel) With {
                 .Tag = New NodePayload(NodeKind.Assembly, Nothing)
             }
             _tree.Nodes.Add(root)
-
-            ' Group top-level types by namespace so the tree lines up with
-            ' how source code is organized rather than the flat metadata
-            ' order the module hands us.  Nested types hang under their
-            ' declaring type, not their namespace.
-            Dim byNs = _decompiler.TypeSystem.MainModule.TypeDefinitions.
-                Where(Function(t) t.DeclaringType Is Nothing).
-                GroupBy(Function(t) If(String.IsNullOrEmpty(t.Namespace), "<global>", t.Namespace)).
-                OrderBy(Function(g) g.Key, StringComparer.Ordinal)
-
-            For Each grp In byNs
-                Dim nsNode As New TreeNode(grp.Key) With {
+            For Each ns In dto.Namespaces
+                Dim nsNode As New TreeNode(ns.Name) With {
                     .Tag = New NodePayload(NodeKind.Namespace, Nothing)
                 }
-                For Each t In grp.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
-                    nsNode.Nodes.Add(BuildTypeNode(t))
+                For Each t In ns.Types
+                    nsNode.Nodes.Add(BuildNodeFromDto(t))
                 Next
                 root.Nodes.Add(nsNode)
             Next
-
             root.Expand()
         Finally
             _tree.EndUpdate()
         End Try
     End Sub
 
-    Private Function BuildTypeNode(t As ITypeDefinition) As TreeNode
-        Dim label = t.Name & If(t.TypeParameterCount > 0, $"<{t.TypeParameterCount}>", "")
-        Dim node As New TreeNode(label) With {
-            .Tag = New NodePayload(NodeKind.Type, t.FullTypeName)
+    Private Function BuildNodeFromDto(dto As TypeDto) As TreeNode
+        Dim node As New TreeNode(dto.Label) With {
+            .Tag = New NodePayload(NodeKind.Type, dto.FullName)
         }
-        For Each nested In t.NestedTypes.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
-            node.Nodes.Add(BuildTypeNode(nested))
+        For Each nested In dto.Nested
+            node.Nodes.Add(BuildNodeFromDto(nested))
         Next
         Return node
     End Function
+
+    ' ── Decompilation result cache ─────────────────────────────────────
+
+    Private Shared Function CacheKey(name As FullTypeName, mode As String) As String
+        Return mode & "|" & name.ReflectionName
+    End Function
+
+    Private Function GetCached(name As FullTypeName, mode As String) As String
+        Dim v As String = Nothing
+        _decompileCache.TryGetValue(CacheKey(name, mode), v)
+        Return v
+    End Function
+
+    Private Sub PutCached(name As FullTypeName, mode As String, value As String)
+        If value Is Nothing Then Return
+        Dim key = CacheKey(name, mode)
+        If _decompileCache.ContainsKey(key) Then Return
+        _decompileCache(key) = value
+        _cacheOrder.Enqueue(key)
+        While _decompileCache.Count > CacheCap AndAlso _cacheOrder.Count > 0
+            Dim oldest = _cacheOrder.Dequeue()
+            _decompileCache.Remove(oldest)
+        End While
+    End Sub
+
+    Private Sub ClearCache()
+        _decompileCache.Clear()
+        _cacheOrder.Clear()
+    End Sub
 
     Private Sub OnTreeSelect(sender As Object, e As TreeViewEventArgs)
         Dim payload = TryCast(e.Node?.Tag, NodePayload)
@@ -446,11 +568,23 @@ Public Class DecompilerForm
 
     Private Sub ScheduleDecompile(name As FullTypeName)
         _pending?.Cancel()
+        Dim mode = _tsMode.SelectedItem?.ToString()
+
+        ' Cache hit: skip the Task entirely and paint immediately.
+        ' Back-navigating between the same handful of types (a very
+        ' common pattern) becomes instant instead of re-running the
+        ' decompiler each time.
+        Dim cached = GetCached(name, mode)
+        If cached IsNot Nothing Then
+            SetPaneText(cached)
+            _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {name.ReflectionName}  (cached)"
+            Return
+        End If
+
         Dim cts As New CancellationTokenSource()
         _pending = cts
         Dim token = cts.Token
 
-        Dim mode = _tsMode.SelectedItem?.ToString()
         _tsStatus.Text = $"Decompiling {name.ReflectionName}..."
 
         ' Immediate visual feedback: blank the pane the instant a new type
@@ -478,6 +612,7 @@ Public Class DecompilerForm
                              If token.IsCancellationRequested Then Return
                              If t.Result Is Nothing Then Return
                              SetPaneText(t.Result)
+                             PutCached(name, mode, t.Result)
                              _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {name.ReflectionName}"
                          End Sub, TaskScheduler.FromCurrentSynchronizationContext())
     End Sub
@@ -553,7 +688,40 @@ Public Class DecompilerForm
                  End Function).
             ContinueWith(Sub(t)
                              If token.IsCancellationRequested Then Return
-                             SetPaneText(t.Result)
+                             Dim result = If(t.Result, "")
+
+                             ' Guard the TextBox against multi-MB text —
+                             ' WinForms TextBox is not virtualised and
+                             ' setting .Text on huge strings freezes the
+                             ' UI for seconds.  Above the display cap we
+                             ' offer to save straight to disk instead.
+                             If result.Length > WholeDisplayCap Then
+                                 Dim mb = result.Length / 1024.0 / 1024.0
+                                 Dim ans = MessageBox.Show(Me,
+                                     $"Decompiled output is {mb:F1} MB — too large to display in the pane without freezing the UI. Save to a file instead?",
+                                     "Decompiler", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+                                 If ans = DialogResult.Yes Then
+                                     Using sfd As New SaveFileDialog()
+                                         sfd.Filter = "C# Source (*.cs)|*.cs|All Files (*.*)|*.*"
+                                         sfd.FileName = IO.Path.GetFileNameWithoutExtension(_asmPath) & ".cs"
+                                         If sfd.ShowDialog(Me) = DialogResult.OK Then
+                                             Try
+                                                 File.WriteAllText(sfd.FileName, result.Replace(vbTab, IndentSpaces))
+                                                 _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  saved {mb:F1} MB to {IO.Path.GetFileName(sfd.FileName)}"
+                                                 AppUtils.Log($"Decompiler: saved whole module ({result.Length:N0} chars) to {sfd.FileName}")
+                                             Catch ex As Exception
+                                                 MessageBox.Show(Me, $"Save failed:{Environment.NewLine}{ex.Message}",
+                                                     "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Error)
+                                             End Try
+                                         End If
+                                     End Using
+                                 End If
+                                 SetPaneText($"// Whole-module output was {result.Length:N0} characters ({mb:F1} MB) — not displayed to avoid UI freeze." & Environment.NewLine &
+                                             "// Re-run and click Yes when prompted to save it to disk, or pick a specific type from the tree.")
+                                 Return
+                             End If
+
+                             SetPaneText(result)
                              _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  <whole module>"
                          End Sub, TaskScheduler.FromCurrentSynchronizationContext())
     End Sub
@@ -1430,70 +1598,114 @@ Public Class DecompilerForm
         End Try
     End Sub
 
+    ' Parallel string-literal scan.  System.Reflection.Metadata's
+    ' MetadataReader isn't thread-safe (its underlying stream and
+    ' caches are shared), so we can't just Parallel.ForEach over the
+    ' primary _peFile — instead we read the assembly bytes once, then
+    ' each worker gets its own MemoryStream + PEReader against those
+    ' bytes and scans a disjoint partition of MethodDefinitions.  Each
+    ' worker has its own per-partition dedupe set (correct because a
+    ' method is scanned by exactly one worker), and hits go into a
+    ' shared ConcurrentBag we sort at the end for reproducible output.
     Private Function ScanUserStrings(needle As String, rx As Regex, useRegex As Boolean, token As CancellationToken) As String
-        Dim reader = _peFile.Metadata
-        Dim peReader = _peFile.Reader
+        Dim methodHandles = _peFile.Metadata.MethodDefinitions.ToList()
+        If methodHandles.Count = 0 Then Return "// (no methods)"
 
-        Dim hits As New List(Of (Owner As String, Text As String))()
-        Dim seen As New HashSet(Of Long)()  ' method-token << 32 | heap-offset — dedupe
+        Dim fileBytes = File.ReadAllBytes(_asmPath)
+        Dim threadCount = Math.Max(1, Math.Min(Environment.ProcessorCount, (methodHandles.Count + 499) \ 500))
+        Dim chunkSize = (methodHandles.Count + threadCount - 1) \ threadCount
 
-        For Each mh In reader.MethodDefinitions
-            token.ThrowIfCancellationRequested()
-            Dim md = reader.GetMethodDefinition(mh)
-            If md.RelativeVirtualAddress = 0 Then Continue For
+        Dim results As New ConcurrentBag(Of (Owner As String, Text As String))()
+        Dim opts As New ParallelOptions With {
+            .CancellationToken = token,
+            .MaxDegreeOfParallelism = threadCount
+        }
 
-            Dim ilBytes As Byte()
-            Try
-                ilBytes = peReader.GetMethodBody(md.RelativeVirtualAddress).GetILBytes()
-            Catch
-                Continue For
-            End Try
-            If ilBytes Is Nothing OrElse ilBytes.Length < 5 Then Continue For
+        Try
+            Parallel.For(0, threadCount, opts,
+                Sub(threadIdx)
+                    Dim startIdx = threadIdx * chunkSize
+                    Dim endIdx = Math.Min(startIdx + chunkSize, methodHandles.Count)
+                    If startIdx >= endIdx Then Return
 
-            Dim methodName = reader.GetString(md.Name)
-            Dim ownerName = ""
-            Try
-                Dim tdh = md.GetDeclaringType()
-                Dim td = reader.GetTypeDefinition(tdh)
-                Dim ns = reader.GetString(td.Namespace)
-                Dim nm = reader.GetString(td.Name)
-                ownerName = If(String.IsNullOrEmpty(ns), nm, ns & "." & nm) & "." & methodName
-            Catch
-                ownerName = methodName
-            End Try
+                    Using ms As New MemoryStream(fileBytes, writable:=False)
+                        Using pr As New PEReader(ms)
+                            Dim reader = pr.GetMetadataReader()
+                            Dim seen As New HashSet(Of Long)()
 
-            ' Byte-scan for ldstr.  Payload token is little-endian, so
-            ' the "table id" byte is at offset +4 from the opcode.  A
-            ' full IL decoder would be more precise; the 0x72 + 0x70
-            ' pair is specific enough in practice that this is fine.
-            Dim i = 0
-            While i <= ilBytes.Length - 5
-                If ilBytes(i) = &H72 AndAlso ilBytes(i + 4) = &H70 Then
-                    Dim heapOffset = ilBytes(i + 1) Or (CInt(ilBytes(i + 2)) << 8) Or (CInt(ilBytes(i + 3)) << 16)
-                    Dim dedupeKey = (CLng(MetadataTokens.GetToken(mh)) << 32) Or CLng(heapOffset)
-                    If seen.Add(dedupeKey) Then
-                        Try
-                            Dim ush = MetadataTokens.UserStringHandle(heapOffset)
-                            Dim s = reader.GetUserString(ush)
-                            If MatchesFilter(s, needle, rx, useRegex) Then
-                                hits.Add((ownerName, s))
-                            End If
-                        Catch
-                        End Try
-                    End If
-                    i += 5
-                Else
-                    i += 1
-                End If
-            End While
-        Next
+                            For i = startIdx To endIdx - 1
+                                token.ThrowIfCancellationRequested()
+                                Dim mh = methodHandles(i)
+                                Dim md = reader.GetMethodDefinition(mh)
+                                If md.RelativeVirtualAddress = 0 Then Continue For
+
+                                Dim ilBytes As Byte() = Nothing
+                                Try
+                                    ilBytes = pr.GetMethodBody(md.RelativeVirtualAddress).GetILBytes()
+                                Catch
+                                    Continue For
+                                End Try
+                                If ilBytes Is Nothing OrElse ilBytes.Length < 5 Then Continue For
+
+                                Dim methodName = reader.GetString(md.Name)
+                                Dim ownerName = ""
+                                Try
+                                    Dim tdh = md.GetDeclaringType()
+                                    Dim td = reader.GetTypeDefinition(tdh)
+                                    Dim ns = reader.GetString(td.Namespace)
+                                    Dim nm = reader.GetString(td.Name)
+                                    ownerName = If(String.IsNullOrEmpty(ns), nm, ns & "." & nm) & "." & methodName
+                                Catch
+                                    ownerName = methodName
+                                End Try
+
+                                ' Byte-scan for ldstr.  Payload token is
+                                ' little-endian so the "table id" byte
+                                ' is at +4 from the opcode.  The 0x72 +
+                                ' 0x70 pair is specific enough in
+                                ' practice to avoid a full IL decoder.
+                                Dim j = 0
+                                While j <= ilBytes.Length - 5
+                                    If ilBytes(j) = &H72 AndAlso ilBytes(j + 4) = &H70 Then
+                                        Dim heapOffset = ilBytes(j + 1) Or (CInt(ilBytes(j + 2)) << 8) Or (CInt(ilBytes(j + 3)) << 16)
+                                        Dim dedupeKey = (CLng(MetadataTokens.GetToken(mh)) << 32) Or CLng(heapOffset)
+                                        If seen.Add(dedupeKey) Then
+                                            Try
+                                                Dim ush = MetadataTokens.UserStringHandle(heapOffset)
+                                                Dim s = reader.GetUserString(ush)
+                                                If MatchesFilter(s, needle, rx, useRegex) Then
+                                                    results.Add((ownerName, s))
+                                                End If
+                                            Catch
+                                            End Try
+                                        End If
+                                        j += 5
+                                    Else
+                                        j += 1
+                                    End If
+                                End While
+                            Next
+                        End Using
+                    End Using
+                End Sub)
+        Catch aex As AggregateException
+            If aex.Flatten().InnerExceptions.OfType(Of OperationCanceledException)().Any() Then
+                Throw New OperationCanceledException()
+            End If
+            Throw
+        End Try
+
+        ' ConcurrentBag has no ordering — sort so the same scan against
+        ' the same assembly always renders the same output.
+        Dim hits = results.ToList()
+        hits.Sort(Function(a, b) String.Compare(a.Owner, b.Owner, StringComparison.Ordinal))
 
         Dim sb As New StringBuilder()
         sb.AppendLine($"// String literal scan — {IO.Path.GetFileName(_asmPath)}")
         If Not String.IsNullOrEmpty(needle) Then
             sb.AppendLine($"// Filter: {If(useRegex, $"regex {needle}", $"substring '{needle}'")}")
         End If
-        sb.AppendLine($"// {hits.Count} match(es)")
+        sb.AppendLine($"// {hits.Count} match(es)  —  {threadCount} scan thread(s), {methodHandles.Count:N0} method(s)")
         sb.AppendLine()
         For Each h In hits
             sb.Append(h.Owner).Append("  →  ").Append(ChrW(34)).Append(EscapeForDisplay(h.Text)).Append(ChrW(34)).AppendLine()
@@ -1547,6 +1759,33 @@ Public Class DecompilerForm
             Kind = k
             TypeName = name
         End Sub
+    End Class
+
+    ' Off-thread tree DTOs — plain data that BuildTreeDto can produce
+    ' from any thread and ApplyTreeDto turns into real TreeNodes on
+    ' the UI thread.  Kept minimal so the crossings are cheap.
+
+    Private NotInheritable Class TreeDto
+        Public Property AssemblyLabel As String
+        Public Property Namespaces As List(Of NsDto)
+    End Class
+
+    Private NotInheritable Class NsDto
+        Public Property Name As String
+        Public Property Types As List(Of TypeDto)
+    End Class
+
+    Private NotInheritable Class TypeDto
+        Public Property Label As String
+        Public Property FullName As FullTypeName
+        Public Property Nested As List(Of TypeDto)
+    End Class
+
+    Private NotInheritable Class LoadResult
+        Public Property PEFile As PEFile
+        Public Property Decompiler As CSharpDecompiler
+        Public Property Dto As TreeDto
+        Public Property [Error] As Exception
     End Class
 
 End Class
