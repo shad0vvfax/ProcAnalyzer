@@ -46,7 +46,8 @@ Public Class DecompilerForm
     Private ReadOnly _tsRefs As ToolStripButton
     Private ReadOnly _tsExtractRes As ToolStripButton
     Private ReadOnly _tsMode As ToolStripComboBox
-    Private ReadOnly _tsStatus As ToolStripLabel
+    Private ReadOnly _tsStatus As ToolStripStatusLabel
+    Private ReadOnly _statusBar As StatusStrip
     Private ReadOnly _tsSplit As SplitContainer
 
     ' Ctrl+F inline search bar — sits docked at the bottom of the code
@@ -119,7 +120,6 @@ Public Class DecompilerForm
         _tsMode = New ToolStripComboBox() With {.DropDownStyle = ComboBoxStyle.DropDownList, .Width = 100}
         _tsMode.Items.AddRange(New Object() {ModeCSharp, ModeIL, ModeMetadata})
         _tsMode.SelectedIndex = 0
-        _tsStatus = New ToolStripLabel("(no assembly loaded)")
         ts.Items.AddRange(New ToolStripItem() {
             _tsOpen,
             New ToolStripSeparator(),
@@ -130,11 +130,25 @@ Public Class DecompilerForm
             _tsRefs,
             _tsExtractRes,
             New ToolStripSeparator(),
-            New ToolStripLabel("View:"), _tsMode,
-            New ToolStripSeparator(),
-            _tsStatus
+            New ToolStripLabel("View:"), _tsMode
         })
         Me.Controls.Add(ts)
+
+        ' ── Status bar (bottom) ────────────────────────────────────────
+        ' Lives in its own StatusStrip so long paths / long messages get
+        ' the full form width and can't be truncated by other toolbar
+        ' items competing for space.  Spring = True stretches the label
+        ' across every free pixel of the strip.
+        _tsStatus = New ToolStripStatusLabel("(no assembly loaded)") With {
+            .Spring = True,
+            .TextAlign = ContentAlignment.MiddleLeft,
+            .AutoToolTip = True
+        }
+        _statusBar = New StatusStrip() With {
+            .SizingGrip = False
+        }
+        _statusBar.Items.Add(_tsStatus)
+        Me.Controls.Add(_statusBar)
 
         ' ── Split ──────────────────────────────────────────────────────
         ' SplitterDistance MUST be set after the container is realized —
