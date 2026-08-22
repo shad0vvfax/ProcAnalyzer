@@ -2,10 +2,13 @@ Option Strict Off
 Option Infer On
 
 Imports System.Collections
+Imports System.Drawing
+Imports System.Drawing.Imaging
 Imports System.IO
 Imports System.Reflection.Metadata
 Imports System.Reflection.Metadata.Ecma335
 Imports System.Resources
+Imports System.Resources.Extensions
 Imports System.Runtime.InteropServices
 Imports System.Text
 Imports System.Text.RegularExpressions
@@ -891,133 +894,313 @@ Public Class DecompilerForm
     ' "String_greeting.txt", …), mirroring the naming pattern the Win32
     ' resource extractor in PeInspector uses.
     '
-    ' Two-path strategy:
-    '   1. For built-in resource types (String, byte[], Stream) the
-    '      IDictionaryEnumerator .Value works without invoking
-    '      BinaryFormatter — cheap, exact, done.
-    '   2. For user types like System.Drawing.Icon / Bitmap / Cursor
-    '      that .NET Framework serialized via BinaryFormatter, modern
-    '      .NET refuses to deserialize.  We fall back to
-    '      ResourceReader.GetResourceData(), which hands us the raw
-    '      serialized bytes without touching BinaryFormatter, and then
-    '      pull the embedded image payload out by hand — Icon/Bitmap/
-    '      Cursor all store their bytes as an inline byte[] whose
-    '      contents start with a recognizable file signature.
+    ' We deliberately never call IDictionaryEnumerator.Value — modern
+    ' .NET throws NotSupportedException on any user type serialized via
+    ' BinaryFormatter (Icon / Bitmap / Cursor from .NET Framework's
+    ' resgen), AND some ResourceReader code paths bubble the same
+    ' exception out through MoveNext / Key.  Instead we advance the
+    ' enumerator inside a per-entry try/catch to get the key, then use
+    ' ResourceReader.GetResourceData() which hands back the RAW bytes
+    ' — no BinaryFormatter involvement.  For built-in types (String,
+    ' ByteArray, Stream) we decode the length-prefixed payload
+    ' ourselves; for user Icon/Bitmap/Cursor we scan the raw NRBF blob
+    ' for a recognisable file signature and dump from there.
     '
     ' Any entry whose key ends in .baml gets an additional XAML file
     ' written alongside via ICSharpCode.BamlDecompiler.
     Private Function TryExtractResourceEntries(blob As Byte(), entryDir As String,
                                                 sb As StringBuilder, ownerName As String) As Integer
         Dim written = 0
+        Dim rr As DeserializingResourceReader = Nothing
+        ' Lazily opened on the first entry that DeserializingResourceReader
+        ' can't decode (BinaryFormatter-serialized user type in a legacy
+        ' .NET Framework .resources file).  System.Resources.ResourceReader
+        ' can't run BinaryFormatter either, but its GetResourceData()
+        ' returns the raw NRBF bytes without invoking it — from which we
+        ' scan out the embedded Icon/Bitmap/Cursor payload by hand.
+        ' Cached across entries so we don't reparse the blob per fallback.
+        Dim legacyRR As ResourceReader = Nothing
+        Dim legacyOpenAttempted = False
         Try
             Directory.CreateDirectory(entryDir)
-            Using ms As New MemoryStream(blob)
-                Using rr As New ResourceReader(ms)
-                    Dim it As IDictionaryEnumerator = rr.GetEnumerator()
-                    While it.MoveNext()
-                        Dim key = TryCast(it.Key, String)
-                        If String.IsNullOrEmpty(key) Then key = "entry_" & written
-                        Dim safeKey = SanitizeFileName(key)
+            Dim ms As New MemoryStream(blob)
+            ' DeserializingResourceReader from System.Resources.Extensions
+            ' is the modern reader that WinForms in .NET Core+ writes
+            ' with, and it also handles legacy ResourceReader-format
+            ' files.  Using it as the single reader covers both without
+            ' the "wrong reader" NotSupportedException the legacy
+            ' ResourceReader throws on modern files.
+            Try
+                rr = New DeserializingResourceReader(ms)
+            Catch ex As Exception
+                sb.AppendLine($"           [{ownerName}] not a .resources stream ({ex.GetType().Name}: {ex.Message}) — left as raw blob")
+                Return 0
+            End Try
 
-                        Dim payload As Byte() = Nothing
-                        Dim ext As String = ".bin"
-                        Dim label As String = "Data"
-                        Dim note As String = ""
+            Dim it As IDictionaryEnumerator
+            Try
+                it = rr.GetEnumerator()
+            Catch ex As Exception
+                sb.AppendLine($"           [{ownerName}] enumerator init failed ({ex.GetType().Name}: {ex.Message})")
+                Return 0
+            End Try
 
-                        ' Path 1 — try .Value; safe for built-in types,
-                        ' throws (NotSupported / PlatformNotSupported) on
-                        ' BinaryFormatter-serialized user types.
-                        Dim value As Object = Nothing
-                        Dim valueOk As Boolean = True
-                        Try
-                            value = it.Value
-                        Catch
-                            valueOk = False
-                        End Try
+            Do
+                Dim key As String = Nothing
+                Dim value As Object = Nothing
+                Dim rawType As String = Nothing
+                Dim rawData As Byte() = Nothing
+                Dim usingRawFallback As Boolean = False
 
-                        If valueOk Then
-                            If TypeOf value Is String Then
-                                payload = Encoding.UTF8.GetBytes(DirectCast(value, String))
-                                ext = ".txt" : label = "String"
-                            ElseIf TypeOf value Is Byte() Then
-                                payload = DirectCast(value, Byte())
-                                ext = GuessExtension(payload) : label = "Bytes"
-                            ElseIf TypeOf value Is MemoryStream Then
-                                payload = DirectCast(value, MemoryStream).ToArray()
-                                ext = GuessExtension(payload) : label = "Stream"
-                            ElseIf TypeOf value Is Stream Then
-                                Using tmp As New MemoryStream()
-                                    DirectCast(value, Stream).CopyTo(tmp)
-                                    payload = tmp.ToArray()
-                                End Using
-                                ext = GuessExtension(payload) : label = "Stream"
-                            Else
-                                valueOk = False   ' fall through to raw-data path
-                            End If
-                        End If
+                ' DeserializingResourceReader.Value is safe on modern
+                ' resources (WinForms in .NET Core+ writes via
+                ' PreserializedResourceWriter, which stores entries
+                ' without BinaryFormatter and gives real objects back
+                ' on read).  For legacy .NET Framework files that
+                ' still carry BinaryFormatter blobs (Icon / Bitmap /
+                ' Cursor entries from the old resgen), .Value throws
+                ' NotSupportedException per entry — we then fall back
+                ' to the legacy ResourceReader.GetResourceData() path,
+                ' which returns raw NRBF bytes we can magic-scan.
+                Dim entryFailed = False
+                Try
+                    If Not it.MoveNext() Then Exit Do
+                    key = TryCast(it.Key, String)
+                    value = it.Value
+                Catch ex As Exception
+                    ' If MoveNext or Key threw (no key in hand) the
+                    ' iterator is in an unrecoverable state — stop.
+                    If String.IsNullOrEmpty(key) Then
+                        sb.AppendLine($"           [{ownerName}] iterator halted after {written} entries ({ex.GetType().Name}: {ex.Message})")
+                        Exit Do
+                    End If
+                    ' Otherwise .Value threw for this specific entry —
+                    ' try the raw-bytes fallback so BinaryFormatter-
+                    ' serialized Icon/Bitmap/Cursor from legacy files
+                    ' still get extracted.
+                    If TryLegacyRawFetch(blob, key, legacyRR, legacyOpenAttempted, rawType, rawData) Then
+                        usingRawFallback = True
+                    Else
+                        sb.AppendLine($"           [{ownerName}] {key}  — value read failed: {ex.GetType().Name}: {ex.Message}")
+                        entryFailed = True
+                    End If
+                End Try
+                If entryFailed Then Continue Do
 
-                        ' Path 2 — raw serialized bytes.  Only reached
-                        ' for BinaryFormatter user types or oddities.
-                        If Not valueOk Then
-                            Dim resType As String = Nothing
-                            Dim resData As Byte() = Nothing
-                            Try
-                                rr.GetResourceData(key, resType, resData)
-                            Catch ex As Exception
-                                sb.AppendLine($"           [{ownerName}] {key}  — read failed: {ex.Message}")
-                                Continue While
-                            End Try
+                If String.IsNullOrEmpty(key) Then key = "entry_" & written
+                Dim safeKey = SanitizeFileName(key)
 
-                            Select Case True
-                                Case IsTypeName(resType, "System.Drawing.Icon")
-                                    payload = ExtractPayloadByMagic(resData, IcoMagic, IcoPngMagic)
-                                    ext = ".ico" : label = "Icon"
-                                Case IsTypeName(resType, "System.Drawing.Bitmap"),
-                                     IsTypeName(resType, "System.Drawing.Image")
-                                    payload = ExtractPayloadByMagic(resData, PngMagic, JpegMagic, BmpMagic, GifMagic, TiffLeMagic, TiffBeMagic)
-                                    ext = If(payload IsNot Nothing, GuessExtension(payload), ".bin")
-                                    label = "Image"
-                                Case IsTypeName(resType, "System.Windows.Forms.Cursor")
-                                    payload = ExtractPayloadByMagic(resData, CurMagic)
-                                    ext = ".cur" : label = "Cursor"
-                                Case Else
-                                    ' Fully unknown user type.  Dump the
-                                    ' raw serialized bytes so the operator
-                                    ' can post-process them, and record
-                                    ' what the type WAS in the report.
-                                    payload = resData
-                                    ext = ".serialized"
-                                    Dim typeShort = If(String.IsNullOrEmpty(resType), "Unknown", resType.Split(","c)(0))
-                                    label = "Object[" & typeShort & "]"
-                            End Select
+                Dim payload As Byte() = Nothing
+                Dim ext As String = ".bin"
+                Dim label As String = "Data"
 
-                            If payload Is Nothing Then
-                                sb.AppendLine($"           [{ownerName}] {label}: {key}  — could not extract image payload from serialized {resType}")
-                                Continue While
-                            End If
-                        End If
+                If usingRawFallback Then
+                    ' Legacy raw-bytes path — interpret rawType +
+                    ' rawData (NRBF blob) and pull out the embedded
+                    ' image bytes via signature scan.
+                    Select Case True
+                        Case IsTypeName(rawType, "System.Drawing.Icon")
+                            payload = ExtractPayloadByMagic(rawData, IcoMagic, PngMagic)
+                            ext = ".ico" : label = "Icon"
+                        Case IsTypeName(rawType, "System.Drawing.Bitmap"),
+                             IsTypeName(rawType, "System.Drawing.Image")
+                            payload = ExtractPayloadByMagic(rawData, PngMagic, JpegMagic, BmpMagic, GifMagic, TiffLeMagic, TiffBeMagic)
+                            ext = If(payload IsNot Nothing, GuessExtension(payload), ".bin")
+                            label = "Image"
+                        Case IsTypeName(rawType, "System.Windows.Forms.Cursor"),
+                             IsTypeName(rawType, "System.Drawing.Cursor")
+                            payload = ExtractPayloadByMagic(rawData, CurMagic)
+                            ext = ".cur" : label = "Cursor"
+                        Case Else
+                            payload = rawData
+                            ext = ".serialized"
+                            Dim typeShort = If(String.IsNullOrEmpty(rawType), "Unknown", rawType.Split(","c)(0))
+                            label = "Object[" & typeShort & "]"
+                    End Select
 
-                        Dim dest = IO.Path.Combine(entryDir, label & "_" & safeKey & ext)
-                        File.WriteAllBytes(dest, payload)
-                        written += 1
-                        sb.AppendLine($"           [{ownerName}] {label}: {key}  →  {IO.Path.GetFileName(dest)}  ({payload.Length:N0} bytes){note}")
+                    If payload Is Nothing Then
+                        sb.AppendLine($"           [{ownerName}] {label}: {key}  — could not extract image payload from serialized {rawType}")
+                        Continue Do
+                    End If
 
-                        ' BAML → XAML.  WPF apps embed compiled XAML as
-                        ' .baml under {AssemblyName}.g.resources; ILSpy's
-                        ' BamlDecompiler turns those back into readable
-                        ' XAML.  Write the raw .baml plus a decompiled
-                        ' .xaml sibling when the conversion succeeds.
-                        If key.EndsWith(".baml", StringComparison.OrdinalIgnoreCase) Then
-                            Dim xamlWritten = TryBamlToXaml(payload, entryDir, safeKey, sb, ownerName, key)
-                            If xamlWritten Then written += 1
-                        End If
-                    End While
-                End Using
-            End Using
+                    Dim destA = IO.Path.Combine(entryDir, label & "_" & safeKey & ext)
+                    Try
+                        File.WriteAllBytes(destA, payload)
+                    Catch ex As Exception
+                        sb.AppendLine($"           [{ownerName}] {label}: {key}  — write failed: {ex.Message}")
+                        Continue Do
+                    End Try
+                    written += 1
+                    sb.AppendLine($"           [{ownerName}] {label}: {key}  →  {IO.Path.GetFileName(destA)}  ({payload.Length:N0} bytes) [legacy raw]")
+                    Continue Do
+                End If
+
+                Try
+                    If value Is Nothing Then
+                        sb.AppendLine($"           [{ownerName}] Null: {key}")
+                        Continue Do
+                    ElseIf TypeOf value Is String Then
+                        payload = Encoding.UTF8.GetBytes(DirectCast(value, String))
+                        ext = ".txt" : label = "String"
+                    ElseIf TypeOf value Is Byte() Then
+                        payload = DirectCast(value, Byte())
+                        ext = GuessExtension(payload)
+                        ' Byte-array entries that ARE .ico/.cur payloads
+                        ' get a specific label so the filename tells you
+                        ' what it is rather than just "Bytes_x.ico".
+                        label = If(ext = ".ico", "Icon", If(ext = ".cur", "Cursor", "Bytes"))
+                    ElseIf TypeOf value Is MemoryStream Then
+                        payload = DirectCast(value, MemoryStream).ToArray()
+                        ext = GuessExtension(payload)
+                        label = If(ext = ".ico", "Icon", If(ext = ".cur", "Cursor", "Stream"))
+                    ElseIf TypeOf value Is Stream Then
+                        Using tmp As New MemoryStream()
+                            DirectCast(value, Stream).CopyTo(tmp)
+                            payload = tmp.ToArray()
+                        End Using
+                        ext = GuessExtension(payload)
+                        label = If(ext = ".ico", "Icon", If(ext = ".cur", "Cursor", "Stream"))
+                    ElseIf TypeOf value Is Icon Then
+                        ' System.Drawing.Icon has a Save(Stream) that
+                        ' writes a proper .ico file.
+                        Using tmp As New MemoryStream()
+                            DirectCast(value, Icon).Save(tmp)
+                            payload = tmp.ToArray()
+                        End Using
+                        ext = ".ico" : label = "Icon"
+                    ElseIf TypeOf value Is Bitmap Then
+                        Using tmp As New MemoryStream()
+                            DirectCast(value, Bitmap).Save(tmp, ImageFormat.Png)
+                            payload = tmp.ToArray()
+                        End Using
+                        ext = ".png" : label = "Image"
+                    ElseIf TypeOf value Is Image Then
+                        Using tmp As New MemoryStream()
+                            DirectCast(value, Image).Save(tmp, ImageFormat.Png)
+                            payload = tmp.ToArray()
+                        End Using
+                        ext = ".png" : label = "Image"
+                    Else
+                        ' Unknown reference type — nothing to serialize
+                        ' generically without invoking BinaryFormatter.
+                        ' Log the CLR type so the operator knows what
+                        ' was there.
+                        sb.AppendLine($"           [{ownerName}] {value.GetType().FullName}: {key}  — no writer for this type, skipped")
+                        Continue Do
+                    End If
+                Catch ex As Exception
+                    sb.AppendLine($"           [{ownerName}] {key}  — convert failed: {ex.GetType().Name}: {ex.Message}")
+                    Continue Do
+                End Try
+
+                If payload Is Nothing OrElse payload.Length = 0 Then
+                    sb.AppendLine($"           [{ownerName}] {label}: {key}  — no payload extracted")
+                    Continue Do
+                End If
+
+                Dim dest = IO.Path.Combine(entryDir, label & "_" & safeKey & ext)
+                Try
+                    File.WriteAllBytes(dest, payload)
+                Catch ex As Exception
+                    sb.AppendLine($"           [{ownerName}] {label}: {key}  — write failed: {ex.Message}")
+                    Continue Do
+                End Try
+                written += 1
+                sb.AppendLine($"           [{ownerName}] {label}: {key}  →  {IO.Path.GetFileName(dest)}  ({payload.Length:N0} bytes)")
+
+                ' BAML → XAML for compiled WPF XAML resources.
+                If key.EndsWith(".baml", StringComparison.OrdinalIgnoreCase) Then
+                    Dim xamlWritten = TryBamlToXaml(payload, entryDir, safeKey, sb, ownerName, key)
+                    If xamlWritten Then written += 1
+                End If
+            Loop
         Catch ex As Exception
-            sb.AppendLine($"           [{ownerName}] not a .resources stream ({ex.GetType().Name}) — left as raw blob")
+            sb.AppendLine($"           [{ownerName}] unexpected error ({ex.GetType().Name}: {ex.Message})")
+        Finally
+            Try
+                rr?.Close()
+            Catch
+            End Try
+            Try
+                legacyRR?.Close()
+            Catch
+            End Try
         End Try
         Return written
+    End Function
+
+    ' Open (once) a legacy System.Resources.ResourceReader on the same
+    ' bytes and pull the raw serialized data for a given key.  Modern
+    ' preserialized .resources files cause the constructor to throw
+    ' ("wrong reader") — in that case we mark the attempt as tried and
+    ' return False without retrying on subsequent entries.  For legacy
+    ' files, GetResourceData succeeds and hands back the NRBF blob
+    ' without ever invoking BinaryFormatter, which the caller then
+    ' magic-scans for the embedded image payload.
+    Private Shared Function TryLegacyRawFetch(blob As Byte(), key As String,
+                                               ByRef legacyRR As ResourceReader,
+                                               ByRef openAttempted As Boolean,
+                                               ByRef resType As String,
+                                               ByRef resData As Byte()) As Boolean
+        If legacyRR Is Nothing Then
+            If openAttempted Then Return False   ' prior open failed; don't retry
+            openAttempted = True
+            Try
+                legacyRR = New ResourceReader(New MemoryStream(blob))
+            Catch
+                Return False
+            End Try
+        End If
+        Try
+            legacyRR.GetResourceData(key, resType, resData)
+            Return resData IsNot Nothing
+        Catch
+            Return False
+        End Try
+    End Function
+
+    ' Match a ResourceReader.GetResourceData type string against a
+    ' built-in ResourceTypeCode name.  The exact prefix has varied
+    ' between .NET versions ("ResourceTypeCode.String" vs plain
+    ' "String") so we accept both.
+    Private Shared Function IsBuiltinCode(resType As String, code As String) As Boolean
+        If String.IsNullOrEmpty(resType) Then Return False
+        Return resType = code OrElse resType = "ResourceTypeCode." & code
+    End Function
+
+    ' Read a 7-bit-encoded length prefix (System.IO.BinaryReader format)
+    ' — used by ResourceReader for String payload lengths.
+    Private Shared Function Read7BitEncodedInt(data As Byte(), ByRef offset As Integer) As Integer
+        Dim result As Integer = 0
+        Dim shift As Integer = 0
+        Do
+            If offset >= data.Length OrElse shift >= 35 Then Return -1
+            Dim b As Byte = data(offset)
+            offset += 1
+            result = result Or ((CInt(b) And &H7F) << shift)
+            If (b And &H80) = 0 Then Return result
+            shift += 7
+        Loop
+    End Function
+
+    Private Shared Function DecodeStringPayload(data As Byte()) As String
+        If data Is Nothing OrElse data.Length = 0 Then Return ""
+        Dim offset As Integer = 0
+        Dim length As Integer = Read7BitEncodedInt(data, offset)
+        If length < 0 OrElse offset + length > data.Length Then Return ""
+        Return Encoding.UTF8.GetString(data, offset, length)
+    End Function
+
+    ' ByteArray / Stream payloads are stored as [int32 length][bytes].
+    ' Fall back to the raw data when the length prefix looks wrong so
+    ' we never accidentally throw away recoverable bytes.
+    Private Shared Function ExtractLengthPrefixedBytes(data As Byte()) As Byte()
+        If data Is Nothing OrElse data.Length < 4 Then Return data
+        Dim length As Integer = BitConverter.ToInt32(data, 0)
+        If length < 0 OrElse 4 + length > data.Length Then Return data
+        Dim result(length - 1) As Byte
+        Buffer.BlockCopy(data, 4, result, 0, length)
+        Return result
     End Function
 
     ' Case-insensitive prefix match on an AssemblyQualifiedName so
