@@ -114,6 +114,22 @@ Public Class DisplayForm
         Return pe
     End Function
 
+    ' Resolves the on-disk PE path the current context-menu action should
+    ' target. Module rows carry the path in column 1; PEInfo view keeps it
+    ' in _peInfoPath. Returns "" when nothing sensible is selected — callers
+    ' should treat that as "no-op" and (optionally) log.
+    Private Function ResolveTargetPath() As String
+        Select Case CurrentViewMode
+            Case "Module"
+                If Dgv2.CurrentRow Is Nothing Then Return ""
+                Return If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
+            Case "PEInfo"
+                Return If(_peInfoPath, "")
+            Case Else
+                Return ""
+        End Select
+    End Function
+
     Public Sub New()
         InitializeComponent()
         Dgv2.ContextMenuStrip = dgvContextMenu
@@ -304,16 +320,22 @@ Public Class DisplayForm
             Case "Module"
                 menu.Items.Add("View Exported Functions", Nothing, AddressOf ViewExportedFunctionsFromDgv)
                 menu.Items.Add("View PE Info", Nothing, AddressOf ViewPeInfoFromDgv)
+                menu.Items.Add("View Strings", Nothing, AddressOf ViewStrings)
+                menu.Items.Add("View Entropy / Sections Chart", Nothing, AddressOf ViewPeChartsFromPe)
+                menu.Items.Add("View File Access Info", Nothing, AddressOf ViewFileAccessInfo)
                 menu.Items.Add("Show TLS Callbacks", Nothing, AddressOf ModuleMenu_ShowTlsCallbacks)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf DisassembleDotTextFromDgv)
-                menu.Items.Add("Open in Hex Editor", Nothing, AddressOf ViewAsHex)
+                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf MenuAction_DisassembleDotText)
+                menu.Items.Add("Open in Hex Editor", Nothing, AddressOf MenuAction_ViewAsHex)
                 menu.Items.Add("Diff Live vs On-Disk", Nothing, AddressOf ModuleMenu_DiffLiveVsDisk)
                 menu.Items.Add("Show Hashes (MD5 / SHA1 / SHA256 / ssdeep)", Nothing, AddressOf ModuleMenu_ShowHashes)
-                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromModule)
+                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf MenuAction_ScanForMalware)
                 menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ResolveApiHashForModuleFromDgv)
                 menu.Items.Add("View .NET Metadata (if CLR)", Nothing, AddressOf ModuleMenu_ViewDotNetMetadata)
-                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf ModuleMenu_ViewCertChain)
+                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf MenuAction_ViewCertChain)
+                menu.Items.Add(New ToolStripSeparator())
+                menu.Items.Add("Extract Resources", Nothing, AddressOf ExResourcesFromPe)
+                menu.Items.Add("Extract Overlay", Nothing, AddressOf ExtractOverlayFromPe)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Eject DLL", Nothing, AddressOf EjectDllFromDgv)
 
@@ -349,12 +371,12 @@ Public Class DisplayForm
                 menu.Items.Add("Extract Resources", Nothing, AddressOf ExResourcesFromPe)
                 menu.Items.Add("Extract Overlay", Nothing, AddressOf ExtractOverlayFromPe)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf DisassembleDotTextFromPE)
-                menu.Items.Add("Open In Hex Editor", Nothing, AddressOf ViewPeAsHex)
-                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromPe)
+                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf MenuAction_DisassembleDotText)
+                menu.Items.Add("Open In Hex Editor", Nothing, AddressOf MenuAction_ViewAsHex)
+                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf MenuAction_ScanForMalware)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Diff Against Microsoft Symbol Server", Nothing, AddressOf PeInfoMenu_DiffAgainstMsSymbolServer)
-                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf PeInfoMenu_ViewCertChain)
+                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf MenuAction_ViewCertChain)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Open a PE File...", Nothing, AddressOf OpenPeFileFromMenu)
 
@@ -619,11 +641,12 @@ Public Class DisplayForm
 
     Private Sub ViewFileAccessInfo(sender As Object, e As EventArgs)
 
-        If _peInfoPath Is Nothing OrElse Not File.Exists(_peInfoPath) Then
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
             AppUtils.Log("No valid PE file currently loaded.")
             Return
         End If
-        Dim fileInfo = HandleEnumerator.GetFileAccessInfo(_peInfoPath)
+        Dim fileInfo = HandleEnumerator.GetFileAccessInfo(path)
 
         If fileInfo.Success Then
             Dim faResults As String = ""
@@ -644,7 +667,23 @@ Public Class DisplayForm
     End Sub
 
     Private Sub ViewStrings(sender As Object, e As EventArgs)
-        Dim result = PeInspector.ExtractStrings(pe:=_cachedPe, minLength:=4, debugAction:=AddressOf AppUtils.Log)
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("No valid PE file available for string extraction.")
+            Return
+        End If
+        Me.Cursor = Cursors.WaitCursor
+        Dim pe As PeInspector.PeFileInfo
+        Try
+            pe = GetOrParsePe(path)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        If pe Is Nothing OrElse Not pe.IsValidPe Then
+            AppUtils.Log("Could not parse PE file for string extraction.")
+            Return
+        End If
+        Dim result = PeInspector.ExtractStrings(pe:=pe, minLength:=4, debugAction:=AddressOf AppUtils.Log)
 
         If Not result.Success Then
             AppUtils.Log("Failed to extract strings: " & result.ErrorMessage)
@@ -892,28 +931,17 @@ Public Class DisplayForm
         dlg.ShowDialog(Me)
     End Sub
 
-    Private Async Sub ScanForMalwareFromPe(sender As Object, e As EventArgs)
-        If String.IsNullOrEmpty(_peInfoPath) Then
-            AppUtils.Log("Invalid PE file.")
+    ' Shared malware scan for Module and PEInfo views. CurrentProcessId is
+    ' passed either way so the scanner's process-context pass can walk the
+    ' hosting process's ancestor chain (may be 0 when a PE was opened from
+    ' disk without a running process behind it).
+    Private Async Sub MenuAction_ScanForMalware(sender As Object, e As EventArgs)
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("No valid file path for malware scan.")
             Return
         End If
-        ' Pass the live PID (0 when the PE was opened from disk without a
-        ' running process behind it) so the scanner's process-context pass
-        ' can walk the ancestor chain and check for suspicious lineage.
-        Await ProcessActions.ScanMalwareAtPath(_peInfoPath, Me, _log, CurrentProcessId)
-    End Sub
-
-    Private Async Sub ScanForMalwareFromModule(sender As Object, e As EventArgs)
-        If Dgv2.CurrentRow Is Nothing Then Return
-        Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
-        If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
-            AppUtils.Log("No valid module path in selected row.")
-            Return
-        End If
-        ' Even when the "module" is a DLL loaded into the process rather
-        ' than the main image, the process context of interest is the
-        ' hosting process — so pass CurrentProcessId either way.
-        Await ProcessActions.ScanMalwareAtPath(modulePath, Me, _log, CurrentProcessId)
+        Await ProcessActions.ScanMalwareAtPath(path, Me, _log, CurrentProcessId)
     End Sub
 
     ' Opens the API hash resolver with this DLL preselected as the scope.
@@ -929,16 +957,17 @@ Public Class DisplayForm
         ProcessActions.ShowApiHashResolver(Me, modulePath, "", CurrentProcessId)
     End Sub
 
-    ' Invoked from the "PEInfo" context menu's "View Entropy / Sections Chart..."
-    ' item. Reuses the cached PeFileInfo (same one ViewPeInfo populated the grid
-    ' from) so opening the chart window doesn't re-parse the file.
+    ' Invoked from Module and PEInfo context menus for "View Entropy /
+    ' Sections Chart...". When called from PEInfo, GetOrParsePe returns the
+    ' cached parse populated by ViewPeInfo — the chart opens without
+    ' re-reading the file. From Module, it parses the module on disk.
     Private Async Sub ViewPeChartsFromPe(sender As Object, e As EventArgs)
-        If String.IsNullOrEmpty(_peInfoPath) Then
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
             AppUtils.Log("Invalid PE file.")
             Return
         End If
 
-        Dim path As String = _peInfoPath
         Me.Cursor = Cursors.WaitCursor
         Dim pe As PeInspector.PeFileInfo = Nothing
 
@@ -1043,21 +1072,11 @@ Public Class DisplayForm
         End If
     End Sub
 
-    Public Sub ViewAsHex(sender As Object, e As EventArgs)
-        If Dgv2.CurrentRow Is Nothing Then Return
-        Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
-
-        Dim f As New HexEditorForm With {
-            .StartPosition = FormStartPosition.Manual,
-            .Location = New Point(Me.Left + 60, Me.Top - 100)
-        }
-        f.Show()
-        f.LoadFile(modulePath)
-    End Sub
-
-    Public Sub ViewPeAsHex(sender As Object, e As EventArgs)
-        If String.IsNullOrEmpty(_peInfoPath) Then
-            AppUtils.Log("No PE file currently loaded.")
+    ' Shared hex-view for Module and PEInfo views.
+    Public Sub MenuAction_ViewAsHex(sender As Object, e As EventArgs)
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) Then
+            AppUtils.Log("No file path available for hex view.")
             Return
         End If
         Dim f As New HexEditorForm With {
@@ -1065,23 +1084,35 @@ Public Class DisplayForm
             .Location = New Point(Me.Left + 60, Me.Top - 100)
         }
         f.Show()
-        f.LoadFile(_peInfoPath)
+        f.LoadFile(path)
     End Sub
 
     ' Writes pe.FileBytes[Overlay.OverlayOffset .. end] to a user-picked file.
-    ' The context menu only shows this item when _cachedPe has an overlay,
-    ' but re-check here in case the cache was invalidated between menu build
-    ' and click.
+    ' Works from Module and PEInfo views: resolves the target path, parses
+    ' (or re-uses the cached parse), and only proceeds when an overlay is
+    ' actually present.
     Private Sub ExtractOverlayFromPe(sender As Object, e As EventArgs)
-        If _cachedPe Is Nothing OrElse _cachedPe.Overlay Is Nothing OrElse
-           Not _cachedPe.Overlay.HasOverlay Then
-            AppUtils.Log("Extract Overlay: currently loaded PE has no overlay.")
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("Extract Overlay: no valid PE file selected.")
             Return
         End If
 
-        Dim srcName As String = If(String.IsNullOrEmpty(_peInfoPath),
-                                    "overlay",
-                                    IO.Path.GetFileNameWithoutExtension(_peInfoPath))
+        Me.Cursor = Cursors.WaitCursor
+        Dim pe As PeInspector.PeFileInfo
+        Try
+            pe = GetOrParsePe(path)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If pe Is Nothing OrElse Not pe.IsValidPe OrElse
+           pe.Overlay Is Nothing OrElse Not pe.Overlay.HasOverlay Then
+            AppUtils.Log("Extract Overlay: selected PE has no overlay.")
+            Return
+        End If
+
+        Dim srcName As String = IO.Path.GetFileNameWithoutExtension(path)
         Using sfd As New SaveFileDialog() With {
             .Title = "Extract Overlay",
             .Filter = "Binary (*.bin)|*.bin|All Files (*.*)|*.*",
@@ -1092,10 +1123,10 @@ Public Class DisplayForm
         }
             If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
             Me.Cursor = Cursors.WaitCursor
-            Dim res = PeInspector.ExtractOverlayToFile(_cachedPe, sfd.FileName, AddressOf AppUtils.Log)
+            Dim res = PeInspector.ExtractOverlayToFile(pe, sfd.FileName, AddressOf AppUtils.Log)
             Me.Cursor = Cursors.Default
             If res.Success Then
-                AppUtils.Log($"Extracted {res.BytesWritten} overlay byte(s) from {_peInfoPath} → {sfd.FileName}")
+                AppUtils.Log($"Extracted {res.BytesWritten} overlay byte(s) from {path} → {sfd.FileName}")
             Else
                 AppUtils.Log($"Overlay extraction failed for {sfd.FileName} — see prior log entry for cause.")
             End If
@@ -1382,20 +1413,13 @@ Public Class DisplayForm
 
     End Function
 
-    Private Async Sub DisassembleDotTextFromPE(sender As Object, e As EventArgs)
-        Await DisassembleDotText(_peInfoPath)
-    End Sub
-
-    Private Async Sub DisassembleDotTextFromDgv(sender As Object, e As EventArgs)
-        If Dgv2.CurrentRow Is Nothing Then Return
-        Dim modulePath As String = Dgv2.CurrentRow.Cells(1).Value?.ToString()
-
-        If String.IsNullOrWhiteSpace(modulePath) Then
-            AppUtils.Log("No module path in selected row.")
+    Private Async Sub MenuAction_DisassembleDotText(sender As Object, e As EventArgs)
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) Then
+            AppUtils.Log("No file path available to disassemble.")
             Return
         End If
-
-        Await DisassembleDotText(modulePath)
+        Await DisassembleDotText(path)
     End Sub
 
     Private Async Function DisassembleDotText(modulePath As String) As Task
@@ -1521,7 +1545,8 @@ Public Class DisplayForm
     End Sub
 
     Private Async Sub ExResourcesFromPe(sender As Object, e As EventArgs)
-        If String.IsNullOrEmpty(_peInfoPath) Then
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
             AppUtils.Log("Invalid PE file.")
             Return
         End If
@@ -1539,7 +1564,7 @@ Public Class DisplayForm
 
             Try
                 Await Task.Run(Sub()
-                                   Dim pe = GetOrParsePe(_peInfoPath)
+                                   Dim pe = GetOrParsePe(path)
                                    If pe Is Nothing OrElse Not pe.IsValidPe Then Return
                                    fileCount = PeInspector.ExtractResourcesAdvanced(pe, selectedPath, _log)
                                End Sub)
@@ -6866,14 +6891,8 @@ Public Class DisplayForm
         ShowValuePreviewPopup($"MS Symbol Server Diff — {IO.Path.GetFileName(_peInfoPath)}", sb.ToString())
     End Sub
 
-    Private Sub PeInfoMenu_ViewCertChain(sender As Object, e As EventArgs)
-        ShowCertChainForPath(_peInfoPath)
-    End Sub
-
-    Private Sub ModuleMenu_ViewCertChain(sender As Object, e As EventArgs)
-        If Dgv2.CurrentRow Is Nothing Then Return
-        Dim modulePath = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
-        ShowCertChainForPath(modulePath)
+    Private Sub MenuAction_ViewCertChain(sender As Object, e As EventArgs)
+        ShowCertChainForPath(ResolveTargetPath())
     End Sub
 
     ' Shared cert-chain display path for both the PEInfo and Module views.

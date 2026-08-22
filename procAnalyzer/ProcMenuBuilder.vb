@@ -138,7 +138,7 @@ Friend Class ProcMenuBuilder
         Dim m As New ToolStripMenuItem("Modules && Memory")
         m.DropDownItems.Add("Open in Hex Editor", Nothing, AddressOf OnOpenInHexEditor)
         m.DropDownItems.Add("Open in Disassembler", Nothing, AddressOf OnOpenInDisassembler)
-        m.DropDownItems.Add("Dump Process (MiniDump)…", Nothing, AddressOf OnMiniDump)
+        m.DropDownItems.Add("Dump Process (MiniDump)", Nothing, AddressOf OnMiniDump)
         Return m
     End Function
 
