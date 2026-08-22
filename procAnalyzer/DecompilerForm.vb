@@ -11,6 +11,7 @@ Imports System.Text
 Imports System.Text.RegularExpressions
 Imports System.Threading
 Imports System.Threading.Tasks
+Imports ICSharpCode.BamlDecompiler
 Imports ICSharpCode.Decompiler
 Imports ICSharpCode.Decompiler.CSharp
 Imports ICSharpCode.Decompiler.Disassembler
@@ -67,6 +68,11 @@ Public Class DecompilerForm
     ' picks a different node so slow decompiles don't overwrite fresh
     ' results out of order.
     Private _pending As CancellationTokenSource
+
+    ' Lazily-built assembly resolver used by the BAML → XAML decompiler.
+    ' Kept as a field so we don't rebuild it per resource entry (which
+    ' would re-scan the GAC / probing path every time).
+    Private _bamlResolver As UniversalAssemblyResolver
 
     Private Const ModeCSharp As String = "C#"
     Private Const ModeIL As String = "IL"
@@ -128,10 +134,17 @@ Public Class DecompilerForm
         Me.Controls.Add(ts)
 
         ' ── Split ──────────────────────────────────────────────────────
+        ' SplitterDistance MUST be set after the container is realized —
+        ' setting it in the object initializer runs against the container's
+        ' 150-pixel default width, which silently clamps the value; the
+        ' real assignment happens in OnLoad below.  FixedPanel = Panel1
+        ' keeps the tree at its chosen width as the window resizes so new
+        ' horizontal space goes to the code pane, not the tree.
         _tsSplit = New SplitContainer() With {
             .Dock = DockStyle.Fill,
             .Orientation = Orientation.Vertical,
-            .SplitterDistance = 340
+            .FixedPanel = FixedPanel.Panel1,
+            .Panel1MinSize = 160
         }
         Me.Controls.Add(_tsSplit)
         _tsSplit.BringToFront()
@@ -214,6 +227,20 @@ Public Class DecompilerForm
 
         Me.KeyPreview = True
         AddHandler Me.FormClosed, AddressOf OnClosedHandler
+    End Sub
+
+    ' Set the splitter distance here, not in the constructor — the
+    ' SplitContainer has real bounds by the time OnLoad fires, so the
+    ' value isn't clamped against the 150-pixel construction-time
+    ' default.  ~22% of client width gives the tree ~260px on a
+    ' 1200-wide window and leaves the code pane the rest.
+    Protected Overrides Sub OnLoad(e As EventArgs)
+        MyBase.OnLoad(e)
+        Try
+            Dim target = CInt(Math.Max(200, _tsSplit.Width * 0.22))
+            _tsSplit.SplitterDistance = target
+        Catch
+        End Try
     End Sub
 
     ' Ctrl+F is caught form-wide (KeyPreview=True on the form isn't quite
@@ -859,8 +886,28 @@ Public Class DecompilerForm
         Return sb.ToString()
     End Function
 
-    Private Shared Function TryExtractResourceEntries(blob As Byte(), entryDir As String,
-                                                       sb As StringBuilder, ownerName As String) As Integer
+    ' Walk a .resources stream and write each entry to disk with a
+    ' type-labelled filename ("Image_logo.png", "Icon_appIcon.ico",
+    ' "String_greeting.txt", …), mirroring the naming pattern the Win32
+    ' resource extractor in PeInspector uses.
+    '
+    ' Two-path strategy:
+    '   1. For built-in resource types (String, byte[], Stream) the
+    '      IDictionaryEnumerator .Value works without invoking
+    '      BinaryFormatter — cheap, exact, done.
+    '   2. For user types like System.Drawing.Icon / Bitmap / Cursor
+    '      that .NET Framework serialized via BinaryFormatter, modern
+    '      .NET refuses to deserialize.  We fall back to
+    '      ResourceReader.GetResourceData(), which hands us the raw
+    '      serialized bytes without touching BinaryFormatter, and then
+    '      pull the embedded image payload out by hand — Icon/Bitmap/
+    '      Cursor all store their bytes as an inline byte[] whose
+    '      contents start with a recognizable file signature.
+    '
+    ' Any entry whose key ends in .baml gets an additional XAML file
+    ' written alongside via ICSharpCode.BamlDecompiler.
+    Private Function TryExtractResourceEntries(blob As Byte(), entryDir As String,
+                                                sb As StringBuilder, ownerName As String) As Integer
         Dim written = 0
         Try
             Directory.CreateDirectory(entryDir)
@@ -871,37 +918,99 @@ Public Class DecompilerForm
                         Dim key = TryCast(it.Key, String)
                         If String.IsNullOrEmpty(key) Then key = "entry_" & written
                         Dim safeKey = SanitizeFileName(key)
-                        Dim value = it.Value
 
-                        Dim ext = ".bin"
-                        Dim bytes As Byte() = Nothing
-                        If TypeOf value Is String Then
-                            bytes = Encoding.UTF8.GetBytes(DirectCast(value, String))
-                            ext = ".txt"
-                        ElseIf TypeOf value Is Byte() Then
-                            bytes = DirectCast(value, Byte())
-                            ext = ".bin"
-                        ElseIf TypeOf value Is MemoryStream Then
-                            bytes = DirectCast(value, MemoryStream).ToArray()
-                            ext = GuessExtension(bytes)
-                        ElseIf TypeOf value Is Stream Then
-                            Using tmp As New MemoryStream()
-                                DirectCast(value, Stream).CopyTo(tmp)
-                                bytes = tmp.ToArray()
-                            End Using
-                            ext = GuessExtension(bytes)
-                        Else
-                            ' Non-string, non-binary object (Icon, Bitmap, etc.)
-                            ' We can't safely serialize arbitrary CLR objects
-                            ' without a real deserializer, so just note it.
-                            sb.AppendLine($"           [{ownerName}] {key}  ({value?.GetType()?.FullName}) — not serialized")
-                            Continue While
+                        Dim payload As Byte() = Nothing
+                        Dim ext As String = ".bin"
+                        Dim label As String = "Data"
+                        Dim note As String = ""
+
+                        ' Path 1 — try .Value; safe for built-in types,
+                        ' throws (NotSupported / PlatformNotSupported) on
+                        ' BinaryFormatter-serialized user types.
+                        Dim value As Object = Nothing
+                        Dim valueOk As Boolean = True
+                        Try
+                            value = it.Value
+                        Catch
+                            valueOk = False
+                        End Try
+
+                        If valueOk Then
+                            If TypeOf value Is String Then
+                                payload = Encoding.UTF8.GetBytes(DirectCast(value, String))
+                                ext = ".txt" : label = "String"
+                            ElseIf TypeOf value Is Byte() Then
+                                payload = DirectCast(value, Byte())
+                                ext = GuessExtension(payload) : label = "Bytes"
+                            ElseIf TypeOf value Is MemoryStream Then
+                                payload = DirectCast(value, MemoryStream).ToArray()
+                                ext = GuessExtension(payload) : label = "Stream"
+                            ElseIf TypeOf value Is Stream Then
+                                Using tmp As New MemoryStream()
+                                    DirectCast(value, Stream).CopyTo(tmp)
+                                    payload = tmp.ToArray()
+                                End Using
+                                ext = GuessExtension(payload) : label = "Stream"
+                            Else
+                                valueOk = False   ' fall through to raw-data path
+                            End If
                         End If
 
-                        Dim dest = IO.Path.Combine(entryDir, safeKey & ext)
-                        File.WriteAllBytes(dest, bytes)
+                        ' Path 2 — raw serialized bytes.  Only reached
+                        ' for BinaryFormatter user types or oddities.
+                        If Not valueOk Then
+                            Dim resType As String = Nothing
+                            Dim resData As Byte() = Nothing
+                            Try
+                                rr.GetResourceData(key, resType, resData)
+                            Catch ex As Exception
+                                sb.AppendLine($"           [{ownerName}] {key}  — read failed: {ex.Message}")
+                                Continue While
+                            End Try
+
+                            Select Case True
+                                Case IsTypeName(resType, "System.Drawing.Icon")
+                                    payload = ExtractPayloadByMagic(resData, IcoMagic, IcoPngMagic)
+                                    ext = ".ico" : label = "Icon"
+                                Case IsTypeName(resType, "System.Drawing.Bitmap"),
+                                     IsTypeName(resType, "System.Drawing.Image")
+                                    payload = ExtractPayloadByMagic(resData, PngMagic, JpegMagic, BmpMagic, GifMagic, TiffLeMagic, TiffBeMagic)
+                                    ext = If(payload IsNot Nothing, GuessExtension(payload), ".bin")
+                                    label = "Image"
+                                Case IsTypeName(resType, "System.Windows.Forms.Cursor")
+                                    payload = ExtractPayloadByMagic(resData, CurMagic)
+                                    ext = ".cur" : label = "Cursor"
+                                Case Else
+                                    ' Fully unknown user type.  Dump the
+                                    ' raw serialized bytes so the operator
+                                    ' can post-process them, and record
+                                    ' what the type WAS in the report.
+                                    payload = resData
+                                    ext = ".serialized"
+                                    Dim typeShort = If(String.IsNullOrEmpty(resType), "Unknown", resType.Split(","c)(0))
+                                    label = "Object[" & typeShort & "]"
+                            End Select
+
+                            If payload Is Nothing Then
+                                sb.AppendLine($"           [{ownerName}] {label}: {key}  — could not extract image payload from serialized {resType}")
+                                Continue While
+                            End If
+                        End If
+
+                        Dim dest = IO.Path.Combine(entryDir, label & "_" & safeKey & ext)
+                        File.WriteAllBytes(dest, payload)
                         written += 1
-                        sb.AppendLine($"           [{ownerName}] {key}  →  {dest}  ({bytes.Length:N0} bytes)")
+                        sb.AppendLine($"           [{ownerName}] {label}: {key}  →  {IO.Path.GetFileName(dest)}  ({payload.Length:N0} bytes){note}")
+
+                        ' BAML → XAML.  WPF apps embed compiled XAML as
+                        ' .baml under {AssemblyName}.g.resources; ILSpy's
+                        ' BamlDecompiler turns those back into readable
+                        ' XAML.  Write the raw .baml plus a decompiled
+                        ' .xaml sibling when the conversion succeeds.
+                        If key.EndsWith(".baml", StringComparison.OrdinalIgnoreCase) Then
+                            Dim xamlWritten = TryBamlToXaml(payload, entryDir, safeKey, sb, ownerName, key)
+                            If xamlWritten Then written += 1
+                        End If
                     End While
                 End Using
             End Using
@@ -911,18 +1020,174 @@ Public Class DecompilerForm
         Return written
     End Function
 
-    ' File-signature sniffing.  Just enough to pick a sensible extension
-    ' for the common cases — PNG/JPEG/GIF/BMP/ICO/WAV/RIFF; anything
-    ' else falls back to .bin so at least the file opens somewhere.
+    ' Case-insensitive prefix match on an AssemblyQualifiedName so
+    ' "System.Drawing.Icon, System.Drawing, Version=..." matches
+    ' "System.Drawing.Icon".
+    Private Shared Function IsTypeName(assemblyQualifiedName As String, simpleName As String) As Boolean
+        If String.IsNullOrEmpty(assemblyQualifiedName) Then Return False
+        Return assemblyQualifiedName.StartsWith(simpleName & ",", StringComparison.Ordinal) OrElse
+               assemblyQualifiedName.Equals(simpleName, StringComparison.Ordinal)
+    End Function
+
+    ' File-signature constants — 2-8 byte magic sequences at file start.
+    Private Shared ReadOnly PngMagic As Byte() = {&H89, &H50, &H4E, &H47, &HD, &HA, &H1A, &HA}
+    Private Shared ReadOnly JpegMagic As Byte() = {&HFF, &HD8, &HFF}
+    Private Shared ReadOnly GifMagic As Byte() = {&H47, &H49, &H46, &H38}
+    Private Shared ReadOnly BmpMagic As Byte() = {&H42, &H4D}
+    Private Shared ReadOnly IcoMagic As Byte() = {&H0, &H0, &H1, &H0}
+    Private Shared ReadOnly CurMagic As Byte() = {&H0, &H0, &H2, &H0}
+    Private Shared ReadOnly IcoPngMagic As Byte() = PngMagic   ' modern .ico files may wrap PNG frames
+    Private Shared ReadOnly TiffLeMagic As Byte() = {&H49, &H49, &H2A, &H0}
+    Private Shared ReadOnly TiffBeMagic As Byte() = {&H4D, &H4D, &H0, &H2A}
+    Private Shared ReadOnly PdfMagic As Byte() = {&H25, &H50, &H44, &H46, &H2D}    ' "%PDF-"
+    Private Shared ReadOnly ZipMagic As Byte() = {&H50, &H4B, &H3, &H4}
+    Private Shared ReadOnly RiffMagic As Byte() = {&H52, &H49, &H46, &H46}          ' "RIFF"
+    Private Shared ReadOnly OggMagic As Byte() = {&H4F, &H67, &H67, &H53}           ' "OggS"
+    Private Shared ReadOnly FlacMagic As Byte() = {&H66, &H4C, &H61, &H43}          ' "fLaC"
+    Private Shared ReadOnly Id3Magic As Byte() = {&H49, &H44, &H33}                 ' "ID3" (MP3 with tag)
+    Private Shared ReadOnly DdsMagic As Byte() = {&H44, &H44, &H53, &H20}           ' "DDS "
+    Private Shared ReadOnly WoffMagic As Byte() = {&H77, &H4F, &H46, &H46}          ' "wOFF"
+    Private Shared ReadOnly Woff2Magic As Byte() = {&H77, &H4F, &H46, &H32}         ' "wOF2"
+    Private Shared ReadOnly XmlMagic As Byte() = {&H3C, &H3F, &H78, &H6D, &H6C}     ' "<?xml"
+
+    ' Locate the first occurrence of any of the given magic sequences in
+    ' `data`, then return the bytes from that offset to end-of-payload.
+    ' For BinaryFormatter-serialized Icon/Bitmap/Cursor entries, the
+    ' image bytes live as an inline byte[] near the end of the NRBF
+    ' stream; the trailing byte is the 0x0B "message end" marker and
+    ' gets trimmed so file readers don't choke on the extra byte.
+    Private Shared Function ExtractPayloadByMagic(data As Byte(), ParamArray magics()() As Byte) As Byte()
+        If data Is Nothing OrElse data.Length = 0 Then Return Nothing
+        For Each magic In magics
+            Dim idx = IndexOfBytes(data, magic)
+            If idx < 0 Then Continue For
+            Dim endPos = data.Length
+            If endPos > 0 AndAlso data(endPos - 1) = &HB Then endPos -= 1   ' NRBF MessageEnd
+            Dim length = endPos - idx
+            If length <= 0 Then Continue For
+            Dim result(length - 1) As Byte
+            Buffer.BlockCopy(data, idx, result, 0, length)
+            Return result
+        Next
+        Return Nothing
+    End Function
+
+    Private Shared Function IndexOfBytes(haystack As Byte(), needle As Byte()) As Integer
+        If haystack Is Nothing OrElse needle Is Nothing OrElse needle.Length = 0 Then Return -1
+        For i = 0 To haystack.Length - needle.Length
+            Dim match = True
+            For j = 0 To needle.Length - 1
+                If haystack(i + j) <> needle(j) Then
+                    match = False
+                    Exit For
+                End If
+            Next
+            If match Then Return i
+        Next
+        Return -1
+    End Function
+
+    Private Shared Function StartsWith(data As Byte(), signature As Byte()) As Boolean
+        If data Is Nothing OrElse data.Length < signature.Length Then Return False
+        For i = 0 To signature.Length - 1
+            If data(i) <> signature(i) Then Return False
+        Next
+        Return True
+    End Function
+
+    ' File-signature sniffing, extended to cover the common image / audio /
+    ' video / container / font / document formats you'll actually see in a
+    ' shipped .NET app.  Anything unrecognized falls back to .bin.
     Private Shared Function GuessExtension(bytes As Byte()) As String
         If bytes Is Nothing OrElse bytes.Length < 4 Then Return ".bin"
-        If bytes.Length >= 8 AndAlso bytes(0) = &H89 AndAlso bytes(1) = &H50 AndAlso bytes(2) = &H4E AndAlso bytes(3) = &H47 Then Return ".png"
-        If bytes(0) = &HFF AndAlso bytes(1) = &HD8 AndAlso bytes(2) = &HFF Then Return ".jpg"
-        If bytes(0) = &H47 AndAlso bytes(1) = &H49 AndAlso bytes(2) = &H46 Then Return ".gif"
-        If bytes(0) = &H42 AndAlso bytes(1) = &H4D Then Return ".bmp"
-        If bytes(0) = 0 AndAlso bytes(1) = 0 AndAlso bytes(2) = 1 AndAlso bytes(3) = 0 Then Return ".ico"
-        If bytes.Length >= 12 AndAlso bytes(0) = &H52 AndAlso bytes(1) = &H49 AndAlso bytes(2) = &H46 AndAlso bytes(3) = &H46 Then Return ".wav"
+
+        If StartsWith(bytes, PngMagic) Then Return ".png"
+        If StartsWith(bytes, JpegMagic) Then Return ".jpg"
+        If StartsWith(bytes, GifMagic) Then Return ".gif"
+        If StartsWith(bytes, BmpMagic) Then Return ".bmp"
+        If StartsWith(bytes, IcoMagic) Then Return ".ico"
+        If StartsWith(bytes, CurMagic) Then Return ".cur"
+        If StartsWith(bytes, TiffLeMagic) OrElse StartsWith(bytes, TiffBeMagic) Then Return ".tif"
+        If StartsWith(bytes, PdfMagic) Then Return ".pdf"
+        If StartsWith(bytes, ZipMagic) Then Return ".zip"
+        If StartsWith(bytes, DdsMagic) Then Return ".dds"
+        If StartsWith(bytes, WoffMagic) Then Return ".woff"
+        If StartsWith(bytes, Woff2Magic) Then Return ".woff2"
+        If StartsWith(bytes, OggMagic) Then Return ".ogg"
+        If StartsWith(bytes, FlacMagic) Then Return ".flac"
+        If StartsWith(bytes, Id3Magic) Then Return ".mp3"
+
+        ' RIFF container: WAV / WEBP / AVI live under this — the format
+        ' name sits at offset 8.
+        If bytes.Length >= 12 AndAlso StartsWith(bytes, RiffMagic) Then
+            Dim fmt = Encoding.ASCII.GetString(bytes, 8, 4)
+            Select Case fmt
+                Case "WAVE" : Return ".wav"
+                Case "WEBP" : Return ".webp"
+                Case "AVI " : Return ".avi"
+                Case Else : Return ".riff"
+            End Select
+        End If
+
+        ' MP4 / MOV / 3GP — the "ftyp" box sits at offset 4.
+        If bytes.Length >= 12 AndAlso bytes(4) = &H66 AndAlso bytes(5) = &H74 AndAlso bytes(6) = &H79 AndAlso bytes(7) = &H70 Then
+            Return ".mp4"
+        End If
+
+        ' XML / SVG — cheap text sniff.  SVG is XML with a root <svg;
+        ' anything else stays generic .xml.
+        If StartsWith(bytes, XmlMagic) Then
+            Dim preview = Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, 512))
+            If preview.IndexOf("<svg", StringComparison.OrdinalIgnoreCase) >= 0 Then Return ".svg"
+            Return ".xml"
+        End If
+
         Return ".bin"
+    End Function
+
+    ' ── BAML → XAML ────────────────────────────────────────────────────
+
+    ' Attempt to convert a BAML byte stream to a readable XAML document
+    ' via ICSharpCode.BamlDecompiler.  Failure is non-fatal — the raw
+    ' .baml is still on disk from the previous write, so a failed
+    ' conversion just means the operator has the compiled binary but
+    ' not the pretty text version.
+    Private Function TryBamlToXaml(bamlBytes As Byte(),
+                                    entryDir As String,
+                                    safeKey As String,
+                                    sb As StringBuilder,
+                                    ownerName As String,
+                                    key As String) As Boolean
+        Try
+            If _peFile Is Nothing Then Return False
+
+            If _bamlResolver Is Nothing Then
+                ' throwOnError:=False so a missing referenced assembly
+                ' downgrades to a warning instead of aborting; the BAML
+                ' decompiler can still produce useful output when it
+                ' can't resolve every type.
+                _bamlResolver = New UniversalAssemblyResolver(_asmPath, False, Nothing)
+            End If
+
+            Dim settings = New BamlDecompilerSettings() With {.ThrowOnAssemblyResolveErrors = False}
+            Dim decompiler = New XamlDecompiler(_peFile, _bamlResolver, settings)
+            Using ms As New MemoryStream(bamlBytes)
+                Dim result = decompiler.Decompile(ms)
+                If result Is Nothing OrElse result.Xaml Is Nothing Then Return False
+
+                Dim baseName = safeKey
+                If baseName.EndsWith(".baml", StringComparison.OrdinalIgnoreCase) Then
+                    baseName = baseName.Substring(0, baseName.Length - 5)
+                End If
+                Dim dest = IO.Path.Combine(entryDir, "Xaml_" & baseName & ".xaml")
+                result.Xaml.Save(dest)
+                sb.AppendLine($"           [{ownerName}] Xaml: {key}  →  {IO.Path.GetFileName(dest)}  (decompiled from BAML)")
+                Return True
+            End Using
+        Catch ex As Exception
+            sb.AppendLine($"           [{ownerName}] BAML → XAML failed for {key}: {ex.GetType().Name}: {ex.Message}")
+            Return False
+        End Try
     End Function
 
     ' ── String literal search ──────────────────────────────────────────
@@ -1069,6 +1334,7 @@ Public Class DecompilerForm
         End Try
         _peFile = Nothing
         _decompiler = Nothing
+        _bamlResolver = Nothing
     End Sub
 
     Private Enum NodeKind
