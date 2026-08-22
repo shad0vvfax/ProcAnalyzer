@@ -54,10 +54,25 @@ Public Module ClrRuntimeScanner
         End If
 
         Try
-            ' Passive attach — does not suspend the target.  ClrMD walks
-            ' the loader state via DAC in the target's memory; a suspend
-            ' isn't needed and would be visible to the target.
-            Using dt = DataTarget.AttachToProcess(pid, suspend:=False)
+            ' ClrMD refuses AttachToProcess when pid == our own PID (the
+            ' DAC would be walking loader / GC state that we're actively
+            ' mutating — inconsistent reads guaranteed).  The sanctioned
+            ' path is CreateSnapshotAndAttach, which takes a PSS
+            ' copy-on-write snapshot of our VA space and inspects that
+            ' frozen copy instead.  Also useful for cross-process when
+            ' the operator wants a stable view without suspending the
+            ' target — snapshots don't suspend, they clone.
+            Dim dt As DataTarget
+            If pid = Process.GetCurrentProcess().Id Then
+                dt = DataTarget.CreateSnapshotAndAttach(pid)
+            Else
+                ' Passive attach — does not suspend the target.  ClrMD
+                ' walks the loader state via DAC in the target's memory;
+                ' a suspend isn't needed and would be visible to the
+                ' target.
+                dt = DataTarget.AttachToProcess(pid, suspend:=False)
+            End If
+            Using dt
                 If dt.ClrVersions.Length = 0 Then
                     r.ErrorMessage = "No CLR loaded in target process (native-only or hasn't initialized runtime yet)."
                     Return r
@@ -120,11 +135,25 @@ Public Module ClrRuntimeScanner
                 Next
             End Using
         Catch ex As InvalidOperationException
-            ' ClrMD raises this for the classic bitness mismatch: an x64
-            ' host trying to attach to a WOW64 target (or vice versa).
-            ' The exception message is usually clear enough; wrap it so
-            ' the operator knows what happened.
-            r.ErrorMessage = $"ClrMD attach failed: {ex.Message}   (bitness mismatch? host is {If(IntPtr.Size = 8, "x64", "x86")})"
+            ' ClrMD raises InvalidOperationException for a handful of
+            ' distinct attach failures — the classic one is a bitness
+            ' mismatch (x64 host vs WOW64 target), but self-attach and
+            ' "no DAC available" surface the same way.  Only append the
+            ' bitness hint when the message actually looks like an
+            ' architecture problem; otherwise the raw message is clearer
+            ' on its own.
+            Dim msg = If(ex.Message, "")
+            Dim looksLikeBitness =
+                msg.IndexOf("wow64", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+                msg.IndexOf("architecture", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+                msg.IndexOf("bitness", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+                msg.IndexOf("x86", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+                msg.IndexOf("x64", StringComparison.OrdinalIgnoreCase) >= 0
+            If looksLikeBitness Then
+                r.ErrorMessage = $"ClrMD attach failed: {msg}   (host is {If(IntPtr.Size = 8, "x64", "x86")})"
+            Else
+                r.ErrorMessage = $"ClrMD attach failed: {msg}"
+            End If
         Catch ex As Exception
             r.ErrorMessage = $"Exception: {ex.GetType().Name}: {ex.Message}"
         End Try
