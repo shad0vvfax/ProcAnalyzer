@@ -138,6 +138,7 @@ Friend Class ProcMenuBuilder
         Dim m As New ToolStripMenuItem("Modules && Memory")
         m.DropDownItems.Add("Open in Hex Editor", Nothing, AddressOf OnOpenInHexEditor)
         m.DropDownItems.Add("Open in Disassembler", Nothing, AddressOf OnOpenInDisassembler)
+        m.DropDownItems.Add("Open in .NET Decompiler", Nothing, AddressOf OnOpenInDecompiler)
         m.DropDownItems.Add("Dump Process (MiniDump)", Nothing, AddressOf OnMiniDump)
         Return m
     End Function
@@ -399,6 +400,33 @@ Friend Class ProcMenuBuilder
             Return
         End If
         Await ProcessActions.ShowModuleDisassembly(path, Owner)
+    End Sub
+
+    ' Parallel to OnOpenInDisassembler but for managed images.  We probe
+    ' with ReadDotNetMetadata first to give a clean "not a CLR image"
+    ' message instead of the raw exception the decompiler would throw
+    ' after loading the PE.
+    Private Async Sub OnOpenInDecompiler(sender As Object, e As EventArgs)
+        Dim path As String = If(ExecutablePathProvider?.Invoke(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
+            AppUtils.Log("No executable path available for the selected process.")
+            Return
+        End If
+
+        Dim meta = Await Task.Run(Function() ModuleContextFeatures.ReadDotNetMetadata(path))
+        If meta Is Nothing OrElse Not meta.IsManaged Then
+            MessageBox.Show(Owner,
+                $"{IO.Path.GetFileName(path)} is not a managed .NET assembly.",
+                "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim f As New DecompilerForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Owner.Left + 60, Owner.Top - 100)
+        }
+        f.Show()
+        f.LoadAssembly(path)
     End Sub
 
     Private Sub OnMiniDump(sender As Object, e As EventArgs)

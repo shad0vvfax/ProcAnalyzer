@@ -332,6 +332,7 @@ Public Class DisplayForm
                 menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf MenuAction_ScanForMalware)
                 menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ResolveApiHashForModuleFromDgv)
                 menu.Items.Add("View .NET Metadata (if CLR)", Nothing, AddressOf ModuleMenu_ViewDotNetMetadata)
+                menu.Items.Add("Decompile (.NET)", Nothing, AddressOf ModuleMenu_DecompileNet)
                 menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf MenuAction_ViewCertChain)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Extract Resources", Nothing, AddressOf ExResourcesFromPe)
@@ -6854,6 +6855,42 @@ Public Class DisplayForm
             Next
         End If
         ShowValuePreviewPopup($".NET Metadata — {IO.Path.GetFileName(path)}", sb.ToString())
+    End Sub
+
+    ' Opens the .NET Decompiler on the currently-selected module.  Uses
+    ' ReadDotNetMetadata as a cheap "is this even a CLR image?" gate so
+    ' we don't spin up ICSharpCode.Decompiler against pure-native DLLs
+    ' (which would surface an unhelpful "no metadata" error deep in the
+    ' load path).
+    Private Async Sub ModuleMenu_DecompileNet(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("[-] Module path unavailable or file missing.")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim meta As ModuleContextFeatures.DotNetMetadata = Nothing
+        Try
+            meta = Await Task.Run(Function() ModuleContextFeatures.ReadDotNetMetadata(path))
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If meta Is Nothing OrElse Not meta.IsManaged Then
+            MessageBox.Show(Me,
+                $"{IO.Path.GetFileName(path)} is not a managed .NET assembly.",
+                "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim f As New DecompilerForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadAssembly(path)
     End Sub
 
     ' =========================================================================

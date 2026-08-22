@@ -44,6 +44,7 @@ Partial Class MainAppForm
         ToolStripButtonHexView = New ToolStripMenuItem()
         ToolStripMenuItemDiffFiles = New ToolStripMenuItem()
         ToolStripButtonDis = New ToolStripMenuItem()
+        ToolStripMenuItemDecompiler = New ToolStripMenuItem()
         ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
         ToolStripMenuItemBatchScan = New ToolStripMenuItem()
         ToolStripMenuItemJsonToHtml = New ToolStripMenuItem()
@@ -194,7 +195,7 @@ Partial Class MainAppForm
         ' ToolStripDropDownButtonMore
         ' 
         ToolStripDropDownButtonMore.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripButtonHexView, ToolStripMenuItemDiffFiles, ToolStripButtonDis, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml, ToolStripMenuItemObjectNamespace, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
+        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripButtonHexView, ToolStripMenuItemDiffFiles, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml, ToolStripMenuItemObjectNamespace, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
         ToolStripDropDownButtonMore.Image = CType(resources.GetObject("ToolStripDropDownButtonMore.Image"), Image)
         ToolStripDropDownButtonMore.ImageTransparentColor = Color.Magenta
         ToolStripDropDownButtonMore.Name = "ToolStripDropDownButtonMore"
@@ -224,7 +225,13 @@ Partial Class MainAppForm
         ToolStripButtonDis.Name = "ToolStripButtonDis"
         ToolStripButtonDis.Size = New Size(349, 34)
         ToolStripButtonDis.Text = "Disassembler"
-        ' 
+        '
+        ' ToolStripMenuItemDecompiler
+        '
+        ToolStripMenuItemDecompiler.Name = "ToolStripMenuItemDecompiler"
+        ToolStripMenuItemDecompiler.Size = New Size(349, 34)
+        ToolStripMenuItemDecompiler.Text = "Decompiler (.NET)"
+        '
         ' ToolStripMenuItemPktMonCapture
         ' 
         ToolStripMenuItemPktMonCapture.Name = "ToolStripMenuItemPktMonCapture"
@@ -430,4 +437,5 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripButtonLaunch As ToolStripButton
     Friend WithEvents ToolStripButtonHexView As ToolStripMenuItem
     Friend WithEvents ToolStripButtonDis As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemDecompiler As ToolStripMenuItem
 End Class

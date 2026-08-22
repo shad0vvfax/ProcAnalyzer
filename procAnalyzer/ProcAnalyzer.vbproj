@@ -31,6 +31,7 @@
 
   <ItemGroup>
     <PackageReference Include="Iced" Version="1.21.0" />
+    <PackageReference Include="ICSharpCode.Decompiler" Version="11.0.0.9375" />
     <PackageReference Include="Microsoft.Diagnostics.Runtime" Version="4.0.732401" />
     <PackageReference Include="WinForms.DataVisualization" Version="1.10.2" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.11" />
@@ -121,6 +122,7 @@
     <Compile Include="ProcessMonitorForm.vb" />
     <Compile Include="ProcessTreeForm.vb" />
     <Compile Include="ObjectNamespaceForm.vb" />
+    <Compile Include="DecompilerForm.vb" />
     <Compile Include="ProcessModuleSnapshot.vb" />
     <Compile Include="PebLdrWalker.vb" />
     <Compile Include="AmsiEtwPatchScanner.vb" />
