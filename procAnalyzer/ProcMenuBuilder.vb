@@ -139,6 +139,7 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Open in Hex Editor", Nothing, AddressOf OnOpenInHexEditor)
         m.DropDownItems.Add("Open in Disassembler", Nothing, AddressOf OnOpenInDisassembler)
         m.DropDownItems.Add("Open in .NET Decompiler", Nothing, AddressOf OnOpenInDecompiler)
+        m.DropDownItems.Add("Open in Native Decompiler (Reko)", Nothing, AddressOf OnOpenInNativeDecompiler)
         m.DropDownItems.Add("Dump Process (MiniDump)", Nothing, AddressOf OnMiniDump)
         Return m
     End Function
@@ -427,6 +428,39 @@ Friend Class ProcMenuBuilder
         }
         f.Show()
         f.LoadAssembly(path)
+    End Sub
+
+    ' Native-side counterpart of OnOpenInDecompiler.  The .NET version
+    ' probes ReadDotNetMetadata and bails when the image isn't managed;
+    ' here we invert the check — if the file IS managed we warn and
+    ' point the user at the .NET decompiler, since Reko can technically
+    ' load CLR PEs but the output is close to useless (native
+    ' instructions synthesised from IL rather than the C# the user
+    ' probably wants).
+    Private Async Sub OnOpenInNativeDecompiler(sender As Object, e As EventArgs)
+        Dim path As String = If(ExecutablePathProvider?.Invoke(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
+            AppUtils.Log("No executable path available for the selected process.")
+            Return
+        End If
+
+        Dim meta = Await Task.Run(Function() ModuleContextFeatures.ReadDotNetMetadata(path))
+        If meta IsNot Nothing AndAlso meta.IsManaged Then
+            Dim ans = MessageBox.Show(Owner,
+                $"{IO.Path.GetFileName(path)} is a managed .NET assembly." & Environment.NewLine &
+                "The .NET decompiler will give much better output than Reko for this file." & Environment.NewLine &
+                Environment.NewLine &
+                "Open in the native decompiler anyway?",
+                "Native Decompiler", MessageBoxButtons.YesNo, MessageBoxIcon.Question)
+            If ans <> DialogResult.Yes Then Return
+        End If
+
+        Dim f As New NativeDecompilerForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Owner.Left + 60, Owner.Top - 100)
+        }
+        f.Show()
+        f.LoadBinary(path)
     End Sub
 
     Private Sub OnMiniDump(sender As Object, e As EventArgs)

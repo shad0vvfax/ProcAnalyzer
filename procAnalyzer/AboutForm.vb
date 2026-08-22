@@ -21,6 +21,65 @@ Public Class AboutForm
 "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE " &
 "SOFTWARE."
 
+    ' GPL-2.0-or-later — Reko is licensed under this and is linked
+    ' into ProcAnalyzer in-process, which propagates GPL-2.0-or-later
+    ' to the combined ProcAnalyzer binary under GPL section 2.  The
+    ' user's own source may be under any GPL-compatible license
+    ' (typically MIT) but the compiled distribution as shipped must be
+    ' offered under GPL-2.0-or-later.  Only the first ~1 KB of the
+    ' license preamble is reproduced here for brevity — the full text
+    ' is available at https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+    ' and is what governs the redistribution.
+    Private Const Gpl2LicenseText As String =
+"                    GNU GENERAL PUBLIC LICENSE" & vbCrLf &
+"                       Version 2, June 1991" & vbCrLf & vbCrLf &
+" Copyright (C) 1989, 1991 Free Software Foundation, Inc." & vbCrLf &
+" 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA" & vbCrLf &
+" Everyone is permitted to copy and distribute verbatim copies of this" & vbCrLf &
+" license document, but changing it is not allowed." & vbCrLf & vbCrLf &
+"                            Preamble" & vbCrLf & vbCrLf &
+"  The licenses for most software are designed to take away your freedom" & vbCrLf &
+"to share and change it.  By contrast, the GNU General Public License is" & vbCrLf &
+"intended to guarantee your freedom to share and change free software" & vbCrLf &
+"--to make sure the software is free for all its users.  This General" & vbCrLf &
+"Public License applies to most of the Free Software Foundation's" & vbCrLf &
+"software and to any other program whose authors commit to using it." & vbCrLf & vbCrLf &
+"  When we speak of free software, we are referring to freedom, not" & vbCrLf &
+"price.  Our General Public Licenses are designed to make sure that you" & vbCrLf &
+"have the freedom to distribute copies of free software (and charge for" & vbCrLf &
+"this service if you wish), that you receive source code or can get it" & vbCrLf &
+"if you want it, that you can change the software or use pieces of it" & vbCrLf &
+"in new free programs; and that you know you can do these things." & vbCrLf & vbCrLf &
+"  [Full license text: https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt]" & vbCrLf &
+"  [SPDX: GPL-2.0-or-later]" & vbCrLf & vbCrLf &
+"THIS PROGRAM IS DISTRIBUTED IN THE HOPE THAT IT WILL BE USEFUL, BUT" & vbCrLf &
+"WITHOUT ANY WARRANTY; without even the implied warranty of" & vbCrLf &
+"MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the" & vbCrLf &
+"GNU General Public License for more details." & vbCrLf & vbCrLf &
+"You should have received a copy of the GNU General Public License" & vbCrLf &
+"along with this program; if not, write to the Free Software Foundation," & vbCrLf &
+"Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA."
+
+    ' HPND (Historical Permission Notice and Disclaimer) — the license
+    ' Neil Hodgson uses for Scintilla itself.  Not to be confused with
+    ' MIT — HPND has a distinct clause about advertising and a slightly
+    ' looser notice-retention requirement.
+    Private Const HpndLicenseText As String =
+"Copyright 1998-present by Neil Hodgson <neilh@scintilla.org>" & vbCrLf & vbCrLf &
+"All Rights Reserved" & vbCrLf & vbCrLf &
+"Permission to use, copy, modify, and distribute this software and its" & vbCrLf &
+"documentation for any purpose and without fee is hereby granted," & vbCrLf &
+"provided that the above copyright notice appear in all copies and that" & vbCrLf &
+"both that copyright notice and this permission notice appear in" & vbCrLf &
+"supporting documentation." & vbCrLf & vbCrLf &
+"NEIL HODGSON DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE," & vbCrLf &
+"INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS, IN NO" & vbCrLf &
+"EVENT SHALL NEIL HODGSON BE LIABLE FOR ANY SPECIAL, INDIRECT OR" & vbCrLf &
+"CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF" & vbCrLf &
+"USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR" & vbCrLf &
+"OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR" & vbCrLf &
+"PERFORMANCE OF THIS SOFTWARE."
+
     Private Const Bsd2LicenseText As String =
 "Redistribution and use in source and binary forms, with or without " &
 "modification, are permitted provided that the following conditions are met:" & vbCrLf & vbCrLf &
@@ -168,6 +227,49 @@ Public Class AboutForm
         sb.AppendLine("License texts are reproduced in full below.")
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("COMBINED-WORK LICENSE NOTICE")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("ProcAnalyzer links the Reko decompiler (GPL-2.0-or-later) into its")
+        sb.AppendLine("own process.  Under the terms of the GNU General Public License,")
+        sb.AppendLine("this makes the ProcAnalyzer binary as distributed a combined work")
+        sb.AppendLine("that must itself be offered under GPL-2.0-or-later.  Recipients of")
+        sb.AppendLine("the binary have the right to receive the complete corresponding")
+        sb.AppendLine("source under the same terms.")
+        sb.AppendLine()
+        sb.AppendLine("Individual source files authored for ProcAnalyzer may carry their")
+        sb.AppendLine("own permissive license (e.g. MIT) in addition to being GPL-")
+        sb.AppendLine("compatible; the combined binary distribution is nonetheless GPL.")
+        sb.AppendLine()
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("Reko decompiler — https://github.com/uxmal/reko")
+        sb.AppendLine("Version: 0.12.4 (via NuGet package Reko.Decompiler.Runtime)")
+        sb.AppendLine("Copyright (C) 1999-present John Källén and Reko contributors")
+        sb.AppendLine("License: GNU General Public License v2.0 or later (GPL-2.0-or-later)")
+        sb.AppendLine("Used by the Native Decompiler view to lift native PE / ELF / Mach-O")
+        sb.AppendLine("binaries to pseudo-C.  Reko is the reason the combined ProcAnalyzer")
+        sb.AppendLine("binary is distributed under GPL-2.0-or-later.")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine()
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("Scintilla5.NET — https://github.com/desjarlais/Scintilla.NET")
+        sb.AppendLine("Version: 7.0.0")
+        sb.AppendLine("Copyright (c) 2017-present desjarlais / VPKSoft / Jacob Slusser")
+        sb.AppendLine("License: MIT")
+        sb.AppendLine("Managed WinForms wrapper around the Scintilla editing component.")
+        sb.AppendLine("Used by the Decompiler code panes (.NET and Native) to display")
+        sb.AppendLine("many-MB pseudo-code without the WinForms TextBox freeze issue, and")
+        sb.AppendLine("to provide C syntax highlighting, folding, and line numbering.")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine()
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("Scintilla — https://www.scintilla.org/")
+        sb.AppendLine("(Native library, bundled as runtimes\<rid>\native\Scintilla.dll and")
+        sb.AppendLine(" Lexilla.dll — pulled in transitively by the Scintilla5.NET package)")
+        sb.AppendLine("Copyright 1998-present by Neil Hodgson <neilh@scintilla.org>")
+        sb.AppendLine("License: Historical Permission Notice and Disclaimer (HPND)")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine()
+        sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("Iced — https://github.com/icedland/iced")
         sb.AppendLine("Version: 1.21.0")
         sb.AppendLine("Copyright (C) 2018-present iced project and contributors")
@@ -231,6 +333,16 @@ Public Class AboutForm
         sb.AppendLine("BSD 2-Clause License")
         sb.AppendLine()
         sb.AppendLine(Bsd2LicenseText)
+        sb.AppendLine()
+        sb.AppendLine()
+        sb.AppendLine("GNU General Public License, version 2 (GPL-2.0-or-later)")
+        sb.AppendLine()
+        sb.AppendLine(Gpl2LicenseText)
+        sb.AppendLine()
+        sb.AppendLine()
+        sb.AppendLine("Historical Permission Notice and Disclaimer (HPND)")
+        sb.AppendLine()
+        sb.AppendLine(HpndLicenseText)
 
         Return sb.ToString()
     End Function

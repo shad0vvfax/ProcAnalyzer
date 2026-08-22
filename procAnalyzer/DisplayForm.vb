@@ -333,6 +333,7 @@ Public Class DisplayForm
                 menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ResolveApiHashForModuleFromDgv)
                 menu.Items.Add("View .NET Metadata (if CLR)", Nothing, AddressOf ModuleMenu_ViewDotNetMetadata)
                 menu.Items.Add("Decompile (.NET)", Nothing, AddressOf ModuleMenu_DecompileNet)
+                menu.Items.Add("Decompile (native, Reko)", Nothing, AddressOf ModuleMenu_DecompileNative)
                 menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf MenuAction_ViewCertChain)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Extract Resources", Nothing, AddressOf ExResourcesFromPe)
@@ -6891,6 +6892,46 @@ Public Class DisplayForm
         }
         f.Show()
         f.LoadAssembly(path)
+    End Sub
+
+    ' Native counterpart of ModuleMenu_DecompileNet.  Inverted metadata
+    ' check: if the file *is* managed, warn the user the .NET decompiler
+    ' will give better results and let them proceed if they still want
+    ' native output (Reko can technically load a CLR PE — it just
+    ' produces synthesized native from IL rather than the C# they
+    ' probably want).
+    Private Async Sub ModuleMenu_DecompileNative(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+            AppUtils.Log("[-] Module path unavailable or file missing.")
+            Return
+        End If
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim meta As ModuleContextFeatures.DotNetMetadata = Nothing
+        Try
+            meta = Await Task.Run(Function() ModuleContextFeatures.ReadDotNetMetadata(path))
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If meta IsNot Nothing AndAlso meta.IsManaged Then
+            Dim ans = MessageBox.Show(Me,
+                $"{IO.Path.GetFileName(path)} is a managed .NET assembly." & Environment.NewLine &
+                "The .NET decompiler will give much better output than Reko for this file." & Environment.NewLine &
+                Environment.NewLine &
+                "Open in the native decompiler anyway?",
+                "Native Decompiler", MessageBoxButtons.YesNo, MessageBoxIcon.Question)
+            If ans <> DialogResult.Yes Then Return
+        End If
+
+        Dim f As New NativeDecompilerForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadBinary(path)
     End Sub
 
     ' =========================================================================

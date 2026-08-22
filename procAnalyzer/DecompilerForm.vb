@@ -40,7 +40,7 @@ Public Class DecompilerForm
 
     Private ReadOnly _tree As TreeView
     Private ReadOnly _treeMenu As ContextMenuStrip
-    Private ReadOnly _txt As TextBox
+    Private ReadOnly _txt As ScintillaNET.Scintilla
     Private ReadOnly _tsOpen As ToolStripButton
     Private ReadOnly _tsWhole As ToolStripButton
     Private ReadOnly _tsSave As ToolStripButton
@@ -106,21 +106,9 @@ Public Class DecompilerForm
     ' tabs matches ~every IDE default and keeps the code readable.
     Private Const IndentSpaces As String = "    "
 
-    ' User32 scroll-reset — Windows TextBox has no managed API for
-    ' "scroll to the top-left corner".  SelectionStart = 0 +
-    ' ScrollToCaret handles the vertical axis; only WM_HSCROLL/SB_LEFT
-    ' pulls the horizontal scrollbar back to zero.  Without this, a
-    ' short line at the top of the newly-loaded type stays hidden off
-    ' to the left because the horizontal offset was inherited from
-    ' whatever the last type looked like.
-    Private Const WM_HSCROLL As Integer = &H114
-    Private Const WM_VSCROLL As Integer = &H115
-    Private Const SB_LEFT As Integer = 6
-    Private Const SB_TOP As Integer = 6
-
-    <DllImport("user32.dll", CharSet:=CharSet.Auto)>
-    Private Shared Function SendMessage(hWnd As IntPtr, msg As Integer, wParam As IntPtr, lParam As IntPtr) As IntPtr
-    End Function
+    ' Scintilla handles both axes cleanly on Text assignment — no need
+    ' for the WM_HSCROLL/WM_VSCROLL SB_LEFT/SB_TOP dance the old
+    ' Win32 EDIT control required.
 
     Public Sub New()
         Me.Text = "Decompiler"
@@ -238,16 +226,7 @@ Public Class DecompilerForm
         AddHandler _searchClose.Click, Sub(s, e) HideSearchBar()
         AddHandler _searchBox.KeyDown, AddressOf OnSearchKeyDown
 
-        _txt = New TextBox() With {
-            .Dock = DockStyle.Fill,
-            .Multiline = True,
-            .ReadOnly = True,
-            .ScrollBars = ScrollBars.Both,
-            .WordWrap = False,
-            .Font = New Font("Consolas", 9.5!),
-            .BackColor = Color.White,
-            .HideSelection = False
-        }
+        _txt = CodeEditor.Create()
         _tsSplit.Panel2.Controls.Add(_txt)
         _tsSplit.Panel2.Controls.Add(_searchPanel)
 
@@ -272,7 +251,11 @@ Public Class DecompilerForm
     Protected Overrides Sub OnLoad(e As EventArgs)
         MyBase.OnLoad(e)
         Try
-            Dim target = CInt(Math.Max(200, _tsSplit.Width * 0.22))
+            ' Match NativeDecompilerForm's tree width so both decompiler
+            ' windows feel like the same tool.  ~33% keeps generic-
+            ' arity type names like "Dictionary<TKey, TValue>" from
+            ' getting truncated in the tree.
+            Dim target = CInt(Math.Max(320, _tsSplit.Width * 0.33))
             _tsSplit.SplitterDistance = target
         Catch
         End Try
@@ -323,32 +306,11 @@ Public Class DecompilerForm
             _searchStatus.Text = ""
             Return
         End If
-        Dim haystack = _txt.Text
-        Dim cmp = StringComparison.OrdinalIgnoreCase
-        Dim start As Integer
-        Dim idx As Integer
-
-        If forward Then
-            start = _txt.SelectionStart + Math.Max(1, _txt.SelectionLength)
-            If start >= haystack.Length Then start = 0
-            idx = haystack.IndexOf(needle, start, cmp)
-            If idx < 0 AndAlso start > 0 Then idx = haystack.IndexOf(needle, 0, cmp)
+        If CodeEditor.FindNext(_txt, needle, forward) Then
+            _searchStatus.Text = ""
         Else
-            start = _txt.SelectionStart - 1
-            If start < 0 Then start = haystack.Length - 1
-            idx = haystack.LastIndexOf(needle, start, cmp)
-            If idx < 0 AndAlso start < haystack.Length - 1 Then idx = haystack.LastIndexOf(needle, haystack.Length - 1, cmp)
-        End If
-
-        If idx < 0 Then
             _searchStatus.Text = "Not found"
-            Return
         End If
-
-        _searchStatus.Text = ""
-        _txt.SelectionStart = idx
-        _txt.SelectionLength = needle.Length
-        _txt.ScrollToCaret()
     End Sub
 
     ' Public entry point so callers elsewhere in the app (e.g. a right-click
@@ -622,14 +584,7 @@ Public Class DecompilerForm
     ' TextBox's built-in 8-char tab stops push nested code far off to
     ' the right; every real IDE does the same normalization.
     Private Sub SetPaneText(text As String)
-        If text Is Nothing Then text = ""
-        _txt.Text = text.Replace(vbTab, IndentSpaces)
-        _txt.SelectionStart = 0
-        _txt.SelectionLength = 0
-        If _txt.IsHandleCreated Then
-            SendMessage(_txt.Handle, WM_HSCROLL, New IntPtr(SB_LEFT), IntPtr.Zero)
-            SendMessage(_txt.Handle, WM_VSCROLL, New IntPtr(SB_TOP), IntPtr.Zero)
-        End If
+        CodeEditor.SetText(_txt, If(text, "").Replace(vbTab, IndentSpaces))
     End Sub
 
     Private Function DecompileCSharp(name As FullTypeName, token As CancellationToken) As String
