@@ -129,12 +129,12 @@ Public Class DecompilerForm
 
         ' ── Toolbar ────────────────────────────────────────────────────
         Dim ts As New ToolStrip() With {.GripStyle = ToolStripGripStyle.Hidden}
-        _tsOpen = New ToolStripButton("Open Assembly...")
+        _tsOpen = New ToolStripButton("Open Assembly")
         _tsWhole = New ToolStripButton("Decompile Whole Module") With {.Enabled = False}
-        _tsSave = New ToolStripButton("Save Output...") With {.Enabled = False}
-        _tsFindStrings = New ToolStripButton("Find Strings...") With {.Enabled = False}
+        _tsSave = New ToolStripButton("Save Output") With {.Enabled = False}
+        _tsFindStrings = New ToolStripButton("Find Strings") With {.Enabled = False}
         _tsRefs = New ToolStripButton("References") With {.Enabled = False}
-        _tsExtractRes = New ToolStripButton("Extract Resources...") With {.Enabled = False}
+        _tsExtractRes = New ToolStripButton("Extract Resources") With {.Enabled = False}
         _tsMode = New ToolStripComboBox() With {.DropDownStyle = ComboBoxStyle.DropDownList, .Width = 100}
         _tsMode.Items.AddRange(New Object() {ModeCSharp, ModeIL, ModeMetadata})
         _tsMode.SelectedIndex = 0
@@ -193,7 +193,7 @@ Public Class DecompilerForm
 
         _treeMenu = New ContextMenuStrip()
         _treeMenu.Items.Add("Copy Full Name", Nothing, AddressOf OnTreeCopyName)
-        _treeMenu.Items.Add("Save Type As...", Nothing, AddressOf OnTreeSaveType)
+        _treeMenu.Items.Add("Save Type As", Nothing, AddressOf OnTreeSaveType)
         AddHandler _treeMenu.Opening, AddressOf OnTreeMenuOpening
         _tree.ContextMenuStrip = _treeMenu
 
@@ -838,7 +838,7 @@ Public Class DecompilerForm
         Dim payload = TryCast(_tree.SelectedNode?.Tag, NodePayload)
         Dim isType = (payload IsNot Nothing AndAlso payload.Kind = NodeKind.Type)
         _treeMenu.Items(0).Enabled = isType     ' Copy Full Name
-        _treeMenu.Items(1).Enabled = isType     ' Save Type As...
+        _treeMenu.Items(1).Enabled = isType     ' Save Type As
     End Sub
 
     Private Sub OnTreeCopyName(sender As Object, e As EventArgs)
@@ -852,7 +852,7 @@ Public Class DecompilerForm
         End Try
     End Sub
 
-    ' "Save Type As..." decompiles the currently-selected type in the
+    ' "Save Type As" decompiles the currently-selected type in the
     ' current view mode and writes it to a file the user picks.  Kept
     ' independent of the pane's current contents so the user doesn't
     ' have to load the type into the pane first.

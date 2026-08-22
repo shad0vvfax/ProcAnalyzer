@@ -376,14 +376,12 @@ Public Class MainAppForm
         bKoc.UseVisualStyleBackColor = False
         bKoc.BackColor = _kocOffColor
 
-        ' Extend the More... dropdown with the system-wide analysis
-        ' tools.  Inserting from code rather than editing the Designer
-        ' file so the ordering stays visible next to the click handlers
-        ' below and future additions don't require touching two files.
-        Dim moreIdx = ToolStripDropDownButtonMore.DropDownItems.IndexOf(ToolStripMenuItemJsonToHtml)
-        If moreIdx < 0 Then moreIdx = ToolStripDropDownButtonMore.DropDownItems.Count - 1
-
-        Dim sep As New ToolStripSeparator()
+        ' Build the four dynamically-added items (system-wide analysis
+        ' views) here as locals, then hand them plus the Designer-bound
+        ' items to BuildMoreMenuStructure below.  Keeping the click
+        ' handlers inline preserves the "one place to edit per item"
+        ' property; the Designer-bound items still route through their
+        ' Handles-clause click handlers further down this file.
         Dim miDrivers = New ToolStripMenuItem("Loaded Drivers")
         AddHandler miDrivers.Click, Sub()
                                         Dim f As New LoadedDriversForm() With {
@@ -417,14 +415,69 @@ Public Class MainAppForm
                                     f.Show()
                                 End Sub
 
-        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 1, sep)
-        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 2, miDrivers)
-        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 3, miAutoruns)
-        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 4, miHijack)
-        ToolStripDropDownButtonMore.DropDownItems.Insert(moreIdx + 5, miEtw)
+        BuildMoreMenuStructure(miDrivers, miAutoruns, miHijack, miEtw)
 
         LogToolchainStatus()
 
+    End Sub
+
+    ' Categorise the More dropdown into submenus.  The flat menu was
+    ' getting too long to scan.  We reuse the same ToolStripMenuItem
+    ' instances the Designer already declares (so Handles-clause click
+    ' handlers keep working — an item's parent changes, but its click
+    ' event source is the item itself) and the four dynamically-added
+    ' system-view items from Form_Load.  About stays at the top level
+    ' since it's the one item every user hunts for by muscle memory.
+    Private Sub BuildMoreMenuStructure(miDrivers As ToolStripMenuItem,
+                                        miAutoruns As ToolStripMenuItem,
+                                        miHijack As ToolStripMenuItem,
+                                        miEtw As ToolStripMenuItem)
+        Dim more = ToolStripDropDownButtonMore.DropDownItems
+        more.Clear()
+
+        Dim fileTools As New ToolStripMenuItem("File Tools")
+        fileTools.DropDownItems.AddRange(New ToolStripItem() {
+            ToolStripButtonHexView,
+            ToolStripButtonDis,
+            ToolStripMenuItemDecompiler,
+            ToolStripMenuItemDiffFiles
+        })
+
+        Dim utilities As New ToolStripMenuItem("Utilities")
+        utilities.DropDownItems.AddRange(New ToolStripItem() {
+            ToolStripMenuItemApiHash,
+            ToolStripMenuItemObjectNamespace
+        })
+
+        Dim bulk As New ToolStripMenuItem("Bulk && Reports")
+        bulk.DropDownItems.AddRange(New ToolStripItem() {
+            ToolStripMenuItemBatchScan,
+            ToolStripMenuItemPktMonCapture,
+            ToolStripMenuItemJsonToHtml
+        })
+
+        Dim systemViews As New ToolStripMenuItem("System-Wide Views")
+        systemViews.DropDownItems.AddRange(New ToolStripItem() {
+            miDrivers, miAutoruns, miHijack, miEtw
+        })
+
+        Dim settings As New ToolStripMenuItem("App Settings")
+        settings.DropDownItems.AddRange(New ToolStripItem() {
+            ToolStripMenuItemReloadYaraRules,
+            ToolStripMenuItemYaraDebug,
+            ToolStripMenuItemClrSymbols,
+            ToolStripButtonAsAdmin
+        })
+
+        more.AddRange(New ToolStripItem() {
+            fileTools,
+            utilities,
+            bulk,
+            systemViews,
+            settings,
+            New ToolStripSeparator(),
+            ToolStripMenuItemAbout
+        })
     End Sub
 
     ' Windows SDK is required for phnt-based struct decoding and for the
