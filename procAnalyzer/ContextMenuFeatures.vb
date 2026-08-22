@@ -1084,14 +1084,36 @@ Public Module TokenContextFeatures
 
     ' Duplicates the target process's token, then launches the operator-
     ' chosen executable with that token as the primary token — the "run
-    ' this program AS user X" flow.  We prefer CreateProcessWithTokenW
-    ' (only needs SeImpersonatePrivilege) and fall back to nothing —
-    ' CreateProcessAsUser needs SeAssignPrimaryTokenPrivilege which is
-    ' rarely present outside of session 0 services.
+    ' this program AS user X" flow.
+    '
+    ' Two spawn paths, mirroring SandboxLauncher:
+    '   1. CreateProcessAsUserW  — primary path; needs SeAssignPrimaryTokenPrivilege.
+    '   2. CreateProcessWithTokenW — fallback; only needs SeImpersonatePrivilege
+    '      which admins have by default (though it's disabled and has to be enabled first).
+    '
+    ' Both privileges are enabled on OUR OWN process token before the spawn call, so
+    ' an elevated ProcAnalyzer with admin-by-default doesn't get access-denied at
+    ' the last step just because the privilege is present-but-disabled.
+    '
+    ' Command line is ALWAYS built into a StringBuilder — passing NULL for
+    ' lpCommandLine when lpApplicationName is set is documented as allowed but
+    ' several combinations return ERROR_INVALID_PARAMETER (87) in practice.
+    ' lpDesktop is left NULL so the child inherits our desktop; hard-coding
+    ' "winsta0\default" fails when the caller doesn't have explicit access to
+    ' that desktop path.
     Public Function ImpersonateAndSpawn(sourcePid As Integer,
                                         exePath As String,
                                         Optional cmdLine As String = "",
                                         Optional debugAction As Action(Of String) = Nothing) As String
+        If String.IsNullOrEmpty(exePath) Then Return "Executable path is empty."
+
+        ' Best-effort enable the two privileges the spawn needs.  Failure
+        ' here isn't fatal — the target call reports the real reason if
+        ' we're missing something.
+        EnablePrivilegeSelf("SeAssignPrimaryTokenPrivilege")
+        EnablePrivilegeSelf("SeImpersonatePrivilege")
+        EnablePrivilegeSelf("SeIncreaseQuotaPrivilege")
+
         Dim hProc = OpenProcess(&H1000UI, False, CUInt(sourcePid))
         If hProc = IntPtr.Zero Then Return $"OpenProcess failed (err {Marshal.GetLastWin32Error()})."
         Try
@@ -1107,12 +1129,34 @@ Public Module TokenContextFeatures
                 Try
                     Dim si As New STARTUPINFO()
                     si.cb = CUInt(Marshal.SizeOf(Of STARTUPINFO)())
-                    si.lpDesktop = "winsta0\default"
                     Dim pi As PROCESS_INFORMATION
-                    Dim cmd = If(String.IsNullOrEmpty(cmdLine), Nothing, New StringBuilder(cmdLine))
-                    Dim ok = CreateProcessWithTokenW(dup, 0, exePath, cmd, 0, IntPtr.Zero, Nothing, si, pi)
+
+                    ' Always build a real, modifiable command-line buffer.
+                    ' If the caller only gave us an exe path, use it as the
+                    ' command line too (CreateProcessAsUser then treats
+                    ' argv[0] as the exe name for the child).
+                    Dim cmdText As String = If(String.IsNullOrWhiteSpace(cmdLine), $"""{exePath}""", cmdLine)
+                    Dim cmdBuf As New StringBuilder(cmdText)
+
+                    ' Try CreateProcessAsUserW first — needs SeAssignPrimaryTokenPrivilege.
+                    Dim ok = CreateProcessAsUserW(dup, exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero,
+                                                  False, 0UI, IntPtr.Zero, Nothing, si, pi)
+                    Dim asUserErr = Marshal.GetLastWin32Error()
                     If Not ok Then
-                        Return $"CreateProcessWithTokenW failed (err {Marshal.GetLastWin32Error()}). Requires SeImpersonatePrivilege."
+                        ' Fresh buffer for the fallback — the previous call
+                        ' may have written into ours.
+                        cmdBuf = New StringBuilder(cmdText)
+                        ok = CreateProcessWithTokenW(dup, 0, exePath, cmdBuf, 0UI, IntPtr.Zero, Nothing, si, pi)
+                        Dim withTokenErr = Marshal.GetLastWin32Error()
+                        If Not ok Then
+                            Return $"Spawn failed — CreateProcessAsUser err {asUserErr}, " &
+                                   $"CreateProcessWithToken err {withTokenErr}.  " &
+                                   "Needs SeAssignPrimaryTokenPrivilege or SeImpersonatePrivilege " &
+                                   "(elevate ProcAnalyzer if not already)."
+                        End If
+                        AppUtils.DebugLog($"[Impersonate] Spawned via CreateProcessWithTokenW: PID {pi.dwProcessId}", debugAction)
+                    Else
+                        AppUtils.DebugLog($"[Impersonate] Spawned via CreateProcessAsUserW: PID {pi.dwProcessId}", debugAction)
                     End If
                     If pi.hThread <> IntPtr.Zero Then CloseHandle(pi.hThread)
                     If pi.hProcess <> IntPtr.Zero Then CloseHandle(pi.hProcess)
@@ -1126,6 +1170,64 @@ Public Module TokenContextFeatures
         Finally
             CloseHandle(hProc)
         End Try
+    End Function
+
+    ' Best-effort AdjustTokenPrivileges against our own process token.  Silent
+    ' on failure; the caller is responsible for reporting the real error if
+    ' the downstream API can't do without a privilege we couldn't enable.
+    Private Sub EnablePrivilegeSelf(name As String)
+        Dim hCur = GetCurrentProcessImp()
+        Dim hTok As IntPtr = IntPtr.Zero
+        If Not OpenProcessToken(hCur, TOKEN_ADJUST_PRIVILEGES Or TOKEN_QUERY, hTok) Then Return
+        Try
+            Dim luid As Long
+            If Not LookupPrivilegeValueW(Nothing, name, luid) Then Return
+            Dim tp As New TOKEN_PRIVILEGES_ONE()
+            tp.PrivilegeCount = 1
+            tp.Luid = luid
+            tp.Attributes = &H2UI   ' SE_PRIVILEGE_ENABLED
+            AdjustTokenPrivileges(hTok, False, tp, 0UI, IntPtr.Zero, IntPtr.Zero)
+        Finally
+            CloseHandle(hTok)
+        End Try
+    End Sub
+
+    Private Const TOKEN_ADJUST_PRIVILEGES As UInteger = &H20UI
+
+    <StructLayout(LayoutKind.Sequential, Pack:=4)>
+    Private Structure TOKEN_PRIVILEGES_ONE
+        Public PrivilegeCount As UInteger
+        Public Luid As Long
+        Public Attributes As UInteger
+    End Structure
+
+    <DllImport("advapi32.dll", SetLastError:=True, CharSet:=CharSet.Unicode)>
+    Private Function LookupPrivilegeValueW(lpSystemName As String, lpName As String, ByRef lpLuid As Long) As Boolean
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True)>
+    Private Function AdjustTokenPrivileges(TokenHandle As IntPtr, DisableAllPrivileges As Boolean,
+                                            ByRef NewState As TOKEN_PRIVILEGES_ONE,
+                                            BufferLength As UInteger, PreviousState As IntPtr,
+                                            ReturnLength As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="GetCurrentProcess")>
+    Private Function GetCurrentProcessImp() As IntPtr
+    End Function
+
+    <DllImport("advapi32.dll", SetLastError:=True, CharSet:=CharSet.Unicode, EntryPoint:="CreateProcessAsUserW")>
+    Private Function CreateProcessAsUserW(hToken As IntPtr,
+                                          lpApplicationName As String,
+                                          lpCommandLine As StringBuilder,
+                                          lpProcessAttributes As IntPtr,
+                                          lpThreadAttributes As IntPtr,
+                                          bInheritHandles As Boolean,
+                                          dwCreationFlags As UInteger,
+                                          lpEnvironment As IntPtr,
+                                          lpCurrentDirectory As String,
+                                          ByRef lpStartupInfo As STARTUPINFO,
+                                          ByRef lpProcessInformation As PROCESS_INFORMATION) As Boolean
     End Function
 
     Private Function IsTokenElevated(hToken As IntPtr) As Boolean

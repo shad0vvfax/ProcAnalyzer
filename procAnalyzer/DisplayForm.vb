@@ -313,6 +313,7 @@ Public Class DisplayForm
                 menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf ScanForMalwareFromModule)
                 menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ResolveApiHashForModuleFromDgv)
                 menu.Items.Add("View .NET Metadata (if CLR)", Nothing, AddressOf ModuleMenu_ViewDotNetMetadata)
+                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf ModuleMenu_ViewCertChain)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Eject DLL", Nothing, AddressOf EjectDllFromDgv)
 
@@ -6856,20 +6857,33 @@ Public Class DisplayForm
     End Sub
 
     Private Sub PeInfoMenu_ViewCertChain(sender As Object, e As EventArgs)
-        If String.IsNullOrWhiteSpace(_peInfoPath) OrElse Not IO.File.Exists(_peInfoPath) Then
-            AppUtils.Log("[-] No PE currently loaded.")
+        ShowCertChainForPath(_peInfoPath)
+    End Sub
+
+    Private Sub ModuleMenu_ViewCertChain(sender As Object, e As EventArgs)
+        If Dgv2.CurrentRow Is Nothing Then Return
+        Dim modulePath = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
+        ShowCertChainForPath(modulePath)
+    End Sub
+
+    ' Shared cert-chain display path for both the PEInfo and Module views.
+    ' Same X509Chain output either way — the only difference is which PE
+    ' path the caller pulled from their current view.
+    Private Sub ShowCertChainForPath(pePath As String)
+        If String.IsNullOrWhiteSpace(pePath) OrElse Not IO.File.Exists(pePath) Then
+            AppUtils.Log("[-] No PE path available or file missing.")
             Return
         End If
         Me.Cursor = Cursors.WaitCursor
         Dim r As PeInfoContextFeatures.CertChainResult = Nothing
         Try
-            r = PeInfoContextFeatures.BuildCertChain(_peInfoPath, revocationOnline:=False)
+            r = PeInfoContextFeatures.BuildCertChain(pePath, revocationOnline:=False)
         Finally
             Me.Cursor = Cursors.Default
         End Try
 
         Dim sb As New Text.StringBuilder()
-        sb.AppendLine($"File   : {_peInfoPath}")
+        sb.AppendLine($"File   : {pePath}")
         If Not String.IsNullOrEmpty(r.ErrorMessage) Then
             sb.AppendLine($"(Error: {r.ErrorMessage})")
         Else
@@ -6891,7 +6905,7 @@ Public Class DisplayForm
                 sb.AppendLine()
             Next
         End If
-        ShowValuePreviewPopup($"Code-Signing Chain — {IO.Path.GetFileName(_peInfoPath)}", sb.ToString())
+        ShowValuePreviewPopup($"Code-Signing Chain — {IO.Path.GetFileName(pePath)}", sb.ToString())
     End Sub
 
     ' =========================================================================
