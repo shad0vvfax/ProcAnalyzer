@@ -26,6 +26,11 @@ Public Class DebuggerForm
     Private WithEvents BtnDetach As Button
     Private WithEvents BtnSetBp As Button
     Private WithEvents BtnUnpacker As Button
+    ' Anti-anti-debug toggle.  Checked BEFORE the session's initial attach
+    ' breakpoint is the only case that takes effect — the loop arms
+    ' AntiAntiDebug at first stop and then latches _aadArmed, so toggling
+    ' later is essentially a display-only reminder for next time.
+    Private WithEvents ChkAad As CheckBox
 
     Private TxtLog As Scintilla      ' event log — appended in order
     Private TxtRegs As TextBox       ' register snapshot on stop
@@ -136,8 +141,23 @@ Public Class DebuggerForm
         ' this session's DebugSession to be attached to make sense.
         ' Enabled only after the initial attach breakpoint fires.
         BtnUnpacker = New Button() With {.Text = "Unpacker…", .Left = 596, .Top = 6, .Width = 100, .Height = 28, .Enabled = False}
+        ' AAD is a pre-attach preference — flip it on before the target's
+        ' initial breakpoint fires and it kicks in.  Enabled from the start
+        ' (unlike the action buttons) so the user can arm it during the
+        ' brief window between constructor and first stop.
+        ChkAad = New CheckBox() With {
+            .Text = "Anti-Anti-Debug", .Left = 706, .Top = 10, .Width = 140, .Height = 24,
+            .Checked = False
+        }
+        AddHandler ChkAad.CheckedChanged,
+            Sub()
+                If _session IsNot Nothing Then _session.AntiAntiDebugEnabled = ChkAad.Checked
+            End Sub
+        ' Push initial state into the session so an early tick before the
+        ' user touches the checkbox reflects the (unchecked) default.
+        _session.AntiAntiDebugEnabled = ChkAad.Checked
 
-        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnDetach, BtnSetBp, BtnUnpacker})
+        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnDetach, BtnSetBp, BtnUnpacker, ChkAad})
 
         ' ── Outer top/bottom split ───────────────────────────────────────────
         ' Orientation.Horizontal = a horizontal splitter bar = panels stacked

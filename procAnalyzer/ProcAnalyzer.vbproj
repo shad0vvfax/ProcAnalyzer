@@ -64,6 +64,7 @@
     <Compile Include="DebugStringCaptureForm.vb" />
     <Compile Include="BreakpointManager.vb" />
     <Compile Include="HardwareBreakpointManager.vb" />
+    <Compile Include="AntiAntiDebug.vb" />
     <Compile Include="DebugSession.vb" />
     <Compile Include="DebuggerForm.vb" />
     <Compile Include="HexEditorForm.Designer.vb">

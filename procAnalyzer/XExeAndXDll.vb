@@ -5571,6 +5571,38 @@ Public Module XExeAndXDll
     ' which the debug loop catches to implement step-into.  On WoW64 targets
     ' the flag lives in the 32-bit CONTEXT block reached via Wow64Get/Set.
     ' Returns "" on success or an error string suitable for logging.
+    ' Rewrites RDX (x64) on the given thread.  x64-only — the WoW64 stdcall
+    ' equivalent passes the class arg on the stack ([esp+8]), so 32-bit
+    ' callers should patch memory instead.  Used by the AntiAntiDebug
+    ' NtSetInformationThread hook to swap ThreadHideFromDebugger (0x11) for
+    ' ThreadBasicInformation (0x00) before the syscall actually runs, so a
+    ' packer trying to go dark to the debugger silently no-ops.
+    Public Function SetThreadRdx(threadId As UInteger, processId As Integer, value As ULong) As String
+        If IsRemoteProcess32Bit(processId) Then Return "SetThreadRdx: not supported on WoW64 targets"
+        Dim hThread As IntPtr = OpenThread(
+            THREAD_GET_CONTEXT Or THREAD_SET_CONTEXT, False, threadId)
+        If hThread = IntPtr.Zero Then Return $"OpenThread failed (err {Marshal.GetLastWin32Error()})"
+        Try
+            Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CONTEXT64_SIZE + 16)
+            Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+            Try
+                For i As Integer = 0 To CONTEXT64_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                ' CONTEXT_INTEGER is enough — we only touch RDX, not control regs
+                ' or segments.  Reading with FULL / writing with INTEGER also
+                ' works, but INTEGER-only skips FP save/restore for a small win.
+                Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(&H100002UI))
+                If Not GetThreadContext(hThread, aligned) Then Return $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Marshal.WriteInt64(aligned, CTX_RDX_OFF, CLng(value))
+                If Not SetThreadContext(hThread, aligned) Then Return $"SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+            Finally
+                Marshal.FreeHGlobal(rawBuf)
+            End Try
+            Return ""
+        Finally
+            CloseHandle(hThread)
+        End Try
+    End Function
+
     Public Function SetThreadTrapFlag(threadId As UInteger, processId As Integer) As String
         Dim is32 As Boolean = IsRemoteProcess32Bit(processId)
         Dim hThread As IntPtr = OpenThread(

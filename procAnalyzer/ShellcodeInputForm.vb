@@ -169,7 +169,7 @@ Public Class ShellcodeInputForm
             .Font = New Drawing.Font(Me.Font, Drawing.FontStyle.Bold),
             .Padding = New Padding(2, 2, 0, 0)
         }
-        TxtDisasm = CodeEditor.CreateAsmView()
+        TxtDisasm = CodeEditor.CreateAsmView(darkTheme:=True)
         split.Panel2.Controls.Add(TxtDisasm)
         split.Panel2.Controls.Add(lblDisasm)
 

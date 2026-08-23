@@ -107,6 +107,15 @@ Public Class DebugSession
         End Get
     End Property
 
+    ' Anti-anti-debug: user-toggled from DebuggerForm.  When true, the loop
+    ' arms AntiAntiDebug at the initial attach breakpoint — that's the first
+    ' moment ntdll is loaded (so ntdll!NtQueryInformationProcess resolves)
+    ' AND the target hasn't executed its own code yet (so PEB flags haven't
+    ' been observed).  Idempotent — flipping this after attach only takes
+    ' effect on the next attach; not a runtime kill switch.
+    Public Property AntiAntiDebugEnabled As Boolean = False
+    Private _aadArmed As Boolean = False
+
     Public Sub SetGuardPageReArmRange(baseAddr As IntPtr, endAddrExclusive As IntPtr)
         Threading.Interlocked.Exchange(_reArmBase, baseAddr.ToInt64())
         Threading.Interlocked.Exchange(_reArmEnd, endAddrExclusive.ToInt64())
@@ -855,7 +864,45 @@ Public Class DebugSession
                                 ' and so the next execution (via TF single-step) runs
                                 ' the restored original byte.
                                 XExeAndXDll.AdjustThreadRip(evtTid, CInt(Pid), -1L)
-                                _pendingBpResume.Add(evtTid)
+                                ' One-shot BPs auto-clear inside OnBreakpointHit and
+                                ' don't need the re-arm dance — the original byte is
+                                ' back and stays back.  For persistent BPs the loop
+                                ' needs to single-step through the restored insn
+                                ' then re-write the 0xCC, which _pendingBpResume
+                                ' funnels into the Continue/StepInto path.
+                                If Not ourBp.OneShot Then _pendingBpResume.Add(evtTid)
+                            End If
+                        End If
+
+                        ' ── SW-BP silent-handler path ────────────────────────
+                        ' For BPs armed by tooling (AntiAntiDebug's NtQIP /
+                        ' NtSetInformationThread hooks are the canonical callers)
+                        ' that want to inspect state at a hot address without
+                        ' surfacing a UI stop.  Handler returns True to suppress
+                        ' the stop entirely; the re-arm cycle still runs — the
+                        ' 0xCC is back after TF single-step so subsequent hits
+                        ' behave normally.  Handler returning False falls through
+                        ' to normal handling and the stop reaches the UI, which
+                        ' is the useful failure mode for a broken handler.
+                        If ourBp IsNot Nothing AndAlso ourBp.SilentHandler IsNot Nothing Then
+                            Dim handled As Boolean = False
+                            Try
+                                handled = ourBp.SilentHandler.Invoke(ourBp, _hProcess, evtTid)
+                            Catch ex As Exception
+                                RaiseEvent EventLogged($"[BP-HANDLER] handler for '{ourBp.Label}' threw: {ex.Message}")
+                            End Try
+                            If handled Then
+                                ' Persistent BPs need TF now so the target
+                                ' single-steps through the restored instruction
+                                ' and OnSingleStep re-writes the 0xCC.  One-shot
+                                ' BPs don't (nothing to re-arm), and setting TF
+                                ' would waste an extra SINGLE_STEP round-trip.
+                                If _pendingBpResume.Contains(evtTid) Then
+                                    SetTrapFlag(evtTid)
+                                    _pendingBpResume.Remove(evtTid)
+                                End If
+                                continueStatus = DBG_CONTINUE
+                                Exit Select
                             End If
                         End If
 
@@ -868,6 +915,22 @@ Public Class DebugSession
                             .IsAttachBreakpoint = (exCode = EXCEPTION_BREAKPOINT AndAlso Not _attachBreakpointSeen AndAlso ourBp Is Nothing)
                         }
                         If snap.IsAttachBreakpoint Then _attachBreakpointSeen = True
+
+                        ' First-stop AAD arm.  Fires exactly once, at the initial
+                        ' attach breakpoint — ntdll is loaded (so NtQIP resolves
+                        ' by name), the target hasn't run its own code yet (so
+                        ' PEB.BeingDebugged etc. haven't been observed), and
+                        ' _bpMgr / _hwBpMgr are both live.  Any log lines from
+                        ' AntiAntiDebug.Arm land ahead of the "Stopped" event
+                        ' below so the user sees the setup in-order.
+                        If AntiAntiDebugEnabled AndAlso Not _aadArmed AndAlso snap.IsAttachBreakpoint Then
+                            Try
+                                AntiAntiDebug.Arm(Me, AddressOf SymDiagLog)
+                            Catch ex As Exception
+                                RaiseEvent EventLogged($"[AAD] Arm threw: {ex.Message}")
+                            End Try
+                            _aadArmed = True
+                        End If
 
                         Dim label As String = DescribeException(exCode)
                         Dim bpTag As String = If(ourBp IsNot Nothing, $"  [BP {If(String.IsNullOrEmpty(ourBp.Label), "user", ourBp.Label)}]", "")

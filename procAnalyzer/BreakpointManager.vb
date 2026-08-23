@@ -67,6 +67,18 @@ Public Class BreakpointManager
         ' Temp BPs (one-shot) auto-clear on first hit.  Used by step-over so
         ' the CALL's return address doesn't linger as a permanent BP.
         Public Property OneShot As Boolean = False
+        ' Silent inspection hook.  DebugSession invokes it with
+        ' (Breakpoint, hProcess, tid) immediately after OnBreakpointHit
+        ' rolled RIP back and restored the original byte.  Return True to
+        ' suppress the UI stop entirely — the loop will still run the same
+        ' TF single-step + re-arm dance as a normal Continue, but never
+        ' raises StateChanged(Stopped).  Return False (or Nothing) to fall
+        ' through to normal handling and surface the stop.
+        '
+        ' Semantics deliberately mirror HardwareBreakpointManager.HwBreakpoint.
+        ' SilentHandler so AAD / Unpacker hooks can move between the SW and
+        ' HW BP paths without rewriting the handler.
+        Public Property SilentHandler As Func(Of Breakpoint, IntPtr, UInteger, Boolean)
     End Class
 
     Private ReadOnly _hProcess As IntPtr
@@ -97,7 +109,10 @@ Public Class BreakpointManager
     ' Sets a BP.  On success returns "" and the address is guaranteed to be
     ' patched with 0xCC.  On any read/write/protect failure returns an error
     ' string; no state change is committed.
-    Public Function [Set](addr As IntPtr, Optional label As String = "", Optional oneShot As Boolean = False) As String
+    Public Function [Set](addr As IntPtr,
+                          Optional label As String = "",
+                          Optional oneShot As Boolean = False,
+                          Optional silentHandler As Func(Of Breakpoint, IntPtr, UInteger, Boolean) = Nothing) As String
         SyncLock _bps
             If _bps.ContainsKey(addr.ToInt64()) Then
                 ' Already set — just update the label and re-enable.  Don't
@@ -107,6 +122,9 @@ Public Class BreakpointManager
                 existing.Enabled = True
                 If Not String.IsNullOrEmpty(label) Then existing.Label = label
                 If oneShot Then existing.OneShot = True
+                ' Only replace SilentHandler when the caller provided one —
+                ' Nothing means "leave the existing hook alone", not "clear it".
+                If silentHandler IsNot Nothing Then existing.SilentHandler = silentHandler
                 Dim writeErr = WriteBytesUnprotected(addr, {&HCCUS})
                 Return writeErr
             End If
@@ -125,7 +143,8 @@ Public Class BreakpointManager
                 .OriginalByte = readBuf(0),
                 .Enabled = True,
                 .Label = If(label, ""),
-                .OneShot = oneShot
+                .OneShot = oneShot,
+                .SilentHandler = silentHandler
             }
             Return ""
         End SyncLock
