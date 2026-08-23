@@ -5219,6 +5219,29 @@ Public Module PeInspector
         Return _icedFormatterFormat
     End Function
 
+    ' Picks the section a native disassembler should read as "the code".  Prefers
+    ' the conventional ".text" name; when it's absent (UPX renames to UPX0/UPX1,
+    ' some linkers use CODE, packed/protected binaries invent their own names)
+    ' falls back to the section containing AddressOfEntryPoint, then to the first
+    ' section with IMAGE_SCN_MEM_EXECUTE.  Returns Nothing when no executable
+    ' section exists at all.  Callers that want the literal ".text" bytes should
+    ' skip this helper and pass ".text" to DisassembleSection directly.
+    Public Function PickCodeSectionName(pe As PeFileInfo) As String
+        If pe Is Nothing OrElse pe.Sections Is Nothing OrElse pe.Sections.Count = 0 Then Return Nothing
+
+        Dim dotText = pe.Sections.FirstOrDefault(Function(s) s.Name.TrimEnd(ChrW(0)).Equals(".text", StringComparison.OrdinalIgnoreCase))
+        If dotText IsNot Nothing Then Return ".text"
+
+        Dim epSec = pe.FindSectionForRva(pe.OptionalHeader.AddressOfEntryPoint)
+        If epSec IsNot Nothing Then Return epSec.Name.TrimEnd(ChrW(0))
+
+        Const IMAGE_SCN_MEM_EXECUTE As UInteger = &H20000000UI
+        Dim exeSec = pe.Sections.FirstOrDefault(Function(s) (s.Characteristics And IMAGE_SCN_MEM_EXECUTE) <> 0UI)
+        If exeSec IsNot Nothing Then Return exeSec.Name.TrimEnd(ChrW(0))
+
+        Return Nothing
+    End Function
+
     Public Function DisassembleSection(
                         pe As PeFileInfo,
                         sectionName As String,
@@ -6523,10 +6546,6 @@ Public Module PeInspector
             Return candidates
         End If
 
-        Dim textSection = pe.Sections.FirstOrDefault(
-        Function(s) s.Name IsNot Nothing AndAlso
-                    s.Name.TrimEnd(ChrW(0)).Equals(".text", StringComparison.OrdinalIgnoreCase))
-
         Dim TryAddCandidate As Action(Of ULong) =
         Sub(rva As ULong)
             If candidates.Count >= maxCandidateCount Then Exit Sub
@@ -6570,10 +6589,17 @@ Public Module PeInspector
             Next
         End If
 
-        ' 4) Heuristic scan of .text to discover internal call targets
+        ' 4) Heuristic scan of the primary code section to discover internal call
+        ' targets.  Uses PickCodeSectionName so packed/renamed binaries (UPX etc.)
+        ' still get scanned via their entry-point section instead of silently
+        ' skipping this seed source.
         If scanTextForCalls AndAlso candidates.Count < maxCandidateCount Then
 
-            Dim textInstrs = DisassembleSection(pe, ".text", maxTextInstructions, debugAction)
+            Dim codeSectionName As String = PickCodeSectionName(pe)
+            Dim textInstrs As List(Of DisassembledInstruction) =
+                If(codeSectionName Is Nothing,
+                   New List(Of DisassembledInstruction)(),
+                   DisassembleSection(pe, codeSectionName, maxTextInstructions, debugAction))
 
             For Each di In textInstrs
                 If di Is Nothing Then Continue For

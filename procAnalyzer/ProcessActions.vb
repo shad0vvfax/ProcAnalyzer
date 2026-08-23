@@ -778,62 +778,88 @@ Friend Module ProcessActions
         Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
         Dim graph As PeInspector.ModuleCallGraph = Nothing
         Dim packer As PeInspector.PackerDetectionResult = Nothing
+        Dim failReason As String = Nothing
+        Dim pickedSectionName As String = ".text"
 
         Try
             Await Task.Run(Sub()
-                               If pe Is Nothing Then
-                                   pe = PeInspector.ParsePe(modulePath)
-                               End If
-                               If pe Is Nothing OrElse Not pe.IsValidPe Then
-                                   Throw New Exception("Could not parse PE.")
-                               End If
-
-                               ' .NET assemblies: most of .text is IL / metadata, not native code.
-                               ' Flag it so garbled disassembly outside the tiny native entry stub
-                               ' reads as expected, not a decode bug.
-                               If pe.IsDotNet Then
-                                   AppUtils.Log($"Note: {IO.Path.GetFileName(modulePath)} is a .NET managed assembly — most of .text is IL/metadata, not native code. Garbled disassembly outside the small native entry stub is expected, not a decode bug.")
-                               End If
-
-                               ' Same entropy/heuristic engine as PE Info uses.  Surfacing packer
-                               ' status right at the disassembly entry point means confusing output
-                               ' on a packed binary gets flagged where the user sees it.
                                Try
-                                   packer = PeInspector.DetectPacker(pe)
-                                   If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
-                                       AppUtils.Log($"Warning: {IO.Path.GetFileName(modulePath)} looks packed/protected ({packer.PackerName}, confidence {packer.Confidence}%) — disassembly of .text may be unreliable.")
-                                       For Each reason In packer.Reasons
-                                           AppUtils.Log($"  - {reason}")
-                                       Next
+                                   If pe Is Nothing Then
+                                       pe = PeInspector.ParsePe(modulePath)
                                    End If
-                               Catch
-                                   packer = Nothing
+                                   If pe Is Nothing OrElse Not pe.IsValidPe Then
+                                       failReason = "Could not parse PE."
+                                       Return
+                                   End If
+
+                                   ' .NET assemblies: most of .text is IL / metadata, not native code.
+                                   ' Flag it so garbled disassembly outside the tiny native entry stub
+                                   ' reads as expected, not a decode bug.
+                                   If pe.IsDotNet Then
+                                       AppUtils.Log($"Note: {IO.Path.GetFileName(modulePath)} is a .NET managed assembly — most of .text is IL/metadata, not native code. Garbled disassembly outside the small native entry stub is expected, not a decode bug.")
+                                   End If
+
+                                   ' Same entropy/heuristic engine as PE Info uses.  Surfacing packer
+                                   ' status right at the disassembly entry point means confusing output
+                                   ' on a packed binary gets flagged where the user sees it.
+                                   Try
+                                       packer = PeInspector.DetectPacker(pe)
+                                       If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
+                                           AppUtils.Log($"Warning: {IO.Path.GetFileName(modulePath)} looks packed/protected ({packer.PackerName}, confidence {packer.Confidence}%) — disassembly of .text may be unreliable.")
+                                           For Each reason In packer.Reasons
+                                               AppUtils.Log($"  - {reason}")
+                                           Next
+                                       End If
+                                   Catch
+                                       packer = Nothing
+                                   End Try
+
+                                   Dim sectionName As String = PeInspector.PickCodeSectionName(pe)
+                                   If sectionName Is Nothing Then
+                                       failReason = "No executable section found in this PE."
+                                       Return
+                                   End If
+                                   If Not sectionName.Equals(".text", StringComparison.OrdinalIgnoreCase) Then
+                                       AppUtils.Log($"Note: '.text' not present — disassembling '{sectionName}' (contains entry point / marked executable) instead.")
+                                   End If
+
+                                   instrs = PeInspector.DisassembleSection(pe, sectionName, -1, AddressOf AppUtils.Log)
+                                   pickedSectionName = sectionName
+
+                                   If instrs Is Nothing OrElse instrs.Count = 0 Then
+                                       failReason = $"No instructions disassembled from '{sectionName}' — section may be empty or packed."
+                                       Return
+                                   End If
+
+                                   graph = PeInspector.BuildModuleCallGraph(
+                                                        pe,
+                                                        AddressOf AppUtils.Log,
+                                                        startRva:=Nothing,
+                                                        maxPerFunctionInstructions:=1000,
+                                                        maxNodes:=20000,
+                                                        scanTextForSeeds:=False,
+                                                        cachedInstrs:=instrs)
+                               Catch exInner As Exception
+                                   failReason = exInner.Message
                                End Try
-
-                               instrs = PeInspector.DisassembleSection(pe, ".text", -1, AddressOf AppUtils.Log)
-
-                               If instrs Is Nothing OrElse instrs.Count = 0 Then
-                                   Throw New Exception("No instructions disassembled — section may be empty or packed.")
-                               End If
-
-                               graph = PeInspector.BuildModuleCallGraph(
-                                                    pe,
-                                                    AddressOf AppUtils.Log,
-                                                    startRva:=Nothing,
-                                                    maxPerFunctionInstructions:=1000,
-                                                    maxNodes:=20000,
-                                                    scanTextForSeeds:=False,
-                                                    cachedInstrs:=instrs)
                            End Sub)
         Catch ex As Exception
             AppUtils.Log($"Disassemble: {ex.Message}")
             Return Nothing
         Finally
-            owner.Cursor = Cursors.Default
+            Try
+                owner.Cursor = Cursors.Default
+            Catch
+            End Try
         End Try
 
+        If failReason IsNot Nothing Then
+            AppUtils.Log($"Disassemble: {failReason}")
+            Return Nothing
+        End If
+
         Dim rootName As String = IO.Path.GetFileName(modulePath)
-        Dim title As String = rootName & " — .text"
+        Dim title As String = rootName & " — " & pickedSectionName
         If pe IsNot Nothing AndAlso pe.IsDotNet Then
             title &= " (.NET — mostly IL/metadata, not native code)"
         End If
