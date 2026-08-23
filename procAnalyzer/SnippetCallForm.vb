@@ -2,8 +2,16 @@
 Imports System.Threading
 Imports System.Threading.Tasks
 Imports System.ComponentModel
+Imports ScintillaNET
 
 Public Class SnippetCallForm
+
+    ' TextBoxOutput stays owned by the Designer (Scintilla isn't
+    ' toolbox-registered so the designer would balk).  On Load we
+    ' hot-swap it for a Scintilla log view at the same bounds and
+    ' route DebugLog / CopyLogToClipboard through _output instead.
+    Private _output As Scintilla
+
     ' ── Properties set by caller ──────────────────────────────────────────────
     <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
     Public Property ProcessId As Integer
@@ -69,7 +77,7 @@ Public Class SnippetCallForm
         End Function
     End Class
 
-    Private _snippetEditor As TextBox   ' the Snippet tab's C-source editor — created in BuildSnippetTab()
+    Private _snippetEditor As Scintilla   ' the Snippet tab's C-source editor — created in BuildSnippetTab()
     ' Tracks whether the editor currently holds C or C++ source, so
     ' CallWithSnippetAsync can name the temp file with the right extension
     ' (cl.exe picks language mode from it: .c → C, .cpp/.cc/.cxx → C++).
@@ -190,8 +198,9 @@ Public Class SnippetCallForm
     End Sub
 
     Private Sub CopyLogToClipboard()
-        If TextBoxOutput IsNot Nothing AndAlso TextBoxOutput.Text.Length > 0 Then
-            Clipboard.SetText(TextBoxOutput.Text)
+        Dim src As Control = If(CType(_output, Control), CType(TextBoxOutput, Control))
+        If src IsNot Nothing AndAlso src.Text.Length > 0 Then
+            Clipboard.SetText(src.Text)
             DebugLog("[Log copied to clipboard]")
         End If
     End Sub
@@ -206,13 +215,45 @@ Public Class SnippetCallForm
                 Return
             End If
 
-            If TextBoxOutput IsNot Nothing Then
+            If _output IsNot Nothing Then
+                CodeEditor.AppendLog(_output, msg & vbCrLf)
+            ElseIf TextBoxOutput IsNot Nothing Then
+                ' Called before the Load-time swap (e.g. PreloadSnippet
+                ' racing DebugLog).  Fall back to the designer control.
                 TextBoxOutput.AppendText(msg & vbCrLf)
             End If
 
         Catch ex As Exception
             Debug.WriteLine($"DebugLog error: {ex.Message}")
         End Try
+    End Sub
+
+    ' Hide the designer's TextBoxOutput and drop a Scintilla into the
+    ' same slot on the form.  Preserves bounds/anchor so window resize
+    ' keeps behaving as it did with the TextBox.
+    Private Sub SwapOutputForScintilla()
+        If _output IsNot Nothing OrElse TextBoxOutput Is Nothing Then Return
+
+        _output = CodeEditor.CreateLogView()
+        _output.Dock = DockStyle.None
+        _output.Location = TextBoxOutput.Location
+        _output.Size = TextBoxOutput.Size
+        _output.Anchor = TextBoxOutput.Anchor
+        _output.TabIndex = TextBoxOutput.TabIndex
+        _output.Name = "OutputLog"
+
+        Dim host = TextBoxOutput.Parent
+        If host Is Nothing Then Return
+        host.Controls.Add(_output)
+        host.Controls.Remove(TextBoxOutput)
+
+        ' Copy over anything DebugLog / PreloadSnippet wrote before the
+        ' swap ran (rare — DebugLog's fallback path only kicks in when
+        ' invoked between InitializeComponent and Form3_Load).
+        If TextBoxOutput.TextLength > 0 Then
+            CodeEditor.AppendLog(_output, TextBoxOutput.Text)
+        End If
+        TextBoxOutput.Dispose()
     End Sub
 
     ' ── Public entry points for callers ───────────────────────────────────────
@@ -293,6 +334,10 @@ Public Class SnippetCallForm
 
     ' ── Form load ─────────────────────────────────────────────────────────────
     Private Sub Form3_Load(sender As Object, e As EventArgs) Handles MyBase.Load
+        ' Hot-swap the designer's TextBoxOutput for a Scintilla log
+        ' view *before* the first DebugLog call in this handler.
+        SwapOutputForScintilla()
+
         ' A caller may open the form with either (Dll, Function) — the module
         ' list / syscall viewer path — or with neither, meaning "generic
         ' snippet runner for this PID" from MainAppForm.  We branch the title,
@@ -339,9 +384,10 @@ Public Class SnippetCallForm
         Dim tabHist As New TabPage("Call History")
         _listHistory = New ListBox() With {
             .Dock = DockStyle.Fill,
-            .Font = New Drawing.Font("Courier New", 8.0!),
-            .BackColor = Drawing.Color.FromArgb(10, 10, 10),
-            .ForeColor = Drawing.Color.FromArgb(200, 200, 200)
+            .Font = New Drawing.Font("Consolas", 9.0!),
+            .BackColor = SystemColors.Window,
+            .ForeColor = SystemColors.WindowText,
+            .BorderStyle = System.Windows.Forms.BorderStyle.None
         }
         Dim pnlBtns As New Panel() With {.Dock = DockStyle.Bottom, .Height = 36}
         Dim btnReplay As New Button() With {.Text = "↺ Replay", .Location = New Drawing.Point(4, 4), .Width = 80}
@@ -372,14 +418,17 @@ Public Class SnippetCallForm
         PanelResolvedParams.AutoScroll = False   ' the TextBox handles its own scrolling
 
         Dim toolbar As New Panel() With {
-            .Dock = DockStyle.Top, .Height = 40, .BackColor = Drawing.Color.FromArgb(30, 30, 30)
+            .Dock = DockStyle.Top, .Height = 40, .BackColor = SystemColors.Control
         }
 
+        ' Button font is set explicitly so it doesn't inherit the form's
+        ' oversized default (which caused the fuzzy/clipped look on the
+        ' previous dark-toolbar rendering).
         Dim btnRegen As New Button() With {
             .Text = "↺ Regenerate from resolved types",
-            .ForeColor = Drawing.Color.Black,
             .Location = New Drawing.Point(4, 4),
             .Size = New Drawing.Size(220, 32),
+            .Font = New Drawing.Font("Segoe UI", 9.0F),
             .UseVisualStyleBackColor = True
         }
         AddHandler btnRegen.Click, Sub(s, e)
@@ -400,7 +449,8 @@ Public Class SnippetCallForm
             .Text = "Edit the values below, then Call Function. The compiler validates structure and layout for you.",
             .AutoSize = True,
             .Location = New Drawing.Point(232, 12),
-            .ForeColor = Drawing.Color.White
+            .Font = New Drawing.Font("Segoe UI", 9.0F),
+            .ForeColor = SystemColors.ControlText
         }
 
         toolbar.Controls.Add(btnRegen)
@@ -415,17 +465,8 @@ Public Class SnippetCallForm
                                                  isManualMapped:=IsManualMapped),
             "")
 
-        _snippetEditor = New TextBox() With {
-            .Multiline = True,
-            .ScrollBars = ScrollBars.Both,
-            .WordWrap = True,
-            .AcceptsTab = True,
-            .Dock = DockStyle.Fill,
-            .Font = New Drawing.Font("Consolas", 10.0!),
-            .BackColor = Drawing.Color.FromArgb(20, 20, 20),
-            .ForeColor = Drawing.Color.FromArgb(220, 220, 220),
-            .Text = initialText
-        }
+        _snippetEditor = CodeEditor.Create(editable:=True)
+        CodeEditor.SetText(_snippetEditor, initialText)
         ' Track user edits so async paths (SetResolvedSignature) and the
         ' Regenerate button know whether they'd clobber real work.
         AddHandler _snippetEditor.TextChanged, AddressOf OnSnippetEditorTextChanged
@@ -453,7 +494,7 @@ Public Class SnippetCallForm
         If _snippetEditor Is Nothing Then Return
         RemoveHandler _snippetEditor.TextChanged, AddressOf OnSnippetEditorTextChanged
         Try
-            _snippetEditor.Text = newText
+            CodeEditor.SetText(_snippetEditor, newText)
         Finally
             AddHandler _snippetEditor.TextChanged, AddressOf OnSnippetEditorTextChanged
         End Try

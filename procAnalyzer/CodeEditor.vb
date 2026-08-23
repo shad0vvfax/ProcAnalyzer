@@ -47,10 +47,16 @@ Public Module CodeEditor
         "NTSTATUS HRESULT " &
         "NULL TRUE FALSE"
 
-    Public Function Create() As Scintilla
+    ' Optional flags:
+    '   editable  — if True, the control is writable (default is
+    '               read-only for the decompiler viewer path).
+    '   darkTheme — if True, use a dark palette (matches the snippet
+    '               editor's original TextBox look on SnippetCallForm).
+    Public Function Create(Optional editable As Boolean = False,
+                           Optional darkTheme As Boolean = False) As Scintilla
         Dim s As New Scintilla() With {
             .Dock = DockStyle.Fill,
-            .ReadOnly = True,
+            .ReadOnly = Not editable,
             .WrapMode = WrapMode.None,
             .BorderStyle = BorderStyle.None
         }
@@ -61,28 +67,52 @@ Public Module CodeEditor
         s.StyleResetDefault()
         s.Styles(Style.Default).Font = "Consolas"
         s.Styles(Style.Default).Size = 10
+        If darkTheme Then
+            s.Styles(Style.Default).ForeColor = Color.FromArgb(220, 220, 220)
+            s.Styles(Style.Default).BackColor = Color.FromArgb(20, 20, 20)
+        End If
         s.StyleClearAll()
 
         ' Scintilla 5 dropped the numeric Lexer enum setter in favour
         ' of the string-keyed Lexilla name.  "cpp" is the C/C++ lexer.
         s.LexerName = "cpp"
 
-        ' Colour palette — mild "Visual Studio-y" light theme.
-        s.Styles(Style.Cpp.Default).ForeColor = Color.Black
-        s.Styles(Style.Cpp.Comment).ForeColor = Color.FromArgb(0, 128, 0)
-        s.Styles(Style.Cpp.CommentLine).ForeColor = Color.FromArgb(0, 128, 0)
-        s.Styles(Style.Cpp.CommentDoc).ForeColor = Color.FromArgb(0, 128, 0)
-        s.Styles(Style.Cpp.CommentLineDoc).ForeColor = Color.FromArgb(0, 128, 0)
-        s.Styles(Style.Cpp.Number).ForeColor = Color.FromArgb(200, 100, 0)
-        s.Styles(Style.Cpp.Word).ForeColor = Color.FromArgb(0, 0, 200)
-        s.Styles(Style.Cpp.Word).Bold = True
-        s.Styles(Style.Cpp.Word2).ForeColor = Color.FromArgb(43, 145, 175)
-        s.Styles(Style.Cpp.String).ForeColor = Color.FromArgb(163, 21, 21)
-        s.Styles(Style.Cpp.Character).ForeColor = Color.FromArgb(163, 21, 21)
-        s.Styles(Style.Cpp.StringEol).ForeColor = Color.FromArgb(163, 21, 21)
-        s.Styles(Style.Cpp.Preprocessor).ForeColor = Color.FromArgb(128, 128, 128)
-        s.Styles(Style.Cpp.Operator).ForeColor = Color.FromArgb(0, 0, 128)
-        s.Styles(Style.Cpp.Identifier).ForeColor = Color.Black
+        If darkTheme Then
+            ' Dark palette — VS Code "Dark+"-ish, tuned against the
+            ' #141414 default background above.
+            s.Styles(Style.Cpp.Default).ForeColor = Color.FromArgb(220, 220, 220)
+            s.Styles(Style.Cpp.Comment).ForeColor = Color.FromArgb(106, 153, 85)
+            s.Styles(Style.Cpp.CommentLine).ForeColor = Color.FromArgb(106, 153, 85)
+            s.Styles(Style.Cpp.CommentDoc).ForeColor = Color.FromArgb(106, 153, 85)
+            s.Styles(Style.Cpp.CommentLineDoc).ForeColor = Color.FromArgb(106, 153, 85)
+            s.Styles(Style.Cpp.Number).ForeColor = Color.FromArgb(181, 206, 168)
+            s.Styles(Style.Cpp.Word).ForeColor = Color.FromArgb(86, 156, 214)
+            s.Styles(Style.Cpp.Word).Bold = True
+            s.Styles(Style.Cpp.Word2).ForeColor = Color.FromArgb(78, 201, 176)
+            s.Styles(Style.Cpp.String).ForeColor = Color.FromArgb(206, 145, 120)
+            s.Styles(Style.Cpp.Character).ForeColor = Color.FromArgb(206, 145, 120)
+            s.Styles(Style.Cpp.StringEol).ForeColor = Color.FromArgb(206, 145, 120)
+            s.Styles(Style.Cpp.Preprocessor).ForeColor = Color.FromArgb(155, 155, 155)
+            s.Styles(Style.Cpp.Operator).ForeColor = Color.FromArgb(212, 212, 212)
+            s.Styles(Style.Cpp.Identifier).ForeColor = Color.FromArgb(220, 220, 220)
+        Else
+            ' Colour palette — mild "Visual Studio-y" light theme.
+            s.Styles(Style.Cpp.Default).ForeColor = Color.Black
+            s.Styles(Style.Cpp.Comment).ForeColor = Color.FromArgb(0, 128, 0)
+            s.Styles(Style.Cpp.CommentLine).ForeColor = Color.FromArgb(0, 128, 0)
+            s.Styles(Style.Cpp.CommentDoc).ForeColor = Color.FromArgb(0, 128, 0)
+            s.Styles(Style.Cpp.CommentLineDoc).ForeColor = Color.FromArgb(0, 128, 0)
+            s.Styles(Style.Cpp.Number).ForeColor = Color.FromArgb(200, 100, 0)
+            s.Styles(Style.Cpp.Word).ForeColor = Color.FromArgb(0, 0, 200)
+            s.Styles(Style.Cpp.Word).Bold = True
+            s.Styles(Style.Cpp.Word2).ForeColor = Color.FromArgb(43, 145, 175)
+            s.Styles(Style.Cpp.String).ForeColor = Color.FromArgb(163, 21, 21)
+            s.Styles(Style.Cpp.Character).ForeColor = Color.FromArgb(163, 21, 21)
+            s.Styles(Style.Cpp.StringEol).ForeColor = Color.FromArgb(163, 21, 21)
+            s.Styles(Style.Cpp.Preprocessor).ForeColor = Color.FromArgb(128, 128, 128)
+            s.Styles(Style.Cpp.Operator).ForeColor = Color.FromArgb(0, 0, 128)
+            s.Styles(Style.Cpp.Identifier).ForeColor = Color.Black
+        End If
 
         s.SetKeywords(0, CKeywords)
         s.SetKeywords(1, CTypes)
@@ -134,10 +164,19 @@ Public Module CodeEditor
         ' output and cost nothing.
         s.IndentationGuides = IndentView.LookBoth
 
-        ' Selection colours picked to match the WinForms default so the
-        ' visual jump from TextBox → Scintilla isn't jarring.
-        s.SelectionBackColor = SystemColors.Highlight
-        s.SelectionTextColor = SystemColors.HighlightText
+        If darkTheme Then
+            ' Line-number margin — dim glyphs on a nearly-black gutter
+            ' so the strip reads as furniture, not content.
+            s.Styles(Style.LineNumber).ForeColor = Color.FromArgb(140, 140, 140)
+            s.Styles(Style.LineNumber).BackColor = Color.FromArgb(30, 30, 30)
+            s.CaretForeColor = Color.FromArgb(220, 220, 220)
+            s.SelectionBackColor = Color.FromArgb(60, 60, 90)
+        Else
+            ' Selection colours picked to match the WinForms default so the
+            ' visual jump from TextBox → Scintilla isn't jarring.
+            s.SelectionBackColor = SystemColors.Highlight
+            s.SelectionTextColor = SystemColors.HighlightText
+        End If
 
         Return s
     End Function

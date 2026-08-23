@@ -127,7 +127,7 @@ Partial Class SnippetCallForm
         ' 
         PanelResolvedParams.Anchor = AnchorStyles.Top Or AnchorStyles.Bottom Or AnchorStyles.Left Or AnchorStyles.Right
         PanelResolvedParams.AutoScroll = True
-        PanelResolvedParams.BackColor = Color.Black
+        PanelResolvedParams.BackColor = SystemColors.Control
         PanelResolvedParams.ForeColor = Color.White
         PanelResolvedParams.Location = New Point(3, 4)
         PanelResolvedParams.Margin = New Padding(3, 4, 3, 4)
