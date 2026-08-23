@@ -2,6 +2,7 @@ Imports System.Runtime.InteropServices
 Imports System.Text
 Imports System.Threading
 Imports System.Threading.Tasks
+Imports ScintillaNET
 
 ' Captures OutputDebugString messages from one or all processes by monitoring
 ' the DBWIN_BUFFER shared-memory segment and its associated kernel events.
@@ -94,7 +95,7 @@ Public Class DebugStringCaptureForm
     Private WithEvents BtnStop As Button
     Private WithEvents BtnClear As Button
     Private WithEvents ChkFilter As CheckBox
-    Private TxtLog As TextBox
+    Private TxtLog As Scintilla
     Private LblStatus As Label
 
     ' ── Constructor ───────────────────────────────────────────────────────────
@@ -137,17 +138,8 @@ Public Class DebugStringCaptureForm
 
         topPanel.Controls.AddRange({BtnStart, BtnStop, BtnClear, ChkFilter, LblStatus})
 
-        ' Log view
-        TxtLog = New TextBox() With {
-            .Dock = DockStyle.Fill,
-            .Multiline = True,
-            .ReadOnly = True,
-            .ScrollBars = ScrollBars.Both,
-            .Font = New Drawing.Font("Courier New", 9.0F),
-            .WordWrap = False,
-            .BackColor = Drawing.Color.Black,
-            .ForeColor = Drawing.Color.White
-        }
+        ' Log view — dark theme matches the DbgView-style black surface.
+        TxtLog = CodeEditor.CreateLogView(darkTheme:=True)
 
         Me.Controls.Add(TxtLog)
         Me.Controls.Add(topPanel)
@@ -170,7 +162,7 @@ Public Class DebugStringCaptureForm
     End Sub
 
     Private Sub BtnClear_Click(sender As Object, e As EventArgs) Handles BtnClear.Click
-        TxtLog.Clear()
+        CodeEditor.ClearLog(TxtLog)
     End Sub
 
     Private Sub ChkFilter_CheckedChanged(sender As Object, e As EventArgs) Handles ChkFilter.CheckedChanged
@@ -339,7 +331,7 @@ Public Class DebugStringCaptureForm
             Invoke(Sub() AppendLog(msg))
             Return
         End If
-        TxtLog.AppendText(msg & vbCrLf)
+        CodeEditor.AppendLog(TxtLog, msg & vbCrLf)
     End Sub
 
 End Class

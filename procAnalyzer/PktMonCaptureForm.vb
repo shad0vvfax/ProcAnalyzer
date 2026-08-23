@@ -7,6 +7,7 @@ Imports System.IO
 Imports System.Threading
 Imports System.Threading.Tasks
 Imports System.Windows.Forms
+Imports ScintillaNET
 
 ' Full packet capture window — pktmon-driven live viewer that mirrors
 ' Wireshark's three-pane layout (packet list, dissect tree, hex).
@@ -48,8 +49,8 @@ Public Class PktMonCaptureForm
     Private _split As SplitContainer
     Private _bottomSplit As SplitContainer
     Private _dgv As DataGridView
-    Private _detail As TextBox
-    Private _hex As TextBox
+    Private _detail As Scintilla
+    Private _hex As Scintilla
 
     Private _session As PktMon.Session
     Private _rtSession As PktMonRealtime.Session
@@ -393,22 +394,8 @@ Public Class PktMonCaptureForm
             .SplitterDistance = 500
         }
 
-        _detail = New TextBox With {
-            .Dock = DockStyle.Fill,
-            .Multiline = True,
-            .ReadOnly = True,
-            .ScrollBars = ScrollBars.Both,
-            .WordWrap = False,
-            .Font = New Font(FontFamily.GenericMonospace, 9.0F)
-        }
-        _hex = New TextBox With {
-            .Dock = DockStyle.Fill,
-            .Multiline = True,
-            .ReadOnly = True,
-            .ScrollBars = ScrollBars.Both,
-            .WordWrap = False,
-            .Font = New Font(FontFamily.GenericMonospace, 9.0F)
-        }
+        _detail = CodeEditor.CreateLogView()
+        _hex = CodeEditor.CreateLogView()
 
         _split.Panel1.Controls.Add(_dgv)
         _bottomSplit.Panel1.Controls.Add(_detail)
@@ -462,8 +449,8 @@ Public Class PktMonCaptureForm
         While _liveQueue.TryDequeue(discard)
         End While
         _dgv.RowCount = 0
-        _detail.Clear()
-        _hex.Clear()
+        CodeEditor.ClearLog(_detail)
+        CodeEditor.ClearLog(_hex)
 
         _liveComponentFilter = SelectedComponentId()
         _session = New PktMon.Session(AddressOf AppUtils.Log)
@@ -892,15 +879,11 @@ Public Class PktMonCaptureForm
             For Each line In d.Lines
                 sb.AppendLine(line)
             Next
-            _detail.Text = sb.ToString()
-            _detail.SelectionStart = 0
-            _detail.ScrollToCaret()
-            _hex.Text = PacketDissect.HexDump(bytes)
-            _hex.SelectionStart = 0
-            _hex.ScrollToCaret()
+            CodeEditor.SetText(_detail, sb.ToString())
+            CodeEditor.SetText(_hex, PacketDissect.HexDump(bytes))
         Catch ex As Exception
-            _detail.Text = $"Detail failed: {ex.Message}"
-            _hex.Text = ""
+            CodeEditor.SetText(_detail, $"Detail failed: {ex.Message}")
+            CodeEditor.SetText(_hex, "")
         End Try
     End Sub
 

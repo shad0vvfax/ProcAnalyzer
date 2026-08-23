@@ -6,6 +6,7 @@ Imports System.Text
 Imports System.Threading
 Imports System.Threading.Tasks
 Imports System.Windows.Forms
+Imports ScintillaNET
 
 ' Live API tracer window.  User picks a PID and which APIs to hook, hits
 ' Start; the form compiles + injects the tracer DLL via ApiTracer.StartTracing
@@ -111,7 +112,7 @@ Public Class ApiTraceForm
     ' Horizontal split: DGV on top, hex+ASCII dump of the selected row's
     ' captured payload underneath.  Panel2Collapsed follows _chkShowPayload.
     Private _split As SplitContainer
-    Private _detailPane As TextBox
+    Private _detailPane As Scintilla
 
     Private _totalRows As Long
 
@@ -143,7 +144,7 @@ Public Class ApiTraceForm
             .ShowLines = True,
             .ShowPlusMinus = True,
             .ShowRootLines = True,
-            .BorderStyle = BorderStyle.None
+            .BorderStyle = System.Windows.Forms.BorderStyle.None
         }
         PopulateApiTree()
         AddHandler _treeApis.AfterCheck, AddressOf OnTreeAfterCheck
@@ -240,16 +241,8 @@ Public Class ApiTraceForm
         _dgv.Columns("colCount").DisplayIndex = 3
         _dgv.Columns("colCount").DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight
 
-        _detailPane = New TextBox With {
-            .Dock = DockStyle.Fill,
-            .Multiline = True,
-            .ReadOnly = True,
-            .ScrollBars = ScrollBars.Both,
-            .WordWrap = False,
-            .Font = New Font("Consolas", 9.0F, FontStyle.Regular),
-            .BackColor = SystemColors.Window,
-            .Text = "(select a row to inspect its captured payload)"
-        }
+        _detailPane = CodeEditor.CreateLogView()
+        CodeEditor.SetText(_detailPane, "(select a row to inspect its captured payload)")
 
         _split = New SplitContainer With {
             .Dock = DockStyle.Fill,
@@ -279,13 +272,13 @@ Public Class ApiTraceForm
     Private Sub OnDgvSelectionChanged(sender As Object, e As EventArgs)
         If _split Is Nothing OrElse _split.Panel2Collapsed Then Return
         If _dgv.SelectedRows Is Nothing OrElse _dgv.SelectedRows.Count = 0 Then
-            _detailPane.Text = "(select a row to inspect its captured payload)"
+            CodeEditor.SetText(_detailPane, "(select a row to inspect its captured payload)")
             Return
         End If
         Dim rowIdx = _dgv.SelectedRows(0).Index
         If rowIdx < 0 OrElse rowIdx >= _ring.Count Then Return
         Dim ev = _ring.Item(rowIdx)
-        _detailPane.Text = FormatPayload(ev)
+        CodeEditor.SetText(_detailPane, FormatPayload(ev))
     End Sub
 
     Private Function FormatPayload(ev As ApiTracer.TraceEvent) As String

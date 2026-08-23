@@ -5,6 +5,7 @@ Imports System.Drawing
 Imports System.IO
 Imports System.Runtime.InteropServices
 Imports System.Windows.Forms
+Imports ScintillaNET
 
 ' UnpackerForm — driver UI for Unpacker.vb.
 '
@@ -55,7 +56,7 @@ Public Class UnpackerForm
     Private ReadOnly _hitCountTimer As Timer
     Private ReadOnly _btnRebuildOnly As Button
     Private _autoOepArm As Unpacker.AutoOepArm = Nothing
-    Private ReadOnly _txtLog As TextBox
+    Private ReadOnly _txtLog As Scintilla
     Private ReadOnly _lblStatus As Label
 
     Public Sub New(Optional presetPid As UInteger = 0UI)
@@ -242,14 +243,13 @@ Public Class UnpackerForm
         Me.Controls.Add(_lblStatus)
         y += 50
 
-        _txtLog = New TextBox() With {
-            .Left = P, .Top = y,
-            .Width = Me.ClientSize.Width - 2 * P,
-            .Height = Me.ClientSize.Height - y - P,
-            .Multiline = True, .ReadOnly = True, .ScrollBars = ScrollBars.Both,
-            .Font = New Font("Consolas", 9F), .WordWrap = False,
-            .Anchor = AnchorStyles.Top Or AnchorStyles.Bottom Or AnchorStyles.Left Or AnchorStyles.Right
-        }
+        _txtLog = CodeEditor.CreateLogView()
+        _txtLog.Dock = DockStyle.None
+        _txtLog.Left = P
+        _txtLog.Top = y
+        _txtLog.Width = Me.ClientSize.Width - 2 * P
+        _txtLog.Height = Me.ClientSize.Height - y - P
+        _txtLog.Anchor = AnchorStyles.Top Or AnchorStyles.Bottom Or AnchorStyles.Left Or AnchorStyles.Right
         Me.Controls.Add(_txtLog)
 
         ' Poll the DebugSession's filtered-hit counter so the user sees a
@@ -808,7 +808,7 @@ Public Class UnpackerForm
     End Sub
 
     Private Sub Log(msg As String)
-        _txtLog.AppendText(msg & Environment.NewLine)
+        CodeEditor.AppendLog(_txtLog, msg & Environment.NewLine)
     End Sub
 
 End Class

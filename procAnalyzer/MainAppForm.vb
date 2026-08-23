@@ -1,7 +1,14 @@
 ﻿Option Explicit On
 Imports System.Threading.Tasks
+Imports ScintillaNET
 
 Public Class MainAppForm
+
+    ' The Designer still owns TxtDbg as a TextBox (so re-opening the
+    ' designer doesn't break — Scintilla isn't toolbox-registered).  At
+    ' Load we hot-swap it for a Scintilla log view with matching bounds
+    ' and route DebugLog writes to the swapped-in control.
+    Private _dbgLog As Scintilla
 
     ' Sandbox launch controls are the Designer-bound bLaunch, cbSandbox,
     ' cbCaps, and bKoc controls next to TextBox1.  bKoc is a plain Button
@@ -211,13 +218,34 @@ Public Class MainAppForm
                 Return
             End If
 
-            If TxtDbg IsNot Nothing Then
-                TxtDbg.AppendText(msg & vbCrLf)
+            If _dbgLog IsNot Nothing Then
+                CodeEditor.AppendLog(_dbgLog, msg & vbCrLf)
             End If
 
         Catch ex As Exception
             Debug.WriteLine($"DebugLog error: {ex.Message}")
         End Try
+    End Sub
+
+    ' Hide the designer-owned TextBox and drop a Scintilla into the same
+    ' slot on the form.  Copies bounds/anchor so window resize keeps
+    ' behaving as it did with the TextBox.
+    Private Sub SwapDbgLogForScintilla()
+        If _dbgLog IsNot Nothing OrElse TxtDbg Is Nothing Then Return
+
+        _dbgLog = CodeEditor.CreateLogView()
+        _dbgLog.Dock = DockStyle.None
+        _dbgLog.Location = TxtDbg.Location
+        _dbgLog.Size = TxtDbg.Size
+        _dbgLog.Anchor = TxtDbg.Anchor
+        _dbgLog.TabIndex = TxtDbg.TabIndex
+        _dbgLog.Name = "DbgLog"
+
+        Dim host = TxtDbg.Parent
+        If host Is Nothing Then Return
+        host.Controls.Add(_dbgLog)
+        host.Controls.Remove(TxtDbg)
+        TxtDbg.Dispose()
     End Sub
 
     Private Sub ToolStripButtonShowModules_Click(sender As Object, e As EventArgs) Handles ToolStripButtonShowModules.Click
@@ -352,6 +380,7 @@ Public Class MainAppForm
         End If
 
         AppUtils.EnableDoubleBuffering(Dgv1)
+        SwapDbgLogForScintilla()
         AppUtils.SetGlobalLogger(AddressOf DebugLog)
 
         ' Right-click menu on the process grid

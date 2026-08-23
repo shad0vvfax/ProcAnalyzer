@@ -1,4 +1,5 @@
 Imports System.Text
+Imports ScintillaNET
 
 ' Pass-1 debugger UI on top of DebugSession.  Live event log, register panel
 ' refreshed on every stop, and Break/Continue/Step/Detach buttons.  No
@@ -26,7 +27,7 @@ Public Class DebuggerForm
     Private WithEvents BtnSetBp As Button
     Private WithEvents BtnUnpacker As Button
 
-    Private TxtLog As TextBox        ' event log — appended in order
+    Private TxtLog As Scintilla      ' event log — appended in order
     Private TxtRegs As TextBox       ' register snapshot on stop
     Private TxtStack As TextBox      ' raw stack qwords
     Private DgvThreads As DataGridView
@@ -135,14 +136,7 @@ Public Class DebuggerForm
         }
         mainSplit.Panel1.Controls.Add(topSplit)
 
-        TxtLog = New TextBox() With {
-            .Multiline = True, .ReadOnly = True,
-            .ScrollBars = ScrollBars.Both, .WordWrap = False,
-            .Dock = DockStyle.Fill,
-            .Font = New Drawing.Font("Consolas", 9.0!),
-            .BackColor = Drawing.Color.FromArgb(20, 20, 20),
-            .ForeColor = Drawing.Color.FromArgb(220, 220, 220)
-        }
+        TxtLog = CodeEditor.CreateLogView(darkTheme:=True)
         topSplit.Panel1.Controls.Add(TxtLog)
 
         Dim rightTop As New SplitContainer() With {
@@ -532,9 +526,9 @@ Public Class DebuggerForm
         ' where time is spent — the initial LOAD_DLL / CREATE_THREAD flurry
         ' on attach is dozens of events per second and it's not obvious
         ' otherwise whether a delay is DbgHelp, PDB download, or just the
-        ' loader unspooling a large process.  TextBox.AppendText handles
-        ' carriage-return scrolling & memory better than concatenating .Text.
-        TxtLog.AppendText($"[{DateTime.Now:HH:mm:ss.fff}] {msg}{Environment.NewLine}")
+        ' loader unspooling a large process.  Scintilla scales past the
+        ' point where TextBox starts choking on repaint of long buffers.
+        CodeEditor.AppendLog(TxtLog, $"[{DateTime.Now:HH:mm:ss.fff}] {msg}{Environment.NewLine}")
     End Sub
 
     Private Sub RefreshSnapshotPanes(snap As DebugSession.StopSnapshot)

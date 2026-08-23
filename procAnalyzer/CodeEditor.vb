@@ -159,6 +159,93 @@ Public Module CodeEditor
         s.GotoPosition(0)
     End Sub
 
+    ' Factory for an append-only "log pane" Scintilla — no lexer, no
+    ' folding, just a fast monospace surface with line numbers.  Consumers
+    ' that were driving multi-MB text through TextBox.AppendText (main
+    ' app log, debugger event log, capture streams) get virtualized
+    ' rendering here without giving up the AppendText call shape.
+    '
+    ' darkTheme flips the palette for the debugger-style dark surfaces
+    ' (TxtLog on DebuggerForm) so the switch is visually transparent.
+    Public Function CreateLogView(Optional darkTheme As Boolean = False) As Scintilla
+        Dim s As New Scintilla() With {
+            .Dock = DockStyle.Fill,
+            .ReadOnly = True,
+            .WrapMode = WrapMode.None,
+            .BorderStyle = BorderStyle.None
+        }
+
+        Dim fg = If(darkTheme, Color.FromArgb(220, 220, 220), Color.Black)
+        Dim bg = If(darkTheme, Color.FromArgb(20, 20, 20), Color.White)
+        Dim marginFg = If(darkTheme, Color.FromArgb(140, 140, 140), Color.FromArgb(90, 90, 90))
+        Dim marginBg = If(darkTheme, Color.FromArgb(30, 30, 30), Color.FromArgb(240, 240, 240))
+
+        s.StyleResetDefault()
+        s.Styles(Style.Default).Font = "Consolas"
+        s.Styles(Style.Default).Size = 9
+        s.Styles(Style.Default).ForeColor = fg
+        s.Styles(Style.Default).BackColor = bg
+        s.StyleClearAll()
+
+        ' No syntax lexer — plain text.  StyleClearAll above already
+        ' propagated the default palette so line-number margin styling
+        ' below is the only per-style tweak we need.
+        s.LexerName = ""
+
+        s.Styles(Style.LineNumber).ForeColor = marginFg
+        s.Styles(Style.LineNumber).BackColor = marginBg
+
+        ' 60px fits ~6 digits — plenty for logs that grow into the
+        ' hundreds of thousands of lines without margin resize churn.
+        s.Margins(0).Type = MarginType.Number
+        s.Margins(0).Width = 60
+        s.Margins(0).Sensitive = False
+        s.Margins(1).Width = 0
+        s.Margins(2).Width = 0
+
+        If darkTheme Then
+            s.CaretForeColor = fg
+            s.SelectionBackColor = Color.FromArgb(60, 60, 90)
+        Else
+            s.SelectionBackColor = SystemColors.Highlight
+            s.SelectionTextColor = SystemColors.HighlightText
+        End If
+
+        Return s
+    End Function
+
+    ' Append text to a log-view Scintilla and scroll to the tail — the
+    ' AppendText equivalent for callers that used to talk to TextBox.
+    ' Caller supplies its own line terminator (matching existing
+    ' TextBox.AppendText(msg & vbCrLf) call sites).
+    Public Sub AppendLog(s As Scintilla, text As String)
+        If s Is Nothing OrElse String.IsNullOrEmpty(text) Then Return
+        Dim wasReadOnly = s.ReadOnly
+        s.ReadOnly = False
+        Try
+            s.AppendText(text)
+        Finally
+            s.ReadOnly = wasReadOnly
+        End Try
+        s.GotoPosition(s.TextLength)
+    End Sub
+
+    ' Empty a log-view Scintilla — the equivalent of TextBox.Clear() when
+    ' the control is running with ReadOnly = True (which our log views
+    ' are).  Toggling ReadOnly is required; SCI_CLEARALL is rejected on
+    ' a read-only document otherwise.
+    Public Sub ClearLog(s As Scintilla)
+        If s Is Nothing Then Return
+        Dim wasReadOnly = s.ReadOnly
+        s.ReadOnly = False
+        Try
+            s.ClearAll()
+        Finally
+            s.ReadOnly = wasReadOnly
+        End Try
+        s.EmptyUndoBuffer()
+    End Sub
+
     ' Case-insensitive wrap-around substring search.  Returns True on
     ' hit and leaves the match selected (and scrolled to) in the
     ' control; returns False on miss and leaves the caret alone.

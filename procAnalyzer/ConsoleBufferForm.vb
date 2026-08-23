@@ -4,6 +4,7 @@ Option Infer On
 Imports System.IO
 Imports System.Runtime.InteropServices
 Imports System.Text
+Imports ScintillaNET
 
 ' Reads a target console app's screen buffer by attaching to its
 ' console with AttachConsole(pid), opening CONOUT$, and calling
@@ -32,7 +33,7 @@ Public Class ConsoleBufferForm
     Private ReadOnly _procName As String
 
     Private WithEvents _timer As New Timer()
-    Private _txt As TextBox
+    Private _txt As Scintilla
     Private _btnStartStop As Button
     Private _btnSnapshot As Button
     Private _btnCopy As Button
@@ -108,16 +109,7 @@ Public Class ConsoleBufferForm
         top.Controls.Add(_btnSave)
         tbl.Controls.Add(top, 0, 0)
 
-        _txt = New TextBox() With {
-            .Multiline = True,
-            .ReadOnly = True,
-            .WordWrap = False,
-            .ScrollBars = ScrollBars.Both,
-            .Font = New Font("Consolas", 10.0!),
-            .Dock = DockStyle.Fill,
-            .BackColor = Drawing.Color.Black,
-            .ForeColor = Drawing.Color.White
-        }
+        _txt = CodeEditor.CreateLogView(darkTheme:=True)
         tbl.Controls.Add(_txt, 0, 1)
 
         _lblStatus = New Label() With {.Dock = DockStyle.Fill, .AutoEllipsis = True, .Text = "Ready. Click Snapshot or Start Live.", .TextAlign = ContentAlignment.MiddleLeft}
@@ -198,12 +190,22 @@ Public Class ConsoleBufferForm
         ' Only redraw if content changed, so scroll position sticks
         ' when nothing is happening on the target's console.
         If _txt.Text <> result.Text Then
-            Dim savedTop = _txt.GetLineFromCharIndex(_txt.GetCharIndexFromPosition(New Point(0, 0)))
-            _txt.Text = result.Text
-            ' Jump to the last line so live output stays in view.
+            Dim savedTop = _txt.FirstVisibleLine
+            _txt.ReadOnly = False
+            Try
+                _txt.Text = result.Text
+            Finally
+                _txt.ReadOnly = True
+            End Try
+            _txt.EmptyUndoBuffer()
+            ' Jump to the last line so live output stays in view; when
+            ' paused, restore the top-visible line so the user's scroll
+            ' offset survives the redraw.
             If _running Then
-                _txt.SelectionStart = _txt.Text.Length
-                _txt.ScrollToCaret()
+                _txt.GotoPosition(_txt.TextLength)
+                _txt.ScrollCaret()
+            Else
+                _txt.LineScroll(savedTop - _txt.FirstVisibleLine, 0)
             End If
         End If
 
