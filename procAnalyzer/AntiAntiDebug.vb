@@ -139,6 +139,43 @@ Public Class AntiAntiDebug
         aad.ArmNtQipFilter()
     End Sub
 
+    ' Public write of just PEB.BeingDebugged on both 64-bit and (for a WoW64
+    ' target) 32-bit PEBs.  Called by DebugSession around DebugBreakProcess:
+    ' the break-in thread (DbgUiRemoteBreakin) short-circuits when
+    ' BeingDebugged is 0 — literally "if (Peb->BeingDebugged) DbgBreakPoint()"
+    ' — so with our AAD patch in place, Break and Detach silently no-op
+    ' (thread spawns, sees 0, exits without firing INT3).  Bracketing the
+    ' break-in with (1 → break → 0) keeps AAD hidden from target code while
+    ' letting our own break-in mechanism work.
+    '
+    ' Idempotent, cheap (a couple of NtQIP calls + a couple of 1-byte writes),
+    ' and safe to call from any thread — WriteProcessMemory doesn't require
+    ' the target to be suspended.
+    Public Shared Sub SetBeingDebugged(session As DebugSession, value As Byte,
+                                        log As Action(Of String))
+        Dim hProc = session.ProcessHandle
+        If hProc = IntPtr.Zero Then Return
+
+        Dim pbi As New PROCESS_BASIC_INFO()
+        Dim retLen As UInteger = 0
+        If NtQueryInformationProcess(hProc, 0, pbi, CUInt(Marshal.SizeOf(pbi)), retLen) <> 0 Then Return
+        If pbi.PebBaseAddress = IntPtr.Zero Then Return
+
+        Dim one() As Byte = {value}
+        Dim wrote As UInteger = 0
+        WriteProcessMemory(hProc, pbi.PebBaseAddress + PEB64_BEING_DEBUGGED, one, 1UI, wrote)
+
+        If XExeAndXDll.IsRemoteProcess32Bit(CInt(session.Pid)) Then
+            Dim peb32 As IntPtr = IntPtr.Zero
+            If NtQueryInformationProcess_Peb32(hProc, 26, peb32, CUInt(IntPtr.Size), retLen) = 0 _
+               AndAlso peb32 <> IntPtr.Zero Then
+                WriteProcessMemory(hProc, peb32 + PEB32_BEING_DEBUGGED, one, 1UI, wrote)
+            End If
+        End If
+
+        log?.Invoke($"[AAD] PEB.BeingDebugged {(If(value = 0, "re-zeroed", "temporarily set to 1 for break-in"))}")
+    End Sub
+
     Private Sub New(session As DebugSession, log As Action(Of String))
         _session = session
         _log = log

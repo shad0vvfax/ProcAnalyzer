@@ -151,7 +151,18 @@ Public Class DebuggerForm
         }
         AddHandler ChkAad.CheckedChanged,
             Sub()
-                If _session IsNot Nothing Then _session.AntiAntiDebugEnabled = ChkAad.Checked
+                If _session Is Nothing Then Return
+                _session.AntiAntiDebugEnabled = ChkAad.Checked
+                ' The arm gate lives inside the debug loop's exception path —
+                ' if the target is currently running (no stop pending), arm
+                ' would never fire.  Inject a break-in so the loop gets a
+                ' stop event; it arms AAD on that stop, the user can then
+                ' Continue.  A cleaner autoflow (auto-continue after arm) is
+                ' next-iteration work; a visible stop is at least honest.
+                If ChkAad.Checked _
+                   AndAlso _session.State = DebugSession.SessionState.Running Then
+                    _session.SendBreak()
+                End If
             End Sub
         ' Push initial state into the session so an early tick before the
         ' user touches the checkbox reflects the (unchecked) default.

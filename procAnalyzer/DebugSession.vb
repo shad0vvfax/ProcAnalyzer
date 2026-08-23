@@ -115,6 +115,13 @@ Public Class DebugSession
     ' effect on the next attach; not a runtime kill switch.
     Public Property AntiAntiDebugEnabled As Boolean = False
     Private _aadArmed As Boolean = False
+    ' Set by SendBreak / SendDetach when they lifted PEB.BeingDebugged from 0
+    ' to 1 so the DbgUiRemoteBreakin thread would actually fire its INT3
+    ' (that thread checks BeingDebugged and no-ops if zero, defeating both
+    ' Break and Detach when AAD is active).  Cleared by the loop after the
+    ' resulting stop is surfaced, right before resuming — target sees the
+    ' re-zeroed byte on its very next instruction, AAD stays invisible.
+    Private _aadBeingDebuggedLifted As Boolean = False
 
     Public Sub SetGuardPageReArmRange(baseAddr As IntPtr, endAddrExclusive As IntPtr)
         Threading.Interlocked.Exchange(_reArmBase, baseAddr.ToInt64())
@@ -505,7 +512,10 @@ Public Class DebugSession
         ' Detach is a one-click action from any state.  Harmless if the
         ' loop is already stopped: the injected INT3 just becomes a normal
         ' EXCEPTION_BREAKPOINT that the queued Detach consumes.
-        If _hProcess <> IntPtr.Zero Then DebugBreakProcess(_hProcess)
+        If _hProcess <> IntPtr.Zero Then
+            LiftBeingDebuggedForBreakIn()
+            DebugBreakProcess(_hProcess)
+        End If
     End Sub
 
     ' Block until the debug loop reaches a terminal state (Detached,
@@ -539,7 +549,23 @@ Public Class DebugSession
     ' the EXCEPTION_BREAKPOINT on its next Wait iteration.
     Public Sub SendBreak()
         If _hProcess = IntPtr.Zero Then Return
+        LiftBeingDebuggedForBreakIn()
         DebugBreakProcess(_hProcess)
+    End Sub
+
+    ' Temporarily restore PEB.BeingDebugged=1 so the DbgUiRemoteBreakin
+    ' thread (spawned by DebugBreakProcess) actually fires its DbgBreakPoint
+    ' instead of silently returning.  No-op unless AAD has actually been
+    ' armed — otherwise the byte is already 1 and the write is redundant.
+    ' Loop re-zeroes after the resulting stop, before resuming target.
+    Private Sub LiftBeingDebuggedForBreakIn()
+        If Not _aadArmed Then Return
+        Try
+            AntiAntiDebug.SetBeingDebugged(Me, 1, AddressOf AadLog)
+            _aadBeingDebuggedLifted = True
+        Catch ex As Exception
+            RaiseEvent EventLogged($"[AAD] lift BeingDebugged failed: {ex.Message}")
+        End Try
     End Sub
 
     ' ── Debug loop (dedicated thread) ─────────────────────────────────────────
@@ -916,16 +942,21 @@ Public Class DebugSession
                         }
                         If snap.IsAttachBreakpoint Then _attachBreakpointSeen = True
 
-                        ' First-stop AAD arm.  Fires exactly once, at the initial
-                        ' attach breakpoint — ntdll is loaded (so NtQIP resolves
-                        ' by name), the target hasn't run its own code yet (so
-                        ' PEB.BeingDebugged etc. haven't been observed), and
-                        ' _bpMgr / _hwBpMgr are both live.  Any log lines from
-                        ' AntiAntiDebug.Arm land ahead of the "Stopped" event
-                        ' below so the user sees the setup in-order.
-                        If AntiAntiDebugEnabled AndAlso Not _aadArmed AndAlso snap.IsAttachBreakpoint Then
+                        ' AAD arm.  Fires on the FIRST stop we see after the
+                        ' checkbox is checked — not just the initial attach BP,
+                        ' because the user typically toggles AAD after Start()
+                        ' has already consumed the attach BP and there'd be no
+                        ' further opportunity.  ntdll is guaranteed to be loaded
+                        ' by any stop (Windows fires every LOAD_DLL before the
+                        ' initial breakpoint), so name resolution is fine.  The
+                        ' only cost of arming after target code has already run
+                        ' is that PEB.BeingDebugged etc. may have been observed
+                        ' by the target once — acceptable given the alternative
+                        ' is "you had 200ms to click a checkbox after attach".
+                        If AntiAntiDebugEnabled AndAlso Not _aadArmed Then
+                            RaiseEvent EventLogged("[AAD] arming (first stop after enable)…")
                             Try
-                                AntiAntiDebug.Arm(Me, AddressOf SymDiagLog)
+                                AntiAntiDebug.Arm(Me, AddressOf AadLog)
                             Catch ex As Exception
                                 RaiseEvent EventLogged($"[AAD] Arm threw: {ex.Message}")
                             End Try
@@ -961,6 +992,20 @@ Public Class DebugSession
 
                         ' Block until UI sends a command.
                         Dim cmd = _cmds.Take()
+
+                        ' Re-zero PEB.BeingDebugged if we lifted it to make
+                        ' the break-in fire.  Do it BEFORE ContinueDebugEvent
+                        ' so the target sees the AAD-patched value on its
+                        ' very next instruction — otherwise a fast anti-debug
+                        ' check post-resume would see the transient 1.
+                        If _aadBeingDebuggedLifted Then
+                            Try
+                                AntiAntiDebug.SetBeingDebugged(Me, 0, AddressOf AadLog)
+                            Catch ex As Exception
+                                RaiseEvent EventLogged($"[AAD] re-zero BeingDebugged failed: {ex.Message}")
+                            End Try
+                            _aadBeingDebuggedLifted = False
+                        End If
                         ' Threads that hit our BPs need TF set on resume so
                         ' the target single-steps through the restored
                         ' instruction, then the BP manager re-arms the 0xCC.
@@ -1413,6 +1458,13 @@ Public Class DebugSession
     ' immediately whether symbol loading is actually working.
     Private Sub SymDiagLog(msg As String)
         RaiseEvent EventLogged("[SYM] " & msg)
+    End Sub
+
+    ' AntiAntiDebug's own log sink.  AAD's Log() already prepends "[AAD] ",
+    ' so we just forward the message verbatim — separate from SymDiagLog so
+    ' AAD lines aren't misprefixed as symbol-resolver diagnostics.
+    Private Sub AadLog(msg As String)
+        RaiseEvent EventLogged(msg)
     End Sub
 
     ' Public: symbolise an arbitrary address into a display label using this
