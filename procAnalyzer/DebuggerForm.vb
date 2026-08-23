@@ -33,7 +33,28 @@ Public Class DebuggerForm
     Private DgvThreads As DataGridView
     Private DgvBreakpoints As DataGridView
     Private DgvCallStack As DataGridView ' symbolised stack of _focusTid
-    Private DgvDisasm As DataGridView ' bottom-of-form disassembly around RIP
+    Private DgvDisasm As Scintilla    ' bottom-of-form disassembly around RIP
+    '   Parallel to DgvDisasm.Lines: the absolute VA for each disasm
+    '   line.  ToggleBreakpointOnCurrentRow and BP-marker refresh both
+    '   read from here so the address doesn't have to be re-parsed out
+    '   of the display text on every operation.
+    Private ReadOnly _disasmLineVA As New List(Of Long)()
+    '   True while target is running — SetPanesStale applies a text-
+    '   foreground override indicator over the whole document, so any
+    '   redraw that happens while stale must re-apply it after SetText.
+    Private _disasmStale As Boolean = False
+
+    ' Marker slots on the disasm pane's symbol margin.  Two per state:
+    ' a glyph marker so the icon shows in the gutter, and a matching
+    ' background-fill marker so the entire line tints along with it.
+    Private Const RipMarker As Integer = 0        ' current instruction glyph
+    Private Const RipBgMarker As Integer = 1      ' current instruction row tint
+    Private Const BpMarker As Integer = 2         ' breakpoint glyph
+    Private Const BpBgMarker As Integer = 3       ' breakpoint row tint
+
+    ' Indicator slot used to override text foreground when the pane is
+    ' in the "stale" state (target running, snapshot no longer live).
+    Private Const StaleIndicator As Integer = 8
 
     ' The most recent stop snapshot from DebugSession — kept so a click on
     ' the threads pane can rebuild regs/stack/disasm for any thread without
@@ -227,41 +248,47 @@ Public Class DebuggerForm
         }
         regStack.Panel2.Controls.Add(TxtStack)
 
-        ' Bottom area: disassembly.  Reader-friendly grid with distinct columns
-        ' rather than a monospace text blob so the address / bytes / mnemonic
-        ' align cleanly at any font size.
-        DgvDisasm = New DataGridView() With {
-            .Dock = DockStyle.Fill,
-            .AllowUserToAddRows = False, .AllowUserToDeleteRows = False, .AllowUserToResizeRows = False,
-            .ReadOnly = True, .RowHeadersVisible = False,
-            .SelectionMode = DataGridViewSelectionMode.FullRowSelect, .MultiSelect = False,
-            .AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None,
-            .BackgroundColor = Drawing.Color.FromArgb(20, 20, 20),
-            .DefaultCellStyle = New DataGridViewCellStyle() With {
-                .BackColor = Drawing.Color.FromArgb(20, 20, 20),
-                .ForeColor = Drawing.Color.FromArgb(220, 220, 220),
-                .SelectionBackColor = Drawing.Color.FromArgb(60, 60, 90),
-                .SelectionForeColor = Drawing.Color.White,
-                .Font = New Drawing.Font("Consolas", 9.5!)
-            },
-            .ColumnHeadersDefaultCellStyle = New DataGridViewCellStyle() With {
-                .BackColor = Drawing.Color.FromArgb(30, 30, 30),
-                .ForeColor = Drawing.Color.FromArgb(220, 220, 220),
-                .Font = New Drawing.Font("Consolas", 9.5!, Drawing.FontStyle.Bold)
-            },
-            .EnableHeadersVisualStyles = False,
-            .GridColor = Drawing.Color.FromArgb(40, 40, 40)
-        }
-        DgvDisasm.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colAddr", .HeaderText = "Address", .Width = 160})
-        DgvDisasm.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBytes", .HeaderText = "Bytes", .Width = 200})
-        DgvDisasm.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMnem", .HeaderText = "Mnemonic", .Width = 90})
-        DgvDisasm.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colOps", .HeaderText = "Operands", .Width = 700})
-        AppUtils.EnableDoubleBuffering(DgvDisasm)
+        ' Bottom area: disassembly.  Scintilla with the shared asm-lexer
+        ' factory — mnemonics/registers/numbers already coloured for us,
+        ' native find, and no repaint pause on ~32-64 rows.  The symbol
+        ' margin carries a red BP dot and an amber → RIP arrow so both
+        ' are visible even when the row scrolls out of the tint area.
+        DgvDisasm = CodeEditor.CreateAsmView(darkTheme:=True)
 
-        ' Right-click on a row → Toggle Breakpoint.  Reuse the same
-        ' click-focuses-row pattern the other grids in the app use so the
-        ' menu always applies to the row under the pointer, not whichever
-        ' happens to be selected.
+        ' Symbol margin — margin(1) is reserved in the factory (width 0)
+        ' precisely so consumers like this one can turn it on.
+        DgvDisasm.Margins(1).Type = MarginType.Symbol
+        DgvDisasm.Margins(1).Width = 20
+        DgvDisasm.Margins(1).Sensitive = True
+        DgvDisasm.Margins(1).Mask = (1 << RipMarker) Or (1 << RipBgMarker) Or
+                                    (1 << BpMarker) Or (1 << BpBgMarker)
+
+        ' RIP: amber ShortArrow in the gutter + full-line amber tint,
+        ' matching the "current instruction" colour the old DGV used.
+        DgvDisasm.Markers(RipMarker).Symbol = MarkerSymbol.ShortArrow
+        DgvDisasm.Markers(RipMarker).SetForeColor(Drawing.Color.FromArgb(255, 235, 180))
+        DgvDisasm.Markers(RipMarker).SetBackColor(Drawing.Color.FromArgb(200, 160, 60))
+        DgvDisasm.Markers(RipBgMarker).Symbol = MarkerSymbol.Background
+        DgvDisasm.Markers(RipBgMarker).SetBackColor(Drawing.Color.FromArgb(80, 60, 20))
+
+        ' BP: red Circle in the gutter + full-line dark-red tint, same
+        ' colour swatch the old DGV's bpStyle used.
+        DgvDisasm.Markers(BpMarker).Symbol = MarkerSymbol.Circle
+        DgvDisasm.Markers(BpMarker).SetForeColor(Drawing.Color.FromArgb(255, 200, 200))
+        DgvDisasm.Markers(BpMarker).SetBackColor(Drawing.Color.FromArgb(200, 50, 50))
+        DgvDisasm.Markers(BpBgMarker).Symbol = MarkerSymbol.Background
+        DgvDisasm.Markers(BpBgMarker).SetBackColor(Drawing.Color.FromArgb(90, 30, 30))
+
+        ' Stale indicator: TextFore overrides the lexer-set foreground
+        ' across whatever range it's applied to.  We paint the whole
+        ' document with it when the target is running (see SetPanesStale)
+        ' and clear it on the next stop.
+        DgvDisasm.Indicators(StaleIndicator).Style = IndicatorStyle.TextFore
+        DgvDisasm.Indicators(StaleIndicator).ForeColor = _fgStale
+
+        ' Right-click → Toggle Breakpoint.  As with the old grid, place
+        ' the caret on whichever line the pointer is over before the
+        ' menu opens so the action always targets that line.
         Dim disasmMenu As New ContextMenuStrip()
         disasmMenu.Items.Add("Toggle Breakpoint (F9)", Nothing, AddressOf ToggleBreakpointOnCurrentRow)
         DgvDisasm.ContextMenuStrip = disasmMenu
@@ -380,13 +407,18 @@ Public Class DebuggerForm
 
     Private Sub DgvDisasm_MouseDown(sender As Object, e As MouseEventArgs)
         If e.Button <> MouseButtons.Right Then Return
-        Dim hit = DgvDisasm.HitTest(e.X, e.Y)
-        If hit.RowIndex >= 0 Then
-            Try
-                DgvDisasm.CurrentCell = DgvDisasm.Rows(hit.RowIndex).Cells(0)
-            Catch
-            End Try
-        End If
+        ' Map screen y → document position → line.  Scintilla exposes
+        ' CharPositionFromPoint (0-indexed), and LineFromPosition takes
+        ' the returned position; put the caret at the start of that line
+        ' so ToggleBreakpointOnCurrentRow reads the address off it.
+        Try
+            Dim pos = DgvDisasm.CharPositionFromPoint(e.X, e.Y)
+            If pos < 0 Then Return
+            Dim lineIdx = DgvDisasm.LineFromPosition(pos)
+            If lineIdx < 0 OrElse lineIdx >= DgvDisasm.Lines.Count Then Return
+            DgvDisasm.GotoPosition(DgvDisasm.Lines(lineIdx).Position)
+        Catch
+        End Try
     End Sub
 
     Private Sub DgvDisasm_KeyDown(sender As Object, e As KeyEventArgs)
@@ -395,8 +427,8 @@ Public Class DebuggerForm
         ' you keep pressing Down until you reach what you want.  Do NOT
         ' handle backward scroll; heuristic reverse decoders on x86 are
         ' unreliable enough that offering it would just mislead.
-        Dim atLastRow As Boolean = DgvDisasm.CurrentRow IsNot Nothing AndAlso
-                                    DgvDisasm.CurrentRow.Index = DgvDisasm.Rows.Count - 1
+        Dim lastLine As Integer = Math.Max(0, DgvDisasm.Lines.Count - 1)
+        Dim atLastRow As Boolean = DgvDisasm.CurrentLine >= lastLine
         If e.KeyCode = Keys.PageDown OrElse
            (atLastRow AndAlso (e.KeyCode = Keys.Down OrElse e.KeyCode = Keys.End)) Then
             ExtendDisasm(32)
@@ -416,21 +448,18 @@ Public Class DebuggerForm
     Private Sub ToggleBreakpointOnCurrentRow(sender As Object, e As EventArgs)
         Dim bpMgr = _session.Breakpoints
         If bpMgr Is Nothing Then Return
-        If DgvDisasm.CurrentRow Is Nothing Then Return
-        Dim addrText = DgvDisasm.CurrentRow.Cells(0).Value?.ToString()
-        If String.IsNullOrEmpty(addrText) Then Return
-        Dim raw = addrText.Trim()
-        If raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then raw = raw.Substring(2)
-        Dim v As ULong = 0UL
-        If Not ULong.TryParse(raw, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, v) Then Return
+        Dim lineIdx = DgvDisasm.CurrentLine
+        If lineIdx < 0 OrElse lineIdx >= _disasmLineVA.Count Then Return
+        Dim va As Long = _disasmLineVA(lineIdx)
+        If va = 0 Then Return
 
-        Dim addr As New IntPtr(CLng(v))
+        Dim addr As New IntPtr(va)
         If bpMgr.IsBreakpointAt(addr) Then
             Dim err = bpMgr.Clear(addr)
-            AppendLog($"[BP] Cleared 0x{v:X}" & If(err = "", "", $" — {err}"))
+            AppendLog($"[BP] Cleared 0x{va:X}" & If(err = "", "", $" — {err}"))
         Else
             Dim err = bpMgr.Set(addr, "user")
-            AppendLog($"[BP] Set 0x{v:X}" & If(err = "", "", $" — {err}"))
+            AppendLog($"[BP] Set 0x{va:X}" & If(err = "", "", $" — {err}"))
         End If
         RefreshBreakpointsPane()
         If _lastSnap IsNot Nothing AndAlso BtnContinue.Enabled Then RefreshDisasm(_lastSnap)
@@ -684,7 +713,7 @@ Public Class DebuggerForm
         End Select
         TxtRegs.Text = label & Environment.NewLine & "Attach again to inspect threads."
         TxtStack.Text = ""
-        DgvDisasm.Rows.Clear()
+        ClearDisasmPane()
         If DgvCallStack IsNot Nothing Then DgvCallStack.Rows.Clear()
     End Sub
 
@@ -768,7 +797,7 @@ Public Class DebuggerForm
             End If
             TxtRegs.Text = sb.ToString()
             TxtStack.Text = ""
-            DgvDisasm.Rows.Clear()
+            ClearDisasmPane()
             Return
         End If
 
@@ -837,18 +866,70 @@ Public Class DebuggerForm
         Dim fg = If(stale, _fgStale, _fgActive)
         TxtRegs.ForeColor = fg
         TxtStack.ForeColor = fg
-        DgvDisasm.DefaultCellStyle.ForeColor = fg
         DgvThreads.DefaultCellStyle.ForeColor = fg
         If DgvCallStack IsNot Nothing Then DgvCallStack.DefaultCellStyle.ForeColor = fg
-        ' Force the disasm grid to redraw immediately — DefaultCellStyle
-        ' changes don't invalidate the visible rows on their own.
-        DgvDisasm.Invalidate()
+        ' Disasm pane is Scintilla, so no DefaultCellStyle to swap.
+        ' Instead paint / clear a TextFore indicator over the whole
+        ' document — that overrides the asm-lexer foreground for as
+        ' long as it's applied.  _disasmStale is tracked so future
+        ' RefreshDisasm/ExtendDisasm calls can re-apply after the
+        ' SetText/AppendLog that drops indicator state.
+        _disasmStale = stale
+        ApplyDisasmStaleIndicator()
         DgvThreads.Invalidate()
         If DgvCallStack IsNot Nothing Then DgvCallStack.Invalidate()
     End Sub
 
+    ' (Re-)applies or clears the stale-foreground indicator based on
+    ' the current _disasmStale flag.  Safe to call any time the disasm
+    ' document changes.
+    Private Sub ApplyDisasmStaleIndicator()
+        If DgvDisasm Is Nothing Then Return
+        DgvDisasm.IndicatorCurrent = StaleIndicator
+        If DgvDisasm.TextLength > 0 Then
+            DgvDisasm.IndicatorClearRange(0, DgvDisasm.TextLength)
+            If _disasmStale Then
+                DgvDisasm.IndicatorFillRange(0, DgvDisasm.TextLength)
+            End If
+        End If
+    End Sub
+
+    ' Empties the disasm pane and drops the parallel VA list.  Wraps
+    ' the ReadOnly toggle Scintilla needs before ClearAll.
+    Private Sub ClearDisasmPane()
+        If DgvDisasm Is Nothing Then Return
+        CodeEditor.ClearLog(DgvDisasm)
+        _disasmLineVA.Clear()
+    End Sub
+
+    ' Overlays the pre-BP original bytes back into a buffer just read
+    ' from remote memory, so the disassembler sees the target's real
+    ' instruction stream instead of the 0xCC we injected.  Without
+    ' this, every BP address decodes as `int3` and the following
+    ' instructions cascade into garbage until the decoder re-syncs
+    ' on a valid boundary — a classic software-breakpoint artefact
+    ' every serious debugger papers over the same way.
+    '
+    ' Purely a display-side patch: the buffer is a temp copy in our
+    ' process, so the target still has 0xCC at the BP address and
+    ' the BP still fires.  Only substitutes BPs whose address falls
+    ' inside [startVA, startVA + buf.Length); anything outside is
+    ' out of the current disasm window and doesn't matter.
+    Private Sub ApplyBreakpointShadow(buf() As Byte, startVA As Long)
+        If buf Is Nothing OrElse buf.Length = 0 Then Return
+        Dim bpMgr = _session.Breakpoints
+        If bpMgr Is Nothing Then Return
+        Dim endVA As Long = startVA + buf.Length
+        For Each bp In bpMgr.Breakpoints
+            Dim bpVA As Long = bp.Address.ToInt64()
+            If bpVA >= startVA AndAlso bpVA < endVA Then
+                buf(CInt(bpVA - startVA)) = bp.OriginalByte
+            End If
+        Next
+    End Sub
+
     Private Sub RefreshDisasm(snap As DebugSession.StopSnapshot)
-        DgvDisasm.Rows.Clear()
+        ClearDisasmPane()
         Dim r = snap.Registers
         If r Is Nothing OrElse Not r.Success Then Return
         Dim hProc = _session.ProcessHandle
@@ -859,9 +940,12 @@ Public Class DebuggerForm
         ' size, and we don't need to hold much more just to browse forward.
         Dim ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(r.Rip)), 128, Nothing)
         If ripBytes Is Nothing OrElse ripBytes.Length = 0 Then
-            DgvDisasm.Rows.Add("(RIP unreadable)", "", "", "")
+            CodeEditor.SetText(DgvDisasm, "(RIP unreadable)" & Environment.NewLine)
+            _disasmLineVA.Add(0)
+            ApplyDisasmStaleIndicator()
             Return
         End If
+        ApplyBreakpointShadow(ripBytes, CLng(r.Rip))
 
         ' Look up which module RIP is in, so DisassembleBytes can resolve
         ' intra-module branches and IAT calls to their symbolic names
@@ -904,12 +988,8 @@ Public Class DebuggerForm
         _disasmBaseOffset = baseOffset
 
         Dim bpMgr = _session.Breakpoints
-        Dim bpStyle As New DataGridViewCellStyle() With {
-            .BackColor = Drawing.Color.FromArgb(90, 30, 30),
-            .ForeColor = Drawing.Color.FromArgb(255, 200, 200),
-            .SelectionBackColor = Drawing.Color.FromArgb(140, 40, 40),
-            .SelectionForeColor = Drawing.Color.White
-        }
+        Dim bpLines As New List(Of Integer)()
+        Dim sb As New StringBuilder()
         For Each ins In instrs
             ' ins.RVA is relative to the module base when we passed a PE; add
             ' the base back for display and for BP hit-testing.  When no PE
@@ -919,49 +999,52 @@ Public Class DebuggerForm
                 $"0x{absVA:X16}",
                 $"0x{absVA:X8}")
             Dim operandText As String = SymbolizeBranchOperand(ins, baseOffset)
-            Dim rowIdx = DgvDisasm.Rows.Add(addrText, ins.Bytes, ins.Mnemonic, operandText)
-            ' Tint red for any address that has an active BP — makes the BPs
-            ' immediately visible in the current disasm window.
+            Dim lineIdx As Integer = _disasmLineVA.Count
+            _disasmLineVA.Add(absVA)
+            sb.AppendLine(FormatDisasmRow(addrText, ins.Bytes, ins.Mnemonic, operandText))
             If bpMgr IsNot Nothing AndAlso bpMgr.IsBreakpointAt(New IntPtr(absVA)) Then
-                DgvDisasm.Rows(rowIdx).DefaultCellStyle = bpStyle
+                bpLines.Add(lineIdx)
             End If
         Next
+        CodeEditor.SetText(DgvDisasm, sb.ToString())
 
-        ' Row 0 is the current RIP — colour it distinctly so the eye lands on
-        ' it without hunting for the address.  A muted amber tint matches the
-        ' "current instruction" convention most debuggers use without being
-        ' visually noisy against the dark theme.  If a BP tint was applied
-        ' above, we still override to amber so the current-instruction
-        ' indicator wins the visual priority — the row IS a BP hit but
-        ' what matters right now is that it's where execution is.
-        If DgvDisasm.Rows.Count > 0 Then
-            Dim hi As New DataGridViewCellStyle() With {
-                .BackColor = Drawing.Color.FromArgb(80, 60, 20),
-                .ForeColor = Drawing.Color.FromArgb(255, 235, 180),
-                .SelectionBackColor = Drawing.Color.FromArgb(110, 85, 25),
-                .SelectionForeColor = Drawing.Color.White
-            }
-            DgvDisasm.Rows(0).DefaultCellStyle = hi
-            ' Prefix a "→" marker on the address column so even without the
-            ' tint (dimmed during Running, off-screen after scroll, or in a
-            ' colour-blind view) the current-execution row is unmistakable.
-            Dim addr0 = DgvDisasm.Rows(0).Cells(0).Value?.ToString()
-            If Not String.IsNullOrEmpty(addr0) AndAlso Not addr0.StartsWith("→") Then
-                DgvDisasm.Rows(0).Cells(0).Value = "→ " & addr0
-            End If
-            DgvDisasm.CurrentCell = DgvDisasm.Rows(0).Cells(0)
+        ' Symbol margin markers: red BP dot on any line whose VA has an
+        ' active breakpoint, amber ShortArrow on line 0 (current RIP).
+        ' Both come with a matching Background marker so the whole line
+        ' tints in the corresponding colour.  A row that is BOTH a BP
+        ' hit and the current instruction gets both marker sets; the
+        ' RIP arrow reads as the primary cue thanks to the gutter icon
+        ' and the amber overpaints the darker BP tint on line 0.
+        For Each idx In bpLines
+            DgvDisasm.Lines(idx).MarkerAdd(BpMarker)
+            DgvDisasm.Lines(idx).MarkerAdd(BpBgMarker)
+        Next
+        If DgvDisasm.Lines.Count > 0 Then
+            DgvDisasm.Lines(0).MarkerAdd(RipMarker)
+            DgvDisasm.Lines(0).MarkerAdd(RipBgMarker)
+            DgvDisasm.GotoPosition(0)
         End If
+
+        ApplyDisasmStaleIndicator()
 
         _disasmNextVA = ComputeNextVA(instrs, r.Rip)
     End Sub
 
-    ' Scrolls the disasm pane so row 0 (the current RIP) is visible again
+    ' Column-aligned disasm line — matches the pixel-width feel of the
+    ' old DGV column widths (160/200/90/700 → roughly 18/26/10 chars for
+    ' address/bytes/mnemonic, remainder for operands).
+    Private Shared Function FormatDisasmRow(addr As String, bytes As String,
+                                             mnem As String, ops As String) As String
+        Return $"{addr,-18}  {bytes,-26}  {mnem,-10}  {ops}"
+    End Function
+
+    ' Scrolls the disasm pane so line 0 (the current RIP) is visible again
     ' after the user has PageDown'd forward.  Bound to Home / Ctrl+Home.
     Private Sub ScrollDisasmToRip()
-        If DgvDisasm.Rows.Count = 0 Then Return
+        If DgvDisasm.Lines.Count = 0 Then Return
         Try
-            DgvDisasm.FirstDisplayedScrollingRowIndex = 0
-            DgvDisasm.CurrentCell = DgvDisasm.Rows(0).Cells(0)
+            DgvDisasm.GotoPosition(0)
+            DgvDisasm.ScrollCaret()
         Catch
         End Try
     End Sub
@@ -1002,6 +1085,7 @@ Public Class DebuggerForm
         Dim readSize As Integer = Math.Min(instructionCount * 15, 512)
         Dim bytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(_disasmNextVA), readSize, Nothing)
         If bytes Is Nothing OrElse bytes.Length = 0 Then Return
+        ApplyBreakpointShadow(bytes, _disasmNextVA)
 
         Dim startRvaAbs As Long = _disasmNextVA
         Dim decodeStartRva As ULong = If(_disasmPe IsNot Nothing,
@@ -1014,23 +1098,27 @@ Public Class DebuggerForm
         If instrs Is Nothing OrElse instrs.Count = 0 Then Return
 
         Dim bpMgr = _session.Breakpoints
-        Dim bpStyle As New DataGridViewCellStyle() With {
-            .BackColor = Drawing.Color.FromArgb(90, 30, 30),
-            .ForeColor = Drawing.Color.FromArgb(255, 200, 200),
-            .SelectionBackColor = Drawing.Color.FromArgb(140, 40, 40),
-            .SelectionForeColor = Drawing.Color.White
-        }
+        Dim sb As New StringBuilder()
+        Dim newBpLines As New List(Of Integer)()
         For Each ins In instrs
             Dim absVA As Long = CLng(ins.RVA) + _disasmBaseOffset
             Dim addrText As String = If(_bitness = 64,
                 $"0x{absVA:X16}",
                 $"0x{absVA:X8}")
             Dim operandText As String = SymbolizeBranchOperand(ins, _disasmBaseOffset)
-            Dim rowIdx = DgvDisasm.Rows.Add(addrText, ins.Bytes, ins.Mnemonic, operandText)
+            Dim lineIdx As Integer = _disasmLineVA.Count
+            _disasmLineVA.Add(absVA)
+            sb.AppendLine(FormatDisasmRow(addrText, ins.Bytes, ins.Mnemonic, operandText))
             If bpMgr IsNot Nothing AndAlso bpMgr.IsBreakpointAt(New IntPtr(absVA)) Then
-                DgvDisasm.Rows(rowIdx).DefaultCellStyle = bpStyle
+                newBpLines.Add(lineIdx)
             End If
         Next
+        CodeEditor.AppendLog(DgvDisasm, sb.ToString())
+        For Each idx In newBpLines
+            DgvDisasm.Lines(idx).MarkerAdd(BpMarker)
+            DgvDisasm.Lines(idx).MarkerAdd(BpBgMarker)
+        Next
+        ApplyDisasmStaleIndicator()
         _disasmNextVA = ComputeNextVA(instrs, CULng(_disasmNextVA))
     End Sub
 

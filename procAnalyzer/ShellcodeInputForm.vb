@@ -1,6 +1,7 @@
 Imports System.IO
 Imports System.Threading.Tasks
 Imports System.Text
+Imports ScintillaNET
 
 ' Shellcode editor with live Iced disassembly.
 ' Accepts \x48\x31\xf6, x48x31xf6, 48 31 f6, 0x48,0x31,0xf6, or raw hex.
@@ -24,7 +25,7 @@ Public Class ShellcodeInputForm
     ' ── Controls ──────────────────────────────────────────────────────────────
 
     Private WithEvents TxtHex As TextBox
-    Private TxtDisasm As TextBox
+    Private TxtDisasm As Scintilla
     Private WithEvents CmbBitness As ComboBox
     Private WithEvents BtnInject As Button
     Private WithEvents BtnLoad As Button
@@ -168,16 +169,7 @@ Public Class ShellcodeInputForm
             .Font = New Drawing.Font(Me.Font, Drawing.FontStyle.Bold),
             .Padding = New Padding(2, 2, 0, 0)
         }
-        TxtDisasm = New TextBox() With {
-            .Dock = DockStyle.Fill,
-            .Multiline = True,
-            .ReadOnly = True,
-            .ScrollBars = ScrollBars.Both,
-            .Font = New Drawing.Font("Courier New", 9.0F),
-            .WordWrap = False,
-            .BackColor = Drawing.Color.Black,
-            .ForeColor = Drawing.Color.LightGreen
-        }
+        TxtDisasm = CodeEditor.CreateAsmView()
         split.Panel2.Controls.Add(TxtDisasm)
         split.Panel2.Controls.Add(lblDisasm)
 
@@ -336,7 +328,7 @@ Public Class ShellcodeInputForm
         Dim raw = TxtHex.Text
         If String.IsNullOrWhiteSpace(raw) Then
             _lastBytes = {}
-            TxtDisasm.Text = ""
+            CodeEditor.SetText(TxtDisasm, "")
             SetTransientStatus("Paste shellcode on the left.", Drawing.Color.DimGray)
             Return
         End If
@@ -345,7 +337,7 @@ Public Class ShellcodeInputForm
         Dim parseErr As String = ""
         If Not TryParseShellcode(raw, bytes, parseErr) Then
             _lastBytes = {}
-            TxtDisasm.Text = ""
+            CodeEditor.SetText(TxtDisasm, "")
             SetTransientStatus($"Parse error: {parseErr}", Drawing.Color.OrangeRed)
             Return
         End If
@@ -367,10 +359,9 @@ Public Class ShellcodeInputForm
             End If
         Next
 
-        TxtDisasm.Text = sb.ToString()
-        ' Scroll disassembly back to top
-        TxtDisasm.SelectionStart = 0
-        TxtDisasm.ScrollToCaret()
+        ' SetText resets the scroll to position 0, so no explicit
+        ' ScrollToCaret follow-up is needed the way the TextBox path did.
+        CodeEditor.SetText(TxtDisasm, sb.ToString())
 
         SetTransientStatus($"{bytes.Length} bytes  |  {instrs.Count} instruction(s)  |  {bitness}-bit",
                            Drawing.Color.DimGray)

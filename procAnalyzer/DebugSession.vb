@@ -1035,7 +1035,21 @@ Public Class DebugSession
             Dim s As String = If(isUnicode,
                 System.Text.Encoding.Unicode.GetString(bytes),
                 System.Text.Encoding.Default.GetString(bytes))
-            Return s.TrimEnd(ChrW(0)).Trim()
+            ' Cut at the first embedded NUL, not just trailing ones.
+            ' wil (Windows Implementation Library, used across shell/
+            ' OLEAUT32/shlwapi) emits its LogHr/ReturnHr traces as a
+            ' single OutputDebugStringW whose buffer is
+            '   "<human-readable message>\r\n\0<raw wil::FailureInfo blob>"
+            ' with nDebugStringLength covering the whole thing.  The
+            ' trailing binary is meant for a WinDbg-side capture tool;
+            ' TrimEnd(ChrW(0)) leaves it in place because the NUL is in
+            ' the middle, so it decodes as garbage wide chars (mostly
+            ' 0x7FFxxxxx-shaped pointers off the stack).  Standard C-
+            ' string semantics — stop at the first NUL — drops the blob
+            ' cleanly and doesn't affect plain OutputDebugString callers.
+            Dim nulIdx As Integer = s.IndexOf(ChrW(0))
+            If nulIdx >= 0 Then s = s.Substring(0, nulIdx)
+            Return s.Trim()
         Catch ex As Exception
             Return $"(read error: {ex.Message})"
         End Try
