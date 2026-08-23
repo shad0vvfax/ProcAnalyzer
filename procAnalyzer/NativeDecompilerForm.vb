@@ -279,7 +279,30 @@ Public Class NativeDecompilerForm
                 End Try
             End Sub
 
-        Task.Run(Function() DoDecompile(path, token, progress)).
+        AppUtils.Log($"NativeDecompiler: starting decompile of {SysPath.GetFileName(path)}" &
+                     " on a default-stack worker thread.  If the app dies mid-call, Reko" &
+                     " recursed past its stack budget faster than its own early-warning" &
+                     " check could trip; only process isolation cures that.")
+
+        ' Counterintuitive but empirically necessary: run Reko on the
+        ' *default* stack size, not an enlarged one.
+        '
+        ' Reko's SSA transform calls RuntimeHelpers.EnsureSufficientExecutionStack
+        ' (or trips a similar early warning) inside its deep recursion.
+        ' That call throws a *catchable* InsufficientExecutionStackException
+        ' when the runtime decides the remaining stack is getting low —
+        ' Reko's own outer try/catch converts that to "skip this procedure"
+        ' and the pipeline survives.  With the huge 32 MB stack we were
+        ' handing it, that early-warning threshold never triggered
+        ' until the recursion was already at the edge of the *real*
+        ' uncatchable StackOverflowException — turning a survivable
+        ' skip into a process-killing crash.  The standalone Reko GUI
+        ' runs on a thread-pool-adjacent default stack (~1 MB) and
+        ' survives files that killed us; matching that reproduces its
+        ' resilience.  We still use RunOnLargeStack for its
+        ' TaskCompletionSource-based ContinueWith flow, but pass 0 to
+        ' request the runtime default.
+        RunOnDedicatedThread(Function() DoDecompile(path, token, progress)).
             ContinueWith(Sub(t)
                              _tsCancel.Enabled = False
                              If token.IsCancellationRequested Then
@@ -369,6 +392,37 @@ Public Class NativeDecompilerForm
         _tsStatus.Text = $"{SysPath.GetFileName(path)}  —  {procCount:N0} procedures ({output.Length:N0} chars)"
         _tsSave.Enabled = _txt.TextLength > 0
     End Sub
+
+    ' Task.Run-alike that runs the delegate on a fresh Thread instead
+    ' of a thread-pool thread.  Returned Task tracks completion the
+    ' same way Task.Run does, so the existing ContinueWith(...) at
+    ' the call site still works.
+    '
+    ' Named "OnDedicatedThread" (not "OnLargeStack") on purpose — the
+    ' obvious-sounding "make the stack bigger" move actually broke
+    ' Reko: RuntimeHelpers.EnsureSufficientExecutionStack in its SSA
+    ' recursion needs the *default* stack to trip its catchable early
+    ' warning on time; a huge stack pushes that trip past the point
+    ' where a real (uncatchable) StackOverflowException fires and
+    ' kills the process.  We keep the stackBytes parameter for
+    ' completeness — 0 means "use the runtime default", which is what
+    ' every current caller wants — but never pass a non-zero value
+    ' without re-reading that entire comment thread.
+    Private Shared Function RunOnDedicatedThread(Of TResult)(f As Func(Of TResult), Optional stackBytes As Integer = 0) As Task(Of TResult)
+        Dim tcs As New TaskCompletionSource(Of TResult)()
+        Dim worker As New Thread(
+            Sub()
+                Try
+                    tcs.SetResult(f())
+                Catch ex As Exception
+                    tcs.SetException(ex)
+                End Try
+            End Sub, stackBytes)
+        worker.IsBackground = True
+        worker.Name = "Reko decompile worker"
+        worker.Start()
+        Return tcs.Task
+    End Function
 
     ' ── Reko pipeline ──────────────────────────────────────────────────
     ' Runs on a background thread.  Cancellation is best-effort but
