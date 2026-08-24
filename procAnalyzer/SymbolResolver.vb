@@ -2852,11 +2852,15 @@ Public Module SymbolResolver
     ' a stack that touches a module we couldn't register still walks; that
     ' frame just shows blank symbol / module info.
     Public Function OpenSymbolSessionAndRegisterAll(hProcess As IntPtr, pid As Integer,
-                                                     Optional debugAction As Action(Of String) = Nothing) As IntPtr
+                                                     Optional debugAction As Action(Of String) = Nothing,
+                                                     Optional preEnumeratedModules As List(Of HandleEnumerator.ModuleInfo) = Nothing) As IntPtr
         Dim hSym As IntPtr = OpenSymbolSession(hProcess, debugAction)
         If hSym = IntPtr.Zero Then Return IntPtr.Zero
 
-        Dim mods = HandleEnumerator.EnumerateModules(pid, debugAction)
+        ' Callers that already have a module snapshot (SehChainViewer needs one
+        ' anyway to attribute frames to on-disk PE paths) can pass it in and
+        ' skip a duplicate Toolhelp32 + full-address-space VirtualQueryEx sweep.
+        Dim mods = If(preEnumeratedModules, HandleEnumerator.EnumerateModules(pid, debugAction))
         Dim registered As Integer = 0
         For Each mi In mods
             If String.IsNullOrEmpty(mi.FileName) OrElse Not IO.File.Exists(mi.FileName) Then Continue For
@@ -2903,6 +2907,12 @@ Public Module SymbolResolver
                     AppUtils.DebugLog($"LoadModule: SymLoadModuleEx('{imagePath}') failed (err {err})", debugAction)
                     Return False
                 End If
+                ' result=0, err=0 means "file found, no debug info available."
+                ' DbgHelp still knows about the module (SymGetModuleBase64 will
+                ' answer for its address range) — that's why we return True —
+                ' but note it separately so the registered-count in the log
+                ' isn't the only signal that this module contributes symbols.
+                AppUtils.DebugLog($"LoadModule: {IO.Path.GetFileName(imagePath)} loaded without debug info (file found, no symbols)", debugAction)
             End If
             ' Verify the module is actually queryable after registration.
             ' Silent quirks show up here: SymLoadModuleEx can return 0 with
@@ -3078,7 +3088,8 @@ Public Module SymbolResolver
     Public Function WalkThreadStack(hSym As IntPtr, hProcess As IntPtr, threadId As UInteger,
                                      Optional maxFrames As Integer = 64,
                                      Optional debugAction As Action(Of String) = Nothing,
-                                     Optional is32 As Boolean = False) As List(Of StackFrameInfo)
+                                     Optional is32 As Boolean = False,
+                                     Optional resolveSymbols As Boolean = True) As List(Of StackFrameInfo)
         Dim frames As New List(Of StackFrameInfo)()
         If hSym = IntPtr.Zero OrElse hProcess = IntPtr.Zero Then Return frames
 
@@ -3094,7 +3105,15 @@ Public Module SymbolResolver
         Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CTX_BUF_SIZE + 16)
         Dim ctx As IntPtr = New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
         Try
-            SuspendThread_(hThread)
+            ' SuspendThread returns (DWORD)-1 on failure — most commonly on a
+            ' Protected Process Light (PPL) target that we opened but cannot
+            ' suspend.  Log and press on: the walk may still succeed with a
+            ' racy context, but the caller needs to know the results are not
+            ' from a quiesced thread.
+            Dim prevSuspend As UInteger = SuspendThread_(hThread)
+            If prevSuspend = &HFFFFFFFFUI Then
+                AppUtils.DebugLog($"WalkThreadStack: SuspendThread({threadId}) failed (err {Marshal.GetLastWin32Error()}); walking a running thread — frames may be unstable", debugAction)
+            End If
             Try
                 Dim sf As STACKFRAME64
                 sf.Params = New ULong() {0UL, 0UL, 0UL, 0UL}
@@ -3169,12 +3188,18 @@ Public Module SymbolResolver
                             .AddrReturn = sf.AddrReturn.Offset
                         }
 
-                        Dim frameSym As String = ""
-                        Dim frameDisp As ULong = 0UL
                         Dim frameModBase As ULong = 0UL
-                        If SymFromAddrRaw(hSym, sf.AddrPC.Offset, frameSym, frameDisp, frameModBase) Then
-                            frame.SymbolName = frameSym
-                            frame.SymbolDisplacement = frameDisp
+                        If resolveSymbols Then
+                            ' SymFromAddr is the expensive one — first hit against
+                            ' a module can trigger a synchronous PDB download from
+                            ' symsrv.  Skip entirely for callers (SehChainViewer)
+                            ' that only need PC + module base.
+                            Dim frameSym As String = ""
+                            Dim frameDisp As ULong = 0UL
+                            If SymFromAddrRaw(hSym, sf.AddrPC.Offset, frameSym, frameDisp, frameModBase) Then
+                                frame.SymbolName = frameSym
+                                frame.SymbolDisplacement = frameDisp
+                            End If
                         End If
 
                         ' Always populate ModuleBase / ModuleShortName when the
@@ -3201,14 +3226,19 @@ Public Module SymbolResolver
                             End If
                         End If
 
-                        Dim line As IMAGEHLP_LINEW64
-                        line.SizeOfStruct = CUInt(Marshal.SizeOf(GetType(IMAGEHLP_LINEW64)))
-                        Dim lineDisp As UInteger = 0UI
-                        If SymGetLineFromAddrW64(hSym, sf.AddrPC.Offset, lineDisp, line) Then
-                            If line.FileName <> IntPtr.Zero Then
-                                frame.FileName = Marshal.PtrToStringUni(line.FileName)
+                        If resolveSymbols Then
+                            ' SymGetLineFromAddr can also trigger a PDB fetch on
+                            ' first hit — same reason to skip when the caller
+                            ' doesn't need source info.
+                            Dim line As IMAGEHLP_LINEW64
+                            line.SizeOfStruct = CUInt(Marshal.SizeOf(GetType(IMAGEHLP_LINEW64)))
+                            Dim lineDisp As UInteger = 0UI
+                            If SymGetLineFromAddrW64(hSym, sf.AddrPC.Offset, lineDisp, line) Then
+                                If line.FileName <> IntPtr.Zero Then
+                                    frame.FileName = Marshal.PtrToStringUni(line.FileName)
+                                End If
+                                frame.LineNumber = CInt(line.LineNumber)
                             End If
-                            frame.LineNumber = CInt(line.LineNumber)
                         End If
 
                         frames.Add(frame)

@@ -101,7 +101,15 @@ Public Module SehChainViewer
         End If
 
         Try
-            SuspendThread(hThread)
+            ' SuspendThread returns (DWORD)-1 on failure — usually a PPL /
+            ' hardened target that we opened but cannot suspend.  Log and
+            ' press on: reading the CONTEXT / TIB of a running thread may
+            ' still yield a sane FS:[0] and a walkable list, but the operator
+            ' needs to know the snapshot isn't frozen.
+            Dim prevSuspend As UInteger = SuspendThread(hThread)
+            If prevSuspend = &HFFFFFFFFUI Then
+                AppUtils.DebugLog($"WalkX86Chain: SuspendThread({threadId}) failed (err {Marshal.GetLastWin32Error()}); walking a running thread — chain may be unstable", debugAction)
+            End If
             Try
                 ' Wow64GetThreadContext returns the 32-bit register state — SegFs
                 ' is the 32-bit FS selector.  Wow64GetThreadSelectorEntry
@@ -143,7 +151,24 @@ Public Module SehChainViewer
                 '   { Prev, Handler }.
                 Dim cur As UInteger = head
                 Dim idx As Integer = 0
+                ' Track every record VA we've visited so a non-obvious cycle
+                ' (A → B → A, or a longer loop built by a crash-recovery shim
+                ' during teardown) terminates the walk instead of running up
+                ' to maxFrames and pretending it saw that many real handlers.
+                ' The direct self-loop check (prev == cur) further down handles
+                ' the simplest case cheaply; this set covers everything else.
+                Dim visited As New HashSet(Of UInteger)()
                 Do While cur <> &HFFFFFFFFUI AndAlso cur <> 0UI AndAlso idx < maxFrames
+                    If Not visited.Add(cur) Then
+                        Dim cycleEntry As New SehChainEntry With {
+                            .Index = idx,
+                            .Kind = "x86",
+                            .FrameAddress = cur,
+                            .Note = "cycle detected — record already visited"
+                        }
+                        result.Entries.Add(cycleEntry)
+                        Exit Do
+                    End If
                     Dim rec(7) As Byte
                     If Not ReadProcessMemory(hProc, New IntPtr(CLng(cur)),
                                               rec, rec.Length, readN) OrElse readN <> rec.Length Then
@@ -195,8 +220,14 @@ Public Module SehChainViewer
                               maxFrames As Integer,
                               result As SehChainResult,
                               debugAction As Action(Of String))
+        ' Only VM_READ + QUERY_INFORMATION are actually used below (the sym
+        ' session, ReadProcessMemory for UNWIND_INFO decode, and the per-thread
+        ' Suspend/Resume that WalkThreadStack does with its own hThread).  We
+        ' used to request PROCESS_SUSPEND_RESUME too — that made OpenProcess
+        ' fail unnecessarily on PPL / hardened targets that would otherwise
+        ' grant the two rights we actually need.
         Dim hProc As IntPtr = OpenProcess(
-            PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ Or PROCESS_SUSPEND_RESUME,
+            PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ,
             False, CUInt(pid))
         If hProc = IntPtr.Zero Then
             result.ErrorMessage = $"OpenProcess failed (err {Marshal.GetLastWin32Error()})"
@@ -205,28 +236,36 @@ Public Module SehChainViewer
 
         Dim hSym As IntPtr = IntPtr.Zero
         Try
+            ' Enumerate once and reuse for both the sym-session registration
+            ' and our per-frame on-disk PE lookup.  The Toolhelp32 + full
+            ' address-space VirtualQueryEx sweep inside EnumerateModules
+            ' isn't free on large targets and was previously running twice.
+            Dim mods = HandleEnumerator.EnumerateModules(pid, debugAction)
+
             ' One-shot flavor: registers every currently-loaded module with
             ' the sym session up front so StackWalk64 can find .pdata and
             ' SymGetModuleBase64 can attribute frames.  See the helper's
             ' comment for why this differs from the plain OpenSymbolSession
             ' that DebugSession uses.
-            hSym = SymbolResolver.OpenSymbolSessionAndRegisterAll(hProc, pid, debugAction)
+            hSym = SymbolResolver.OpenSymbolSessionAndRegisterAll(hProc, pid, debugAction, mods)
             If hSym = IntPtr.Zero Then
                 result.ErrorMessage = "Could not open symbol session for stack walk."
                 Return
             End If
 
-            Dim frames = SymbolResolver.WalkThreadStack(hSym, hProc, threadId, maxFrames, debugAction)
+            ' resolveSymbols:=False — the SEH-chain view doesn't render symbol
+            ' names or source lines, only frame PC and module attribution
+            ' (both of which come from SymGetModuleBase64, not SymFromAddr).
+            ' Skipping the per-frame SymFromAddr / SymGetLineFromAddr avoids
+            ' triggering deferred PDB fetches from symsrv, which was the
+            ' "stuck on walking..." case on system processes like winlogon.exe
+            ' whenever the symbol cache was cold.
+            Dim frames = SymbolResolver.WalkThreadStack(hSym, hProc, threadId, maxFrames, debugAction,
+                                                        is32:=False, resolveSymbols:=False)
             If frames Is Nothing OrElse frames.Count = 0 Then
                 result.ErrorMessage = "Stack walk returned no frames."
                 Return
             End If
-
-            ' Per-frame we still need our own module snapshot to find the
-            ' owning PE's on-disk path so PeInspector can hand back .pdata
-            ' entries for UNWIND_INFO decode.  The sym session knows about
-            ' modules but doesn't expose their file paths to us cheaply.
-            Dim mods = HandleEnumerator.EnumerateModules(pid, debugAction)
             Dim modByBase As New Dictionary(Of ULong, HandleEnumerator.ModuleInfo)()
             For Each m In mods
                 Dim baseUL As ULong = 0UL

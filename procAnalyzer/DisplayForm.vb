@@ -65,6 +65,27 @@ Public Class DisplayForm
 
     Private ReadOnly _log As Action(Of String) = Sub(msg) AppUtils.Log(msg)
 
+    ' Bold cell font for flagged rows across the various grid views (SEH chain,
+    ' hook scan, etc.).  Created lazily against Dgv2.Font the first time a
+    ' view asks for it and reused thereafter — building a new Font per view
+    ' load leaked a GDI handle each time because it got attached to
+    ' DataGridViewRow.DefaultCellStyle.Font and never disposed.
+    '
+    ' We deliberately never Dispose or re-create this: the font may still be
+    ' referenced by row styles from earlier views (the DataGridView doesn't
+    ' own it), and disposing it would leave those rows painting through a
+    ' dead GDI handle.  One Font instance for the life of the form — GC on
+    ' form dispose is fine.
+    Private _flaggedRowBoldFont As Drawing.Font
+    Private ReadOnly Property FlaggedRowBoldFont As Drawing.Font
+        Get
+            If _flaggedRowBoldFont Is Nothing Then
+                _flaggedRowBoldFont = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            End If
+            Return _flaggedRowBoldFont
+        End Get
+    End Property
+
     ' Attached to each export row via DataGridViewRow.Tag so the reverser
     ' can recover the still-mangled name (cell 0 gets replaced with either
     ' the demangled display string or a resolved signature) and the export's
@@ -3458,7 +3479,7 @@ Public Class DisplayForm
             End If
 
             Dim mods = SnapshotTargetModules(pid)
-            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            Dim boldFont As Drawing.Font = FlaggedRowBoldFont
             Dim rows As New List(Of DataGridViewRow)
             Dim handlerCount As Integer = 0
 
@@ -3690,7 +3711,7 @@ Public Class DisplayForm
                 r.CreateCells(Dgv2, h.ModuleName, h.FunctionName, $"0x{h.ExpectedVa:X}", h.HookType, h.FirstBytes)
                 If h.IsHooked Then
                     r.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    r.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+                    r.DefaultCellStyle.Font = FlaggedRowBoldFont
                 End If
                 rowList.Add(r)
             Next
