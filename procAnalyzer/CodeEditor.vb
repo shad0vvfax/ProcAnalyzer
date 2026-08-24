@@ -5,9 +5,9 @@ Imports System.Drawing
 Imports ScintillaNET
 
 ' Shared factory that returns a preconfigured ScintillaNET.Scintilla control
-' set up as a read-only C-family code viewer.  DecompilerForm and
-' NativeDecompilerForm both consume it so their code panes look and behave
-' identically.
+' set up as a read-only C-family code viewer.  DecompilerForm consumes it
+' for its decompiled-C pane; anything else that wants a similarly-styled
+' code viewer can too.
 '
 ' Why a factory rather than a subclass:
 '   * ScintillaNET's setup is all method calls on a Control instance —
@@ -31,15 +31,14 @@ Public Module CodeEditor
         "inline restrict auto " &
         "__asm __inline __stdcall __cdecl __fastcall __vectorcall __forceinline"
 
-    ' Type names — everything the C standard defines, plus the width-
-    ' explicit set both Reko emits (word32, uint64, ...) and Windows
-    ' headers use (BYTE, DWORD, HANDLE, ...).  These land in the Word2
-    ' keyword set so we can colour them distinct from control-flow words.
+    ' Type names — everything the C standard defines plus the common
+    ' Windows-header set (BYTE, DWORD, HANDLE, ...) that appears in
+    ' decompiled Win32/native code.  These land in the Word2 keyword
+    ' set so we can colour them distinct from control-flow words.
     Private Const CTypes As String =
         "void bool char short int long float double signed unsigned wchar_t " &
         "size_t ssize_t ptrdiff_t intptr_t uintptr_t " &
         "int8 int16 int32 int64 uint8 uint16 uint32 uint64 " &
-        "word8 word16 word32 word64 " &
         "__int8 __int16 __int32 __int64 " &
         "BYTE WORD DWORD QWORD UCHAR USHORT ULONG ULONGLONG LONGLONG " &
         "BOOL LONG SHORT INT UINT LPVOID PVOID LPCSTR LPCWSTR LPSTR LPWSTR " &

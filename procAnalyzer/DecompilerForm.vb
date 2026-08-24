@@ -251,10 +251,10 @@ Public Class DecompilerForm
     Protected Overrides Sub OnLoad(e As EventArgs)
         MyBase.OnLoad(e)
         Try
-            ' Match NativeDecompilerForm's tree width so both decompiler
-            ' windows feel like the same tool.  ~33% keeps generic-
-            ' arity type names like "Dictionary<TKey, TValue>" from
-            ' getting truncated in the tree.
+            ' ~33% tree width keeps generic-arity type names like
+            ' "Dictionary<TKey, TValue>" from getting truncated in the
+            ' tree without eating too much horizontal space away from
+            ' the code pane.
             Dim target = CInt(Math.Max(320, _tsSplit.Width * 0.33))
             _tsSplit.SplitterDistance = target
         Catch

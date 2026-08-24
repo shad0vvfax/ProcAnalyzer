@@ -45,7 +45,6 @@ Partial Class MainAppForm
         ToolStripMenuItemDiffFiles = New ToolStripMenuItem()
         ToolStripButtonDis = New ToolStripMenuItem()
         ToolStripMenuItemDecompiler = New ToolStripMenuItem()
-        ToolStripMenuItemNativeDecompiler = New ToolStripMenuItem()
         ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
         ToolStripMenuItemBatchScan = New ToolStripMenuItem()
         ToolStripMenuItemJsonToHtml = New ToolStripMenuItem()
@@ -196,7 +195,7 @@ Partial Class MainAppForm
         ' ToolStripDropDownButtonMore
         ' 
         ToolStripDropDownButtonMore.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripButtonHexView, ToolStripMenuItemDiffFiles, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemNativeDecompiler, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml, ToolStripMenuItemObjectNamespace, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
+        ToolStripDropDownButtonMore.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripButtonHexView, ToolStripMenuItemDiffFiles, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemPktMonCapture, ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml, ToolStripMenuItemObjectNamespace, ToolStripSeparator4, ToolStripButtonAsAdmin, ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemAbout})
         ToolStripDropDownButtonMore.Image = CType(resources.GetObject("ToolStripDropDownButtonMore.Image"), Image)
         ToolStripDropDownButtonMore.ImageTransparentColor = Color.Magenta
         ToolStripDropDownButtonMore.Name = "ToolStripDropDownButtonMore"
@@ -232,12 +231,6 @@ Partial Class MainAppForm
         ToolStripMenuItemDecompiler.Name = "ToolStripMenuItemDecompiler"
         ToolStripMenuItemDecompiler.Size = New Size(349, 34)
         ToolStripMenuItemDecompiler.Text = "Decompiler (.NET)"
-        '
-        ' ToolStripMenuItemNativeDecompiler
-        '
-        ToolStripMenuItemNativeDecompiler.Name = "ToolStripMenuItemNativeDecompiler"
-        ToolStripMenuItemNativeDecompiler.Size = New Size(349, 34)
-        ToolStripMenuItemNativeDecompiler.Text = "Decompiler (native, Reko)"
         '
         ' ToolStripMenuItemPktMonCapture
         ' 
@@ -445,5 +438,4 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripButtonHexView As ToolStripMenuItem
     Friend WithEvents ToolStripButtonDis As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemDecompiler As ToolStripMenuItem
-    Friend WithEvents ToolStripMenuItemNativeDecompiler As ToolStripMenuItem
 End Class

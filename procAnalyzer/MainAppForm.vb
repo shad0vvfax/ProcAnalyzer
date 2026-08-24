@@ -306,11 +306,6 @@ Public Class MainAppForm
         ShowChildForm(f)
     End Sub
 
-    Private Sub ToolStripMenuItemNativeDecompiler_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemNativeDecompiler.Click
-        Dim f As New NativeDecompilerForm()
-        ShowChildForm(f)
-    End Sub
-
     Private Sub ToolStripButtonMemRegions_Click(sender As Object, e As EventArgs) Handles ToolStripButtonMemRegions.Click
         Dim pid = CheckDgv1PidSelection()
 
@@ -474,7 +469,6 @@ Public Class MainAppForm
             ToolStripButtonHexView,
             ToolStripButtonDis,
             ToolStripMenuItemDecompiler,
-            ToolStripMenuItemNativeDecompiler,
             ToolStripMenuItemDiffFiles
         })
 
