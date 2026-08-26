@@ -1154,9 +1154,9 @@ Public Module TokenContextFeatures
                                    "Needs SeAssignPrimaryTokenPrivilege or SeImpersonatePrivilege " &
                                    "(elevate ProcAnalyzer if not already)."
                         End If
-                        AppUtils.DebugLog($"[Impersonate] Spawned via CreateProcessWithTokenW: PID {pi.dwProcessId}", debugAction)
+                        AppUtils.DebugLog("Impersonate", $"Spawned via CreateProcessWithTokenW: PID {pi.dwProcessId}", debugAction)
                     Else
-                        AppUtils.DebugLog($"[Impersonate] Spawned via CreateProcessAsUserW: PID {pi.dwProcessId}", debugAction)
+                        AppUtils.DebugLog("Impersonate", $"Spawned via CreateProcessAsUserW: PID {pi.dwProcessId}", debugAction)
                     End If
                     If pi.hThread <> IntPtr.Zero Then CloseHandle(pi.hThread)
                     If pi.hProcess <> IntPtr.Zero Then CloseHandle(pi.hProcess)

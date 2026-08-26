@@ -83,8 +83,8 @@ Public Module MsvcLocator
                     ' still report something meaningful.
                     Dim maybeVs = Path.GetFullPath(Path.Combine(toolsetOverride, "..", "..", "..", ".."))
                     If Directory.Exists(maybeVs) Then _vsInstallPath = maybeVs
-                    AppUtils.DebugLog(
-                        $"[MsvcLocator] MSVC toolset override from settings.json: {_msvcToolsetDir}",
+                    AppUtils.DebugLog("MsvcLocator",
+                        $"MSVC toolset override from settings.json: {_msvcToolsetDir}",
                         debugAction)
                     Return
                 End If
@@ -96,13 +96,13 @@ Public Module MsvcLocator
                     _vsInstallPath = vsOverride
                     _msvcToolsetDir = ResolveMsvcToolsetDir(vsOverride)
                     If String.IsNullOrEmpty(_msvcToolsetDir) Then
-                        AppUtils.DebugLog(
-                            $"[MsvcLocator] VS install override '{vsOverride}' has no MSVC toolset " &
+                        AppUtils.DebugLog("MsvcLocator",
+                            $"VS install override '{vsOverride}' has no MSVC toolset " &
                             "under VC\Tools\MSVC — check the override or install the C++ build tools component.",
                             debugAction)
                     Else
-                        AppUtils.DebugLog(
-                            $"[MsvcLocator] VS install override from settings.json: {_vsInstallPath} " &
+                        AppUtils.DebugLog("MsvcLocator",
+                            $"VS install override from settings.json: {_vsInstallPath} " &
                             $"(toolset {_msvcToolsetDir})", debugAction)
                     End If
                     Return
@@ -115,8 +115,8 @@ Public Module MsvcLocator
                 Dim vsWherePath = If(String.IsNullOrEmpty(vsWhereOverride), DefaultVsWherePath, vsWhereOverride)
 
                 If Not File.Exists(vsWherePath) Then
-                    AppUtils.DebugLog(
-                        $"[MsvcLocator] vswhere.exe not found at '{vsWherePath}' — no Visual Studio " &
+                    AppUtils.DebugLog("MsvcLocator",
+                        $"vswhere.exe not found at '{vsWherePath}' — no Visual Studio " &
                         "/ Build Tools installation detected. Install ""Build Tools for Visual Studio"" " &
                         "with the ""Desktop development with C++"" workload, or set vs_install_path / " &
                         "msvc_toolset_path in Includes\settings.json to point at a non-default install.",
@@ -138,25 +138,25 @@ Public Module MsvcLocator
                 End Using
 
                 If String.IsNullOrWhiteSpace(output) OrElse Not Directory.Exists(output) Then
-                    AppUtils.DebugLog(
-                        "[MsvcLocator] vswhere.exe ran, but reported no installation with the C++ " &
+                    AppUtils.DebugLog("MsvcLocator",
+                        "vswhere.exe ran, but reported no installation with the C++ " &
                         "x86/x64 build tools component installed.", debugAction)
                     Return
                 End If
 
                 _vsInstallPath = output
-                AppUtils.DebugLog($"[MsvcLocator] Visual Studio / Build Tools found: {_vsInstallPath}", debugAction)
+                AppUtils.DebugLog("MsvcLocator", $"Visual Studio / Build Tools found: {_vsInstallPath}", debugAction)
 
                 _msvcToolsetDir = ResolveMsvcToolsetDir(_vsInstallPath)
                 If String.IsNullOrEmpty(_msvcToolsetDir) Then
-                    AppUtils.DebugLog(
-                        $"[MsvcLocator] Visual Studio found, but no MSVC toolset version folder under " &
+                    AppUtils.DebugLog("MsvcLocator",
+                        $"Visual Studio found, but no MSVC toolset version folder under " &
                         $"'{Path.Combine(_vsInstallPath, "VC", "Tools", "MSVC")}'.", debugAction)
                 Else
-                    AppUtils.DebugLog($"[MsvcLocator] MSVC toolset: {_msvcToolsetDir}", debugAction)
+                    AppUtils.DebugLog("MsvcLocator", $"MSVC toolset: {_msvcToolsetDir}", debugAction)
                 End If
             Catch ex As Exception
-                AppUtils.DebugLog($"[MsvcLocator] Detection failed: {ex.Message}", debugAction)
+                AppUtils.DebugLog("MsvcLocator", $"Detection failed: {ex.Message}", debugAction)
             End Try
         End SyncLock
     End Sub
@@ -267,7 +267,7 @@ Public Module MsvcLocator
 
     Public Function EnsureNtdllLib(ptrSize As Integer, Optional debugAction As Action(Of String) = Nothing) As String
         If ptrSize <> 8 Then
-            AppUtils.DebugLog("[MsvcLocator] EnsureNtdllLib only supports x64 right now — " &
+            AppUtils.DebugLog("MsvcLocator", $"EnsureNtdllLib only supports x64 right now — " &
                               "32-bit __stdcall name decoration isn't handled yet.", debugAction)
             Return String.Empty
         End If
@@ -285,7 +285,7 @@ Public Module MsvcLocator
             Dim ntdllPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "ntdll.dll")
             Dim exportNames = XExeAndXDll.GetDllExportedFunctions(ntdllPath, debugAction)
             If exportNames Is Nothing OrElse exportNames.Length = 0 Then
-                AppUtils.DebugLog($"[MsvcLocator] Could not read exports from '{ntdllPath}' — " &
+                AppUtils.DebugLog("MsvcLocator", $"Could not read exports from '{ntdllPath}' — " &
                                   "ntdll.lib was not generated.", debugAction)
                 Return String.Empty
             End If
@@ -307,7 +307,7 @@ Public Module MsvcLocator
                 End If
             Next
             If skippedCrtNames > 0 Then
-                AppUtils.DebugLog($"[MsvcLocator] Excluded {skippedCrtNames} CRT-shaped export(s) " &
+                AppUtils.DebugLog("MsvcLocator", $"Excluded {skippedCrtNames} CRT-shaped export(s) " &
                                   "(memcpy, wcslen, strcpy, ...) from ntdll64.lib — ntdll.dll exports " &
                                   "same-named functions as leftovers from its own internal freestanding " &
                                   "runtime, and /FORCE:MULTIPLE would otherwise let the linker silently " &
@@ -318,7 +318,7 @@ Public Module MsvcLocator
 
             Dim libExePath = GetLibExePath(ptrSize, debugAction)
             If Not File.Exists(libExePath) Then
-                AppUtils.DebugLog($"[MsvcLocator] lib.exe not found at '{libExePath}'.", debugAction)
+                AppUtils.DebugLog("MsvcLocator", $"lib.exe not found at '{libExePath}'.", debugAction)
                 Return String.Empty
             End If
 
@@ -331,7 +331,7 @@ Public Module MsvcLocator
                 .WorkingDirectory = genDir
             }
 
-            AppUtils.DebugLog($"[MsvcLocator] Generating ntdll.lib from {exportNames.Length} exports: " &
+            AppUtils.DebugLog("MsvcLocator", $"Generating ntdll.lib from {exportNames.Length} exports: " &
                               $"{libExePath} {psi.Arguments}", debugAction)
 
             Dim stderrText As String
@@ -344,14 +344,14 @@ Public Module MsvcLocator
             End Using
 
             If exitCode <> 0 OrElse Not File.Exists(libPath) Then
-                AppUtils.DebugLog($"[MsvcLocator] lib.exe failed (exit {exitCode}): {stderrText}", debugAction)
+                AppUtils.DebugLog("MsvcLocator", $"lib.exe failed (exit {exitCode}): {stderrText}", debugAction)
                 Return String.Empty
             End If
 
-            AppUtils.DebugLog($"[MsvcLocator] ntdll.lib generated: {libPath}", debugAction)
+            AppUtils.DebugLog("MsvcLocator", $"ntdll.lib generated: {libPath}", debugAction)
             Return libPath
         Catch ex As Exception
-            AppUtils.DebugLog($"[MsvcLocator] EnsureNtdllLib failed: {ex.Message}", debugAction)
+            AppUtils.DebugLog("MsvcLocator", $"EnsureNtdllLib failed: {ex.Message}", debugAction)
             Return String.Empty
         End Try
     End Function

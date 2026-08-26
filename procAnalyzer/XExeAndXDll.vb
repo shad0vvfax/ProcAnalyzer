@@ -698,7 +698,7 @@ Public Module XExeAndXDll
                                             Marshal.GetLastWin32Error())
             End If
         End If
-        AppUtils.DebugLog(
+        AppUtils.DebugLog("Inject",
             $"Resolved LoadLibraryW @ 0x{loadLibraryAddr.ToInt64():X} " &
             $"(target is {If(targetIs32, "WOW64", "x64")})", debugAction)
 
@@ -711,13 +711,13 @@ Public Module XExeAndXDll
             PROCESS_VM_WRITE Or
             PROCESS_VM_READ
 
-        AppUtils.DebugLog($"Opening PID {processId} for injection of '{dllPath}'...", debugAction)
+        AppUtils.DebugLog("Inject", $"Opening PID {processId} for injection of '{dllPath}'...", debugAction)
         Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
         If hProcess = IntPtr.Zero Then
             Return InjectionResult.Fail($"OpenProcess failed for PID {processId}.",
                                         Marshal.GetLastWin32Error())
         End If
-        AppUtils.DebugLog($"OpenProcess succeeded: hProcess = 0x{hProcess.ToInt64():X}", debugAction)
+        AppUtils.DebugLog("Inject", $"OpenProcess succeeded: hProcess = 0x{hProcess.ToInt64():X}", debugAction)
 
         Dim allocMemAddress As IntPtr = IntPtr.Zero
         Dim hThread As IntPtr = IntPtr.Zero
@@ -739,7 +739,7 @@ Public Module XExeAndXDll
                     "VirtualAllocEx failed — could not allocate memory in target process.",
                     Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"VirtualAllocEx succeeded: remote addr = 0x{allocMemAddress.ToInt64():X} ({dllPathBytes.Length} bytes)", debugAction)
+            AppUtils.DebugLog("Inject", $"VirtualAllocEx succeeded: remote addr = 0x{allocMemAddress.ToInt64():X} ({dllPathBytes.Length} bytes)", debugAction)
 
             Dim bytesWritten As UInteger = 0
             If Not WriteProcessMemory(hProcess, allocMemAddress, dllPathBytes,
@@ -749,7 +749,7 @@ Public Module XExeAndXDll
                     $"WriteProcessMemory wrote {bytesWritten} of {dllPathBytes.Length} bytes.",
                     Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"WriteProcessMemory succeeded: wrote {bytesWritten} bytes", debugAction)
+            AppUtils.DebugLog("Inject", $"WriteProcessMemory succeeded: wrote {bytesWritten} bytes", debugAction)
 
             ' ── Spawn remote thread at LoadLibraryW ───────────────────────────
 
@@ -767,13 +767,13 @@ Public Module XExeAndXDll
                 Return InjectionResult.Fail("CreateRemoteThread failed.",
                                             Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"CreateRemoteThread succeeded: TID = {threadId}", debugAction)
+            AppUtils.DebugLog("Inject", $"CreateRemoteThread succeeded: TID = {threadId}", debugAction)
 
             ' ── Wait for LoadLibrary to return ────────────────────────────────
 
             Dim waitMs As UInteger = If(timeoutMs = 0UI, INFINITE, timeoutMs)
             Dim waitResult As UInteger = WaitForSingleObject(hThread, waitMs)
-            AppUtils.DebugLog($"WaitForSingleObject result = 0x{waitResult:X}", debugAction)
+            AppUtils.DebugLog("Inject", $"WaitForSingleObject result = 0x{waitResult:X}", debugAction)
 
             Select Case waitResult
                 Case WAIT_TIMEOUT
@@ -793,7 +793,7 @@ Public Module XExeAndXDll
                 Return InjectionResult.Fail("GetExitCodeThread failed.",
                                             Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"LoadLibraryW exit code = 0x{exitCode:X}", debugAction)
+            AppUtils.DebugLog("Inject", $"LoadLibraryW exit code = 0x{exitCode:X}", debugAction)
 
             If exitCode = 0UI Then
                 ' LoadLibrary returned NULL — the DLL itself failed to load.
@@ -1053,7 +1053,7 @@ Public Module XExeAndXDll
                         Marshal.GetLastWin32Error())
                 End If
             End If
-            AppUtils.DebugLog($"ManualMap: remote image base = 0x{remoteImageBase.ToInt64():X}", debugAction)
+            AppUtils.DebugLog("ManualMap", $"remote image base = 0x{remoteImageBase.ToInt64():X}", debugAction)
 
             ' ── Build the fully-fixed-up image locally, write it in one shot ─
             Dim image(CInt(hdr.SizeOfImage) - 1) As Byte
@@ -1085,7 +1085,7 @@ Public Module XExeAndXDll
                 If Not MMApplyRelocations(image, hdr, delta, relocErr) Then
                     Return InjectionResult.Fail($"Relocation pass failed: {relocErr}")
                 End If
-                AppUtils.DebugLog($"ManualMap: applied relocations, delta=0x{delta:X}", debugAction)
+                AppUtils.DebugLog("ManualMap", $"applied relocations, delta=0x{delta:X}", debugAction)
             End If
 
             ' ── Resolve imports ───────────────────────────────────────────────
@@ -1680,7 +1680,7 @@ Public Module XExeAndXDll
             Dim lookupOff As Integer = CInt(lookupTable)
             Dim iatOff As Integer = CInt(iatSlotRva)
 
-            AppUtils.DebugLog($"ManualMap: resolving imports from '{dllName}'...", debugAction)
+            AppUtils.DebugLog("ManualMap", $"resolving imports from '{dllName}'...", debugAction)
 
             While lookupOff + slotSize <= image.Length
                 Dim entry As ULong
@@ -1903,7 +1903,7 @@ Public Module XExeAndXDll
             End Try
         Next
 
-        AppUtils.DebugLog($"MMLoadForwarderTable: {dllName} has {map.Count} forwarder(s)", debugAction)
+        AppUtils.DebugLog("ManualMap", $"MMLoadForwarderTable:{dllName} has {map.Count} forwarder(s)", debugAction)
         Return map
     End Function
 
@@ -1975,14 +1975,14 @@ Public Module XExeAndXDll
         End If
 
         ' Locate the module base inside the target — this gives us the HMODULE for FreeLibrary
-        AppUtils.DebugLog($"Locating module '{dllName}' in PID {processId}...", debugAction)
+        AppUtils.DebugLog("Eject", $"Locating module '{dllName}' in PID {processId}...", debugAction)
         Dim remoteModuleBase As IntPtr = GetRemoteModuleBase(processId, dllName)
         If remoteModuleBase = IntPtr.Zero Then
             Return InjectionResult.Fail(
                 $"Module ""{dllName}"" was not found in PID {processId}. " &
                 "It may not be injected, or the snapshot failed.")
         End If
-        AppUtils.DebugLog($"Found '{dllName}' at remote base 0x{remoteModuleBase.ToInt64():X}", debugAction)
+        AppUtils.DebugLog("Eject", $"Found '{dllName}' at remote base 0x{remoteModuleBase.ToInt64():X}", debugAction)
 
         ' Resolve FreeLibrary — address is identical in the target process
         Dim kernel32Handle As IntPtr = GetModuleHandle("kernel32.dll")
@@ -1991,20 +1991,20 @@ Public Module XExeAndXDll
             Return InjectionResult.Fail("Could not resolve FreeLibrary in kernel32.dll.",
                                         Marshal.GetLastWin32Error())
         End If
-        AppUtils.DebugLog($"Resolved FreeLibrary @ 0x{freeLibraryAddr.ToInt64():X}", debugAction)
+        AppUtils.DebugLog("Eject", $"Resolved FreeLibrary @ 0x{freeLibraryAddr.ToInt64():X}", debugAction)
 
         Dim access As UInteger =
             PROCESS_CREATE_THREAD Or
             PROCESS_QUERY_LIMITED_INFORMATION Or
             PROCESS_VM_OPERATION
 
-        AppUtils.DebugLog($"Opening PID {processId} for ejection...", debugAction)
+        AppUtils.DebugLog("Eject", $"Opening PID {processId} for ejection...", debugAction)
         Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
         If hProcess = IntPtr.Zero Then
             Return InjectionResult.Fail($"OpenProcess failed for PID {processId}.",
                                         Marshal.GetLastWin32Error())
         End If
-        AppUtils.DebugLog($"OpenProcess succeeded: hProcess = 0x{hProcess.ToInt64():X}", debugAction)
+        AppUtils.DebugLog("Eject", $"OpenProcess succeeded: hProcess = 0x{hProcess.ToInt64():X}", debugAction)
 
         Dim hThread As IntPtr = IntPtr.Zero
         Try
@@ -2022,11 +2022,11 @@ Public Module XExeAndXDll
                 Return InjectionResult.Fail("CreateRemoteThread (FreeLibrary) failed.",
                                             Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"CreateRemoteThread succeeded: TID = {threadId}", debugAction)
+            AppUtils.DebugLog("Eject", $"CreateRemoteThread succeeded: TID = {threadId}", debugAction)
 
             Dim waitMs As UInteger = If(timeoutMs = 0UI, INFINITE, timeoutMs)
             Dim waitResult As UInteger = WaitForSingleObject(hThread, waitMs)
-            AppUtils.DebugLog($"WaitForSingleObject result = 0x{waitResult:X}", debugAction)
+            AppUtils.DebugLog("Eject", $"WaitForSingleObject result = 0x{waitResult:X}", debugAction)
 
             If waitResult = WAIT_TIMEOUT Then
                 TerminateThread(hThread, 0UI)
@@ -2040,7 +2040,7 @@ Public Module XExeAndXDll
 
             Dim exitCode As UInteger = 0
             GetExitCodeThread(hThread, exitCode)
-            AppUtils.DebugLog($"FreeLibrary exit code = 0x{exitCode:X}", debugAction)
+            AppUtils.DebugLog("Eject", $"FreeLibrary exit code = 0x{exitCode:X}", debugAction)
             If exitCode = 0UI Then
                 Return InjectionResult.Fail(
                     "FreeLibrary returned FALSE in the target. " &
@@ -2502,7 +2502,7 @@ Public Module XExeAndXDll
         If funcAddr = IntPtr.Zero Then
             Return InjectionResult.Fail("Could not resolve CreateProcessW in target process.")
         End If
-        AppUtils.DebugLog($"Resolved CreateProcessW @ 0x{funcAddr.ToInt64():X} in PID {processId} (from {funcDll})", debugAction)
+        AppUtils.DebugLog("SpoofSpawn", $"Resolved CreateProcessW @ 0x{funcAddr.ToInt64():X} in PID {processId} (from {funcDll})", debugAction)
 
         Dim access As UInteger =
             PROCESS_CREATE_THREAD Or PROCESS_QUERY_LIMITED_INFORMATION Or
@@ -2532,7 +2532,7 @@ Public Module XExeAndXDll
             If Not WriteProcessMemory(hProcess, remoteExePath, exeBytes, CUInt(exeBytes.Length), written) OrElse written = 0 Then
                 Return InjectionResult.Fail("WriteProcessMemory failed for EXE path string.", Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"Wrote EXE path to remote 0x{remoteExePath.ToInt64():X} ({written} bytes)", debugAction)
+            AppUtils.DebugLog("SpoofSpawn", $"Wrote EXE path to remote 0x{remoteExePath.ToInt64():X} ({written} bytes)", debugAction)
 
             ' Write command line if provided (lpCommandLine).  If either the alloc
             ' or the write fails, drop the pointer so CreateProcessW receives NULL
@@ -2543,14 +2543,14 @@ Public Module XExeAndXDll
                 Dim cmdBytes() As Byte = Encoding.Unicode.GetBytes(commandLine & vbNullChar)
                 remoteCmdLine = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(cmdBytes.Length), MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
                 If remoteCmdLine = IntPtr.Zero Then
-                    AppUtils.DebugLog($"VirtualAllocEx failed for command line (err={Marshal.GetLastWin32Error()}) — proceeding with NULL lpCommandLine.", debugAction)
+                    AppUtils.DebugLog("SpoofSpawn", $"VirtualAllocEx failed for command line (err={Marshal.GetLastWin32Error()}) — proceeding with NULL lpCommandLine.", debugAction)
                 Else
                     If Not WriteProcessMemory(hProcess, remoteCmdLine, cmdBytes, CUInt(cmdBytes.Length), written) OrElse written = 0 Then
-                        AppUtils.DebugLog($"WriteProcessMemory failed for command line (err={Marshal.GetLastWin32Error()}) — freeing and proceeding with NULL lpCommandLine.", debugAction)
+                        AppUtils.DebugLog("SpoofSpawn", $"WriteProcessMemory failed for command line (err={Marshal.GetLastWin32Error()}) — freeing and proceeding with NULL lpCommandLine.", debugAction)
                         VirtualFreeEx(hProcess, remoteCmdLine, 0UI, MEM_RELEASE)
                         remoteCmdLine = IntPtr.Zero
                     Else
-                        AppUtils.DebugLog($"Wrote command line to remote 0x{remoteCmdLine.ToInt64():X}", debugAction)
+                        AppUtils.DebugLog("SpoofSpawn", $"Wrote command line to remote 0x{remoteCmdLine.ToInt64():X}", debugAction)
                     End If
                 End If
             End If
@@ -2568,13 +2568,13 @@ Public Module XExeAndXDll
 
             Dim remoteSiAddr As New IntPtr(remoteStructs.ToInt64())
             Dim remotePiAddr As New IntPtr(remoteStructs.ToInt64() + siSize)
-            AppUtils.DebugLog($"STARTUPINFOW @ 0x{remoteSiAddr.ToInt64():X}  PROCESS_INFORMATION @ 0x{remotePiAddr.ToInt64():X}", debugAction)
+            AppUtils.DebugLog("SpoofSpawn", $"STARTUPINFOW @ 0x{remoteSiAddr.ToInt64():X}  PROCESS_INFORMATION @ 0x{remotePiAddr.ToInt64():X}", debugAction)
 
             Dim gleAddr As IntPtr = GetRemoteFunctionAddress(processId, "kernel32.dll", "GetLastError", Nothing)
             If gleAddr = IntPtr.Zero Then
                 gleAddr = GetRemoteFunctionAddress(processId, "kernelbase.dll", "GetLastError", Nothing)
             End If
-            If gleAddr <> IntPtr.Zero Then AppUtils.DebugLog($"Resolved GetLastError @ 0x{gleAddr.ToInt64():X}", debugAction)
+            If gleAddr <> IntPtr.Zero Then AppUtils.DebugLog("SpoofSpawn", $"Resolved GetLastError @ 0x{gleAddr.ToInt64():X}", debugAction)
 
             ' CreateProcessW(lpApp, lpCmd, lpProcAttr, lpThreadAttr, bInherit, dwFlags, lpEnv, lpCurDir, lpSI, lpPI)
             Dim args() As Long = {
@@ -2588,7 +2588,7 @@ Public Module XExeAndXDll
             }
 
             Dim callResult = CallRemoteFunctionMultiArg(hProcess, funcAddr, args, gleAddr, is32, debugAction)
-            AppUtils.DebugLog($"  CreateProcessW remote: retVal={callResult.ReturnValue} lastError={callResult.LastError} suspectNullArgs={callResult.SuspectNullOutputs}", debugAction)
+            AppUtils.DebugLog("SpoofSpawn", $"  CreateProcessW remote: retVal={callResult.ReturnValue} lastError={callResult.LastError} suspectNullArgs={callResult.SuspectNullOutputs}", debugAction)
 
             If Not callResult.Succeeded Then
                 Return InjectionResult.Fail("Remote call to CreateProcessW did not complete (timed out or cancelled).")
@@ -2609,7 +2609,7 @@ Public Module XExeAndXDll
             ReadProcessMemory(hProcess, remotePiAddr, piBytes, piSize, bytesRead)
             Dim pidOffset As Integer = If(is32, 8, 16)
             Dim spawnedPid As UInteger = BitConverter.ToUInt32(piBytes, pidOffset)
-            AppUtils.DebugLog($"CreateProcessW succeeded — spawned PID {spawnedPid}", debugAction)
+            AppUtils.DebugLog("SpoofSpawn", $"CreateProcessW succeeded — spawned PID {spawnedPid}", debugAction)
 
             Return New InjectionResult With {
                 .Succeeded = True,
@@ -2671,7 +2671,7 @@ Public Module XExeAndXDll
             Dim si As New STARTUPINFO_LOCAL_EX()
             si.cb = CUInt(Marshal.SizeOf(GetType(STARTUPINFO_LOCAL_EX)))
             si.lpAttributeList = attrListPtr
-            AppUtils.DebugLog($"STARTUPINFO_LOCAL_EX.cb = {si.cb} bytes", debugAction)
+            AppUtils.DebugLog("SpoofSpawn", $"STARTUPINFO_LOCAL_EX.cb = {si.cb} bytes", debugAction)
 
             Dim ok As Boolean = CreateProcessLocalEx(
                 exePath, commandLine,
@@ -2685,7 +2685,7 @@ Public Module XExeAndXDll
                 Return InjectionResult.Fail("CreateProcessW (parent spoof) failed.", err)
             End If
 
-            AppUtils.DebugLog($"Parent-spoof spawn succeeded — PID {pi.dwProcessId}", debugAction)
+            AppUtils.DebugLog("SpoofSpawn", $"Parent-spoof spawn succeeded — PID {pi.dwProcessId}", debugAction)
             Return New InjectionResult With {
                 .Succeeded = True,
                 .Message = $"EXE spawned (parent spoof). Spawned PID: {pi.dwProcessId}",
@@ -2782,7 +2782,7 @@ Public Module XExeAndXDll
             addr = nextAddr
         Loop
 
-        AppUtils.DebugLog("Module stomp: no suitable code cave found in image-backed pages.", debugAction)
+        AppUtils.DebugLog("ThreadHijack", "Module stomp:no suitable code cave found in image-backed pages.", debugAction)
         Return IntPtr.Zero
     End Function
 
@@ -2822,7 +2822,7 @@ Public Module XExeAndXDll
             funcDll = "kernel32.dll"
         End If
         If funcAddr = IntPtr.Zero Then Return InjectionResult.Fail("Could not resolve CreateProcessW in target process.")
-        AppUtils.DebugLog($"Resolved CreateProcessW @ 0x{funcAddr.ToInt64():X} in PID {processId} (from {funcDll})", debugAction)
+        AppUtils.DebugLog("ThreadHijack", $"Resolved CreateProcessW @ 0x{funcAddr.ToInt64():X} in PID {processId} (from {funcDll})", debugAction)
 
         ' ── Thread selection: prefer the thread with the highest RSP ──────────────
         ' Thread-pool workers park in NtWaitForWorkViaWorkerFactory with tiny stacks
@@ -2891,7 +2891,7 @@ Public Module XExeAndXDll
         End Try
 
         If targetTid = 0 Then Return InjectionResult.Fail("No suitable thread found in target process.")
-        AppUtils.DebugLog($"Targeting thread ID {targetTid} (RSP=0x{bestRSP:X} isUI={bestIsUI})", debugAction)
+        AppUtils.DebugLog("ThreadHijack", $"Targeting thread ID {targetTid} (RSP=0x{bestRSP:X} isUI={bestIsUI})", debugAction)
 
         Dim access As UInteger = PROCESS_VM_OPERATION Or PROCESS_VM_WRITE Or PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION Or SYNCHRONIZE
         Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
@@ -2941,9 +2941,9 @@ Public Module XExeAndXDll
             If stompCave <> IntPtr.Zero Then
                 remoteBlob = stompCave
                 isModuleStomp = True
-                AppUtils.DebugLog("Module stomp: stub will execute from image-backed DLL memory.", debugAction)
+                AppUtils.DebugLog("ThreadHijack", "Module stomp:stub will execute from image-backed DLL memory.", debugAction)
             Else
-                AppUtils.DebugLog("No DLL code cave found — falling back to anonymous allocation (AV may detect).", debugAction)
+                AppUtils.DebugLog("ThreadHijack", "No DLL code cave found — falling back to anonymous allocation (AV may detect).", debugAction)
                 remoteBlob = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(stubLen), MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
                 If remoteBlob = IntPtr.Zero Then Return InjectionResult.Fail("VirtualAllocEx failed for shellcode.", Marshal.GetLastWin32Error())
             End If
@@ -3011,7 +3011,7 @@ Public Module XExeAndXDll
             origRIP = Marshal.ReadInt64(aligned, CTX_RIP_OFF)
             origRSP = Marshal.ReadInt64(aligned, CTX_RSP_OFF)
             origRCX = Marshal.ReadInt64(aligned, CTX_RCX_OFF)
-            AppUtils.DebugLog($"Original RIP=0x{origRIP:X}  RSP=0x{origRSP:X}", debugAction)
+            AppUtils.DebugLog("ThreadHijack", $"Original RIP=0x{origRIP:X}  RSP=0x{origRSP:X}", debugAction)
 
             Dim newRSP As Long = origRSP - 8
             ' If origRSP mod 16 = 0 (thread suspended inside an aligned frame), newRSP mod 16 = 8,
@@ -3048,12 +3048,12 @@ Public Module XExeAndXDll
                         End If
                         Dim flipOld As UInteger = 0
                         VirtualProtectEx(hProcess, remoteBlob, CUInt(stubLen), PAGE_EXECUTE_READ, flipOld)
-                        AppUtils.DebugLog($"Module stomp: stub written to cave @ 0x{remoteBlob.ToInt64():X} (attempt {stompAttempts})", debugAction)
+                        AppUtils.DebugLog("ThreadHijack", $"Module stomp:stub written to cave @ 0x{remoteBlob.ToInt64():X} (attempt {stompAttempts})", debugAction)
                         stompOk = True
                         stompWritten = True
                     Else
                         Dim vpErr As Integer = Marshal.GetLastWin32Error()
-                        AppUtils.DebugLog($"Module stomp: cave @ 0x{remoteBlob.ToInt64():X} rejected by VirtualProtectEx (err={vpErr}) — trying next.", debugAction)
+                        AppUtils.DebugLog("ThreadHijack", $"Module stomp:cave @ 0x{remoteBlob.ToInt64():X} rejected by VirtualProtectEx (err={vpErr}) — trying next.", debugAction)
                         stompOriginalBytes = Nothing
                         Dim nextCave As IntPtr = FindModuleStompTarget(hProcess, stubLen, stompOriginalBytes, debugAction, nextSearch)
                         If nextCave <> IntPtr.Zero Then
@@ -3067,7 +3067,7 @@ Public Module XExeAndXDll
                 If Not stompOk Then
                     ' Every cave rejected VirtualProtectEx — fall back to anonymous allocation.
                     ' The anonymous stub will likely be detected by AV.
-                    AppUtils.DebugLog("Module stomp: no protectable cave found — falling back to anonymous allocation (AV may detect).", debugAction)
+                    AppUtils.DebugLog("ThreadHijack", "Module stomp:no protectable cave found — falling back to anonymous allocation (AV may detect).", debugAction)
                     isModuleStomp = False
                     stompOriginalBytes = Nothing
                     remoteBlob = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(stubLen), MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
@@ -3114,9 +3114,9 @@ Public Module XExeAndXDll
                         "is blocking dynamic code execution in the target process. " &
                         "Thread hijack cannot proceed.", vpErr)
                 End If
-                AppUtils.DebugLog($"VirtualProtectEx RW→RX succeeded (old prot=0x{oldProt:X})", debugAction)
+                AppUtils.DebugLog("ThreadHijack", $"VirtualProtectEx RW→RX succeeded (old prot=0x{oldProt:X})", debugAction)
             End If
-            AppUtils.DebugLog($"Stub @ 0x{remoteBlob.ToInt64():X}  struct @ 0x{remoteStruct.ToInt64():X}", debugAction)
+            AppUtils.DebugLog("ThreadHijack", $"Stub @ 0x{remoteBlob.ToInt64():X}  struct @ 0x{remoteStruct.ToInt64():X}", debugAction)
 
             ' ── Hijack: point the (already-suspended) thread at the stub ──────────
             ' Write origRIP at [newRSP] so the stub's final RET restores the thread.
@@ -3147,7 +3147,7 @@ Public Module XExeAndXDll
             NtAlertThread(hThread)
             PostThreadMessage(targetTid, 0UI, IntPtr.Zero, IntPtr.Zero)
 
-            AppUtils.DebugLog("Thread hijacked and resumed — polling for stub completion...", debugAction)
+            AppUtils.DebugLog("ThreadHijack", "Thread hijacked and resumed — polling for stub completion...", debugAction)
 
             ' ── Poll for stub completion ───────────────────────────────────────────
             ' retVal lives at remoteStruct+0x10.  Sentinel → changed means done.
@@ -3204,7 +3204,7 @@ Public Module XExeAndXDll
                         Dim childPidAtDeath As UInteger = BitConverter.ToUInt32(piPostMortem, 16)
                         If childPidAtDeath <> 0 Then
                             earlySpawnNote = $" Child PID {childPidAtDeath} found in PROCESS_INFORMATION — spawn likely succeeded before parent died."
-                            AppUtils.DebugLog($"Post-mortem: child PID {childPidAtDeath} detected in PROCESS_INFORMATION.", debugAction)
+                            AppUtils.DebugLog("ThreadHijack", $"Post-mortem: child PID {childPidAtDeath} detected in PROCESS_INFORMATION.", debugAction)
                         End If
                     End If
 
@@ -3250,7 +3250,7 @@ Public Module XExeAndXDll
                             ' a single byte yet — SetThreadContext already made RSP < origRSP, so the
                             ' old "curRSP < origRSP" check was a false positive in this case.
                             stubStarted = curRSP < newRSP
-                            AppUtils.DebugLog($"Timeout check: curRIP=0x{curRIP:X}  curRSP=0x{curRSP:X}  newRSP=0x{newRSP:X}  origRSP=0x{origRSP:X}  stubStarted={stubStarted}", debugAction)
+                            AppUtils.DebugLog("ThreadHijack", $"Timeout check: curRIP=0x{curRIP:X}  curRSP=0x{curRSP:X}  newRSP=0x{newRSP:X}  origRSP=0x{origRSP:X}  stubStarted={stubStarted}", debugAction)
                         End If
                     Finally
                         Marshal.FreeHGlobal(chkRaw)
@@ -3267,7 +3267,7 @@ Public Module XExeAndXDll
                         ' Stub never executed (RSP = newRSP — stub is at entry point, push rbp not yet run).
                         ' The thread is likely stuck in a non-alertable kernel wait and did not return to
                         ' user mode within 15 s.  Restoring origRIP/origRSP is safe here.
-                        AppUtils.DebugLog("Timed out — stub at entry (push rbp not yet executed); restoring original thread context.", debugAction)
+                        AppUtils.DebugLog("ThreadHijack", "Timed out — stub at entry (push rbp not yet executed); restoring original thread context.", debugAction)
                         Marshal.WriteInt64(aligned, CTX_RIP_OFF, origRIP)
                         Marshal.WriteInt64(aligned, CTX_RSP_OFF, origRSP)
                         Marshal.WriteInt64(aligned, CTX_RCX_OFF, origRCX)
@@ -3287,7 +3287,7 @@ Public Module XExeAndXDll
             Dim retVal As Long = BitConverter.ToInt64(b8, 0)
             ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 24), b8, 8, read)
             Dim lastErr As Long = BitConverter.ToInt64(b8, 0)
-            AppUtils.DebugLog($"CreateProcessW (hijack): retVal={retVal} lastError={lastErr}", debugAction)
+            AppUtils.DebugLog("ThreadHijack", $"CreateProcessW (hijack): retVal={retVal} lastError={lastErr}", debugAction)
 
             If retVal = 0 Then
                 Dim errMsg As String = If(lastErr = 0,
@@ -3321,7 +3321,7 @@ Public Module XExeAndXDll
                         Dim restWritten As UInteger = 0
                         WriteProcessMemory(hProcess, remoteBlob, stompOriginalBytes, CUInt(stubLen), restWritten)
                         VirtualProtectEx(hProcess, remoteBlob, CUInt(stubLen), PAGE_EXECUTE_READ, restOld)
-                        AppUtils.DebugLog($"Module stomp: original DLL bytes restored at 0x{remoteBlob.ToInt64():X}", debugAction)
+                        AppUtils.DebugLog("ThreadHijack", $"Module stomp:original DLL bytes restored at 0x{remoteBlob.ToInt64():X}", debugAction)
                     End If
                 Else
                     VirtualFreeEx(hProcess, remoteBlob, 0UI, MEM_RELEASE)
@@ -3367,7 +3367,7 @@ Public Module XExeAndXDll
             funcDll = "kernel32.dll"
         End If
         If funcAddr = IntPtr.Zero Then Return InjectionResult.Fail("Could not resolve CreateProcessW in target process.")
-        AppUtils.DebugLog($"Resolved CreateProcessW @ 0x{funcAddr.ToInt64():X} in PID {processId} (from {funcDll}) [WOW64]", debugAction)
+        AppUtils.DebugLog("ThreadHijack", $"Resolved CreateProcessW @ 0x{funcAddr.ToInt64():X} in PID {processId} (from {funcDll}) [WOW64]", debugAction)
 
         ' ── Thread selection ─────────────────────────────────────────────────
         ' Same tiering as the x64 impl (UI thread → highest ESP → last resort),
@@ -3428,7 +3428,7 @@ Public Module XExeAndXDll
         End Try
 
         If targetTid = 0 Then Return InjectionResult.Fail("No suitable thread found in target process.")
-        AppUtils.DebugLog($"Targeting thread ID {targetTid} (ESP=0x{bestESP:X} isUI={bestIsUI}) [WOW64]", debugAction)
+        AppUtils.DebugLog("ThreadHijack", $"Targeting thread ID {targetTid} (ESP=0x{bestESP:X} isUI={bestIsUI}) [WOW64]", debugAction)
 
         Dim access As UInteger = PROCESS_VM_OPERATION Or PROCESS_VM_WRITE Or PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION Or SYNCHRONIZE
         Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
@@ -3474,9 +3474,9 @@ Public Module XExeAndXDll
             If stompCave <> IntPtr.Zero Then
                 remoteBlob = stompCave
                 isModuleStomp = True
-                AppUtils.DebugLog("Module stomp: stub will execute from image-backed x86 DLL memory.", debugAction)
+                AppUtils.DebugLog("ThreadHijack", "Module stomp:stub will execute from image-backed x86 DLL memory.", debugAction)
             Else
-                AppUtils.DebugLog("No x86 DLL code cave found — falling back to anonymous allocation (AV may detect).", debugAction)
+                AppUtils.DebugLog("ThreadHijack", "No x86 DLL code cave found — falling back to anonymous allocation (AV may detect).", debugAction)
                 remoteBlob = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(stubLen), MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
                 If remoteBlob = IntPtr.Zero Then Return InjectionResult.Fail("VirtualAllocEx failed for shellcode.", Marshal.GetLastWin32Error())
             End If
@@ -3531,7 +3531,7 @@ Public Module XExeAndXDll
             origEIP = CUInt(Marshal.ReadInt32(wowCtx, WOW64_CTX_EIP_OFF))
             origESP = CUInt(Marshal.ReadInt32(wowCtx, WOW64_CTX_ESP_OFF))
             origECX = CUInt(Marshal.ReadInt32(wowCtx, WOW64_CTX_ECX_OFF))
-            AppUtils.DebugLog($"Original EIP=0x{origEIP:X}  ESP=0x{origESP:X}", debugAction)
+            AppUtils.DebugLog("ThreadHijack", $"Original EIP=0x{origEIP:X}  ESP=0x{origESP:X}", debugAction)
 
             Dim newESP As UInteger = origESP - 4UI
 
@@ -3558,12 +3558,12 @@ Public Module XExeAndXDll
                         End If
                         Dim flipOld As UInteger = 0
                         VirtualProtectEx(hProcess, remoteBlob, CUInt(stubLen), PAGE_EXECUTE_READ, flipOld)
-                        AppUtils.DebugLog($"Module stomp: stub written to cave @ 0x{remoteBlob.ToInt64():X} (attempt {stompAttempts})", debugAction)
+                        AppUtils.DebugLog("ThreadHijack", $"Module stomp:stub written to cave @ 0x{remoteBlob.ToInt64():X} (attempt {stompAttempts})", debugAction)
                         stompOk = True
                         stompWritten = True
                     Else
                         Dim vpErr As Integer = Marshal.GetLastWin32Error()
-                        AppUtils.DebugLog($"Module stomp: cave @ 0x{remoteBlob.ToInt64():X} rejected by VirtualProtectEx (err={vpErr}) — trying next.", debugAction)
+                        AppUtils.DebugLog("ThreadHijack", $"Module stomp:cave @ 0x{remoteBlob.ToInt64():X} rejected by VirtualProtectEx (err={vpErr}) — trying next.", debugAction)
                         stompOriginalBytes = Nothing
                         Dim nextCave As IntPtr = FindModuleStompTarget(hProcess, stubLen, stompOriginalBytes, debugAction, nextSearch, low4GBOnly:=True)
                         If nextCave <> IntPtr.Zero Then
@@ -3575,7 +3575,7 @@ Public Module XExeAndXDll
                     End If
                 Loop
                 If Not stompOk Then
-                    AppUtils.DebugLog("Module stomp: no protectable cave found — falling back to anonymous allocation (AV may detect).", debugAction)
+                    AppUtils.DebugLog("ThreadHijack", "Module stomp:no protectable cave found — falling back to anonymous allocation (AV may detect).", debugAction)
                     isModuleStomp = False
                     stompOriginalBytes = Nothing
                     remoteBlob = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(stubLen), MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
@@ -3624,7 +3624,7 @@ Public Module XExeAndXDll
                         Marshal.GetLastWin32Error())
                 End If
             End If
-            AppUtils.DebugLog($"Stub @ 0x{remoteBlob.ToInt64():X}  struct @ 0x{remoteStruct.ToInt64():X} [WOW64]", debugAction)
+            AppUtils.DebugLog("ThreadHijack", $"Stub @ 0x{remoteBlob.ToInt64():X}  struct @ 0x{remoteStruct.ToInt64():X} [WOW64]", debugAction)
 
             ' ── Hijack: point the (already-suspended) thread at the stub ─────
             ' Write origEIP at [newESP] so the stub's final RET restores the thread.
@@ -3649,7 +3649,7 @@ Public Module XExeAndXDll
             NtAlertThread(hThread)
             PostThreadMessage(targetTid, 0UI, IntPtr.Zero, IntPtr.Zero)
 
-            AppUtils.DebugLog("Thread hijacked and resumed (WOW64) — polling for stub completion...", debugAction)
+            AppUtils.DebugLog("ThreadHijack", "Thread hijacked and resumed (WOW64) — polling for stub completion...", debugAction)
 
             ' ── Poll for stub completion ─────────────────────────────────────
             Dim pollBuf(3) As Byte
@@ -3694,7 +3694,7 @@ Public Module XExeAndXDll
                         Dim childPidAtDeath As UInteger = BitConverter.ToUInt32(piPostMortem, 8)  ' PI+8 for x86
                         If childPidAtDeath <> 0 Then
                             earlySpawnNote = $" Child PID {childPidAtDeath} found in PROCESS_INFORMATION — spawn likely succeeded before parent died."
-                            AppUtils.DebugLog($"Post-mortem: child PID {childPidAtDeath} detected in PROCESS_INFORMATION.", debugAction)
+                            AppUtils.DebugLog("ThreadHijack", $"Post-mortem: child PID {childPidAtDeath} detected in PROCESS_INFORMATION.", debugAction)
                         End If
                     End If
 
@@ -3729,7 +3729,7 @@ Public Module XExeAndXDll
                             Dim curEIP As UInteger = CUInt(Marshal.ReadInt32(chkCtx, WOW64_CTX_EIP_OFF))
                             ' Stub's first instruction is "push ebp" which moves ESP from newESP to newESP-4.
                             stubStarted = curESP < newESP
-                            AppUtils.DebugLog($"Timeout check: curEIP=0x{curEIP:X}  curESP=0x{curESP:X}  newESP=0x{newESP:X}  origESP=0x{origESP:X}  stubStarted={stubStarted}", debugAction)
+                            AppUtils.DebugLog("ThreadHijack", $"Timeout check: curEIP=0x{curEIP:X}  curESP=0x{curESP:X}  newESP=0x{newESP:X}  origESP=0x{origESP:X}  stubStarted={stubStarted}", debugAction)
                         End If
                     Finally
                         Marshal.FreeHGlobal(chkCtx)
@@ -3740,7 +3740,7 @@ Public Module XExeAndXDll
                         contextHijacked = False
                         Return InjectionResult.Fail("Thread hijack timed out while stub was mid-execution — context not restored to avoid corruption.")
                     Else
-                        AppUtils.DebugLog("Timed out — stub at entry (push ebp not yet executed); restoring original thread context.", debugAction)
+                        AppUtils.DebugLog("ThreadHijack", "Timed out — stub at entry (push ebp not yet executed); restoring original thread context.", debugAction)
                         Marshal.WriteInt32(wowCtx, WOW64_CTX_EIP_OFF, CInt(origEIP))
                         Marshal.WriteInt32(wowCtx, WOW64_CTX_ESP_OFF, CInt(origESP))
                         Marshal.WriteInt32(wowCtx, WOW64_CTX_ECX_OFF, CInt(origECX))
@@ -3760,7 +3760,7 @@ Public Module XExeAndXDll
             Dim retVal As UInteger = BitConverter.ToUInt32(b4, 0)
             ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 12), b4, 4, read)
             Dim lastErr As UInteger = BitConverter.ToUInt32(b4, 0)
-            AppUtils.DebugLog($"CreateProcessW (WOW64 hijack): retVal={retVal} lastError={lastErr}", debugAction)
+            AppUtils.DebugLog("ThreadHijack", $"CreateProcessW (WOW64 hijack): retVal={retVal} lastError={lastErr}", debugAction)
 
             If retVal = 0UI Then
                 Dim errMsg As String = If(lastErr = 0UI,
@@ -3789,7 +3789,7 @@ Public Module XExeAndXDll
                         Dim restWritten As UInteger = 0
                         WriteProcessMemory(hProcess, remoteBlob, stompOriginalBytes, CUInt(stubLen), restWritten)
                         VirtualProtectEx(hProcess, remoteBlob, CUInt(stubLen), PAGE_EXECUTE_READ, restOld)
-                        AppUtils.DebugLog($"Module stomp: original DLL bytes restored at 0x{remoteBlob.ToInt64():X}", debugAction)
+                        AppUtils.DebugLog("ThreadHijack", $"Module stomp:original DLL bytes restored at 0x{remoteBlob.ToInt64():X}", debugAction)
                     End If
                 Else
                     VirtualFreeEx(hProcess, remoteBlob, 0UI, MEM_RELEASE)
@@ -3826,7 +3826,7 @@ Public Module XExeAndXDll
                                          Optional preferBitness As Integer = 0) As IntPtr
         Dim matches = FindRemoteModuleMatches(processId, dllName)
         If matches Is Nothing OrElse matches.Count = 0 Then
-            AppUtils.DebugLog($"Module '{IO.Path.GetFileName(dllName)}' not found in PID {processId}. Is the DLL injected?", debugAction)
+            AppUtils.DebugLog("RemoteResolve", $"Module '{IO.Path.GetFileName(dllName)}' not found in PID {processId}. Is the DLL injected?", debugAction)
             Return IntPtr.Zero
         End If
         Dim chosen = PickPreferredBitness(matches, preferBitness)
@@ -3915,7 +3915,7 @@ Public Module XExeAndXDll
 
         Dim dllPath As String = GetRemoteModulePath(processId, dllName, debugAction, preferBitness)
         If String.IsNullOrEmpty(dllPath) OrElse Not IO.File.Exists(dllPath) Then
-            AppUtils.DebugLog($"Could not locate on-disk path for '{dllName}'.", debugAction)
+            AppUtils.DebugLog("RemoteResolve", $"Could not locate on-disk path for '{dllName}'.", debugAction)
             Return IntPtr.Zero
         End If
 
@@ -3926,7 +3926,7 @@ Public Module XExeAndXDll
             Function(e) e.StartsWith(functionName & ":", StringComparison.OrdinalIgnoreCase))
 
         If match Is Nothing Then
-            AppUtils.DebugLog($"Function '{functionName}' not found in export table of '{dllName}'.", debugAction)
+            AppUtils.DebugLog("RemoteResolve", $"Function '{functionName}' not found in export table of '{dllName}'.", debugAction)
             Return IntPtr.Zero
         End If
 
@@ -3935,7 +3935,7 @@ Public Module XExeAndXDll
         Dim rvaStr As String = match.Substring(match.IndexOf(":"c) + 1)  ' "0xRRRRRRRR"
         Dim rva As Long = Convert.ToInt64(rvaStr, 16)
         Dim funcAddr As New IntPtr(remoteBase.ToInt64() + rva)
-        AppUtils.DebugLog($"Resolved '{functionName}' → remote base 0x{remoteBase.ToInt64():X} + RVA 0x{rva:X} = 0x{funcAddr.ToInt64():X}", debugAction)
+        AppUtils.DebugLog("RemoteResolve", $"Resolved '{functionName}' → remote base 0x{remoteBase.ToInt64():X} + RVA 0x{rva:X} = 0x{funcAddr.ToInt64():X}", debugAction)
         Return funcAddr
     End Function
 
@@ -3947,13 +3947,13 @@ Public Module XExeAndXDll
         Dim remoteAddr As IntPtr = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(textBytes.Length), MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
 
         If remoteAddr = IntPtr.Zero Then
-            AppUtils.DebugLog($"WriteStringToRemoteProcess: VirtualAllocEx failed (Win32 error {Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("RemoteMem", $"WriteStringToRemoteProcess:VirtualAllocEx failed (Win32 error {Marshal.GetLastWin32Error()})", debugAction)
             Return IntPtr.Zero
         End If
 
         Dim bytesWritten As UInteger = 0
         If Not WriteProcessMemory(hProcess, remoteAddr, textBytes, CUInt(textBytes.Length), bytesWritten) Then
-            AppUtils.DebugLog($"WriteStringToRemoteProcess: WriteProcessMemory failed (Win32 error {Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("RemoteMem", $"WriteStringToRemoteProcess:WriteProcessMemory failed (Win32 error {Marshal.GetLastWin32Error()})", debugAction)
             VirtualFreeEx(hProcess, remoteAddr, 0UI, MEM_RELEASE)
             Return IntPtr.Zero
         End If
@@ -3971,13 +3971,13 @@ Public Module XExeAndXDll
         Dim remoteAddr As IntPtr = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(textBytes.Length), MEM_COMMIT Or MEM_RESERVE, PAGE_READWRITE)
 
         If remoteAddr = IntPtr.Zero Then
-            AppUtils.DebugLog($"WriteAnsiStringToRemoteProcess: VirtualAllocEx failed (Win32 error {Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("RemoteMem", $"WriteAnsiStringToRemoteProcess:VirtualAllocEx failed (Win32 error {Marshal.GetLastWin32Error()})", debugAction)
             Return IntPtr.Zero
         End If
 
         Dim bytesWritten As UInteger = 0
         If Not WriteProcessMemory(hProcess, remoteAddr, textBytes, CUInt(textBytes.Length), bytesWritten) Then
-            AppUtils.DebugLog($"WriteAnsiStringToRemoteProcess: WriteProcessMemory failed (Win32 error {Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("RemoteMem", $"WriteAnsiStringToRemoteProcess:WriteProcessMemory failed (Win32 error {Marshal.GetLastWin32Error()})", debugAction)
             VirtualFreeEx(hProcess, remoteAddr, 0UI, MEM_RELEASE)
             Return IntPtr.Zero
         End If
@@ -4084,7 +4084,7 @@ Public Module XExeAndXDll
         If ReadProcessMemory(hProcess, addr, buf, count, read) Then
             Return buf
         End If
-        AppUtils.DebugLog($"ReadRemoteBytes: ReadProcessMemory failed @ 0x{addr.ToInt64():X} count={count} err={Marshal.GetLastWin32Error()}", debugAction)
+        AppUtils.DebugLog("RemoteMem", $"ReadRemoteBytes:ReadProcessMemory failed @ 0x{addr.ToInt64():X} count={count} err={Marshal.GetLastWin32Error()}", debugAction)
         Return Nothing
     End Function
 
@@ -4511,7 +4511,7 @@ Public Module XExeAndXDll
         ' where the host is 64-bit but the target is 32-bit (WOW64), which is
         ' now handled correctly by the x86 stub path.
         If IntPtr.Size <> 8 AndAlso Not is32Bit Then
-            AppUtils.DebugLog("CallRemoteFunctionMultiArg: 32-bit host can only call 32-bit targets.", debugAction)
+            AppUtils.DebugLog("RemoteCall", "32-bit host can only call 32-bit targets.", debugAction)
             Return result
         End If
 
@@ -4550,7 +4550,7 @@ Public Module XExeAndXDll
 
         Dim remoteBlob As IntPtr = AllocRemoteExecutableMemory(hProcess, CUInt(totalSize))
         If remoteBlob = IntPtr.Zero Then
-            AppUtils.DebugLog("VirtualAllocEx failed for shellcode.", debugAction)
+            AppUtils.DebugLog("RemoteCall", "VirtualAllocEx failed for shellcode.", debugAction)
             Return result
         End If
 
@@ -4562,7 +4562,7 @@ Public Module XExeAndXDll
             End If
 
             Dim structAddr As New IntPtr(remoteBlob.ToInt64() + structOff)
-            AppUtils.DebugLog($"  Stub@0x{remoteBlob.ToInt64():X}  struct@0x{structAddr.ToInt64():X}  args={argCount}  is32={is32Bit}  cc={cc32}", debugAction)
+            AppUtils.DebugLog("RemoteCall", $"  Stub@0x{remoteBlob.ToInt64():X}  struct@0x{structAddr.ToInt64():X}  args={argCount}  is32={is32Bit}  cc={cc32}", debugAction)
 
             ' CFG-enabled processes require the thread start address to be a registered
             ' valid call target.  The shellcode blob is dynamically allocated private
@@ -4575,7 +4575,7 @@ Public Module XExeAndXDll
                     Marshal.WriteInt64(cfgEntry, 0L)
                     Marshal.WriteInt64(New IntPtr(cfgEntry.ToInt64() + 8L), 1L)  ' CFG_CALL_TARGET_VALID
                     Dim cfgOk = SetProcessValidCallTargets(hProcess, remoteBlob, New UIntPtr(CUInt(totalSize)), 1UI, cfgEntry)
-                    AppUtils.DebugLog($"  CFG: shellcode blob @ 0x{remoteBlob.ToInt64():X} registered as valid call target: {If(cfgOk, "✓", $"FAILED err={Marshal.GetLastWin32Error()}")}", debugAction)
+                    AppUtils.DebugLog("RemoteCall", $"  CFG: shellcode blob @ 0x{remoteBlob.ToInt64():X} registered as valid call target: {If(cfgOk, "✓", $"FAILED err={Marshal.GetLastWin32Error()}")}", debugAction)
                 Finally
                     Marshal.FreeHGlobal(cfgEntry)
                 End Try
@@ -4693,22 +4693,22 @@ Public Module XExeAndXDll
     ' and RVA-to-file-offset conversion are not duplicated here.
     Public Function GetDllExportedFunctions(dllPath As String,
                                             Optional debugAction As Action(Of String) = Nothing) As String()
-        AppUtils.DebugLog($"Opening: {dllPath}", debugAction)
+        AppUtils.DebugLog("ParseExports", $"Opening: {dllPath}", debugAction)
 
         Dim pe = PeInspector.ParsePe(dllPath)
 
         If Not pe.IsValidPe Then
-            AppUtils.DebugLog($"PE parse failed: {pe.ParseError}", debugAction)
+            AppUtils.DebugLog("ParseExports", $"PE parse failed: {pe.ParseError}", debugAction)
             Return Array.Empty(Of String)()
         End If
 
-        AppUtils.DebugLog($"File size: {pe.FileBytes.Length} bytes", debugAction)
-        AppUtils.DebugLog($"PE magic: 0x{pe.OptionalHeader.Magic:X4} - {If(pe.IsPe32Plus, "64-bit", "32-bit")}", debugAction)
-        AppUtils.DebugLog($"Number of sections: {pe.CoffHeader.NumberOfSections}", debugAction)
+        AppUtils.DebugLog("ParseExports", $"File size: {pe.FileBytes.Length} bytes", debugAction)
+        AppUtils.DebugLog("ParseExports", $"PE magic: 0x{pe.OptionalHeader.Magic:X4} - {If(pe.IsPe32Plus, "64-bit", "32-bit")}", debugAction)
+        AppUtils.DebugLog("ParseExports", $"Number of sections: {pe.CoffHeader.NumberOfSections}", debugAction)
 
         ' Export directory is data directory index 0
         If pe.DataDirectories.Count = 0 OrElse pe.DataDirectories(0).VirtualAddress = 0 OrElse pe.DataDirectories(0).Size = 0 Then
-            AppUtils.DebugLog("No export directory found", debugAction)
+            AppUtils.DebugLog("ParseExports", "No export directory found", debugAction)
             Return Array.Empty(Of String)()
         End If
 
@@ -4722,7 +4722,7 @@ Public Module XExeAndXDll
 
         Dim exportDirOffset = pe.RvaToOffset(exportDirVA)
         If exportDirOffset < 0 OrElse exportDirOffset + 40 > pe.FileBytes.Length Then
-            AppUtils.DebugLog("Export directory RVA could not be mapped to file offset", debugAction)
+            AppUtils.DebugLog("ParseExports", "Export directory RVA could not be mapped to file offset", debugAction)
             Return Array.Empty(Of String)()
         End If
 
@@ -4748,10 +4748,10 @@ Public Module XExeAndXDll
         Dim addressOfNames As UInteger = BitConverter.ToUInt32(data, p) : p += 4
         Dim addressOfNameOrdinals As UInteger = BitConverter.ToUInt32(data, p)
 
-        AppUtils.DebugLog($"Export directory: Functions={numberOfFunctions} Names={numberOfNames} OrdinalBase={ordinalBase}", debugAction)
+        AppUtils.DebugLog("ParseExports", $"Export directory: Functions={numberOfFunctions} Names={numberOfNames} OrdinalBase={ordinalBase}", debugAction)
 
         If numberOfFunctions = 0 OrElse numberOfFunctions > 65535 Then
-            AppUtils.DebugLog($"Invalid NumberOfFunctions: {numberOfFunctions}", debugAction)
+            AppUtils.DebugLog("ParseExports", $"Invalid NumberOfFunctions: {numberOfFunctions}", debugAction)
             Return Array.Empty(Of String)()
         End If
 
@@ -4760,11 +4760,11 @@ Public Module XExeAndXDll
         Dim ordTableOffset = If(numberOfNames > 0, pe.RvaToOffset(addressOfNameOrdinals), -1)
 
         If funcTableOffset < 0 Then
-            AppUtils.DebugLog($"Function table RVA could not be mapped: 0x{addressOfFunctions:X}", debugAction)
+            AppUtils.DebugLog("ParseExports", $"Function table RVA could not be mapped: 0x{addressOfFunctions:X}", debugAction)
             Return Array.Empty(Of String)()
         End If
 
-        AppUtils.DebugLog($"Function table @ 0x{funcTableOffset:X}  Name table @ 0x{nameTableOffset:X}  Ordinal table @ 0x{ordTableOffset:X}", debugAction)
+        AppUtils.DebugLog("ParseExports", $"Function table @ 0x{funcTableOffset:X}  Name table @ 0x{nameTableOffset:X}  Ordinal table @ 0x{ordTableOffset:X}", debugAction)
 
         ' ── Build name→ordinalIndex lookup from the named export tables ──────────
         ' ordinalSlot = nameOrdinalTable[i] — this is the 0-based index into
@@ -4848,7 +4848,7 @@ Public Module XExeAndXDll
             End Try
         Next
 
-        AppUtils.DebugLog($"Parsed {exportedFunctions.Count} callable exports " &
+        AppUtils.DebugLog("ParseExports", $"Parsed {exportedFunctions.Count} callable exports " &
                           $"({ordinalOnlyCount} ordinal-only, {forwardedCount} forwarded/skipped)", debugAction)
         Return exportedFunctions.OrderBy(Function(f) f.Substring(0, f.IndexOf(":"c)),
                                  StringComparer.Ordinal).ToArray()
@@ -4860,10 +4860,10 @@ Public Module XExeAndXDll
     ' handle parse failures.
     Public Function GetDllExportedFunctionsFormatted(dllPath As String, Optional debugAction As Action(Of String) = Nothing) As String()
         Try
-            AppUtils.DebugLog($"Starting export parsing for DLL: {dllPath}", debugAction)
+            AppUtils.DebugLog("ParseExports", $"Starting export parsing for DLL: {dllPath}", debugAction)
             Return GetDllExportedFunctions(dllPath, debugAction)
         Catch ex As Exception
-            AppUtils.DebugLog($"Error: {ex.GetType.Name} - {ex.Message}", debugAction)
+            AppUtils.DebugLog("ParseExports", $"Error: {ex.GetType.Name} - {ex.Message}", debugAction)
             Return Array.Empty(Of String)()
         End Try
     End Function
@@ -4877,7 +4877,7 @@ Public Module XExeAndXDll
 
         Dim handle = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_INFORMATION, False, CUInt(procId))
         If handle = IntPtr.Zero Then
-            AppUtils.DebugLog($"GetReadableMemoryRegions: OpenProcess failed (err={Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("MemScan", $"OpenProcess failed (err={Marshal.GetLastWin32Error()})", debugAction)
             Return results
         End If
 
@@ -4894,7 +4894,7 @@ Public Module XExeAndXDll
 
                 Dim queryResult = VirtualQueryEx(handle, New IntPtr(addr), mbi, mbiSize)
                 If queryResult = 0 Then
-                    AppUtils.DebugLog("VirtualQueryEx failed or reached end of address space", debugAction)
+                    AppUtils.DebugLog("MemScan", "VirtualQueryEx failed or reached end of address space", debugAction)
                     Exit Do
                 End If
 
@@ -4932,9 +4932,9 @@ Public Module XExeAndXDll
                 addr = nextAddr
             Loop
 
-            AppUtils.DebugLog($"Finished reading memory regions. Total readable regions: {results.Count}", debugAction)
+            AppUtils.DebugLog("MemScan", $"Finished reading memory regions. Total readable regions: {results.Count}", debugAction)
         Catch ex As Exception
-            AppUtils.DebugLog($"Error while reading memory regions: {ex.GetType.Name} - {ex.Message}", debugAction)
+            AppUtils.DebugLog("MemScan", $"Error while reading memory regions: {ex.GetType.Name} - {ex.Message}", debugAction)
         Finally
             CloseHandle(handle)
         End Try
@@ -6080,7 +6080,7 @@ Public Module XExeAndXDll
                 remoteAddr = IntPtr.Zero
                 Return InjectionResult.Fail("WriteProcessMemory failed.", wpmErr)
             End If
-            AppUtils.DebugLog($"Shellcode ({shellcode.Length} bytes) @ 0x{remoteAddr.ToInt64():X}", debugAction)
+            AppUtils.DebugLog("Shellcode", $"({shellcode.Length} bytes) @ 0x{remoteAddr.ToInt64():X}", debugAction)
 
             Dim tid As UInteger = 0
             hThread = CreateRemoteThread(hProcess, IntPtr.Zero, 0UI, remoteAddr, IntPtr.Zero, 0UI, tid)
@@ -6090,7 +6090,7 @@ Public Module XExeAndXDll
                 remoteAddr = IntPtr.Zero
                 Return InjectionResult.Fail("CreateRemoteThread failed.", crtErr)
             End If
-            AppUtils.DebugLog($"Shellcode thread TID = {tid}", debugAction)
+            AppUtils.DebugLog("Shellcode", $"thread TID = {tid}", debugAction)
 
             Return New InjectionResult With {
                 .Succeeded = True,
@@ -6165,7 +6165,7 @@ Public Module XExeAndXDll
             If Not WriteProcessMemory(hProcess, remoteAddr, shellcode, CUInt(shellcode.Length), written) Then
                 Return InjectionResult.Fail("WriteProcessMemory failed.", Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"APC shellcode ({shellcode.Length} bytes) @ 0x{remoteAddr.ToInt64():X}", debugAction)
+            AppUtils.DebugLog("APC", $"shellcode ({shellcode.Length} bytes) @ 0x{remoteAddr.ToInt64():X}", debugAction)
 
             ' Collect thread IDs to queue to
             Dim threadIds As New List(Of UInteger)
@@ -6200,7 +6200,7 @@ Public Module XExeAndXDll
                 If hThread <> IntPtr.Zero Then
                     If QueueUserAPC(remoteAddr, hThread, UIntPtr.Zero) <> 0 Then
                         queued += 1
-                        AppUtils.DebugLog($"APC queued to TID {tid}", debugAction)
+                        AppUtils.DebugLog("APC", $"queued to TID {tid}", debugAction)
                     End If
                     CloseHandle(hThread)
                 End If
@@ -6314,7 +6314,7 @@ Public Module XExeAndXDll
             If Not WriteProcessMemory(hProcess, remoteAddr, pathBytes, CUInt(pathBytes.Length), written) Then
                 Return InjectionResult.Fail("WriteProcessMemory (path) failed.", Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"APC-DLL path buffer @ 0x{remoteAddr.ToInt64():X} ({pathBytes.Length} bytes)", debugAction)
+            AppUtils.DebugLog("APC", $"DLL path buffer @ 0x{remoteAddr.ToInt64():X} ({pathBytes.Length} bytes)", debugAction)
 
             Dim threadIds As New List(Of UInteger)
             If targetThreadId <> 0 Then
@@ -6345,7 +6345,7 @@ Public Module XExeAndXDll
                 If hThread <> IntPtr.Zero Then
                     If QueueUserAPC(loadLibraryAddr, hThread, New UIntPtr(CULng(remoteAddr.ToInt64()))) <> 0 Then
                         queued += 1
-                        AppUtils.DebugLog($"APC-DLL queued to TID {tid}", debugAction)
+                        AppUtils.DebugLog("APC", $"DLL queued to TID {tid}", debugAction)
                     End If
                     CloseHandle(hThread)
                 End If
@@ -6449,7 +6449,7 @@ Public Module XExeAndXDll
             If status <> 0 Then
                 Return InjectionResult.Fail($"NtMapViewOfSection (remote) failed (NTSTATUS 0x{status:X8}).")
             End If
-            AppUtils.DebugLog($"Section-view shellcode @ 0x{remoteView.ToInt64():X} (local write @ 0x{localView.ToInt64():X}, {shellcode.Length} bytes)", debugAction)
+            AppUtils.DebugLog("Shellcode", $"Section-view @ 0x{remoteView.ToInt64():X} (local write @ 0x{localView.ToInt64():X}, {shellcode.Length} bytes)", debugAction)
 
             ' Local view no longer needed — unmap now so we don't hold
             ' a dangling RW alias to executable memory in our own space.
@@ -6849,7 +6849,7 @@ Public Module XExeAndXDll
                                   False, CREATE_SUSPENDED, IntPtr.Zero, Nothing, si, pi) Then
             Return InjectionResult.Fail("CreateProcess (suspended) failed.", Marshal.GetLastWin32Error())
         End If
-        AppUtils.DebugLog($"Target process created (PID {pi.dwProcessId}, TID {pi.dwThreadId}) — suspended", debugAction)
+        AppUtils.DebugLog("Hollow", $"Target process created (PID {pi.dwProcessId}, TID {pi.dwThreadId}) — suspended", debugAction)
 
         Dim hollowDone As Boolean = False
         Try
@@ -6885,7 +6885,7 @@ Public Module XExeAndXDll
             If pebBase = IntPtr.Zero Then
                 Return InjectionResult.Fail("Could not obtain PEB base address (NtQIP returned STATUS_SUCCESS but PebBaseAddress is zero).")
             End If
-            AppUtils.DebugLog($"PEB base = 0x{pebBase.ToInt64():X}", debugAction)
+            AppUtils.DebugLog("Hollow", $"PEB base = 0x{pebBase.ToInt64():X}", debugAction)
 
             ' ── Read current ImageBaseAddress from PEB ────────────────────────
             Dim bytesRead As Integer = 0
@@ -6902,7 +6902,7 @@ Public Module XExeAndXDll
                 If w64Stat <> 0 OrElse peb32Base = IntPtr.Zero Then
                     Return InjectionResult.Fail($"Could not obtain 32-bit PEB address (NTSTATUS 0x{w64Stat:X8}).")
                 End If
-                AppUtils.DebugLog($"32-bit PEB base = 0x{peb32Base.ToInt64():X}", debugAction)
+                AppUtils.DebugLog("Hollow", $"32-bit PEB base = 0x{peb32Base.ToInt64():X}", debugAction)
                 Dim ibBytes32(3) As Byte
                 ReadProcessMemory(hProcess, New IntPtr(peb32Base.ToInt64() + PEB_IMAGEBASE_OFFSET_X86), ibBytes32, 4, bytesRead)
                 currentImageBase = CLng(BitConverter.ToUInt32(ibBytes32, 0))
@@ -6911,12 +6911,12 @@ Public Module XExeAndXDll
                 ReadProcessMemory(hProcess, New IntPtr(pebBase.ToInt64() + PEB_IMAGEBASE_OFFSET_X64), ibBytes, 8, bytesRead)
                 currentImageBase = BitConverter.ToInt64(ibBytes, 0)
             End If
-            AppUtils.DebugLog($"Target image base = 0x{currentImageBase:X}", debugAction)
+            AppUtils.DebugLog("Hollow", $"Target image base = 0x{currentImageBase:X}", debugAction)
 
             ' ── Unmap the original image ──────────────────────────────────────
             Dim ntStatus As Integer = NtUnmapViewOfSection(hProcess, New IntPtr(currentImageBase))
             If ntStatus <> 0 Then
-                AppUtils.DebugLog($"NtUnmapViewOfSection returned 0x{ntStatus:X} — continuing", debugAction)
+                AppUtils.DebugLog("Hollow", $"NtUnmapViewOfSection returned 0x{ntStatus:X} — continuing", debugAction)
             End If
 
             ' ── Allocate space for payload at its preferred base ──────────────
@@ -6934,7 +6934,7 @@ Public Module XExeAndXDll
             If remoteBase = IntPtr.Zero Then
                 Return InjectionResult.Fail("VirtualAllocEx for payload failed.", Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog($"Payload allocated at 0x{remoteBase.ToInt64():X} (size 0x{imageSize:X})", debugAction)
+            AppUtils.DebugLog("Hollow", $"Payload allocated at 0x{remoteBase.ToInt64():X} (size 0x{imageSize:X})", debugAction)
 
             Dim data() As Byte = pe.FileBytes
             Dim writtenU As UInteger = 0
@@ -6967,7 +6967,7 @@ Public Module XExeAndXDll
                 System.Buffer.BlockCopy(data, CInt(rawPtr), secData, 0, CInt(rawSize))
                 Dim secDest As New IntPtr(remoteBase.ToInt64() + CLng(sec.VirtualAddress))
                 WriteProcessMemory(hProcess, secDest, secData, sec.SizeOfRawData, writtenU)
-                AppUtils.DebugLog($"  Section {sec.Name}: VA 0x{sec.VirtualAddress:X} ({sec.SizeOfRawData} bytes)", debugAction)
+                AppUtils.DebugLog("Hollow", $"  Section {sec.Name}: VA 0x{sec.VirtualAddress:X} ({sec.SizeOfRawData} bytes)", debugAction)
             Next
 
             ' ── Base relocations (if needed) ──────────────────────────────────
@@ -7022,9 +7022,9 @@ Public Module XExeAndXDll
                 Dim secAddr As New IntPtr(remoteBase.ToInt64() + CLng(sec.VirtualAddress))
                 Dim secOldProt As UInteger = 0
                 If Not VirtualProtectEx(hProcess, secAddr, regionSize, prot, secOldProt) Then
-                    AppUtils.DebugLog($"  Section {sec.Name}: VirtualProtectEx to 0x{prot:X} failed (err={Marshal.GetLastWin32Error()}) — leaving RWX", debugAction)
+                    AppUtils.DebugLog("Hollow", $"  Section {sec.Name}: VirtualProtectEx to 0x{prot:X} failed (err={Marshal.GetLastWin32Error()}) — leaving RWX", debugAction)
                 Else
-                    AppUtils.DebugLog($"  Section {sec.Name}: protected as 0x{prot:X}", debugAction)
+                    AppUtils.DebugLog("Hollow", $"  Section {sec.Name}: protected as 0x{prot:X}", debugAction)
                 End If
             Next
 
@@ -7093,13 +7093,13 @@ Public Module XExeAndXDll
                 End Try
             End If
             If tlsTrampoline <> IntPtr.Zero Then
-                AppUtils.DebugLog($"Thread RIP → TLS trampoline 0x{ripTarget:X} → OEP 0x{oep:X}", debugAction)
+                AppUtils.DebugLog("Hollow", $"Thread RIP → TLS trampoline 0x{ripTarget:X} → OEP 0x{oep:X}", debugAction)
             Else
-                AppUtils.DebugLog($"Thread RIP → OEP 0x{ripTarget:X}", debugAction)
+                AppUtils.DebugLog("Hollow", $"Thread RIP → OEP 0x{ripTarget:X}", debugAction)
             End If
 
             ResumeThread(hThread)
-            AppUtils.DebugLog($"Process hollowing complete. Hollow PID: {pi.dwProcessId}", debugAction)
+            AppUtils.DebugLog("Hollow", $"complete. Hollow PID: {pi.dwProcessId}", debugAction)
 
             hollowDone = True
             Return New InjectionResult With {
@@ -7167,7 +7167,7 @@ Public Module XExeAndXDll
             Next
             offset += CInt(blockSize)
         Loop
-        AppUtils.DebugLog($"Applied {patchCount} base relocation(s)", debugAction)
+        AppUtils.DebugLog("Hollow", $"Applied {patchCount} base relocation(s)", debugAction)
     End Sub
 
     ' Walks the payload's import directory (data dir 1) and patches each IAT
@@ -7196,13 +7196,13 @@ Public Module XExeAndXDll
         If pe.DataDirectories.Count < 2 Then Return
         Dim importDir = pe.DataDirectories(1)
         If importDir.VirtualAddress = 0UI OrElse importDir.Size = 0UI Then
-            AppUtils.DebugLog("Payload has no import directory — skipping IAT resolution.", debugAction)
+            AppUtils.DebugLog("IAT", "Payload has no import directory — skipping IAT resolution.", debugAction)
             Return
         End If
 
         Dim importOff As Integer = pe.RvaToOffset(importDir.VirtualAddress)
         If importOff < 0 Then
-            AppUtils.DebugLog("Import directory RVA could not be mapped to file offset.", debugAction)
+            AppUtils.DebugLog("IAT", "Import directory RVA could not be mapped to file offset.", debugAction)
             Return
         End If
 
@@ -7231,11 +7231,11 @@ Public Module XExeAndXDll
                 Continue Do
             End If
             dllCount += 1
-            AppUtils.DebugLog($"  [IAT] {dllName}", debugAction)
+            AppUtils.DebugLog("IAT", $"  {dllName}", debugAction)
 
             Dim dllBase As IntPtr = EnsureDllLoadedInTarget(hProcess, targetPid, dllName, debugAction)
             If dllBase = IntPtr.Zero Then
-                AppUtils.DebugLog($"    could not resolve '{dllName}' in target — its imports will be null", debugAction)
+                AppUtils.DebugLog("IAT", $"    could not resolve '{dllName}' in target — its imports will be null", debugAction)
                 descOff += descSize
                 Continue Do
             End If
@@ -7287,7 +7287,7 @@ Public Module XExeAndXDll
                     WriteProcessMemory(hProcess, iatSlot, slotBytes, CUInt(ptrSize), written)
                     totalResolved += 1
                 Else
-                    AppUtils.DebugLog($"    unresolved: {dllName}!{lookupName}", debugAction)
+                    AppUtils.DebugLog("IAT", $"    unresolved: {dllName}!{lookupName}", debugAction)
                     totalUnresolved += 1
                 End If
 
@@ -7297,7 +7297,7 @@ Public Module XExeAndXDll
             descOff += descSize
         Loop
 
-        AppUtils.DebugLog($"IAT resolution: {totalResolved} slot(s) patched, {totalUnresolved} unresolved across {dllCount} DLL(s).", debugAction)
+        AppUtils.DebugLog("IAT", $"resolution: {totalResolved} slot(s) patched, {totalUnresolved} unresolved across {dllCount} DLL(s).", debugAction)
     End Sub
 
     ' Ensures a named DLL is loaded in the target process, force-loading via
@@ -7315,7 +7315,7 @@ Public Module XExeAndXDll
 
         Dim loadLibA As IntPtr = GetRemoteFunctionAddress(pid, "kernel32.dll", "LoadLibraryA", debugAction)
         If loadLibA = IntPtr.Zero Then
-            AppUtils.DebugLog($"  [IAT] LoadLibraryA not resolvable in target — cannot force-load '{dllName}'.", debugAction)
+            AppUtils.DebugLog("IAT", $"  LoadLibraryA not resolvable in target — cannot force-load '{dllName}'.", debugAction)
             Return IntPtr.Zero
         End If
 
@@ -7402,7 +7402,7 @@ Public Module XExeAndXDll
         If tlsOff < 0 Then Return IntPtr.Zero
 
         If targetIs32 Then
-            AppUtils.DebugLog("TLS callback trampoline is x64-only for now — 32-bit payload's TLS callbacks will be skipped.", debugAction)
+            AppUtils.DebugLog("TLS", "callback trampoline is x64-only for now — 32-bit payload's TLS callbacks will be skipped.", debugAction)
             Return IntPtr.Zero
         End If
 
@@ -7422,7 +7422,7 @@ Public Module XExeAndXDll
             Return IntPtr.Zero
         End If
         If BitConverter.ToUInt64(firstCb, 0) = 0UL Then
-            AppUtils.DebugLog("TLS callback array is empty — skipping trampoline.", debugAction)
+            AppUtils.DebugLog("TLS", "callback array is empty — skipping trampoline.", debugAction)
             Return IntPtr.Zero
         End If
 
@@ -7477,15 +7477,15 @@ Public Module XExeAndXDll
         Dim stubAddr As IntPtr = VirtualAllocEx(hProcess, IntPtr.Zero, CUInt(sc.Count),
                                                 MEM_COMMIT Or MEM_RESERVE, PAGE_EXECUTE_READWRITE)
         If stubAddr = IntPtr.Zero Then
-            AppUtils.DebugLog($"TLS trampoline VirtualAllocEx failed: err {Marshal.GetLastWin32Error()}", debugAction)
+            AppUtils.DebugLog("TLS", $"trampoline VirtualAllocEx failed: err {Marshal.GetLastWin32Error()}", debugAction)
             Return IntPtr.Zero
         End If
         Dim wrote As UInteger = 0
         If Not WriteProcessMemory(hProcess, stubAddr, sc.ToArray(), CUInt(sc.Count), wrote) Then
-            AppUtils.DebugLog($"TLS trampoline WriteProcessMemory failed: err {Marshal.GetLastWin32Error()}", debugAction)
+            AppUtils.DebugLog("TLS", $"trampoline WriteProcessMemory failed: err {Marshal.GetLastWin32Error()}", debugAction)
             Return IntPtr.Zero
         End If
-        AppUtils.DebugLog($"TLS callback trampoline @ 0x{stubAddr.ToInt64():X} ({sc.Count} bytes) — will invoke callbacks then JMP 0x{entryVa:X}", debugAction)
+        AppUtils.DebugLog("TLS", $"callback trampoline @ 0x{stubAddr.ToInt64():X} ({sc.Count} bytes) — will invoke callbacks then JMP 0x{entryVa:X}", debugAction)
         Return stubAddr
     End Function
 
@@ -7515,7 +7515,7 @@ Public Module XExeAndXDll
         Const TH32CS_SNAPMODULE_FLAGS As UInteger = &H8UI Or &H10UI
         Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE_FLAGS, CUInt(processId))
         If snap = INVALID_HANDLE_VALUE Then
-            AppUtils.DebugLog($"ScanForHooks: CreateToolhelp32Snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("HookScan", $"CreateToolhelp32Snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
             Return results
         End If
 
@@ -7523,7 +7523,7 @@ Public Module XExeAndXDll
         Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
         If hProcess = IntPtr.Zero Then
             CloseHandle(snap)
-            AppUtils.DebugLog($"ScanForHooks: OpenProcess failed", debugAction)
+            AppUtils.DebugLog("HookScan", $"OpenProcess failed", debugAction)
             Return results
         End If
 
@@ -7706,7 +7706,7 @@ Public Module XExeAndXDll
             CloseHandle(hProcess)
         End Try
 
-        AppUtils.DebugLog($"Hook scan complete [{procName} PID {processId}]: " &
+        AppUtils.DebugLog("HookScan", $"complete [{procName} PID {processId}]: " &
                           $"{results.Count} rows, " &
                           $"{results.Where(Function(r) r.IsHooked).Count()} hooked; " &
                           $"{totalExports} exports enumerated, " &
@@ -7961,13 +7961,13 @@ Public Module XExeAndXDll
 
                 If remoteBase = 0 Then
                     Dim notFoundHint = If(String.IsNullOrEmpty(preferFullPath), moduleName, $"{moduleName} (path filter: {preferFullPath})")
-                    AppUtils.DebugLog($"ReadModuleExportPrologues: {notFoundHint} not loaded in PID {processId}", debugAction)
+                    AppUtils.DebugLog("HookScan", $"ReadModuleExportPrologues:{notFoundHint} not loaded in PID {processId}", debugAction)
                     Return results
                 End If
 
                 hProcess = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(processId))
                 If hProcess = IntPtr.Zero Then
-                    AppUtils.DebugLog($"ReadModuleExportPrologues: OpenProcess({processId}) failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                    AppUtils.DebugLog("HookScan", $"ReadModuleExportPrologues:OpenProcess({processId}) failed (err {Marshal.GetLastWin32Error()})", debugAction)
                     Return results
                 End If
             Else
@@ -7975,13 +7975,13 @@ Public Module XExeAndXDll
             End If
 
             If Not IO.File.Exists(diskPath) Then
-                AppUtils.DebugLog($"ReadModuleExportPrologues: file not found: {diskPath}", debugAction)
+                AppUtils.DebugLog("HookScan", $"ReadModuleExportPrologues:file not found: {diskPath}", debugAction)
                 Return results
             End If
 
             Dim pe = PeInspector.ParsePe(diskPath)
             If Not pe.IsValidPe Then
-                AppUtils.DebugLog($"ReadModuleExportPrologues: PE parse failed: {pe.ParseError}", debugAction)
+                AppUtils.DebugLog("HookScan", $"ReadModuleExportPrologues:PE parse failed: {pe.ParseError}", debugAction)
                 Return results
             End If
 

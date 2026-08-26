@@ -388,7 +388,7 @@ Public Class DeltaTrackerForm
                     CsvEscape(r.Detail)))
             Next
             File.WriteAllText(sfd.FileName, sb.ToString())
-            AppUtils.Log($"[+] Exported {_events.Count} delta events → {sfd.FileName}")
+            AppUtils.Log("DeltaTracker", $"Exported {_events.Count} delta events → {sfd.FileName}")
         End Using
     End Sub
 

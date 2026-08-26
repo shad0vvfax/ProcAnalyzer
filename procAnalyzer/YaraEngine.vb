@@ -214,14 +214,14 @@ Public Module YaraEngine
                     If File.Exists(dllPath) Then
                         Dim h = LoadLibraryW(dllPath)
                         If h = IntPtr.Zero Then
-                            AppUtils.Log($"[YARA] LoadLibraryW of {dllPath} failed (Win32 err {Marshal.GetLastWin32Error()}); DllImport will fall back to search path.")
+                            AppUtils.Log("YARA", $"LoadLibraryW of {dllPath} failed (Win32 err {Marshal.GetLastWin32Error()}); DllImport will fall back to search path.")
                         End If
                     Else
-                        AppUtils.Log($"[YARA] {dllPath} not found — YARA support will be unavailable.")
+                        AppUtils.Log("YARA", $"{dllPath} not found — YARA support will be unavailable.")
                     End If
                 End If
             Catch ex As Exception
-                AppUtils.Log($"[YARA] EnsureLibraryLoaded failed: {ex.Message}")
+                AppUtils.Log("YARA", $"EnsureLibraryLoaded failed: {ex.Message}")
             End Try
             _dllLoaded = True
         End SyncLock
@@ -235,7 +235,7 @@ Public Module YaraEngine
             Try
                 Dim rc = yr_initialize()
                 If rc <> ERROR_SUCCESS Then
-                    AppUtils.Log($"[YARA] yr_initialize failed: {rc}")
+                    AppUtils.Log("YARA", $"yr_initialize failed: {rc}")
                     Return False
                 End If
                 ' yr_finalize releases global thread-local storage and other
@@ -251,7 +251,7 @@ Public Module YaraEngine
                 _initialized = True
                 Return True
             Catch ex As Exception
-                AppUtils.Log($"[YARA] EnsureInitialized failed: {ex.Message}")
+                AppUtils.Log("YARA", $"EnsureInitialized failed: {ex.Message}")
                 Return False
             End Try
         End SyncLock
@@ -308,20 +308,20 @@ Public Module YaraEngine
             If Not EnsureInitialized() Then Return Nothing
             Dim dir = DefaultRulesDirectory()
             If String.IsNullOrEmpty(dir) OrElse Not Directory.Exists(dir) Then
-                AppUtils.Log($"[YARA] No rule directory at {dir}; YARA scan pass will be skipped.")
+                AppUtils.Log("YARA", $"No rule directory at {dir}; YARA scan pass will be skipped.")
                 Return Nothing
             End If
             Dim killSwitch = Path.Combine(dir, ".disabled")
             If File.Exists(killSwitch) Then
-                AppUtils.Log($"[YARA] Kill-switch present ({killSwitch}); YARA scan pass will be skipped. Delete the file and reload rules to re-enable.")
+                AppUtils.Log("YARA", $"Kill-switch present ({killSwitch}); YARA scan pass will be skipped. Delete the file and reload rules to re-enable.")
                 Return Nothing
             End If
             Dim rules = LoadRulesFromDirectory(dir)
             If rules.RulesPtr = IntPtr.Zero Then
-                AppUtils.Log($"[YARA] No usable rules compiled from {dir}. First few messages: {String.Join("; ", rules.CompileMessages.Take(5))}")
+                AppUtils.Log("YARA", $"No usable rules compiled from {dir}. First few messages: {String.Join("; ", rules.CompileMessages.Take(5))}")
                 Return Nothing
             End If
-            AppUtils.Log($"[YARA] Loaded {rules.RuleCount} rule(s) from {dir}" &
+            AppUtils.Log("YARA", $"Loaded {rules.RuleCount} rule(s) from {dir}" &
                          If(rules.CompileMessages.Count = 0, "",
                             $" ({rules.CompileMessages.Count} compile message(s))."))
             _defaultRules = rules
@@ -379,12 +379,12 @@ Public Module YaraEngine
             ' Summary line always logs. Per-file / step-marker logs below
             ' are gated behind VerboseRuleLoading — see the property comment
             ' on why. Toggled from MainAppForm's "Debug .yar Loading" menu.
-            AppUtils.Log($"[YARA] Compiling {files.Count} rule file(s) from {dir}")
+            AppUtils.Log("YARA", $"Compiling {files.Count} rule file(s) from {dir}")
 
             For Each f In files
                 Dim hFile As IntPtr = INVALID_HANDLE_VALUE
                 Try
-                    If VerboseRuleLoading Then AppUtils.Log($"[YARA] add_fd: {f}")
+                    If VerboseRuleLoading Then AppUtils.Log("YARA", $"add_fd: {f}")
                     hFile = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ, IntPtr.Zero,
                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero)
                     If hFile = INVALID_HANDLE_VALUE Then
@@ -401,7 +401,7 @@ Public Module YaraEngine
                     Dim ns = Path.GetFileNameWithoutExtension(f)
                     Dim addRc = yr_compiler_add_fd(compilerPtr, hFile, ns, f)
                     If addRc > 0 Then
-                        AppUtils.DebugLog($"[YARA] {addRc} error(s) in {f}", debugAction)
+                        AppUtils.DebugLog("YARA", $"{addRc} error(s) in {f}", debugAction)
                     End If
                 Catch ex As Exception
                     messages.Add($"[read-error] {f}: {ex.Message}")
@@ -415,10 +415,10 @@ Public Module YaraEngine
                 End Try
             Next
 
-            If VerboseRuleLoading Then AppUtils.Log($"[YARA] compilation phase done; calling yr_compiler_get_rules...")
+            If VerboseRuleLoading Then AppUtils.Log("YARA", $"compilation phase done; calling yr_compiler_get_rules...")
             Dim rulesPtr As IntPtr
             Dim getRc = yr_compiler_get_rules(compilerPtr, rulesPtr)
-            If VerboseRuleLoading Then AppUtils.Log($"[YARA] yr_compiler_get_rules returned {getRc}")
+            If VerboseRuleLoading Then AppUtils.Log("YARA", $"yr_compiler_get_rules returned {getRc}")
             If getRc <> ERROR_SUCCESS Then
                 messages.Add($"yr_compiler_get_rules failed: {getRc}")
             Else
@@ -499,7 +499,7 @@ Public Module YaraEngine
                         Dim m = ReadMatchedRule(messageData)
                         If m IsNot Nothing Then matches.Add(m)
                     Catch ex As Exception
-                        AppUtils.Log($"[YARA] scan callback: {ex.Message}")
+                        AppUtils.Log("YARA", $"scan callback: {ex.Message}")
                     End Try
                 End If
                 Return CALLBACK_CONTINUE
@@ -509,10 +509,10 @@ Public Module YaraEngine
             Dim rc = yr_rules_scan_mem(rules.RulesPtr, data, New UIntPtr(CULng(data.Length)),
                                         0, callback, IntPtr.Zero, timeoutSeconds)
             If rc <> ERROR_SUCCESS Then
-                AppUtils.Log($"[YARA] yr_rules_scan_mem returned {rc}")
+                AppUtils.Log("YARA", $"yr_rules_scan_mem returned {rc}")
             End If
         Catch ex As Exception
-            AppUtils.Log($"[YARA] ScanBytes failed: {ex.Message}")
+            AppUtils.Log("YARA", $"ScanBytes failed: {ex.Message}")
         Finally
             ' Load-bearing GC.KeepAlive: the JIT can consider a Dim'd delegate
             ' dead as soon as the P/Invoke starts, and under scan-loop GC

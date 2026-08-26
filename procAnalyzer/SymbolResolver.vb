@@ -401,17 +401,17 @@ Public Module SymbolResolver
             _phntPath = FindPhntPath(_extraDirs)
 
             If _sdkPath IsNot Nothing Then
-                AppUtils.DebugLog($"Windows SDK found: {_sdkPath}", debugAction)
+                AppUtils.DebugLog("Symbols", $"Windows SDK found: {_sdkPath}", debugAction)
             Else
-                AppUtils.DebugLog("Windows SDK not found — will rely on phnt / extra headers", debugAction)
+                AppUtils.DebugLog("Symbols", "Windows SDK not found — will rely on phnt / extra headers", debugAction)
             End If
             If _ucrtPath IsNot Nothing Then
-                AppUtils.DebugLog($"Windows SDK UCRT found: {_ucrtPath}", debugAction)
+                AppUtils.DebugLog("Symbols", $"Windows SDK UCRT found: {_ucrtPath}", debugAction)
             Else
-                AppUtils.DebugLog("Windows SDK UCRT headers not found — CRT functions may not resolve from headers", debugAction)
+                AppUtils.DebugLog("Symbols", "Windows SDK UCRT headers not found — CRT functions may not resolve from headers", debugAction)
             End If
 
-            AppUtils.DebugLog("Parsing SDK headers (first call — results cached for this session)...", debugAction)
+            AppUtils.DebugLog("Symbols", "Parsing SDK headers (first call — results cached for this session)...", debugAction)
             EnsureRegexes()
             ' Use Volatile.Write to pair with the Volatile.Read fast-path check above.
             ' On ARM (weak memory ordering) a plain assignment here would allow the JIT
@@ -420,7 +420,7 @@ Public Module SymbolResolver
             ' safe in practice, but the Volatile pair makes the intent explicit and
             ' correct on all architectures.
             Volatile.Write(_sdkHeaderCache, ParseSdkHeaders(_sdkPath, _ucrtPath, _phntPath, _extraDirs, debugAction))
-            AppUtils.DebugLog($"Header cache built: {_sdkHeaderCache.Count} function signatures", debugAction)
+            AppUtils.DebugLog("Symbols", $"Header cache built: {_sdkHeaderCache.Count} function signatures", debugAction)
 
             ' Parse phnt headers for struct sizes -- fills _phntStructSizeCache
             ' so GetStructSize has offline/cold-cache coverage before hitting DbgHelp.
@@ -428,7 +428,7 @@ Public Module SymbolResolver
             ' size) as a side output of the same parse, for
             ' TryResolveTypeTreeByName's PDB-unavailable fallback.
             _phntStructSizeCache = ParsePhntStructSizes(_phntPath, _extraDirs, debugAction, _phntStructMemberCache)
-            AppUtils.DebugLog($"phnt struct size cache built: {_phntStructSizeCache.Count} entries " &
+            AppUtils.DebugLog("Symbols", $"phnt struct size cache built: {_phntStructSizeCache.Count} entries " &
                               $"({_phntStructMemberCache.Count} with member names)", debugAction)
         End SyncLock
     End Sub
@@ -579,7 +579,7 @@ Public Module SymbolResolver
         Dim results As New List(Of ResolvedFunction)
 
         If Not File.Exists(dllPath) Then
-            AppUtils.DebugLog($"ERROR: DLL not found: {dllPath}", debugAction)
+            AppUtils.DebugLog("Symbols", $"ERROR: DLL not found: {dllPath}", debugAction)
             Return results
         End If
 
@@ -589,10 +589,10 @@ Public Module SymbolResolver
         Try
             If Not Directory.Exists(symbolCachePath) Then
                 Directory.CreateDirectory(symbolCachePath)
-                AppUtils.DebugLog($"Created symbol cache directory: {symbolCachePath}", debugAction)
+                AppUtils.DebugLog("Symbols", $"Created symbol cache directory: {symbolCachePath}", debugAction)
             End If
         Catch ex As Exception
-            AppUtils.DebugLog($"WARNING: Could not create symbol cache directory '{symbolCachePath}': {ex.Message}", debugAction)
+            AppUtils.DebugLog("Symbols", $"WARNING: Could not create symbol cache directory '{symbolCachePath}': {ex.Message}", debugAction)
         End Try
 
         Dim symPath As String = AppSettings.BuildSymPath(symbolCachePath)
@@ -605,7 +605,7 @@ Public Module SymbolResolver
 
             If Not SymInitializeW(hProcess, symPath, False) Then
                 Dim err = Marshal.GetLastWin32Error()
-                AppUtils.DebugLog($"ERROR: SymInitialize failed (Win32 error {err}). Is DbgHelp.dll present?", debugAction)
+                AppUtils.DebugLog("Symbols", $"ERROR: SymInitialize failed (Win32 error {err}). Is DbgHelp.dll present?", debugAction)
                 Return results
             End If
 
@@ -615,23 +615,23 @@ Public Module SymbolResolver
                 If moduleBase = 0 Then
                     Dim err = Marshal.GetLastWin32Error()
                     If err <> 0 Then
-                        AppUtils.DebugLog($"ERROR: SymLoadModuleEx failed (Win32 error {err}).", debugAction)
+                        AppUtils.DebugLog("Symbols", $"ERROR: SymLoadModuleEx failed (Win32 error {err}).", debugAction)
                         Return results
                     End If
                 End If
-                AppUtils.DebugLog($"Module base: 0x{moduleBase:X16} — PDB loading...", debugAction)
+                AppUtils.DebugLog("Symbols", $"Module base: 0x{moduleBase:X16} — PDB loading...", debugAction)
 
                 Dim filterSet As HashSet(Of String) = Nothing
                 If functionNames IsNot Nothing Then
                     Dim nameList = functionNames.ToList()
                     filterSet = New HashSet(Of String)(nameList, StringComparer.OrdinalIgnoreCase)
-                    AppUtils.DebugLog($"Filter: {nameList.Count} name(s)", debugAction)
+                    AppUtils.DebugLog("Symbols", $"Filter: {nameList.Count} name(s)", debugAction)
                 End If
 
                 Dim enumResults As New List(Of ResolvedFunction)
 
                 ' ── Pass 1: Private PDB symbols ────────────────────────────────────
-                AppUtils.DebugLog("Pass 1: enumerating private PDB symbols...", debugAction)
+                AppUtils.DebugLog("Symbols", "Pass 1: enumerating private PDB symbols...", debugAction)
                 Dim pass1Count As Integer = 0
                 Dim filteredOut As Integer = 0
 
@@ -657,15 +657,15 @@ Public Module SymbolResolver
                         ' useful and the header supplement below will try to fill types.
                         enumResults.Add(func)
                     Catch ex As Exception
-                        AppUtils.DebugLog($"WARNING: Exception in private callback: {ex.Message}", debugAction)
+                        AppUtils.DebugLog("Symbols", $"WARNING: Exception in private callback: {ex.Message}", debugAction)
                     End Try
                     Return True
                 End Function
 
                 If Not SymEnumSymbolsW(hProcess, moduleBase, "*", privateCallback, IntPtr.Zero) Then
-                    AppUtils.DebugLog($"WARNING: SymEnumSymbolsW failed (err={Marshal.GetLastWin32Error()})", debugAction)
+                    AppUtils.DebugLog("Symbols", $"WARNING: SymEnumSymbolsW failed (err={Marshal.GetLastWin32Error()})", debugAction)
                 End If
-                AppUtils.DebugLog($"Pass 1 done: {pass1Count} matched, {filteredOut} filtered, {enumResults.Count} with type info", debugAction)
+                AppUtils.DebugLog("Symbols", $"Pass 1 done: {pass1Count} matched, {filteredOut} filtered, {enumResults.Count} with type info", debugAction)
 
                 ' Drives whether the header-cache upgrade below even attempts
                 ' EnrichParametersFromPdb's by-name PDB lookup per parameter.
@@ -693,7 +693,7 @@ Public Module SymbolResolver
                             "helper functions a public PDB can include without them being exports, " &
                             "though that's not certain from this alone.)"
                     End If
-                    AppUtils.DebugLog(
+                    AppUtils.DebugLog("Symbols",
                         "WARNING: This PDB session has function NAMES but NO parameter type info at all" &
                         extraContext & ". This may simply be the ceiling of what's available: Microsoft's " &
                         "public symbol server has never carried full parameter type info for system DLLs " &
@@ -769,7 +769,7 @@ Public Module SymbolResolver
                     Next
 
                     If headerHits > 0 OrElse headerUpgrades > 0 Then
-                        AppUtils.DebugLog($"Header supplement: {headerHits} new, {headerUpgrades} upgraded from SDK/phnt/UCRT cache", debugAction)
+                        AppUtils.DebugLog("Symbols", $"Header supplement: {headerHits} new, {headerUpgrades} upgraded from SDK/phnt/UCRT cache", debugAction)
                     End If
                 End If
 
@@ -784,7 +784,7 @@ Public Module SymbolResolver
                 End If
 
                 If pass2Needed Then
-                    AppUtils.DebugLog("Pass 2: trying public symbols for remaining unresolved names...", debugAction)
+                    AppUtils.DebugLog("Symbols", "Pass 2: trying public symbols for remaining unresolved names...", debugAction)
 
                     ' Build RVA -> private-function map (unfiltered, silent)
                     Dim privateByRva As New Dictionary(Of UInteger, ResolvedFunction)()
@@ -802,13 +802,13 @@ Public Module SymbolResolver
                                 privateByRva(rva) = func
                             End If
                         Catch ex As Exception
-                            AppUtils.DebugLog($"WARNING: Exception building RVA map: {ex.Message}", debugAction)
+                            AppUtils.DebugLog("Symbols", $"WARNING: Exception building RVA map: {ex.Message}", debugAction)
                         End Try
                         Return True
                     End Function
 
                     SymEnumSymbolsW(hProcess, moduleBase, "*", allPrivateCallback, IntPtr.Zero)
-                    AppUtils.DebugLog($"  RVA map: {privateByRva.Count} private symbols", debugAction)
+                    AppUtils.DebugLog("Symbols", $"  RVA map: {privateByRva.Count} private symbols", debugAction)
 
                     Dim pass2Added As Integer = 0
                     Dim publicCallback As SYM_ENUMERATESYMBOLS_CALLBACK =
@@ -850,21 +850,21 @@ Public Module SymbolResolver
                             resolvedNames.Add(resolved.Name)
                             pass2Added += 1
                         Catch ex As Exception
-                            AppUtils.DebugLog($"WARNING: Exception in public callback: {ex.Message}", debugAction)
+                            AppUtils.DebugLog("Symbols", $"WARNING: Exception in public callback: {ex.Message}", debugAction)
                         End Try
                         Return True
                     End Function
 
                     If Not SymEnumSymbolsExW(hProcess, moduleBase, "*", publicCallback, IntPtr.Zero, SYMENUM_OPTIONS_DEFAULT) Then
-                        AppUtils.DebugLog($"WARNING: SymEnumSymbolsExW failed (err={Marshal.GetLastWin32Error()})", debugAction)
+                        AppUtils.DebugLog("Symbols", $"WARNING: SymEnumSymbolsExW failed (err={Marshal.GetLastWin32Error()})", debugAction)
                     End If
-                    AppUtils.DebugLog($"Pass 2 done: {pass2Added} additional function(s) via public symbols", debugAction)
+                    AppUtils.DebugLog("Symbols", $"Pass 2 done: {pass2Added} additional function(s) via public symbols", debugAction)
                 End If
 
                 If filterSet IsNot Nothing Then
                     Dim unresolved = filterSet.Where(Function(n) Not resolvedNames.Contains(n)).ToList()
                     If unresolved.Count > 0 Then
-                        AppUtils.DebugLog($"  Unresolved ({unresolved.Count}): {String.Join(", ", unresolved.Take(20))}" &
+                        AppUtils.DebugLog("Symbols", $"  Unresolved ({unresolved.Count}): {String.Join(", ", unresolved.Take(20))}" &
                           If(unresolved.Count > 20, $"... +{unresolved.Count - 20} more", ""), debugAction)
                     End If
                 End If
@@ -878,7 +878,7 @@ Public Module SymbolResolver
                             (Not String.IsNullOrEmpty(f.ReturnType) AndAlso f.ReturnType <> "?") OrElse
                             f.RVA <> 0).ToList()
 
-                AppUtils.DebugLog($"Total resolved: {enumResults.Count} function(s)", debugAction)
+                AppUtils.DebugLog("Symbols", $"Total resolved: {enumResults.Count} function(s)", debugAction)
                 results = enumResults
 
             Finally
@@ -977,7 +977,7 @@ Public Module SymbolResolver
             End Try
 
         Catch ex As Exception
-            AppUtils.DebugLog($"WARNING: Exception resolving type info for {func.Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Symbols", $"WARNING: Exception resolving type info for {func.Name}: {ex.Message}", debugAction)
         End Try
     End Sub
 
@@ -1687,19 +1687,19 @@ Public Module SymbolResolver
                         totalParsed += 1
                     Next
                 Catch ex As Exception
-                    AppUtils.DebugLog($"  Header parse warning ({Path.GetFileName(fullPath)}): {ex.Message}", debugAction)
+                    AppUtils.DebugLog("Headers", $"  parse warning ({Path.GetFileName(fullPath)}): {ex.Message}", debugAction)
                 End Try
             End Sub
 
         If sdkIncludePath IsNot Nothing Then
-            AppUtils.DebugLog("  [Headers] Scanning Windows SDK um\ headers...", debugAction)
+            AppUtils.DebugLog("Headers", "Scanning Windows SDK um\ headers...", debugAction)
             For Each relPath In SdkUmHeaderFiles
                 parseFile(Path.Combine(sdkIncludePath, relPath))
             Next
 
             Dim kmPath = Path.Combine(sdkIncludePath, "km\ntddk.h")
             If File.Exists(kmPath) Then
-                AppUtils.DebugLog("  [Headers] Scanning Windows SDK km\ (WDK) headers...", debugAction)
+                AppUtils.DebugLog("Headers", "Scanning Windows SDK km\ (WDK) headers...", debugAction)
                 For Each relPath In SdkKmHeaderFiles
                     parseFile(Path.Combine(sdkIncludePath, relPath))
                 Next
@@ -1711,14 +1711,14 @@ Public Module SymbolResolver
         ' They live in ucrt\ which is a sibling of um\ under the SDK version dir,
         ' so ucrtIncludePath points to the same version root as sdkIncludePath.
         If ucrtIncludePath IsNot Nothing Then
-            AppUtils.DebugLog("  [Headers] Scanning Windows SDK ucrt\ headers (CRT functions)...", debugAction)
+            AppUtils.DebugLog("Headers", "Scanning Windows SDK ucrt\ headers (CRT functions)...", debugAction)
             For Each relPath In SdkUcrtHeaderFiles
                 parseFile(Path.Combine(ucrtIncludePath, relPath))
             Next
         End If
 
         If phntPath IsNot Nothing Then
-            AppUtils.DebugLog($"  [Headers] phnt found at: {phntPath}", debugAction)
+            AppUtils.DebugLog("Headers", $"phnt found at: {phntPath}", debugAction)
             For Each fileName In PhntHeaderFiles
                 parseFile(Path.Combine(phntPath, fileName))
             Next
@@ -1729,20 +1729,20 @@ Public Module SymbolResolver
                 End If
             Next
         Else
-            AppUtils.DebugLog("  [Headers] phnt not found — install from https://github.com/winsiderss/phnt", debugAction)
+            AppUtils.DebugLog("Headers", "phnt not found — install from https://github.com/winsiderss/phnt", debugAction)
         End If
 
         If extraDirs IsNot Nothing Then
             For Each extraDir In extraDirs
                 If phntPath IsNot Nothing AndAlso extraDir.Equals(phntPath, StringComparison.OrdinalIgnoreCase) Then Continue For
-                AppUtils.DebugLog($"  [Headers] Scanning extra directory: {extraDir}", debugAction)
+                AppUtils.DebugLog("Headers", $"Scanning extra directory: {extraDir}", debugAction)
                 For Each hFile In Directory.GetFiles(extraDir, "*.h")
                     parseFile(hFile)
                 Next
             Next
         End If
 
-        AppUtils.DebugLog($"  Parsed {totalFiles} header file(s), {cache.Count} unique signatures indexed", debugAction)
+        AppUtils.DebugLog("Headers", $"Parsed {totalFiles} header file(s), {cache.Count} unique signatures indexed", debugAction)
         Return cache
     End Function
 
@@ -1962,7 +1962,7 @@ Public Module SymbolResolver
                         Next
                     Next
                 Catch ex As Exception
-                    AppUtils.DebugLog($"[ParsePhntStructSizes] Warning ({Path.GetFileName(fullPath)}): {ex.Message}", debugAction)
+                    AppUtils.DebugLog("StructSize", $"ParsePhntStructSizes:Warning ({Path.GetFileName(fullPath)}): {ex.Message}", debugAction)
                 End Try
             End Sub
 
@@ -1990,7 +1990,7 @@ Public Module SymbolResolver
         End If
 
         memberCache = members
-        AppUtils.DebugLog($"[ParsePhntStructSizes] Parsed {result.Count} struct size entries from phnt/extra headers", debugAction)
+        AppUtils.DebugLog("StructSize", $"ParsePhntStructSizes:Parsed {result.Count} struct size entries from phnt/extra headers", debugAction)
         Return result
     End Function
 
@@ -2075,7 +2075,7 @@ Public Module SymbolResolver
                     result = StructSizeFromPdb(structName, dll, debugAction)
                     If result > 0 Then Exit For
                 Catch ex As Exception
-                    AppUtils.DebugLog($"[GetStructSize] Error ({Path.GetFileName(dll)}): {ex.Message}", debugAction)
+                    AppUtils.DebugLog("StructSize", $"Error ({Path.GetFileName(dll)}): {ex.Message}", debugAction)
                 End Try
             Next
         End SyncLock
@@ -2083,7 +2083,7 @@ Public Module SymbolResolver
         ' If DbgHelp found nothing (no PDB / cold cache), fall back to phnt header size.
         If result = 0 AndAlso phntPreloadSz > 0 Then
             result = phntPreloadSz
-            AppUtils.DebugLog($"[GetStructSize] sizeof({structName}) = {result} bytes (phnt fallback -- PDB unavailable)", debugAction)
+            AppUtils.DebugLog("StructSize", $"sizeof({structName}) = {result} bytes (phnt fallback -- PDB unavailable)", debugAction)
         End If
 
         ' Cache result (0 = not found; avoids repeated PDB loads for missing structs)
@@ -2092,7 +2092,7 @@ Public Module SymbolResolver
         End SyncLock
 
         If result > 0 Then
-            AppUtils.DebugLog($"[GetStructSize] sizeof({structName}) = {result} bytes", debugAction)
+            AppUtils.DebugLog("StructSize", $"sizeof({structName}) = {result} bytes", debugAction)
         End If
         Return result
     End Function
@@ -2125,7 +2125,7 @@ Public Module SymbolResolver
         Dim ssoResult = SymSetOptions(symOpts)
 
         If Not SymInitializeW(hFake, symPath, False) Then
-            AppUtils.DebugLog($"[GetStructSize] SymInitialize failed (err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("StructSize", $"SymInitialize failed (err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()})", debugAction)
             Return 0
         End If
 
@@ -2135,14 +2135,14 @@ Public Module SymbolResolver
                 Dim loadErr = System.Runtime.InteropServices.Marshal.GetLastWin32Error()
                 If loadErr <> 0 Then
                     ' Genuine failure: SymLoadModuleExW returned 0 with a Win32 error.
-                    AppUtils.DebugLog($"[GetStructSize] SymLoadModuleEx failed (err={loadErr}) for '{IO.Path.GetFileName(dllPath)}'", debugAction)
+                    AppUtils.DebugLog("StructSize", $"SymLoadModuleEx failed (err={loadErr}) for '{IO.Path.GetFileName(dllPath)}'", debugAction)
                     Return 0
                 End If
                 ' modBase = 0 AND error = 0 means the module was already loaded by a
                 ' previous session on this handle; DbgHelp returns the existing base
                 ' address only via GetLastWin32Error in this case.  We can still
                 ' enumerate symbols, so fall through and proceed with modBase = 0.
-                AppUtils.DebugLog($"[GetStructSize] SymLoadModuleEx returned 0 with no Win32 error for '{IO.Path.GetFileName(dllPath)}' — may already be loaded, continuing", debugAction)
+                AppUtils.DebugLog("StructSize", $"SymLoadModuleEx returned 0 with no Win32 error for '{IO.Path.GetFileName(dllPath)}' — may already be loaded, continuing", debugAction)
             End If
 
             Try
@@ -2155,7 +2155,7 @@ Public Module SymbolResolver
                                 foundSize = CInt(si.Size)
                             End If
                         Catch ex As Exception
-                            AppUtils.DebugLog($"[StructSizeFromPdb] Callback exception for '{structName}': {ex.Message}", debugAction)
+                            AppUtils.DebugLog("StructSize", $"StructSizeFromPdb:Callback exception for '{structName}': {ex.Message}", debugAction)
                         End Try
                         Return True
                     End Function
@@ -2257,7 +2257,7 @@ Public Module SymbolResolver
                             found = True
                         End If
                     Catch ex As Exception
-                        AppUtils.DebugLog($"[TryResolveTypeTreeByName] Callback exception for '{baseName}': {ex.Message}", debugAction)
+                        AppUtils.DebugLog("TypeTree", $"Callback exception for '{baseName}': {ex.Message}", debugAction)
                     End Try
                     Return True
                 End Function
@@ -2273,7 +2273,7 @@ Public Module SymbolResolver
                 ' exactly as if the PDB had simply not found anything, rather
                 ' than giving up entirely just because the PDB-side attempt
                 ' itself errored.
-                AppUtils.DebugLog($"[TryResolveTypeTreeByName] SymEnumSymbolsW failed for '{baseName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("TypeTree", $"SymEnumSymbolsW failed for '{baseName}': {ex.Message}", debugAction)
             End Try
 
             If found Then
@@ -2340,7 +2340,7 @@ Public Module SymbolResolver
                                      Optional debugAction As Action(Of String) = Nothing) As Boolean
         rva = 0UL
         If String.IsNullOrEmpty(dllPath) OrElse Not File.Exists(dllPath) Then
-            AppUtils.DebugLog($"LookupSymbolRva: DLL not found: {dllPath}", debugAction)
+            AppUtils.DebugLog("Symbols", $"LookupSymbolRva:DLL not found: {dllPath}", debugAction)
             Return False
         End If
 
@@ -2367,7 +2367,7 @@ Public Module SymbolResolver
         SyncLock _dbgHelpLock
             SymSetOptions(SYMOPT_UNDNAME Or SYMOPT_LOAD_LINES Or SYMOPT_FAIL_CRITICAL_ERRORS)
             If Not SymInitializeW(hProcess, symPath, False) Then
-                AppUtils.DebugLog($"LookupSymbolRva: SymInitialize failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                AppUtils.DebugLog("Symbols", $"LookupSymbolRva:SymInitialize failed (err {Marshal.GetLastWin32Error()})", debugAction)
                 Return False
             End If
             Try
@@ -2375,7 +2375,7 @@ Public Module SymbolResolver
                 If modBase = 0 Then
                     Dim err = Marshal.GetLastWin32Error()
                     If err <> 0 Then
-                        AppUtils.DebugLog($"LookupSymbolRva: SymLoadModuleEx failed for '{dllPath}' (err {err})", debugAction)
+                        AppUtils.DebugLog("Symbols", $"LookupSymbolRva:SymLoadModuleEx failed for '{dllPath}' (err {err})", debugAction)
                         Return False
                     End If
                 End If
@@ -2385,7 +2385,7 @@ Public Module SymbolResolver
                     .MaxNameLen = 1024
                 }
                 If Not SymFromNameW(hProcess, symbolName, sym) Then
-                    AppUtils.DebugLog($"LookupSymbolRva: SymFromNameW('{symbolName}') failed (err {Marshal.GetLastWin32Error()}). PDB missing or symbol stripped from public PDB.", debugAction)
+                    AppUtils.DebugLog("Symbols", $"LookupSymbolRva:SymFromNameW('{symbolName}') failed (err {Marshal.GetLastWin32Error()}). PDB missing or symbol stripped from public PDB.", debugAction)
                     Return False
                 End If
                 rva = sym.Address - modBase
@@ -2790,7 +2790,7 @@ Public Module SymbolResolver
         Try
             If Not Directory.Exists(symbolCachePath) Then Directory.CreateDirectory(symbolCachePath)
         Catch ex As Exception
-            AppUtils.DebugLog($"OpenSymbolSession: could not create '{symbolCachePath}': {ex.Message}", debugAction)
+            AppUtils.DebugLog("SymSession", $"could not create '{symbolCachePath}': {ex.Message}", debugAction)
         End Try
 
         ' Surface the resolved path + probe status so the user can verify at a
@@ -2801,13 +2801,13 @@ Public Module SymbolResolver
         Dim inc = IncludesDir
         Dim dbgPath = If(String.IsNullOrEmpty(inc), "", Path.Combine(inc, "dbghelp.dll"))
         Dim srvPath = If(String.IsNullOrEmpty(inc), "", Path.Combine(inc, "symsrv.dll"))
-        AppUtils.DebugLog($"OpenSymbolSession: cache path = '{symbolCachePath}'", debugAction)
-        AppUtils.DebugLog($"OpenSymbolSession: bundled dbghelp.dll = {If(File.Exists(dbgPath), "present", "MISSING → using system copy")}", debugAction)
-        AppUtils.DebugLog($"OpenSymbolSession: bundled symsrv.dll  = {If(File.Exists(srvPath), "present", "MISSING → PDB downloads will silently no-op")}", debugAction)
+        AppUtils.DebugLog("SymSession", $"cache path = '{symbolCachePath}'", debugAction)
+        AppUtils.DebugLog("SymSession", $"bundled dbghelp.dll = {If(File.Exists(dbgPath), "present", "MISSING → using system copy")}", debugAction)
+        AppUtils.DebugLog("SymSession", $"bundled symsrv.dll  = {If(File.Exists(srvPath), "present", "MISSING → PDB downloads will silently no-op")}", debugAction)
 
         Dim symPath As String = AppSettings.BuildSymPath(symbolCachePath)
         If hProcess = IntPtr.Zero Then
-            AppUtils.DebugLog("OpenSymbolSession: hProcess = 0; refusing to open (StackWalk64 needs a real handle)", debugAction)
+            AppUtils.DebugLog("SymSession", "hProcess = 0; refusing to open (StackWalk64 needs a real handle)", debugAction)
             Return IntPtr.Zero
         End If
         Dim hSym As IntPtr = hProcess
@@ -2820,11 +2820,11 @@ Public Module SymbolResolver
             ' pre-warm and lazy first-hit trigger the actual download.
             SymSetOptions(SYMOPT_UNDNAME Or SYMOPT_LOAD_LINES Or SYMOPT_DEFERRED_LOADS)
             If Not SymInitializeW(hSym, symPath, False) Then
-                AppUtils.DebugLog($"OpenSymbolSession: SymInitialize failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                AppUtils.DebugLog("SymSession", $"SymInitialize failed (err {Marshal.GetLastWin32Error()})", debugAction)
                 Return IntPtr.Zero
             End If
             EnsureWalkerCallbacks()
-            AppUtils.DebugLog($"OpenSymbolSession: dbghelp module = 0x{_dbgHelpModule.ToInt64():X}  " &
+            AppUtils.DebugLog("SymSession", $"dbghelp module = 0x{_dbgHelpModule.ToInt64():X}  " &
                               $"SymFunctionTableAccess64 = 0x{_pFnTableAccess.ToInt64():X}  " &
                               $"SymGetModuleBase64 = 0x{_pFnGetModBase.ToInt64():X}", debugAction)
             _sessionModules(hSym) = New HashSet(Of ULong)()
@@ -2875,7 +2875,7 @@ Public Module SymbolResolver
 
             If LoadModule(hSym, mi.FileName, baseUL, mi.Size, debugAction) Then registered += 1
         Next
-        AppUtils.DebugLog($"OpenSymbolSessionAndRegisterAll: registered {registered}/{mods.Count} module(s) for PID {pid}", debugAction)
+        AppUtils.DebugLog("SymSession", $"RegisterAll:registered {registered}/{mods.Count} module(s) for PID {pid}", debugAction)
         Return hSym
     End Function
 
@@ -2904,7 +2904,7 @@ Public Module SymbolResolver
             If result = 0 Then
                 Dim err = Marshal.GetLastWin32Error()
                 If err <> 0 Then
-                    AppUtils.DebugLog($"LoadModule: SymLoadModuleEx('{imagePath}') failed (err {err})", debugAction)
+                    AppUtils.DebugLog("Symbols", $"LoadModule:SymLoadModuleEx('{imagePath}') failed (err {err})", debugAction)
                     Return False
                 End If
                 ' result=0, err=0 means "file found, no debug info available."
@@ -2912,7 +2912,7 @@ Public Module SymbolResolver
                 ' answer for its address range) — that's why we return True —
                 ' but note it separately so the registered-count in the log
                 ' isn't the only signal that this module contributes symbols.
-                AppUtils.DebugLog($"LoadModule: {IO.Path.GetFileName(imagePath)} loaded without debug info (file found, no symbols)", debugAction)
+                AppUtils.DebugLog("Symbols", $"LoadModule:{IO.Path.GetFileName(imagePath)} loaded without debug info (file found, no symbols)", debugAction)
             End If
             ' Verify the module is actually queryable after registration.
             ' Silent quirks show up here: SymLoadModuleEx can return 0 with
@@ -2923,7 +2923,7 @@ Public Module SymbolResolver
             ' quiet (200+ modules per attach).
             Dim verified As ULong = SymGetModuleBase64(hSym, baseAddr)
             If verified <> baseAddr Then
-                AppUtils.DebugLog($"LoadModule: {IO.Path.GetFileName(imagePath)} at 0x{baseAddr:X} — SymLoadModuleEx returned 0x{result:X} but SymGetModuleBase64 returned 0x{verified:X}", debugAction)
+                AppUtils.DebugLog("Symbols", $"LoadModule:{IO.Path.GetFileName(imagePath)} at 0x{baseAddr:X} — SymLoadModuleEx returned 0x{result:X} but SymGetModuleBase64 returned 0x{verified:X}", debugAction)
             End If
             Dim set_ As HashSet(Of ULong) = Nothing
             If _sessionModules.TryGetValue(hSym, set_) Then set_.Add(baseAddr)
@@ -2959,7 +2959,7 @@ Public Module SymbolResolver
                     If reloaded = 0UL Then
                         Dim err = Marshal.GetLastWin32Error()
                         If err <> 0 Then
-                            AppUtils.DebugLog($"Prewarm {IO.Path.GetFileName(imagePath)}: SymLoadModuleEx failed (err {err}) [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]", debugAction)
+                            AppUtils.DebugLog("Symbols", $"Prewarm{IO.Path.GetFileName(imagePath)}: SymLoadModuleEx failed (err {err}) [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]", debugAction)
                         End If
                     End If
                 Finally
@@ -2977,16 +2977,16 @@ Public Module SymbolResolver
                     ' Elapsed includes any PDB download; > ~50ms usually means
                     ' a network fetch, single-digit ms means disk-cache hit.
                     If mi.SymType = 3UI Then    ' SymPdb — the healthy state
-                        AppUtils.DebugLog($"Prewarm {modName}: {symTypeText} [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]  {pdbLoc}", debugAction)
+                        AppUtils.DebugLog("Symbols", $"Prewarm{modName}: {symTypeText} [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]  {pdbLoc}", debugAction)
                     Else
-                        AppUtils.DebugLog($"Prewarm {modName}: {symTypeText} [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]  {pdbLoc}  (unmatched={mi.PdbUnmatched})", debugAction)
+                        AppUtils.DebugLog("Symbols", $"Prewarm{modName}: {symTypeText} [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]  {pdbLoc}  (unmatched={mi.PdbUnmatched})", debugAction)
                     End If
                 Else
-                    AppUtils.DebugLog($"Prewarm {modName}: SymGetModuleInfo failed after reload [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]", debugAction)
+                    AppUtils.DebugLog("Symbols", $"Prewarm{modName}: SymGetModuleInfo failed after reload [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]", debugAction)
                 End If
             End SyncLock
         Catch ex As Exception
-            AppUtils.DebugLog($"Prewarm 0x{baseAddr:X}: exception {ex.Message} [total={swTotal.ElapsedMilliseconds}ms]", debugAction)
+            AppUtils.DebugLog("Symbols", $"Prewarm0x{baseAddr:X}: exception {ex.Message} [total={swTotal.ElapsedMilliseconds}ms]", debugAction)
         End Try
         Return True
     End Function
@@ -3096,7 +3096,7 @@ Public Module SymbolResolver
         Dim sw = Stopwatch.StartNew()
         Dim hThread As IntPtr = OpenThread_(THREAD_GET_CTX_ACCESS, False, threadId)
         If hThread = IntPtr.Zero Then
-            AppUtils.DebugLog($"WalkThreadStack: OpenThread({threadId}) failed (err {Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("StackWalk", $"OpenThread({threadId}) failed (err {Marshal.GetLastWin32Error()})", debugAction)
             Return frames
         End If
 
@@ -3112,7 +3112,7 @@ Public Module SymbolResolver
             ' from a quiesced thread.
             Dim prevSuspend As UInteger = SuspendThread_(hThread)
             If prevSuspend = &HFFFFFFFFUI Then
-                AppUtils.DebugLog($"WalkThreadStack: SuspendThread({threadId}) failed (err {Marshal.GetLastWin32Error()}); walking a running thread — frames may be unstable", debugAction)
+                AppUtils.DebugLog("StackWalk", $"SuspendThread({threadId}) failed (err {Marshal.GetLastWin32Error()}); walking a running thread — frames may be unstable", debugAction)
             End If
             Try
                 Dim sf As STACKFRAME64
@@ -3130,7 +3130,7 @@ Public Module SymbolResolver
                     Next
                     Marshal.WriteInt32(ctx, WOW64_CTX_FLAGS_OFF, CInt(WOW64_CTX_FULL))
                     If Not Wow64GetThreadContext_(hThread, ctx) Then
-                        AppUtils.DebugLog($"WalkThreadStack: Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                        AppUtils.DebugLog("StackWalk", $"Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})", debugAction)
                         Return frames
                     End If
                     ' EIP/EBP/ESP are 32-bit fields — zero-extend into the
@@ -3148,7 +3148,7 @@ Public Module SymbolResolver
                     Next
                     Marshal.WriteInt32(ctx, CTX_FLAGS_OFF, CInt(CTX_FULL))
                     If Not GetThreadContext_(hThread, ctx) Then
-                        AppUtils.DebugLog($"WalkThreadStack: GetThreadContext failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                        AppUtils.DebugLog("StackWalk", $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})", debugAction)
                         Return frames
                     End If
                     sf.AddrPC.Offset = CULng(Marshal.ReadInt64(ctx, CTX_RIP_OFF))
@@ -3160,7 +3160,7 @@ Public Module SymbolResolver
                 SyncLock _dbgHelpLock
                     EnsureWalkerCallbacks()
                     If _pFnTableAccess = IntPtr.Zero OrElse _pFnGetModBase = IntPtr.Zero Then
-                        AppUtils.DebugLog($"WalkThreadStack: callback pointers unresolved (TableAccess=0x{_pFnTableAccess.ToInt64():X}, GetModBase=0x{_pFnGetModBase.ToInt64():X}); walk will stop at frame 0", debugAction)
+                        AppUtils.DebugLog("StackWalk", $"callback pointers unresolved (TableAccess=0x{_pFnTableAccess.ToInt64():X}, GetModBase=0x{_pFnGetModBase.ToInt64():X}); walk will stop at frame 0", debugAction)
                     End If
                     Dim idx As Integer = 0
                     Do While idx < maxFrames

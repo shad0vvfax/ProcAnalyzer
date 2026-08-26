@@ -88,20 +88,20 @@ Public Module MsgCaptureSession
                                  targetThreadId As UInteger,
                                  Optional debugAction As Action(Of String) = Nothing) As CaptureSession
         If XExeAndXDll.IsRemoteProcess32Bit(pid) Then
-            AppUtils.DebugLog("MsgCapture: target is 32-bit; only x64 targets are supported in v1.", debugAction)
+            AppUtils.DebugLog("MsgCapture", "target is 32-bit; only x64 targets are supported in v1.", debugAction)
             Return Nothing
         End If
 
         Dim src As String = GetSnippetSourcePath()
         If Not File.Exists(src) Then
-            AppUtils.DebugLog($"MsgCapture: snippet source not found at {src}", debugAction)
+            AppUtils.DebugLog("MsgCapture", $"snippet source not found at {src}", debugAction)
             Return Nothing
         End If
 
-        AppUtils.DebugLog("MsgCapture: compiling snippet DLL…", debugAction)
+        AppUtils.DebugLog("MsgCapture", "compiling snippet DLL…", debugAction)
         Dim compiled = CompileAndRun.CompileSnippet(src, 8, debugAction)
         If Not compiled.Succeeded Then
-            AppUtils.DebugLog($"MsgCapture: compile failed:{Environment.NewLine}{compiled.CompilerStdErr}", debugAction)
+            AppUtils.DebugLog("MsgCapture", $"compile failed:{Environment.NewLine}{compiled.CompilerStdErr}", debugAction)
             Return Nothing
         End If
 
@@ -112,16 +112,16 @@ Public Module MsgCaptureSession
             .DllFileName = Path.GetFileName(compiled.OutputDllPath)
         }
 
-        AppUtils.DebugLog($"MsgCapture: injecting {s.DllFileName} into PID {pid}…", debugAction)
+        AppUtils.DebugLog("MsgCapture", $"injecting {s.DllFileName} into PID {pid}…", debugAction)
         Dim inject = XExeAndXDll.InjectDllEx(pid, s.DllPath, 5000UI, debugAction)
         If Not inject.Succeeded Then
-            AppUtils.DebugLog($"MsgCapture: inject failed: {inject.Message}", debugAction)
+            AppUtils.DebugLog("MsgCapture", $"inject failed: {inject.Message}", debugAction)
             Return Nothing
         End If
 
         Dim hProcess As IntPtr = XExeAndXDll.OpenProcessForWrite(pid)
         If hProcess = IntPtr.Zero Then
-            AppUtils.DebugLog("MsgCapture: OpenProcess failed after inject; ejecting.", debugAction)
+            AppUtils.DebugLog("MsgCapture", "OpenProcess failed after inject; ejecting.", debugAction)
             XExeAndXDll.EjectDll(pid, s.DllFileName, 5000UI, debugAction)
             Return Nothing
         End If
@@ -129,7 +129,7 @@ Public Module MsgCaptureSession
         Try
             Dim installAddr = XExeAndXDll.GetRemoteFunctionAddr(pid, s.DllFileName, "Install", debugAction)
             If installAddr = IntPtr.Zero Then
-                AppUtils.DebugLog("MsgCapture: could not resolve Install export.", debugAction)
+                AppUtils.DebugLog("MsgCapture", "could not resolve Install export.", debugAction)
                 XExeAndXDll.EjectDll(pid, s.DllFileName, 5000UI, debugAction)
                 Return Nothing
             End If
@@ -157,20 +157,20 @@ Public Module MsgCaptureSession
                 ElseIf (status And &H20UL) <> 0UL Then
                     reason = "owner thread didn't signal ready inside timeout"
                 End If
-                AppUtils.DebugLog(
-                    $"MsgCapture: Install fatal — status=0x{status:X} ({reason}), " &
+                AppUtils.DebugLog("MsgCapture",
+                    $"Install fatal — status=0x{status:X} ({reason}), " &
                     $"LastError=0x{call1.LastError:X}", debugAction)
                 XExeAndXDll.EjectDll(pid, s.DllFileName, 5000UI, debugAction)
                 Return Nothing
             End If
             If (status And &H2UL) <> 0UL Then
-                AppUtils.DebugLog(
-                    $"MsgCapture: WH_CALLWNDPROC hook failed on every thread (LastError=0x{call1.LastError:X}); " &
+                AppUtils.DebugLog("MsgCapture",
+                    $"WH_CALLWNDPROC hook failed on every thread (LastError=0x{call1.LastError:X}); " &
                     "continuing with WH_GETMESSAGE only.", debugAction)
             End If
             If (status And &H4UL) <> 0UL Then
-                AppUtils.DebugLog(
-                    $"MsgCapture: WH_GETMESSAGE hook failed on every thread (LastError=0x{call1.LastError:X}); " &
+                AppUtils.DebugLog("MsgCapture",
+                    $"WH_GETMESSAGE hook failed on every thread (LastError=0x{call1.LastError:X}); " &
                     "continuing with WH_CALLWNDPROC only.", debugAction)
             End If
         Finally
@@ -178,7 +178,7 @@ Public Module MsgCaptureSession
         End Try
 
         If Not OpenReaderMapping(s, debugAction) Then
-            AppUtils.DebugLog("MsgCapture: could not open shared ring buffer from host — stopping.", debugAction)
+            AppUtils.DebugLog("MsgCapture", "could not open shared ring buffer from host — stopping.", debugAction)
             StopCapture(s, debugAction)
             Return Nothing
         End If
@@ -187,8 +187,8 @@ Public Module MsgCaptureSession
         Dim scope = If(targetThreadId = 0UI,
                        $"all-threads mode ({counts.ThreadsSeen} thread(s) enumerated)",
                        $"single-thread mode (TID {targetThreadId})")
-        AppUtils.DebugLog(
-            $"MsgCapture: capturing PID {pid} — {scope}; " &
+        AppUtils.DebugLog("MsgCapture",
+            $"capturing PID {pid} — {scope}; " &
             $"WH_CALLWNDPROC hooks {counts.CallWndHooks}, WH_GETMESSAGE hooks {counts.GetMsgHooks}, " &
             $"selftest WM_NULL posts {counts.SelftestPosted}.",
             debugAction)
@@ -211,7 +211,7 @@ Public Module MsgCaptureSession
                         Nothing, XExeAndXDll.CallingConvention32.Cdecl)
                 End If
             Catch ex As Exception
-                AppUtils.DebugLog($"MsgCapture.StopCapture: Uninstall call failed: {ex.Message}", debugAction)
+                AppUtils.DebugLog("MsgCapture", $"StopCapture:Uninstall call failed: {ex.Message}", debugAction)
             Finally
                 XExeAndXDll.CloseProcessHandle(hProcess)
             End Try
@@ -223,10 +223,10 @@ Public Module MsgCaptureSession
         Try
             XExeAndXDll.EjectDll(session.Pid, session.DllFileName, 5000UI, debugAction)
         Catch ex As Exception
-            AppUtils.DebugLog($"MsgCapture.StopCapture: EjectDll failed: {ex.Message}", debugAction)
+            AppUtils.DebugLog("MsgCapture", $"StopCapture:EjectDll failed: {ex.Message}", debugAction)
         End Try
 
-        AppUtils.DebugLog($"MsgCapture: stopped for PID {session.Pid}.", debugAction)
+        AppUtils.DebugLog("MsgCapture", $"stopped for PID {session.Pid}.", debugAction)
     End Sub
 
     Public Function PollEvents(session As CaptureSession) As List(Of MsgEvent)
@@ -315,7 +315,7 @@ Public Module MsgCaptureSession
                     s._hReaderMap = h
                     s._readerView = v
                     s.Namespace_ = If(name.StartsWith("Global"), "Global", "Local")
-                    AppUtils.DebugLog($"MsgCapture: opened reader mapping {name}", debugAction)
+                    AppUtils.DebugLog("MsgCapture", $"opened reader mapping {name}", debugAction)
                     Return True
                 End If
                 CloseHandle(h)

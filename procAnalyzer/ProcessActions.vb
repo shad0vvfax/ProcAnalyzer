@@ -57,9 +57,9 @@ Friend Module ProcessActions
         Try
             Dim result = Await Task.Run(work)
             If result.Succeeded Then
-                AppUtils.Log(successFmt(result))
+                AppUtils.Log("ProcessAction", successFmt(result))
             Else
-                AppUtils.Log($"{failLabel} failed: {result.Message}")
+                AppUtils.Log("ProcessAction", $"{failLabel} failed: {result.Message}")
             End If
         Finally
             owner.Cursor = Cursors.Default
@@ -255,7 +255,7 @@ Friend Module ProcessActions
 
     Friend Sub ShowDeltaTracker(pid As Integer, procName As String, owner As Form)
         If pid <= 0 Then
-            AppUtils.Log("No process selected.")
+            AppUtils.Log("ProcessAction", "No process selected.")
             Return
         End If
         Dim f As New DeltaTrackerForm(pid, procName) With {
@@ -267,7 +267,7 @@ Friend Module ProcessActions
 
     Friend Sub ShowConsoleBuffer(pid As Integer, procName As String, owner As Form)
         If pid <= 0 Then
-            AppUtils.Log("No process selected.")
+            AppUtils.Log("ProcessAction", "No process selected.")
             Return
         End If
         Dim f As New ConsoleBufferForm(pid, procName) With {
@@ -305,7 +305,7 @@ Friend Module ProcessActions
 
     Friend Sub ShowLivePacketCapture(pid As Integer, owner As Form)
         If Not XExeAndXDll.IsRunningAsAdmin() Then
-            AppUtils.Log("Live network trace requires Administrator (NT Kernel Logger).")
+            AppUtils.Log("NetTrace", "Live network trace requires Administrator (NT Kernel Logger).")
             Return
         End If
         Dim f As New EtwPacketCaptureForm(If(pid > 0, pid, 0)) With {
@@ -317,7 +317,7 @@ Friend Module ProcessActions
 
     Friend Sub ShowPktMonCapture(pid As Integer, owner As Form)
         If Not XExeAndXDll.IsRunningAsAdmin() Then
-            AppUtils.Log("Full packet capture requires Administrator (pktmon).")
+            AppUtils.Log("PktMon", "Full packet capture requires Administrator (pktmon).")
             Return
         End If
         Dim f As New PktMonCaptureForm(If(pid > 0, pid, 0)) With {
@@ -487,7 +487,7 @@ Friend Module ProcessActions
 
         ' MiniDumpWriteDump against a busy process with WithFullMemory
         ' set can block for several seconds — run it off the UI thread.
-        AppUtils.Log($"[MiniDump] Writing {outputPath} (type=0x{dumpType:X})…")
+        AppUtils.Log("MiniDump", $"Writing {outputPath} (type=0x{dumpType:X})…")
         owner.Cursor = Cursors.WaitCursor
 
         Task.Run(Function() ProcessDumper.WriteDump(pid, outputPath, dumpType)).
@@ -495,9 +495,9 @@ Friend Module ProcessActions
                               owner.Cursor = Cursors.Default
                               Dim r = t.Result
                               If r.Succeeded Then
-                                  AppUtils.Log($"[MiniDump] OK — {r.BytesWritten:N0} bytes → {r.FilePath}")
+                                  AppUtils.Log("MiniDump", $"OK — {r.BytesWritten:N0} bytes → {r.FilePath}")
                               Else
-                                  AppUtils.Log($"[MiniDump] FAILED — {r.Message}")
+                                  AppUtils.Log("MiniDump", $"FAILED — {r.Message}")
                                   MessageBox.Show(owner, r.Message, "MiniDump Failed",
                                                   MessageBoxButtons.OK, MessageBoxIcon.Error)
                               End If
@@ -508,9 +508,9 @@ Friend Module ProcessActions
         If pid <= 0 Then Return
         Dim r = ProcessControl.Suspend(pid)
         If r.Succeeded Then
-            AppUtils.Log($"PID {pid} ({procName}) suspended.")
+            AppUtils.Log("ProcessCtl", $"PID {pid} ({procName}) suspended.")
         Else
-            AppUtils.Log($"Failed to suspend PID {pid} ({procName}): {r.Message}")
+            AppUtils.Log("ProcessCtl", $"Failed to suspend PID {pid} ({procName}): {r.Message}")
         End If
     End Sub
 
@@ -518,9 +518,9 @@ Friend Module ProcessActions
         If pid <= 0 Then Return
         Dim r = ProcessControl.Resume(pid)
         If r.Succeeded Then
-            AppUtils.Log($"PID {pid} ({procName}) resumed.")
+            AppUtils.Log("ProcessCtl", $"PID {pid} ({procName}) resumed.")
         Else
-            AppUtils.Log($"Failed to resume PID {pid} ({procName}): {r.Message}")
+            AppUtils.Log("ProcessCtl", $"Failed to resume PID {pid} ({procName}): {r.Message}")
         End If
     End Sub
 
@@ -541,9 +541,9 @@ Friend Module ProcessActions
 
         Dim r = ProcessControl.SetPriority(pid, priorityClass)
         If r.Succeeded Then
-            AppUtils.Log($"PID {pid} ({procName}) priority → {priorityLabel}.")
+            AppUtils.Log("ProcessCtl", $"PID {pid} ({procName}) priority → {priorityLabel}.")
         Else
-            AppUtils.Log($"Failed to set priority on PID {pid} ({procName}): {r.Message}")
+            AppUtils.Log("ProcessCtl", $"Failed to set priority on PID {pid} ({procName}): {r.Message}")
         End If
     End Sub
 
@@ -553,9 +553,9 @@ Friend Module ProcessActions
         If pid <= 0 Then Return
         Dim r = ProcessControl.SetIoPriority(pid, ioPriority)
         If r.Succeeded Then
-            AppUtils.Log($"PID {pid} ({procName}) I/O priority → {ioPriorityLabel}.")
+            AppUtils.Log("ProcessCtl", $"PID {pid} ({procName}) I/O priority → {ioPriorityLabel}.")
         Else
-            AppUtils.Log($"Failed to set I/O priority on PID {pid} ({procName}): {r.Message}")
+            AppUtils.Log("ProcessCtl", $"Failed to set I/O priority on PID {pid} ({procName}): {r.Message}")
         End If
     End Sub
 
@@ -572,7 +572,7 @@ Friend Module ProcessActions
         Dim sysMask As ULong = 0UL
         Dim rq = ProcessControl.GetAffinity(pid, procMask, sysMask)
         If Not rq.Succeeded Then
-            AppUtils.Log($"Failed to read affinity for PID {pid}: {rq.Message}")
+            AppUtils.Log("Affinity", $"Failed to read affinity for PID {pid}: {rq.Message}")
             Return
         End If
 
@@ -680,15 +680,15 @@ Friend Module ProcessActions
 
         Dim rr = ProcessControl.SetAffinity(pid, newMask)
         If rr.Succeeded Then
-            AppUtils.Log($"PID {pid} ({procName}) affinity → 0x{newMask:X}")
+            AppUtils.Log("Affinity", $"PID {pid} ({procName}) affinity → 0x{newMask:X}")
         Else
-            AppUtils.Log($"Failed to set affinity on PID {pid} ({procName}): {rr.Message}")
+            AppUtils.Log("Affinity", $"Failed to set affinity on PID {pid} ({procName}): {rr.Message}")
         End If
     End Sub
 
     Friend Sub TerminateProcess(pid As Integer, procName As String, owner As Form)
         If pid <= 0 Then
-            AppUtils.Log("No process selected.")
+            AppUtils.Log("ProcessAction", "No process selected.")
             Return
         End If
 
@@ -700,16 +700,16 @@ Friend Module ProcessActions
         Try
             Using p = Process.GetProcessById(pid)
                 p.Kill()
-                AppUtils.Log($"Process {pid} terminated successfully")
+                AppUtils.Log("ProcessCtl", $"Process {pid} terminated successfully")
             End Using
         Catch ex As Exception
-            AppUtils.Log($"ERROR terminating process {pid}: {ex.Message}")
+            AppUtils.Log("ProcessCtl", $"ERROR terminating process {pid}: {ex.Message}")
         End Try
     End Sub
 
     Friend Sub ShowProcessTree(pid As Integer, owner As Form)
         If pid <= 0 Then
-            AppUtils.Log("No process selected.")
+            AppUtils.Log("ProcessAction", "No process selected.")
             Return
         End If
         Dim f As New ProcessTreeForm(pid) With {
@@ -764,11 +764,11 @@ Friend Module ProcessActions
     Friend Async Function DisassembleDotTextAsync(modulePath As String, owner As Form,
                                                    Optional preparsedPe As PeInspector.PeFileInfo = Nothing) As Task(Of DisassemblyResult)
         If String.IsNullOrWhiteSpace(modulePath) Then
-            AppUtils.Log("Disassemble: no file path provided.")
+            AppUtils.Log("Disassemble", "no file path provided.")
             Return Nothing
         End If
         If preparsedPe Is Nothing AndAlso Not IO.File.Exists(modulePath) Then
-            AppUtils.Log($"Disassemble: file not found: {modulePath}")
+            AppUtils.Log("Disassemble", $"file not found: {modulePath}")
             Return Nothing
         End If
 
@@ -796,7 +796,7 @@ Friend Module ProcessActions
                                    ' Flag it so garbled disassembly outside the tiny native entry stub
                                    ' reads as expected, not a decode bug.
                                    If pe.IsDotNet Then
-                                       AppUtils.Log($"Note: {IO.Path.GetFileName(modulePath)} is a .NET managed assembly — most of .text is IL/metadata, not native code. Garbled disassembly outside the small native entry stub is expected, not a decode bug.")
+                                       AppUtils.Log("Disassemble", $"Note: {IO.Path.GetFileName(modulePath)} is a .NET managed assembly — most of .text is IL/metadata, not native code. Garbled disassembly outside the small native entry stub is expected, not a decode bug.")
                                    End If
 
                                    ' Same entropy/heuristic engine as PE Info uses.  Surfacing packer
@@ -805,9 +805,9 @@ Friend Module ProcessActions
                                    Try
                                        packer = PeInspector.DetectPacker(pe)
                                        If packer IsNot Nothing AndAlso packer.ProbablyPacked Then
-                                           AppUtils.Log($"Warning: {IO.Path.GetFileName(modulePath)} looks packed/protected ({packer.PackerName}, confidence {packer.Confidence}%) — disassembly of .text may be unreliable.")
+                                           AppUtils.Log("Disassemble", $"Warning: {IO.Path.GetFileName(modulePath)} looks packed/protected ({packer.PackerName}, confidence {packer.Confidence}%) — disassembly of .text may be unreliable.")
                                            For Each reason In packer.Reasons
-                                               AppUtils.Log($"  - {reason}")
+                                               AppUtils.Log("Disassemble", $"  - {reason}")
                                            Next
                                        End If
                                    Catch
@@ -820,7 +820,7 @@ Friend Module ProcessActions
                                        Return
                                    End If
                                    If Not sectionName.Equals(".text", StringComparison.OrdinalIgnoreCase) Then
-                                       AppUtils.Log($"Note: '.text' not present — disassembling '{sectionName}' (contains entry point / marked executable) instead.")
+                                       AppUtils.Log("Disassemble", $"Note: '.text' not present — disassembling '{sectionName}' (contains entry point / marked executable) instead.")
                                    End If
 
                                    instrs = PeInspector.DisassembleSection(pe, sectionName, -1, AddressOf AppUtils.Log)
@@ -844,7 +844,7 @@ Friend Module ProcessActions
                                End Try
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log($"Disassemble: {ex.Message}")
+            AppUtils.Log("Disassemble", $"{ex.Message}")
             Return Nothing
         Finally
             Try
@@ -854,7 +854,7 @@ Friend Module ProcessActions
         End Try
 
         If failReason IsNot Nothing Then
-            AppUtils.Log($"Disassemble: {failReason}")
+            AppUtils.Log("Disassemble", $"{failReason}")
             Return Nothing
         End If
 
@@ -912,11 +912,11 @@ Friend Module ProcessActions
             If File.Exists(samplePath) Then
                 sampleText = File.ReadAllText(samplePath)
             Else
-                AppUtils.Log($"Sample snippet not found: {samplePath} — editor will open empty.")
+                AppUtils.Log("Snippet", $"Sample snippet not found: {samplePath} — editor will open empty.")
                 sampleLabel = "empty"
             End If
         Catch ex As Exception
-            AppUtils.Log($"Could not read sample snippet: {ex.Message} — editor will open empty.")
+            AppUtils.Log("Snippet", $"Could not read sample snippet: {ex.Message} — editor will open empty.")
             sampleLabel = "empty"
         End Try
 
@@ -941,12 +941,12 @@ Friend Module ProcessActions
         owner.Cursor = Cursors.WaitCursor
         Dim result As MalwareScanner.ScanResult = Nothing
         Try
-            AppUtils.Log($"Scanning '{IO.Path.GetFileName(path)}' for malware indicators...")
+            AppUtils.Log("MalwareScanner", $"Scanning '{IO.Path.GetFileName(path)}' for malware indicators...")
             Dim capturedPid = processId
             result = Await Task.Run(Function() MalwareScanner.ScanPeFile(path, debugAction,
                                                                           Nothing, 0, capturedPid))
         Catch ex As Exception
-            AppUtils.Log($"Malware scan failed: {ex.Message}")
+            AppUtils.Log("MalwareScanner", $"scan failed: {ex.Message}")
             Return
         Finally
             owner.Cursor = Cursors.Default
@@ -961,7 +961,7 @@ Friend Module ProcessActions
             AddHandler scanForm.JumpToRequested, AddressOf DispatchScanJumpTo
             scanForm.Show()
         Catch ex As Exception
-            AppUtils.Log($"Failed to open the scan report window: {ex.Message}")
+            AppUtils.Log("MalwareScanner", $"Failed to open the scan report window: {ex.Message}")
         End Try
     End Function
 
@@ -976,7 +976,7 @@ Friend Module ProcessActions
             Select Case e.Action
                 Case "OpenPeInfo"
                     If Not File.Exists(e.FilePath) Then
-                        AppUtils.Log($"Open in PEInfo: file not found: {e.FilePath}")
+                        AppUtils.Log("JumpTo", $"Open in PEInfo: file not found: {e.FilePath}")
                         Return
                     End If
                     Dim df As New DisplayForm() With {
@@ -997,11 +997,11 @@ Friend Module ProcessActions
                             .UseShellExecute = True
                         })
                     Catch ex As Exception
-                        AppUtils.Log($"Open-in-folder failed: {ex.Message}")
+                        AppUtils.Log("JumpTo", $"Open-in-folder failed: {ex.Message}")
                     End Try
             End Select
         Catch ex As Exception
-            AppUtils.Log($"JumpTo dispatch failed: {ex.Message}")
+            AppUtils.Log("JumpTo", $"dispatch failed: {ex.Message}")
         End Try
     End Sub
 
@@ -1019,7 +1019,7 @@ Friend Module ProcessActions
         Dim sysMask As ULong = 0UL
         Dim rq = ProcessControl.GetAffinity(pid, procMask, sysMask)
         If Not rq.Succeeded Then
-            AppUtils.Log($"Failed to read process affinity for PID {pid}: {rq.Message}")
+            AppUtils.Log("Affinity", $"Failed to read process affinity for PID {pid}: {rq.Message}")
             Return
         End If
 
@@ -1028,7 +1028,7 @@ Friend Module ProcessActions
         If Not String.IsNullOrEmpty(readErr) Then
             ' Non-fatal — fall back to the process mask so every allowed
             ' CPU starts checked and the user can whittle down from there.
-            AppUtils.Log($"[Affinity] Could not read current TID {tid} mask ({readErr}); showing process mask instead.")
+            AppUtils.Log("Affinity", $"Could not read current TID {tid} mask ({readErr}); showing process mask instead.")
             currentThreadMask = procMask
         End If
 
@@ -1134,9 +1134,9 @@ Friend Module ProcessActions
 
         Dim r = ThreadContextFeatures.SetAffinityMask(tid, New UIntPtr(newMask))
         If String.IsNullOrEmpty(r.Err) Then
-            AppUtils.Log($"TID {tid} affinity → 0x{newMask:X}  (was 0x{r.Previous.ToUInt64():X})")
+            AppUtils.Log("Affinity", $"TID {tid} affinity → 0x{newMask:X}  (was 0x{r.Previous.ToUInt64():X})")
         Else
-            AppUtils.Log($"Failed to set affinity on TID {tid}: {r.Err}")
+            AppUtils.Log("Affinity", $"Failed to set affinity on TID {tid}: {r.Err}")
             MessageBox.Show(owner, r.Err, "Set Thread Affinity Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub

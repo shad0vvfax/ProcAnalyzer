@@ -441,7 +441,7 @@ Public Class ApiTraceForm
         Try
             s = Await Task.Run(Function() ApiTracer.StartTracing(pid, bm, AddressOf AppUtils.Log))
         Catch ex As Exception
-            AppUtils.Log($"ApiTraceForm: StartTracing threw: {ex.Message}")
+            AppUtils.Log("ApiTrace", $"StartTracing threw: {ex.Message}")
         End Try
 
         Me.Cursor = Cursors.Default
@@ -464,7 +464,7 @@ Public Class ApiTraceForm
             PROCESS_SYNCHRONIZE Or PROCESS_QUERY_LIMITED_INFORMATION Or NativeMethods.PROCESS_VM_READ,
             False, CUInt(pid))
         If _hTarget = IntPtr.Zero Then
-            AppUtils.Log($"ApiTraceForm: could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); auto-stop on target exit and RetAddr symbolication will not work.")
+            AppUtils.Log("ApiTrace", $"could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); auto-stop on target exit and RetAddr symbolication will not work.")
         End If
         ' Snapshot loaded modules for RetAddr symbolication.
         SnapshotModules()
@@ -484,7 +484,7 @@ Public Class ApiTraceForm
         Try
             Await Task.Run(Sub() ApiTracer.StopTracing(s, AddressOf AppUtils.Log))
         Catch ex As Exception
-            AppUtils.Log($"ApiTraceForm: StopTracing threw: {ex.Message}")
+            AppUtils.Log("ApiTrace", $"StopTracing threw: {ex.Message}")
         End Try
 
         Me.Cursor = Cursors.Default
@@ -519,7 +519,7 @@ Public Class ApiTraceForm
     ' it doesn't apply.
     Private Sub OnExport(sender As Object, e As EventArgs)
         If _ring.Count = 0 Then
-            AppUtils.Log("API tracer: nothing to export.")
+            AppUtils.Log("ApiTrace", "nothing to export.")
             Return
         End If
         Using sfd As New SaveFileDialog() With {
@@ -538,10 +538,10 @@ Public Class ApiTraceForm
                 rows = ExportRingToJson(sfd.FileName)
                 ok = True
             Catch ex As Exception
-                AppUtils.Log($"API tracer export failed writing '{sfd.FileName}': {ex.Message}")
+                AppUtils.Log("ApiTrace", $"export failed writing '{sfd.FileName}': {ex.Message}")
             End Try
             Me.Cursor = Cursors.Default
-            AppUtils.Log(If(ok,
+            AppUtils.Log("ApiTrace", If(ok,
                 $"Exported {rows} row(s) to {sfd.FileName}",
                 $"Export failed writing {sfd.FileName}"))
         End Using
@@ -974,7 +974,7 @@ Public Class ApiTraceForm
 
         newList.Sort(Function(a, b) a.BaseAddr.CompareTo(b.BaseAddr))
         _modules = newList
-        AppUtils.Log($"ApiTraceForm: symbol snapshot — {_modules.Count} modules loaded in PID {_pid}")
+        AppUtils.Log("ApiTrace", $"symbol snapshot — {_modules.Count} modules loaded in PID {_pid}")
     End Sub
 
     ' Read the cpp-side dropped counter from the shared ring buffer header.
@@ -1019,7 +1019,7 @@ Public Class ApiTraceForm
         _btnApis.Enabled = True
         _btnStop.Enabled = False
         _lblStatus.Text = $"Target PID {_pid} exited. Rows: {_totalRows}"
-        AppUtils.Log($"ApiTraceForm: target PID {_pid} exited; tracer session dropped.")
+        AppUtils.Log("ApiTrace", $"target PID {_pid} exited; tracer session dropped.")
     End Sub
 
     Private Sub OnFormClosingHandler(sender As Object, e As FormClosingEventArgs)

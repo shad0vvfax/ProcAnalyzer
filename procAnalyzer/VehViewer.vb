@@ -231,7 +231,7 @@ Public Module VehViewer
         ProbeListEntry(False, vchHead, debugAction)   ' VCH probe is best-effort
         result.VehListEntryVa = vehHead
         result.VchListEntryVa = vchHead
-        AppUtils.DebugLog($"VehViewer: VEH list entry at 0x{vehHead:X}, VCH list entry at 0x{vchHead:X}", debugAction)
+        AppUtils.DebugLog("VEH", $"VEH list entry at 0x{vehHead:X}, VCH list entry at 0x{vchHead:X}", debugAction)
 
         ' 3. Open target with just what we need for read + cookie query.
         Dim hProc = OpenProcess(PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
@@ -329,7 +329,7 @@ Public Module VehViewer
         While node <> 0UL AndAlso node <> headEntryVa AndAlso idx < MaxNodes
             Dim entryBuf(bufSize - 1) As Byte
             If Not ReadBytes(hProc, New IntPtr(CLng(node)), entryBuf) Then
-                AppUtils.DebugLog($"VehViewer: read of node 0x{node:X} failed; aborting {kind} walk.", debugAction)
+                AppUtils.DebugLog("VEH", $"read of node 0x{node:X} failed; aborting {kind} walk.", debugAction)
                 Return
             End If
 
@@ -354,7 +354,7 @@ Public Module VehViewer
         End While
 
         If idx = MaxNodes Then
-            AppUtils.DebugLog($"VehViewer: {kind} walk truncated at {MaxNodes} nodes — list may be corrupt.", debugAction)
+            AppUtils.DebugLog("VEH", $"{kind} walk truncated at {MaxNodes} nodes — list may be corrupt.", debugAction)
         End If
     End Sub
 
@@ -388,9 +388,9 @@ Public Module VehViewer
             ' cancels out the cookie, so we don't need to know it yet.
             Dim thunk1 = Marshal.GetFunctionPointerForDelegate(_stubHandler1)
             Dim thunk2 = Marshal.GetFunctionPointerForDelegate(_stubHandler2)
-            AppUtils.DebugLog($"VehViewer discover: thunk1=0x{thunk1.ToInt64():X} thunk2=0x{thunk2.ToInt64():X} XOR=0x{CULng(thunk1.ToInt64()) Xor CULng(thunk2.ToInt64()):X}", debugAction)
+            AppUtils.DebugLog("VEH", $"discover:thunk1=0x{thunk1.ToInt64():X} thunk2=0x{thunk2.ToInt64():X} XOR=0x{CULng(thunk1.ToInt64()) Xor CULng(thunk2.ToInt64()):X}", debugAction)
             If thunk1 = thunk2 Then
-                AppUtils.DebugLog("VehViewer discover: identical thunk pointers from both delegates — cannot two-handler probe.", debugAction)
+                AppUtils.DebugLog("VEH", "discover:identical thunk pointers from both delegates — cannot two-handler probe.", debugAction)
                 Return False
             End If
 
@@ -439,13 +439,13 @@ Public Module VehViewer
                 Next
 
                 If _entryHandlerOffset < 0 Then
-                    AppUtils.DebugLog("VehViewer discover: two-handler XOR probe failed. Dump:", debugAction)
+                    AppUtils.DebugLog("VEH", "discover:two-handler XOR probe failed. Dump:", debugAction)
                     For off As Integer = 0 To 56 Step 8
-                        AppUtils.DebugLog($"  entry1+0x{off:X2}: 0x{BitConverter.ToUInt64(buf1, off):X16}   entry2+0x{off:X2}: 0x{BitConverter.ToUInt64(buf2, off):X16}", debugAction)
+                        AppUtils.DebugLog("VEH", $"  entry1+0x{off:X2}: 0x{BitConverter.ToUInt64(buf1, off):X16}   entry2+0x{off:X2}: 0x{BitConverter.ToUInt64(buf2, off):X16}", debugAction)
                     Next
                     Return False
                 End If
-                AppUtils.DebugLog($"VehViewer discover: entry handler offset = 0x{_entryHandlerOffset:X}, rotation = {_encodeRotation}, cookie = 0x{ourCookie:X}", debugAction)
+                AppUtils.DebugLog("VEH", $"discover:entry handler offset = 0x{_entryHandlerOffset:X}, rotation = {_encodeRotation}, cookie = 0x{ourCookie:X}", debugAction)
 
                 ' RefCount heuristic: first ULONG in [16, handler-4] that's a small positive int.
                 For off As Integer = 16 To _entryHandlerOffset - 4 Step 4
@@ -455,7 +455,7 @@ Public Module VehViewer
                         Exit For
                     End If
                 Next
-                AppUtils.DebugLog($"VehViewer discover: entry refcount offset = 0x{_entryRefCountOffset:X} (-1 = not found)", debugAction)
+                AppUtils.DebugLog("VEH", $"discover:entry refcount offset = 0x{_entryRefCountOffset:X} (-1 = not found)", debugAction)
             Finally
                 RemoveVectoredExceptionHandler(h2)
                 RemoveVectoredExceptionHandler(h1)
@@ -479,7 +479,7 @@ Public Module VehViewer
                 For i As Integer = 0 To kuserBuf.Length - 4 Step 4
                     If BitConverter.ToUInt32(kuserBuf, i) = ourCookie Then
                         _kuserCookieOffset = i
-                        AppUtils.DebugLog($"VehViewer discover: cookie source = KUSER_SHARED_DATA[+0x{i:X}]", debugAction)
+                        AppUtils.DebugLog("VEH", $"discover:cookie source = KUSER_SHARED_DATA[+0x{i:X}]", debugAction)
                         Return True
                     End If
                 Next
@@ -502,7 +502,7 @@ Public Module VehViewer
                 For i As Integer = 0 To readN - 4 Step 4
                     If BitConverter.ToUInt32(pebBuf, i) = ourCookie Then
                         _pebCookieOffset = i
-                        AppUtils.DebugLog($"VehViewer discover: cookie source = PEB[+0x{i:X}]", debugAction)
+                        AppUtils.DebugLog("VEH", $"discover:cookie source = PEB[+0x{i:X}]", debugAction)
                         Return True
                     End If
                 Next
@@ -536,7 +536,7 @@ Public Module VehViewer
                                     _pebCookieOffset = -1
                                     _kuserCookieOffset = -1
                                     _ntdllCookieVa = absVa
-                                    AppUtils.DebugLog($"VehViewer discover: cookie source = ntdll data page @ 0x{absVa:X}", debugAction)
+                                    AppUtils.DebugLog("VEH", $"discover:cookie source = ntdll data page @ 0x{absVa:X}", debugAction)
                                     Return True
                                 End If
                             Next
@@ -547,7 +547,7 @@ Public Module VehViewer
                 End While
             End If
 
-            AppUtils.DebugLog("VehViewer discover: could not locate cookie in KUSER_SHARED_DATA, PEB (8 KB), or ntdll writable pages.", debugAction)
+            AppUtils.DebugLog("VEH", "discover:could not locate cookie in KUSER_SHARED_DATA, PEB (8 KB), or ntdll writable pages.", debugAction)
             Return False
         End SyncLock
     End Function
@@ -601,7 +601,7 @@ Public Module VehViewer
         End If
 
         If handle = IntPtr.Zero Then
-            AppUtils.DebugLog($"VehViewer probe: AddVectored{If(veh, "Exception", "Continue")}Handler returned NULL (err {Marshal.GetLastWin32Error()}).", debugAction)
+            AppUtils.DebugLog("VEH", $"probe:AddVectored{If(veh, "Exception", "Continue")}Handler returned NULL (err {Marshal.GetLastWin32Error()}).", debugAction)
             Return False
         End If
 
@@ -620,7 +620,7 @@ Public Module VehViewer
             Dim mbiSize = New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION)))
             If VirtualQuery(New IntPtr(CLng(listEntryVa)), mbi, mbiSize) = IntPtr.Zero Then Return False
             If mbi.AllocationBase <> ntdll Then
-                AppUtils.DebugLog($"VehViewer probe: Blink target 0x{listEntryVa:X} is not inside ntdll — aborting.", debugAction)
+                AppUtils.DebugLog("VEH", $"probe:Blink target 0x{listEntryVa:X} is not inside ntdll — aborting.", debugAction)
                 listEntryVa = 0UL
                 Return False
             End If

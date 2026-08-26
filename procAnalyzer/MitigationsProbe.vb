@@ -86,7 +86,7 @@ Public Module MitigationsProbe
                                                         False, CUInt(pid))
         If hProc = IntPtr.Zero Then
             Dim err = Marshal.GetLastWin32Error()
-            AppUtils.DebugLog($"[Mitigations] OpenProcess(PID={pid}) failed, err=0x{err:X}", debugAction)
+            AppUtils.DebugLog("Mitigations", $"OpenProcess(PID={pid}) failed, err=0x{err:X}", debugAction)
             ' Return an empty list — caller shows "couldn't open" in the UI.
             Return result
         End If

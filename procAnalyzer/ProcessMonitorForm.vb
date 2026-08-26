@@ -305,7 +305,7 @@ Public Class ProcessMonitorForm
 
             UpdateStatus()
         Catch ex As Exception
-            AppUtils.Log($"ProcessMonitorForm refresh error: {ex.GetType.Name}: {ex.Message}")
+            AppUtils.Log("ProcessMonitor", $"refresh error: {ex.GetType.Name}: {ex.Message}")
         Finally
             _refreshing = False
         End Try

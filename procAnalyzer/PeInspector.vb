@@ -2620,22 +2620,22 @@ Public Module PeInspector
                                           Optional debugAction As Action(Of String) = Nothing
                                           ) As (Success As Boolean, BytesWritten As Long)
         If pe Is Nothing OrElse Not pe.IsValidPe Then
-            AppUtils.DebugLog("ExtractOverlayToFile: PE not valid.", debugAction)
+            AppUtils.DebugLog("PE", "ExtractOverlayToFile:PE not valid.", debugAction)
             Return (False, 0)
         End If
         If pe.Overlay Is Nothing OrElse Not pe.Overlay.HasOverlay Then
-            AppUtils.DebugLog("ExtractOverlayToFile: file has no overlay to extract.", debugAction)
+            AppUtils.DebugLog("PE", "ExtractOverlayToFile:file has no overlay to extract.", debugAction)
             Return (False, 0)
         End If
         If pe.FileBytes Is Nothing Then
-            AppUtils.DebugLog("ExtractOverlayToFile: PE file bytes are not cached.", debugAction)
+            AppUtils.DebugLog("PE", "ExtractOverlayToFile:PE file bytes are not cached.", debugAction)
             Return (False, 0)
         End If
 
         Dim off As Long = pe.Overlay.OverlayOffset
         Dim sz As Long = pe.Overlay.OverlaySize
         If off < 0 OrElse sz <= 0 OrElse off + sz > pe.FileBytes.LongLength Then
-            AppUtils.DebugLog($"ExtractOverlayToFile: bad overlay range off=0x{off:X} sz={sz} fileLen={pe.FileBytes.LongLength}.", debugAction)
+            AppUtils.DebugLog("PE", $"ExtractOverlayToFile:bad overlay range off=0x{off:X} sz={sz} fileLen={pe.FileBytes.LongLength}.", debugAction)
             Return (False, 0)
         End If
 
@@ -2646,7 +2646,7 @@ Public Module PeInspector
             End Using
             Return (True, sz)
         Catch ex As Exception
-            AppUtils.DebugLog($"ExtractOverlayToFile: {ex.Message}", debugAction)
+            AppUtils.DebugLog("PE", $"ExtractOverlayToFile:{ex.Message}", debugAction)
             Return (False, 0)
         End Try
     End Function
@@ -3961,7 +3961,7 @@ Public Module PeInspector
                 Directory.CreateDirectory(outputDir)
             End If
         Catch ex As Exception
-            AppUtils.DebugLog($"ExtractResourcesAdvanced: could not create output directory: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Resources", $"could not create output directory: {ex.Message}", debugAction)
             Return 0
         End Try
 
@@ -4086,7 +4086,7 @@ Public Module PeInspector
                 file.WriteAllBytes(apath, curBytes)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractGroupCursors: failed to write '{fileName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractGroupCursors:failed to write '{fileName}': {ex.Message}", debugAction)
             End Try
         Next
 
@@ -4294,7 +4294,7 @@ Public Module PeInspector
                 file.WriteAllBytes(apath, icoBytes)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractGroupIcons: failed to write '{fileName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractGroupIcons:failed to write '{fileName}': {ex.Message}", debugAction)
             End Try
         Next
 
@@ -4400,7 +4400,7 @@ Public Module PeInspector
                 file.WriteAllLines(apath, decoded, Encoding.UTF8)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractStringTables: failed to write '{fileName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractStringTables:failed to write '{fileName}': {ex.Message}", debugAction)
             End Try
         Next
 
@@ -4453,7 +4453,7 @@ Public Module PeInspector
                 file.WriteAllBytes(Path.Combine(outputDir, rawName), raw)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractVersionResources: failed to write '{rawName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractVersionResources:failed to write '{rawName}': {ex.Message}", debugAction)
                 Continue For
             End Try
 
@@ -4466,7 +4466,7 @@ Public Module PeInspector
                 file.WriteAllText(txtPath, sb.ToString(), Encoding.UTF8)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractVersionResources: failed to write '{txtName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractVersionResources:failed to write '{txtName}': {ex.Message}", debugAction)
             End Try
         Next
 
@@ -4600,9 +4600,9 @@ Public Module PeInspector
             Try
                 file.WriteAllBytes(apath, raw)
                 count += 1
-                AppUtils.DebugLog($"ExtractMenuResources: wrote '{fileName}' ({raw.Length} bytes)", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractMenuResources:wrote '{fileName}' ({raw.Length} bytes)", debugAction)
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractMenuResources: failed to write '{fileName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractMenuResources:failed to write '{fileName}': {ex.Message}", debugAction)
             End Try
         Next
 
@@ -4626,9 +4626,9 @@ Public Module PeInspector
             Try
                 file.WriteAllBytes(apath, raw)
                 count += 1
-                AppUtils.DebugLog($"ExtractDialogResources: wrote '{fileName}' ({raw.Length} bytes)", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractDialogResources:wrote '{fileName}' ({raw.Length} bytes)", debugAction)
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractDialogResources: failed to write '{fileName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractDialogResources:failed to write '{fileName}': {ex.Message}", debugAction)
             End Try
         Next
 
@@ -4655,7 +4655,7 @@ Public Module PeInspector
                 file.WriteAllBytes(binPath, raw)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractAcceleratorResources: failed to write '{binName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractAcceleratorResources:failed to write '{binName}': {ex.Message}", debugAction)
                 Continue For
             End Try
 
@@ -4681,7 +4681,7 @@ Public Module PeInspector
                 file.WriteAllText(txtPath, sb.ToString(), Encoding.UTF8)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractAcceleratorResources: failed to write '{txtName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractAcceleratorResources:failed to write '{txtName}': {ex.Message}", debugAction)
             End Try
         Next
 
@@ -4706,7 +4706,7 @@ Public Module PeInspector
                 file.WriteAllBytes(Path.Combine(outputDir, binName), raw)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractMessageTableResources: failed to write '{binName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractMessageTableResources:failed to write '{binName}': {ex.Message}", debugAction)
                 Continue For
             End Try
 
@@ -4764,7 +4764,7 @@ Public Module PeInspector
                 file.WriteAllText(Path.Combine(outputDir, txtName), sb.ToString(), Encoding.UTF8)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractMessageTableResources: failed to write '{txtName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractMessageTableResources:failed to write '{txtName}': {ex.Message}", debugAction)
             End Try
         Next
 
@@ -4830,7 +4830,7 @@ Public Module PeInspector
                 file.WriteAllBytes(apath, raw)
                 count += 1
             Catch ex As Exception
-                AppUtils.DebugLog($"ExtractRawResourceTree: failed to write '{fileName}': {ex.Message}", debugAction)
+                AppUtils.DebugLog("Resources", $"ExtractRawResourceTree:failed to write '{fileName}': {ex.Message}", debugAction)
             End Try
 
         Next
@@ -5252,7 +5252,7 @@ Public Module PeInspector
         Dim result As New List(Of DisassembledInstruction)
 
         If pe Is Nothing OrElse Not pe.IsValidPe Then
-            AppUtils.DebugLog("DisassembleSection: invalid PE.", debugAction)
+            AppUtils.DebugLog("Disassemble", "DisassembleSection:invalid PE.", debugAction)
             Return result
         End If
 
@@ -5262,7 +5262,7 @@ Public Module PeInspector
             StringComparison.OrdinalIgnoreCase))
 
         If section Is Nothing Then
-            AppUtils.DebugLog($"DisassembleSection: section '{sectionName}' not found.", debugAction)
+            AppUtils.DebugLog("Disassemble", $"DisassembleSection:section '{sectionName}' not found.", debugAction)
             Return result
         End If
 
@@ -5271,8 +5271,8 @@ Public Module PeInspector
         Dim rawOffset As Long = CLng(section.PointerToRawData)
         Dim codeBytes As Byte() = pe.GetSectionBytes(section)
 
-        AppUtils.DebugLog(
-        $"Disassembling section '{sectionName}' RVA=0x{baseRva:X8} size={codeBytes.Length} bytes {bitness}-bit",
+        AppUtils.DebugLog("Disassemble",
+        $"section '{sectionName}' RVA=0x{baseRva:X8} size={codeBytes.Length} bytes {bitness}-bit",
         debugAction)
 
         Return DisassembleBytes(
@@ -5305,7 +5305,7 @@ Public Module PeInspector
         If code Is Nothing OrElse code.Length = 0 Then Return result
 
         If bitness <> 32 AndAlso bitness <> 64 Then
-            AppUtils.DebugLog("DisassembleBytes: invalid bitness.", debugAction)
+            AppUtils.DebugLog("Disassemble", "DisassembleBytes:invalid bitness.", debugAction)
             Return result
         End If
 
@@ -5335,7 +5335,7 @@ Public Module PeInspector
             decoder.Decode(instr)
 
             If instr.IsInvalid OrElse instr.Length = 0 Then
-                'AppUtils.DebugLog($"DisassembleBytes: invalid instruction at RVA 0x{instr.IP:X}.", debugAction) 'uncomment for debugging
+                'AppUtils.DebugLog("Disassemble", $"invalid instruction at RVA 0x{instr.IP:X}.", debugAction) 'uncomment for debugging
 
                 ' When scanning a whole section (stopAtFunctionBoundary=False) an invalid byte
                 ' is just data padding or a literal embedded in the stream — skip it and keep
@@ -5367,7 +5367,7 @@ Public Module PeInspector
             Try
                 formatted = FormatInstructionIced(formatter, instr)
             Catch ex As Exception
-                AppUtils.DebugLog($"Failed to format instruction at RVA 0x{instr.IP:X}: {ex.Message}", debugAction)
+                AppUtils.DebugLog("Disassemble", $"Failed to format instruction at RVA 0x{instr.IP:X}: {ex.Message}", debugAction)
                 Exit Do
             End Try
 
@@ -5446,7 +5446,7 @@ Public Module PeInspector
 
                 ' Rule 0: stop after known noreturn call
                 If isNoReturnCall Then
-                    AppUtils.DebugLog($"Stopping after known noreturn call to {resolvedTargetName} at RVA 0x{instr.IP:X}.", debugAction)
+                    AppUtils.DebugLog("Disassemble", $"Stopping after known noreturn call to {resolvedTargetName} at RVA 0x{instr.IP:X}.", debugAction)
                     Exit Do
                 End If
 
@@ -5490,7 +5490,7 @@ Public Module PeInspector
                 ' unaffected: its fall-through side IS real, reachable code
                 ' that must continue to be decoded.
                 If isJmp Then
-                    AppUtils.DebugLog($"Stopping at unconditional JMP at RVA 0x{instr.IP:X} (function boundary — jmp never falls through).", debugAction)
+                    AppUtils.DebugLog("Disassemble", $"Stopping at unconditional JMP at RVA 0x{instr.IP:X} (function boundary — jmp never falls through).", debugAction)
                     Exit Do
                 End If
 
@@ -5947,12 +5947,12 @@ Public Module PeInspector
         Dim result As New List(Of DisassembledInstruction)()
 
         If pe Is Nothing OrElse Not pe.IsValidPe Then
-            AppUtils.DebugLog("DisassembleFunctionAtRva: invalid PE.", debugAction)
+            AppUtils.DebugLog("Disassemble", "DisassembleFunctionAtRva:invalid PE.", debugAction)
             Return result
         End If
 
         If visited.Contains(funcRva) Then
-            AppUtils.DebugLog($"DisassembleFunctionAtRva: already visited RVA 0x{funcRva:X}, stopping recursion.", debugAction)
+            AppUtils.DebugLog("Disassemble", $"DisassembleFunctionAtRva:already visited RVA 0x{funcRva:X}, stopping recursion.", debugAction)
             Return result
         End If
 
@@ -5967,30 +5967,30 @@ Public Module PeInspector
                                                  End Function)
 
         If section Is Nothing Then
-            AppUtils.DebugLog($"RVA 0x{funcRva:X} not found in any section.", debugAction)
+            AppUtils.DebugLog("Disassemble", $"RVA 0x{funcRva:X} not found in any section.", debugAction)
             Return result
         End If
 
         Dim sectionBytes = pe.GetSectionBytes(section)
         If sectionBytes Is Nothing OrElse sectionBytes.Length = 0 Then
-            AppUtils.DebugLog("Section has no readable data.", debugAction)
+            AppUtils.DebugLog("Disassemble", "Section has no readable data.", debugAction)
             Return result
         End If
 
         Dim sectionBase As ULong = CULng(section.VirtualAddress)
         If funcRva < sectionBase Then
-            AppUtils.DebugLog("Function RVA is below section base.", debugAction)
+            AppUtils.DebugLog("Disassemble", "Function RVA is below section base.", debugAction)
             Return result
         End If
 
         Dim offsetInSection As Long = CLng(funcRva) - CLng(sectionBase)
         If offsetInSection < 0 OrElse offsetInSection > Integer.MaxValue Then
-            AppUtils.DebugLog("Invalid section offset.", debugAction)
+            AppUtils.DebugLog("Disassemble", "Invalid section offset.", debugAction)
             Return result
         End If
 
         If offsetInSection >= sectionBytes.Length Then
-            AppUtils.DebugLog("Function outside section.", debugAction)
+            AppUtils.DebugLog("Disassemble", "Function outside section.", debugAction)
             Return result
         End If
 
@@ -6059,7 +6059,7 @@ Public Module PeInspector
                     Dim targetSection = pe.FindSectionForRva(jumpTargetRvaU32)
                     If targetSection IsNot Nothing Then
 
-                        AppUtils.DebugLog($"Following wrapper JMP from 0x{funcRva:X} to 0x{jumpTargetRva:X}.", debugAction)
+                        AppUtils.DebugLog("Disassemble", $"Following wrapper JMP from 0x{funcRva:X} to 0x{jumpTargetRva:X}.", debugAction)
 
                         Dim remainingBudget As Integer
                         If maxInstructions = -1 Then
@@ -6130,7 +6130,7 @@ Public Module PeInspector
                 ' it rather than crash; it was never a followable target.
                 Dim branchTargetRvaU32 As UInteger
                 If Not TryNarrowRvaToUInt32(branchInstr.TargetRva, branchTargetRvaU32) Then
-                    AppUtils.DebugLog(
+                    AppUtils.DebugLog("Disassemble",
                 $"Skipping branch follow: target 0x{branchInstr.TargetRva:X} from {branchInstr.Mnemonic} at RVA 0x{branchInstr.RVA:X} doesn't fit in a 32-bit RVA — treating as not a real target.",
                 debugAction)
                     Continue For
@@ -6147,7 +6147,7 @@ Public Module PeInspector
                 End If
                 If remainingBudget = 0 Then Exit For
 
-                AppUtils.DebugLog($"Following {branchInstr.Mnemonic} from 0x{branchInstr.RVA:X} to previously-unseen target 0x{branchInstr.TargetRva:X}.", debugAction)
+                AppUtils.DebugLog("Disassemble", $"Following {branchInstr.Mnemonic} from 0x{branchInstr.RVA:X} to previously-unseen target 0x{branchInstr.TargetRva:X}.", debugAction)
 
                 result.Add(CreateDisassemblySeparator(
                 $"---- followed {branchInstr.Mnemonic} target to 0x{branchInstr.TargetRva:X} ----"
@@ -6255,7 +6255,7 @@ Public Module PeInspector
     ) As List(Of DisassembledInstruction)
 
         If visited.Contains(funcRva) Then
-            AppUtils.DebugLog($"WalkFunctionFromCache: already visited RVA 0x{funcRva:X}, stopping recursion.", debugAction)
+            AppUtils.DebugLog("Disassemble", $"WalkFunctionFromCache:already visited RVA 0x{funcRva:X}, stopping recursion.", debugAction)
             Return New List(Of DisassembledInstruction)()
         End If
 
@@ -6341,7 +6341,7 @@ Public Module PeInspector
                     Dim targetSection = pe.FindSectionForRva(jumpTargetRvaU32)
                     If targetSection IsNot Nothing Then
 
-                        AppUtils.DebugLog($"Following wrapper JMP from 0x{funcRva:X} to 0x{jumpTargetRva:X} (cached).", debugAction)
+                        AppUtils.DebugLog("Disassemble", $"Following wrapper JMP from 0x{funcRva:X} to 0x{jumpTargetRva:X} (cached).", debugAction)
 
                         Dim remainingBudget As Integer
                         If maxInstructions = -1 Then
@@ -6394,7 +6394,7 @@ Public Module PeInspector
                 End If
                 If remainingBudget = 0 Then Exit For
 
-                AppUtils.DebugLog($"Following {branchInstr.Mnemonic} from 0x{branchInstr.RVA:X} to previously-unseen target 0x{branchInstr.TargetRva:X} (cached).", debugAction)
+                AppUtils.DebugLog("Disassemble", $"Following {branchInstr.Mnemonic} from 0x{branchInstr.RVA:X} to previously-unseen target 0x{branchInstr.TargetRva:X} (cached).", debugAction)
 
                 result.Add(CreateDisassemblySeparator(
                     $"---- followed {branchInstr.Mnemonic} target to 0x{branchInstr.TargetRva:X} ----"))
@@ -6616,7 +6616,7 @@ Public Module PeInspector
             Next
         End If
 
-        AppUtils.DebugLog($"FindFunctionCandidates: discovered {candidates.Count} candidate function(s).", debugAction)
+        AppUtils.DebugLog("PE", $"FindFunctionCandidates:discovered {candidates.Count} candidate function(s).", debugAction)
         Return candidates
     End Function
 
@@ -6653,8 +6653,8 @@ Public Module PeInspector
                     cachedRvaIndex(d.RVA) = i
                 End If
             Next
-            AppUtils.DebugLog(
-                $"BuildModuleCallGraph: reusing {cachedInstrs.Count} cached instruction(s) ({cachedRvaIndex.Count} unique RVA(s)) instead of re-disassembling per function.",
+            AppUtils.DebugLog("CallGraph",
+                $"reusing {cachedInstrs.Count} cached instruction(s) ({cachedRvaIndex.Count} unique RVA(s)) instead of re-disassembling per function.",
                 debugAction)
         End If
 
@@ -6784,7 +6784,7 @@ Public Module PeInspector
             End If
         End If
 
-        AppUtils.DebugLog($"BuildModuleCallGraph: built graph with {graph.Nodes.Count} function node(s).", debugAction)
+        AppUtils.DebugLog("CallGraph", $"built graph with {graph.Nodes.Count} function node(s).", debugAction)
 
         Return graph
     End Function
@@ -6878,9 +6878,9 @@ Public Module PeInspector
         End If
 
         Try
-            AppUtils.DebugLog($"ExtractStrings (PE): scanning {pe.FileBytes.Length} bytes, minLength={minLength}, maxStrings={maxStrings}.", debugAction)
+            AppUtils.DebugLog("Strings", $"(PE):scanning {pe.FileBytes.Length} bytes, minLength={minLength}, maxStrings={maxStrings}.", debugAction)
             result.Truncated = ScanBytesForStrings(pe.FileBytes, minLength, result.Strings, pe, maxStrings)
-            AppUtils.DebugLog($"ExtractStrings (PE): found {result.Strings.Count} string(s)." & If(result.Truncated, " (truncated at limit)", ""), debugAction)
+            AppUtils.DebugLog("Strings", $"(PE):found {result.Strings.Count} string(s)." & If(result.Truncated, " (truncated at limit)", ""), debugAction)
         Catch ex As Exception
             result.ErrorMessage = $"ExtractStrings: {ex.Message}"
         End Try
@@ -6911,10 +6911,10 @@ Public Module PeInspector
             End If
 
             Dim data As Byte() = file.ReadAllBytes(filePath)
-            AppUtils.DebugLog($"ExtractStrings (path): loaded {data.Length} bytes from '{filePath}', minLength={minLength}, maxStrings={maxStrings}.", debugAction)
+            AppUtils.DebugLog("Strings", $"(path):loaded {data.Length} bytes from '{filePath}', minLength={minLength}, maxStrings={maxStrings}.", debugAction)
 
             result.Truncated = ScanBytesForStrings(data, minLength, result.Strings, Nothing, maxStrings)
-            AppUtils.DebugLog($"ExtractStrings (path): found {result.Strings.Count} string(s)." & If(result.Truncated, " (truncated at limit)", ""), debugAction)
+            AppUtils.DebugLog("Strings", $"(path):found {result.Strings.Count} string(s)." & If(result.Truncated, " (truncated at limit)", ""), debugAction)
 
         Catch ex As Exception
             result.ErrorMessage = $"ExtractStrings: {ex.Message}"

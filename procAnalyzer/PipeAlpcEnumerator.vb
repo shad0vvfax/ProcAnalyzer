@@ -142,7 +142,7 @@ Public Module PipeAlpcEnumerator
         Try
             names = Directory.EnumerateFileSystemEntries(PipeRoot)
         Catch ex As Exception
-            AppUtils.DebugLog($"EnumerateSystemNamedPipes: could not list pipe directory: {ex.Message}", debugAction)
+            AppUtils.DebugLog("PipeAlpc", $"EnumerateSystemNamedPipes: could not list pipe directory: {ex.Message}", debugAction)
             Return result
         End Try
 

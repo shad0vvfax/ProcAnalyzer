@@ -142,7 +142,7 @@ Public Module CompileAndRun
                 "CurrentBuildNumber", Nothing)
             If raw IsNot Nothing Then Integer.TryParse(raw.ToString(), buildNumber)
         Catch ex As Exception
-            AppUtils.DebugLog($"  [Compile] WARNING: Could not read Windows build number: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Compile", $"WARNING: Could not read Windows build number: {ex.Message}", debugAction)
         End Try
 
         Dim phntVersion As String
@@ -155,7 +155,7 @@ Public Module CompileAndRun
             Case Else : phntVersion = "PHNT_WINDOWS_10_22H2"   ' reasonable modern default
         End Select
 
-        AppUtils.DebugLog($"  [Compile] Windows build {buildNumber} → PHNT_VERSION={phntVersion}", debugAction)
+        AppUtils.DebugLog("Compile", $"Windows build {buildNumber} → PHNT_VERSION={phntVersion}", debugAction)
         Return phntVersion
     End Function
 
@@ -209,7 +209,7 @@ Public Module CompileAndRun
 
         For Each src In asmSources
             If Not IO.File.Exists(src.Path) Then
-                AppUtils.DebugLog($"  [Compile] {IO.Path.GetFileName(src.Path)} missing — {featureLabel} unavailable.", debugAction)
+                AppUtils.DebugLog("Compile", $"{IO.Path.GetFileName(src.Path)} missing — {featureLabel} unavailable.", debugAction)
                 Return String.Empty
             End If
         Next
@@ -219,7 +219,7 @@ Public Module CompileAndRun
         Dim asmExePath As String = IO.Path.Combine(toolDir, asmExeName)
         Dim libExePath As String = IO.Path.Combine(toolDir, "lib.exe")
         If Not IO.File.Exists(asmExePath) OrElse Not IO.File.Exists(libExePath) Then
-            AppUtils.DebugLog($"  [Compile] {asmExeName} / lib.exe not found next to cl.exe — install the 'MSVC MASM' component of the C++ workload. {featureLabel} unavailable.", debugAction)
+            AppUtils.DebugLog("Compile", $"{asmExeName} / lib.exe not found next to cl.exe — install the 'MSVC MASM' component of the C++ workload. {featureLabel} unavailable.", debugAction)
             Return String.Empty
         End If
 
@@ -243,7 +243,7 @@ Public Module CompileAndRun
 
         If Not IO.File.Exists(outLib) Then Return String.Empty
         _syscallDispatchLibByPtrSize(ptrSize) = outLib
-        AppUtils.DebugLog($"  [Compile] Syscall-dispatch .lib ({ptrSize * 8}-bit) cached at {outLib}", debugAction)
+        AppUtils.DebugLog("Compile", $"Syscall-dispatch .lib ({ptrSize * 8}-bit) cached at {outLib}", debugAction)
         Return outLib
     End Function
 
@@ -261,17 +261,17 @@ Public Module CompileAndRun
             Dim concerns = mitigations.Where(Function(m) m.InjectionConcern).ToList()
             If concerns.Count = 0 Then Return
 
-            AppUtils.DebugLog(
-                $"  [Mitigations] PID {processId} has {concerns.Count} injection-affecting mitigation(s) active — " &
+            AppUtils.DebugLog("Mitigations",
+                $"PID {processId} has {concerns.Count} injection-affecting mitigation(s) active — " &
                 "this is likely why the load was rejected:", debugAction)
             For Each m In concerns
-                AppUtils.DebugLog($"    - {m.PolicyName}: {m.Decoded}", debugAction)
+                AppUtils.DebugLog("Mitigations", $"    - {m.PolicyName}: {m.Decoded}", debugAction)
             Next
-            AppUtils.DebugLog(
-                "  [Mitigations] Right-click the process → 'View Process Mitigations' for the full policy grid.",
+            AppUtils.DebugLog("Mitigations",
+                "Right-click the process → 'View Process Mitigations' for the full policy grid.",
                 debugAction)
         Catch ex As Exception
-            AppUtils.DebugLog($"  [Mitigations] Probe failed: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Mitigations", $"Probe failed: {ex.Message}", debugAction)
         End Try
     End Sub
 
@@ -280,7 +280,7 @@ Public Module CompileAndRun
     ' don't each duplicate the ProcessStartInfo + error-path boilerplate.
     Private Function RunTool(exePath As String, args As String, label As String,
                               debugAction As Action(Of String)) As Boolean
-        AppUtils.DebugLog($"  [Compile] {label}: {exePath} {args}", debugAction)
+        AppUtils.DebugLog("Compile", $"{label}: {exePath} {args}", debugAction)
         Dim psi As New ProcessStartInfo(exePath, args) With {
             .UseShellExecute = False,
             .RedirectStandardOutput = True,
@@ -294,17 +294,17 @@ Public Module CompileAndRun
                 Dim stdout = proc.StandardOutput.ReadToEnd()
                 If Not proc.WaitForExit(30000) Then
                     Try : proc.Kill() : Catch : End Try
-                    AppUtils.DebugLog($"  [Compile] {label} timed out after 30 s.", debugAction)
+                    AppUtils.DebugLog("Compile", $"{label} timed out after 30 s.", debugAction)
                     Return False
                 End If
                 If proc.ExitCode <> 0 Then
-                    AppUtils.DebugLog($"  [Compile] {label} failed (exit {proc.ExitCode}): {stderr}{stdout}", debugAction)
+                    AppUtils.DebugLog("Compile", $"{label} failed (exit {proc.ExitCode}): {stderr}{stdout}", debugAction)
                     Return False
                 End If
             End Using
             Return True
         Catch ex As Exception
-            AppUtils.DebugLog($"  [Compile] {label} launch failed: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Compile", $"{label} launch failed: {ex.Message}", debugAction)
             Return False
         End Try
     End Function
@@ -316,29 +316,29 @@ Public Module CompileAndRun
         End If
 
         Dim clExePath As String = MsvcLocator.GetClExePath(ptrSize, debugAction)
-        AppUtils.DebugLog($"  [Compile] cl.exe: {clExePath} (exists={File.Exists(clExePath)})", debugAction)
+        AppUtils.DebugLog("Compile", $"cl.exe: {clExePath} (exists={File.Exists(clExePath)})", debugAction)
         If Not File.Exists(clExePath) Then
             Return CompileResult.Fail($"cl.exe not found at '{clExePath}'.")
         End If
 
-        AppUtils.DebugLog($"  [Compile] Source: {sourcePath} (exists={File.Exists(sourcePath)})", debugAction)
+        AppUtils.DebugLog("Compile", $"Source: {sourcePath} (exists={File.Exists(sourcePath)})", debugAction)
         If Not File.Exists(sourcePath) Then
             Return CompileResult.Fail($"Snippet source not found: '{sourcePath}'.")
         End If
 
         Dim includeDirs = IncludeDirectories(ptrSize, debugAction)
         If includeDirs.Count = 0 Then
-            AppUtils.DebugLog("  [Compile] WARNING: no include directories resolved at all " &
+            AppUtils.DebugLog("Compile", "WARNING: no include directories resolved at all " &
                               "(not even phnt) — SnippetContract.h and any NT headers a snippet " &
                               "#includes will fail to resolve.", debugAction)
         End If
         For Each idir In includeDirs
-            AppUtils.DebugLog($"  [Compile] /I {idir} (exists={Directory.Exists(idir)})", debugAction)
+            AppUtils.DebugLog("Compile", $"/I {idir} (exists={Directory.Exists(idir)})", debugAction)
         Next
 
         Dim libDirs = LibDirectories(ptrSize, debugAction)
         For Each ldir In libDirs
-            AppUtils.DebugLog($"  [Compile] LIB {ldir} (exists={Directory.Exists(ldir)})", debugAction)
+            AppUtils.DebugLog("Compile", $"LIB {ldir} (exists={Directory.Exists(ldir)})", debugAction)
         Next
 
         ' ntdll.lib isn't part of the public SDK — see MsvcLocator.EnsureNtdllLib.
@@ -348,7 +348,7 @@ Public Module CompileAndRun
         Dim ntdllLib As String = String.Empty
         If ptrSize = 8 Then
             ntdllLib = MsvcLocator.EnsureNtdllLib(ptrSize, debugAction)
-            AppUtils.DebugLog($"  [Compile] ntdll.lib: {If(String.IsNullOrEmpty(ntdllLib), "(not generated)", ntdllLib)}", debugAction)
+            AppUtils.DebugLog("Compile", $"ntdll.lib: {If(String.IsNullOrEmpty(ntdllLib), "(not generated)", ntdllLib)}", debugAction)
         End If
 
         Dim phntVersion As String = GetPhntVersionDefine(debugAction)
@@ -396,7 +396,7 @@ Public Module CompileAndRun
             .WorkingDirectory = Path.GetTempPath()
         }
 
-        AppUtils.DebugLog($"Compiling: {clExePath} {args}", debugAction)
+        AppUtils.DebugLog("Compile", $"Compiling: {clExePath} {args}", debugAction)
 
         Dim stderrText As String = String.Empty
         Dim stdoutText As String = String.Empty
@@ -422,15 +422,15 @@ Public Module CompileAndRun
         ' it prints by default) go to stdout, not stderr — unlike tcc.exe.
         ' Prefer stdout for the failure message because of that.
         If exitCode <> 0 OrElse Not File.Exists(outputDll) Then
-            AppUtils.DebugLog($"Compile failed (exit {exitCode}): {stdoutText}{stderrText}", debugAction)
+            AppUtils.DebugLog("Compile", $"Compile failed (exit {exitCode}): {stdoutText}{stderrText}", debugAction)
             Return CompileResult.Fail(If(String.IsNullOrWhiteSpace(stdoutText), stderrText, stdoutText))
         End If
 
         If Not String.IsNullOrWhiteSpace(stderrText) Then
-            AppUtils.DebugLog($"Compiler warnings: {stderrText}", debugAction)
+            AppUtils.DebugLog("Compile", $"Compiler warnings: {stderrText}", debugAction)
         End If
 
-        AppUtils.DebugLog($"Compiled snippet → {outputDll}", debugAction)
+        AppUtils.DebugLog("Compile", $"Compiled snippet → {outputDll}", debugAction)
         Return CompileResult.Ok(outputDll)
     End Function
 
@@ -464,7 +464,7 @@ Public Module CompileAndRun
 
         Dim injectResult = XExeAndXDll.InjectDllEx(processId, dllPath, 5000UI, debugAction)
         If Not injectResult.Succeeded Then
-            AppUtils.DebugLog($"Snippet injection failed: {injectResult.Message}", debugAction)
+            AppUtils.DebugLog("Snippet", $"injection failed: {injectResult.Message}", debugAction)
             LogMitigationConcerns(processId, debugAction)
             Return Nothing
         End If
@@ -472,14 +472,14 @@ Public Module CompileAndRun
         Try
             Dim hProcess As IntPtr = XExeAndXDll.OpenProcessForWrite(processId)
             If hProcess = IntPtr.Zero Then
-                AppUtils.DebugLog("Snippet run failed: OpenProcess failed.", debugAction)
+                AppUtils.DebugLog("Snippet", "run failed: OpenProcess failed.", debugAction)
                 Return Nothing
             End If
 
             Try
                 Dim outBuf As IntPtr = XExeAndXDll.AllocRemoteMemory(hProcess, OutBufSize)
                 If outBuf = IntPtr.Zero Then
-                    AppUtils.DebugLog("Snippet run failed: could not allocate the output buffer.", debugAction)
+                    AppUtils.DebugLog("Snippet", "run failed: could not allocate the output buffer.", debugAction)
                     Return Nothing
                 End If
 
@@ -490,7 +490,7 @@ Public Module CompileAndRun
 
                     Dim funcAddr As IntPtr = XExeAndXDll.GetRemoteFunctionAddr(processId, dllFileName, exportName, debugAction)
                     If funcAddr = IntPtr.Zero Then
-                        AppUtils.DebugLog($"Snippet run failed: could not resolve '{exportName}' export.", debugAction)
+                        AppUtils.DebugLog("Snippet", $"run failed: could not resolve '{exportName}' export.", debugAction)
                         Return Nothing
                     End If
 
@@ -508,11 +508,11 @@ Public Module CompileAndRun
                     If Not callResult.Succeeded Then
                         Dim reason As String = If(callResult.TimedOut, "timed out (30 s)",
                                                If(callResult.Cancelled, "cancelled", "failed"))
-                        AppUtils.DebugLog($"Snippet run {reason} (LastError=0x{callResult.LastError:X}).", debugAction)
+                        AppUtils.DebugLog("Snippet", $"run {reason} (LastError=0x{callResult.LastError:X}).", debugAction)
                         Return Nothing
                     End If
 
-                    AppUtils.DebugLog($"  {exportName}() retVal=0x{callResult.ReturnValue:X}  LastError=0x{callResult.LastError:X}", debugAction)
+                    AppUtils.DebugLog("Snippet", $"{exportName}() retVal=0x{callResult.ReturnValue:X}  LastError=0x{callResult.LastError:X}", debugAction)
                     Return XExeAndXDll.ReadRemoteBytes(hProcess, outBuf, CInt(OutBufSize), debugAction)
                 Finally
                     XExeAndXDll.FreeRemoteMemory(hProcess, outBuf)
@@ -523,7 +523,7 @@ Public Module CompileAndRun
         Finally
             Dim ejectResult = XExeAndXDll.EjectDll(processId, dllFileName, 5000UI, debugAction)
             If Not ejectResult.Succeeded Then
-                AppUtils.DebugLog(
+                AppUtils.DebugLog("Snippet",
                     $"WARNING: Could not unload snippet DLL '{dllFileName}' from PID {processId}: " &
                     $"{ejectResult.Message} — it will stay loaded in the target process until it exits.",
                     debugAction)
@@ -542,7 +542,7 @@ Public Module CompileAndRun
 
         Dim compiled = CompileSnippet(sourcePath, ptrSize, debugAction)
         If Not compiled.Succeeded Then
-            AppUtils.DebugLog($"Snippet did not compile:{Environment.NewLine}{compiled.CompilerStdErr}", debugAction)
+            AppUtils.DebugLog("Snippet", $"did not compile:{Environment.NewLine}{compiled.CompilerStdErr}", debugAction)
             Return Nothing
         End If
 

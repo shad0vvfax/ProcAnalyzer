@@ -152,19 +152,19 @@ Public Class StolenHandlesForm
     Private Sub OnPlantClick(sender As Object, e As EventArgs)
         Dim entry = GetSelectedEntry()
         If entry Is Nothing Then
-            AppUtils.Log("[Plant] No stolen handle selected.")
+            AppUtils.Log("Plant", "No stolen handle selected.")
             Return
         End If
 
         Dim r = HandleEnumerator.PlantHandleIntoProc(CUInt(_destPid), entry.LocalHandle,
                                                       Sub(m) AppUtils.Log(m))
         If r.Succeeded Then
-            AppUtils.Log(
-                $"[+] Planted src PID {entry.SourcePid} handle 0x{entry.SourceHandle:X} " &
+            AppUtils.Log("Plant",
+                $"Planted src PID {entry.SourcePid} handle 0x{entry.SourceHandle:X} " &
                 $"(Type={entry.TypeName}) into PID {_destPid} as handle 0x{r.DestHandle:X}. " &
                 "Note: the destination process will see this handle appear in its handle table.")
         Else
-            AppUtils.Log($"[-] Plant failed: {r.Message}")
+            AppUtils.Log("Plant", $"failed: {r.Message}")
         End If
     End Sub
 
@@ -183,7 +183,7 @@ Public Class StolenHandlesForm
         If confirm <> DialogResult.Yes Then Return
 
         If HandleEnumerator.RemoveStolenHandle(entry.SourcePid, entry.SourceHandle) Then
-            AppUtils.Log($"[Steal] Released local copy of PID {entry.SourcePid} handle 0x{entry.SourceHandle:X}.")
+            AppUtils.Log("Steal", $"Released local copy of PID {entry.SourcePid} handle 0x{entry.SourceHandle:X}.")
             LoadRows()
         End If
     End Sub

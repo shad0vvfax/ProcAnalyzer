@@ -19,12 +19,12 @@ Public Class HexEditorForm
 
     Public Sub LoadFile(filePath As String)
         If String.IsNullOrWhiteSpace(filePath) Then
-            AppUtils.Log("Hex Editor: No file path provided.")
+            AppUtils.Log("HexEditor", "No file path provided.")
             Return
         End If
 
         If Not System.IO.File.Exists(filePath) Then
-            AppUtils.Log($"Hex Editor: File not found: {filePath}")
+            AppUtils.Log("HexEditor", $"File not found: {filePath}")
             Return
         End If
 
@@ -50,7 +50,7 @@ Public Class HexEditorForm
                          Optional baseAddress As Long = 0,
                          Optional processId As Integer = 0)
         If data Is Nothing OrElse data.Length = 0 Then
-            AppUtils.Log("Hex Editor: No data provided.")
+            AppUtils.Log("HexEditor", "No data provided.")
             Return
         End If
 
@@ -72,14 +72,14 @@ Public Class HexEditorForm
         _provider = mp
 
         If mp.TotalRows > Integer.MaxValue Then
-            AppUtils.Log("Hex Editor: Region is too large for full-row virtualization.")
+            AppUtils.Log("HexEditor", "Region is too large for full-row virtualization.")
             Return
         End If
 
         DataGridView1.RowCount = CInt(mp.TotalRows)
         DataGridView1.Refresh()
 
-        AppUtils.Log($"Hex Editor: Loaded {data.Length} bytes into memory view.")
+        AppUtils.Log("HexEditor", $"Loaded {data.Length} bytes into memory view.")
     End Sub
 
     ' Scroll the grid to a specific byte offset and highlight length bytes
@@ -414,7 +414,7 @@ Public Class HexEditorForm
     Private Sub EditBytes_Click(sender As Object, e As EventArgs)
         If _provider Is Nothing OrElse _selAnchorByte < 0 Then Return
         If _isReadOnly Then
-            AppUtils.Log("Hex Editor: This buffer has no writable target — edits are disabled.")
+            AppUtils.Log("HexEditor", "This buffer has no writable target — edits are disabled.")
             Return
         End If
 
@@ -433,7 +433,7 @@ Public Class HexEditorForm
         Dim rowOffset As Long
         If Not Long.TryParse(firstOffsetStr, Globalization.NumberStyles.HexNumber,
                              Globalization.CultureInfo.InvariantCulture, rowOffset) Then
-            AppUtils.Log($"Hex Editor: Could not parse row offset '{firstOffsetStr}'.")
+            AppUtils.Log("HexEditor", $"Could not parse row offset '{firstOffsetStr}'.")
             Return
         End If
         Dim offset As Long = rowOffset + firstCol
@@ -484,9 +484,9 @@ Public Class HexEditorForm
                         DataGridView1.InvalidateRow(r)
                     Next
                     Dim dest As String = If(_isMemoryMode, "live process memory", "file")
-                    AppUtils.Log($"[+] Wrote {dlg.EditedBytes.Length} byte(s) to 0x{offset:X16} in {dest}.")
+                    AppUtils.Log("HexEditor", $"Wrote {dlg.EditedBytes.Length} byte(s) to 0x{offset:X16} in {dest}.")
                 Catch ex As Exception
-                    AppUtils.Log($"[-] Hex Editor: Write failed at 0x{offset:X16}: {ex.Message}")
+                    AppUtils.Log("HexEditor", $"Write failed at 0x{offset:X16}: {ex.Message}")
                 End Try
             End If
         End Using
@@ -513,7 +513,7 @@ Public Class HexEditorForm
         ' DataGridView.RowCount is Integer, so this works well for many large files.
         ' For extremely huge files, a page-based UI would be better.
         If fp.TotalRows > Integer.MaxValue Then
-            AppUtils.Log("Hex Editor: File is too large for full-row virtualization in DataGridView.")
+            AppUtils.Log("HexEditor", "File is too large for full-row virtualization in DataGridView.")
             Return
         End If
 
@@ -607,9 +607,9 @@ Public Class HexEditorForm
         If _provider IsNot Nothing Then
             If ProviderHasUnsavedEdits() Then
                 If _isMemoryMode Then
-                    AppUtils.Log("Hex editor closed. All edits were written directly to process memory.")
+                    AppUtils.Log("HexEditor", "closed. All edits were written directly to process memory.")
                 Else
-                    AppUtils.Log("Hex editor closed. All edits were written directly to the file.")
+                    AppUtils.Log("HexEditor", "closed. All edits were written directly to the file.")
                 End If
             End If
             DisposeProvider()
@@ -816,19 +816,19 @@ Public Class HexEditDialog
     Private Sub BtnOk_Click(sender As Object, e As EventArgs)
         Dim parsed() As Byte = Nothing
         If Not TryParseHex(_txtBytes.Text, parsed) Then
-            AppUtils.Log("Hex Editor: Invalid hex input — please fix before writing.")
+            AppUtils.Log("HexEditor", "Invalid hex input — please fix before writing.")
             Return
         End If
 
         If parsed.Length > _maxTotalBytes Then
-            AppUtils.Log(
-                $"Hex Editor: {parsed.Length} byte(s) entered but only {_maxTotalBytes} byte(s) " &
+            AppUtils.Log("HexEditor",
+                $"{parsed.Length} byte(s) entered but only {_maxTotalBytes} byte(s) " &
                 "are available from this offset to the end of the file/region.")
             Return
         End If
 
         If parsed.Length <> _originalByteCount Then
-            AppUtils.Log($"Hex Editor: Entered {parsed.Length} byte(s), selection was {_originalByteCount}. Writing {parsed.Length} byte(s).")
+            AppUtils.Log("HexEditor", $"Entered {parsed.Length} byte(s), selection was {_originalByteCount}. Writing {parsed.Length} byte(s).")
         End If
 
         EditedBytes = parsed

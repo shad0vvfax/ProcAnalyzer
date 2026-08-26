@@ -266,7 +266,7 @@ Public Class HexDiffViewerForm
     Private Sub LoadSide(path As String, isA As Boolean, Optional refreshCounts As Boolean = True)
         If String.IsNullOrWhiteSpace(path) Then Return
         If Not File.Exists(path) Then
-            AppUtils.Log($"Hex Diff Viewer: File not found: {path}")
+            AppUtils.Log("HexDiff", $"File not found: {path}")
             Return
         End If
 
@@ -282,7 +282,7 @@ Public Class HexDiffViewerForm
                 _lblB.Text = path
             End If
         Catch ex As Exception
-            AppUtils.Log($"Hex Diff Viewer: Failed to open '{path}': {ex.Message}")
+            AppUtils.Log("HexDiff", $"Failed to open '{path}': {ex.Message}")
             Return
         End Try
 
@@ -298,7 +298,7 @@ Public Class HexDiffViewerForm
         Dim rowsB As Long = If(_providerB IsNot Nothing, _providerB.TotalRows, 0L)
         Dim rows As Long = Math.Max(rowsA, rowsB)
         If rows > Integer.MaxValue Then
-            AppUtils.Log("Hex Diff Viewer: One or both files are too large for full-row virtualization.")
+            AppUtils.Log("HexDiff", "One or both files are too large for full-row virtualization.")
             rows = Integer.MaxValue
         End If
 

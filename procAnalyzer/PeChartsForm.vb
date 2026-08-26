@@ -204,7 +204,7 @@ Public Class PeChartsForm
         ca.AxisX.StripLines.Clear()
 
         If Not entropy.Success Then
-            AppUtils.Log($"PE Charts: Entropy analysis failed: {entropy.ErrorMessage}")
+            AppUtils.Log("PeCharts", $"Entropy analysis failed: {entropy.ErrorMessage}")
             Return
         End If
 

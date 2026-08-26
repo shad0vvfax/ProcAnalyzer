@@ -725,7 +725,7 @@ Public Module HandleEnumerator
 
             Return value
         Catch ex As Exception
-            AppUtils.DebugLog($"WARNING: GetProcessCommandLineSafe failed: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Processes", $"WARNING: GetProcessCommandLineSafe failed: {ex.Message}", debugAction)
             Return "<Access Denied>"
         Finally
             If pBuf <> IntPtr.Zero Then Marshal.FreeHGlobal(pBuf)
@@ -806,7 +806,7 @@ Public Module HandleEnumerator
 
             Return True
         Catch ex As Exception
-            AppUtils.DebugLog($"WARNING: GetProcessOwnerInfoSafe failed: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Processes", $"WARNING: GetProcessOwnerInfoSafe failed: {ex.Message}", debugAction)
             Return False
         Finally
             If pTokenInfo <> IntPtr.Zero Then Marshal.FreeHGlobal(pTokenInfo)
@@ -911,7 +911,7 @@ Public Module HandleEnumerator
                 If status = STATUS_SUCCESS Then Exit Do
 
                 If status <> STATUS_INFO_LENGTH_MISMATCH Then
-                    AppUtils.DebugLog($"ERROR: NtQuerySystemInformation(SystemProcessInformation) failed, NTSTATUS=0x{status:X8}", debugAction)
+                    AppUtils.DebugLog("Processes", $"ERROR: NtQuerySystemInformation(SystemProcessInformation) failed, NTSTATUS=0x{status:X8}", debugAction)
                     Return result
                 End If
 
@@ -919,12 +919,12 @@ Public Module HandleEnumerator
                 retries += 1
 
                 If retries > 8 Then
-                    AppUtils.DebugLog("ERROR: Process buffer growth exceeded 8 retries — aborting.", debugAction)
+                    AppUtils.DebugLog("Processes", "ERROR: Process buffer growth exceeded 8 retries — aborting.", debugAction)
                     Return result
                 End If
             Loop
 
-            AppUtils.DebugLog($"[Processes] NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}", debugAction)
+            AppUtils.DebugLog("Processes", $"NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}", debugAction)
 
             Dim pCurrent As IntPtr = buffer
             Dim sampleTickMs As Long = Stopwatch.GetTimestamp()
@@ -1005,7 +1005,7 @@ Public Module HandleEnumerator
                     Catch ex As Exception
                         If includeFullPath Then fullPath = "<Access Denied>"
                         If includeCommandLine Then commandLine = "<Access Denied>"
-                        AppUtils.DebugLog($"WARNING: OpenProcess/extended process info failed for PID {pid}: {ex.Message}", debugAction)
+                        AppUtils.DebugLog("Processes", $"WARNING: OpenProcess/extended process info failed for PID {pid}: {ex.Message}", debugAction)
                     Finally
                         If hProc <> IntPtr.Zero Then CloseHandle(hProc)
                     End Try
@@ -1059,7 +1059,7 @@ Public Module HandleEnumerator
             ResolveParentProcessNames(result)
 
         Catch ex As Exception
-            AppUtils.DebugLog($"ERROR: EnumerateProcessesNative failed: {ex.GetType.Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Processes", $"ERROR: EnumerateProcessesNative failed: {ex.GetType.Name}: {ex.Message}", debugAction)
         Finally
             If buffer <> IntPtr.Zero Then Marshal.FreeHGlobal(buffer)
         End Try
@@ -1083,7 +1083,7 @@ Public Module HandleEnumerator
 
             If hSnap = INVALID_HANDLE_VALUE Then
                 Dim err = GetWin32ErrorMessage()
-                AppUtils.DebugLog($"ERROR: CreateToolhelp32Snapshot(MODULE) failed. Error={err}", debugAction)
+                AppUtils.DebugLog("Modules", $"ERROR: CreateToolhelp32Snapshot(MODULE) failed. Error={err}", debugAction)
                 Return result
             End If
 
@@ -1093,7 +1093,7 @@ Public Module HandleEnumerator
 
             If Not Module32FirstW(hSnap, me32) Then
                 Dim err = GetWin32ErrorMessage()
-                AppUtils.DebugLog($"ERROR: Module32FirstW failed. Error={err}", debugAction)
+                AppUtils.DebugLog("Modules", $"ERROR: Module32FirstW failed. Error={err}", debugAction)
                 Return result
             End If
 
@@ -1106,10 +1106,10 @@ Public Module HandleEnumerator
             })
             Loop While Module32NextW(hSnap, me32)
 
-            AppUtils.DebugLog($"[Modules] PID {pid} has {result.Count} module(s).", debugAction)
+            AppUtils.DebugLog("Modules", $"PID {pid} has {result.Count} module(s).", debugAction)
 
         Catch ex As Exception
-            AppUtils.DebugLog($"ERROR: EnumerateModules failed for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Modules", $"ERROR: EnumerateModules failed for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
         Finally
             If hSnap <> IntPtr.Zero AndAlso hSnap <> INVALID_HANDLE_VALUE Then
                 CloseHandle(hSnap)
@@ -1137,12 +1137,12 @@ Public Module HandleEnumerator
             Next
 
             If added > 0 Then
-                AppUtils.DebugLog(
-                    $"[Modules] PID {pid} additionally has {added} manual-mapped image(s).",
+                AppUtils.DebugLog("Modules",
+                    $"PID {pid} additionally has {added} manual-mapped image(s).",
                     debugAction)
             End If
         Catch ex As Exception
-            AppUtils.DebugLog(
+            AppUtils.DebugLog("Modules",
                 $"WARNING: manual-map scan failed for PID {pid}: {ex.GetType().Name}: {ex.Message}",
                 debugAction)
         End Try
@@ -1197,8 +1197,8 @@ Public Module HandleEnumerator
         Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
                                 False, CUInt(pid))
         If hProc = IntPtr.Zero Then
-            AppUtils.DebugLog(
-                $"EnumerateManualMappedImages: OpenProcess failed for PID {pid} " &
+            AppUtils.DebugLog("MMImages",
+                $"OpenProcess failed for PID {pid} " &
                 $"(err {Marshal.GetLastWin32Error()})", debugAction)
             Return results
         End If
@@ -1277,8 +1277,8 @@ Public Module HandleEnumerator
                                     .IsManualMapped = True
                                 })
 
-                                AppUtils.DebugLog(
-                                    $"[Modules] Manual-mapped DLL '{modName}' at 0x{baseAddr:X} " &
+                                AppUtils.DebugLog("Modules",
+                                    $"Manual-mapped DLL '{modName}' at 0x{baseAddr:X} " &
                                     $"(SizeOfImage=0x{sizeOfImage:X})", debugAction)
                             End If
                         End If
@@ -1289,7 +1289,7 @@ Public Module HandleEnumerator
             Loop
 
         Catch ex As Exception
-            AppUtils.DebugLog(
+            AppUtils.DebugLog("MMImages",
                 $"ERROR: EnumerateManualMappedImages failed for PID {pid}: " &
                 $"{ex.GetType().Name}: {ex.Message}", debugAction)
         Finally
@@ -1360,8 +1360,8 @@ Public Module HandleEnumerator
         Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
                                 False, CUInt(pid))
         If hProc = IntPtr.Zero Then
-            AppUtils.DebugLog(
-                $"GetManualMappedExports: OpenProcess failed for PID {pid} " &
+            AppUtils.DebugLog("MMExports",
+                $"OpenProcess failed for PID {pid} " &
                 $"(err {Marshal.GetLastWin32Error()})", debugAction)
             Return results.ToArray()
         End If
@@ -1372,20 +1372,20 @@ Public Module HandleEnumerator
             Dim bytesRead As Integer = 0
             If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase),
                                         hdr, hdr.Length, bytesRead) OrElse bytesRead < &H40 Then
-                AppUtils.DebugLog(
-                    $"GetManualMappedExports: could not read headers at 0x{remoteBase:X}", debugAction)
+                AppUtils.DebugLog("MMExports",
+                    $"could not read headers at 0x{remoteBase:X}", debugAction)
                 Return results.ToArray()
             End If
 
             If hdr(0) <> &H4D OrElse hdr(1) <> &H5A Then
-                AppUtils.DebugLog("GetManualMappedExports: no MZ at remote base", debugAction)
+                AppUtils.DebugLog("MMExports", "no MZ at remote base", debugAction)
                 Return results.ToArray()
             End If
 
             Dim e_lfanew As Integer = BitConverter.ToInt32(hdr, &H3C)
             If e_lfanew <= 0 OrElse e_lfanew + &H7C > bytesRead OrElse
                hdr(e_lfanew) <> &H50 OrElse hdr(e_lfanew + 1) <> &H45 Then
-                AppUtils.DebugLog("GetManualMappedExports: bad NT headers", debugAction)
+                AppUtils.DebugLog("MMExports", "bad NT headers", debugAction)
                 Return results.ToArray()
             End If
 
@@ -1400,14 +1400,14 @@ Public Module HandleEnumerator
                 Case &H20BUS : expDirOffset = &H88
                 Case &H10BUS : expDirOffset = &H78
                 Case Else
-                    AppUtils.DebugLog(
-                        $"GetManualMappedExports: unknown optional-header magic 0x{optMagic:X4}",
+                    AppUtils.DebugLog("MMExports",
+                        $"unknown optional-header magic 0x{optMagic:X4}",
                         debugAction)
                     Return results.ToArray()
             End Select
             If e_lfanew + expDirOffset + 8 > bytesRead Then
-                AppUtils.DebugLog(
-                    "GetManualMappedExports: data directories not fully in the header page",
+                AppUtils.DebugLog("MMExports",
+                    "data directories not fully in the header page",
                     debugAction)
                 Return results.ToArray()
             End If
@@ -1419,8 +1419,8 @@ Public Module HandleEnumerator
 
             If expDirRva = 0UI OrElse expDirSize = 0UI OrElse
                CULng(expDirRva) + 40UL > CULng(sizeOfImage) Then
-                AppUtils.DebugLog(
-                    $"GetManualMappedExports: no export directory (rva=0x{expDirRva:X}, size=0x{expDirSize:X})",
+                AppUtils.DebugLog("MMExports",
+                    $"no export directory (rva=0x{expDirRva:X}, size=0x{expDirSize:X})",
                     debugAction)
                 Return results.ToArray()
             End If
@@ -1435,7 +1435,7 @@ Public Module HandleEnumerator
             Dim expDir(39) As Byte
             If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(expDirRva)),
                                         expDir, expDir.Length, bytesRead) OrElse bytesRead < 40 Then
-                AppUtils.DebugLog("GetManualMappedExports: could not read export directory", debugAction)
+                AppUtils.DebugLog("MMExports", "could not read export directory", debugAction)
                 Return results.ToArray()
             End If
 
@@ -1447,8 +1447,8 @@ Public Module HandleEnumerator
             Dim addressOfNameOrdinals As UInteger = BitConverter.ToUInt32(expDir, 36)
 
             If numberOfFunctions = 0UI OrElse numberOfFunctions > 65535UI Then
-                AppUtils.DebugLog(
-                    $"GetManualMappedExports: implausible NumberOfFunctions={numberOfFunctions}",
+                AppUtils.DebugLog("MMExports",
+                    $"implausible NumberOfFunctions={numberOfFunctions}",
                     debugAction)
                 Return results.ToArray()
             End If
@@ -1458,7 +1458,7 @@ Public Module HandleEnumerator
             If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(addressOfFunctions)),
                                         funcTable, funcTable.Length, bytesRead) OrElse
                bytesRead < funcTable.Length Then
-                AppUtils.DebugLog("GetManualMappedExports: could not read AddressOfFunctions", debugAction)
+                AppUtils.DebugLog("MMExports", "could not read AddressOfFunctions", debugAction)
                 Return results.ToArray()
             End If
 
@@ -1502,8 +1502,8 @@ Public Module HandleEnumerator
                         End Try
                     Next
                 Else
-                    AppUtils.DebugLog(
-                        "GetManualMappedExports: could not read Name/NameOrdinal tables; " &
+                    AppUtils.DebugLog("MMExports",
+                        "could not read Name/NameOrdinal tables; " &
                         "returning ordinal-only exports.", debugAction)
                 End If
             End If
@@ -1539,13 +1539,13 @@ Public Module HandleEnumerator
                 End Try
             Next
 
-            AppUtils.DebugLog(
-                $"GetManualMappedExports: {results.Count} exports " &
+            AppUtils.DebugLog("MMExports",
+                $"{results.Count} exports " &
                 $"({ordinalOnlyCount} ordinal-only, {forwardedCount} forwarded/skipped) " &
                 $"from 0x{remoteBase:X}", debugAction)
 
         Catch ex As Exception
-            AppUtils.DebugLog(
+            AppUtils.DebugLog("MMExports",
                 $"ERROR: GetManualMappedExports failed for PID {pid} base 0x{remoteBase:X}: " &
                 $"{ex.GetType().Name}: {ex.Message}", debugAction)
         Finally
@@ -1647,7 +1647,7 @@ Public Module HandleEnumerator
                 If status = STATUS_SUCCESS Then Exit Do
 
                 If status <> STATUS_INFO_LENGTH_MISMATCH Then
-                    AppUtils.DebugLog(
+                    AppUtils.DebugLog("Threads",
                     $"ERROR: NtQuerySystemInformation(SystemProcessInformation) failed, NTSTATUS=0x{status:X8}",
                     debugAction)
                     Return result
@@ -1658,7 +1658,7 @@ Public Module HandleEnumerator
                 Dim newSize64 As Long = Math.Max(grownByNeeded64, grownByDouble64)
 
                 If newSize64 <= 0 OrElse newSize64 > MAX_BUFFER Then
-                    AppUtils.DebugLog(
+                    AppUtils.DebugLog("Threads",
                     $"ERROR: Required SystemProcessInformation buffer exceeded safety cap ({MAX_BUFFER \ 1024 \ 1024} MB).",
                     debugAction)
                     Return result
@@ -1668,15 +1668,15 @@ Public Module HandleEnumerator
                 retries += 1
 
                 If retries > 8 Then
-                    AppUtils.DebugLog(
+                    AppUtils.DebugLog("Threads",
                     "ERROR: SystemProcessInformation buffer growth exceeded 8 retries — aborting.",
                     debugAction)
                     Return result
                 End If
             Loop
 
-            AppUtils.DebugLog(
-            $"[Threads] NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}",
+            AppUtils.DebugLog("Threads",
+            $"NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}",
             debugAction)
 
             ' ── STEP 2: Walk the variable-length process list ───────────────────
@@ -1691,7 +1691,7 @@ Public Module HandleEnumerator
                 Dim currentAddr As Long = pCurrent.ToInt64()
 
                 If currentAddr < bufferStart OrElse currentAddr + spiSize > bufferEnd Then
-                    AppUtils.DebugLog(
+                    AppUtils.DebugLog("Threads",
                     "ERROR: Process entry pointer is out of buffer bounds while enumerating threads.",
                     debugAction)
                     Exit Do
@@ -1703,7 +1703,7 @@ Public Module HandleEnumerator
                 Dim currentPid As Integer = pCurrentProcessIdToInt32(spi.UniqueProcessId)
 
                 If currentPid = pid Then
-                    AppUtils.DebugLog(
+                    AppUtils.DebugLog("Threads",
                     $"Found target PID {pid}. NumberOfThreads={spi.NumberOfThreads}",
                     debugAction)
 
@@ -1716,7 +1716,7 @@ Public Module HandleEnumerator
                     End If
 
                     If entryBytes < spiSize Then
-                        AppUtils.DebugLog(
+                        AppUtils.DebugLog("Threads",
                         $"ERROR: Process entry for PID {pid} is smaller than SYSTEM_PROCESS_INFORMATION size.",
                         debugAction)
                         Exit Do
@@ -1732,7 +1732,7 @@ Public Module HandleEnumerator
                     Dim safeThreadCount As Integer = Math.Min(declaredThreadCount, maxThreadRecords)
 
                     If safeThreadCount <> declaredThreadCount Then
-                        AppUtils.DebugLog(
+                        AppUtils.DebugLog("Threads",
                         $"WARNING: PID {pid} declared {declaredThreadCount} thread(s), but only {safeThreadCount} record(s) fit in the entry. Clamping.",
                         debugAction)
                     End If
@@ -1743,7 +1743,7 @@ Public Module HandleEnumerator
                         Dim threadAddr As Long = pThread.ToInt64()
 
                         If threadAddr < bufferStart OrElse threadAddr + stiSize > bufferEnd Then
-                            AppUtils.DebugLog(
+                            AppUtils.DebugLog("Threads",
                             $"WARNING: Thread record {i} for PID {pid} would exceed buffer bounds. Stopping.",
                             debugAction)
                             Exit For
@@ -1776,7 +1776,7 @@ Public Module HandleEnumerator
 
                 Dim nextAddr As Long = currentAddr + CLng(spi.NextEntryOffset)
                 If nextAddr <= currentAddr OrElse nextAddr > bufferEnd Then
-                    AppUtils.DebugLog(
+                    AppUtils.DebugLog("Threads",
                     "ERROR: NextEntryOffset would move outside the buffer while enumerating threads.",
                     debugAction)
                     Exit Do
@@ -1785,10 +1785,10 @@ Public Module HandleEnumerator
                 pCurrent = New IntPtr(nextAddr)
             Loop
 
-            AppUtils.DebugLog($"PID {pid} returned {result.Count} thread(s).", debugAction)
+            AppUtils.DebugLog("Threads", $"PID {pid} returned {result.Count} thread(s).", debugAction)
 
         Catch ex As Exception
-            AppUtils.DebugLog(
+            AppUtils.DebugLog("Threads",
             $"ERROR: Unhandled exception in EnumerateThreadsNative for PID {pid}: {ex.GetType().Name}: {ex.Message}",
             debugAction)
         Finally
@@ -1959,7 +1959,7 @@ Public Module HandleEnumerator
         End If
 
         If size = 0UI Then
-            AppUtils.DebugLog($"ERROR: {apiName} returned a zero required size (af={addressFamily}).", debugAction)
+            AppUtils.DebugLog("Network", $"ERROR: {apiName} returned a zero required size (af={addressFamily}).", debugAction)
             Return IntPtr.Zero
         End If
 
@@ -1982,14 +1982,14 @@ Public Module HandleEnumerator
             buffer = IntPtr.Zero
 
             If ret <> ERROR_INSUFFICIENT_BUFFER Then
-                AppUtils.DebugLog($"ERROR: {apiName} failed, code={ret} (af={addressFamily}).", debugAction)
+                AppUtils.DebugLog("Network", $"ERROR: {apiName} failed, code={ret} (af={addressFamily}).", debugAction)
                 Return IntPtr.Zero
             End If
 
             retries += 1
         Loop While retries <= 4
 
-        AppUtils.DebugLog($"ERROR: {apiName} buffer growth exceeded retries (af={addressFamily}).", debugAction)
+        AppUtils.DebugLog("Network", $"ERROR: {apiName} buffer growth exceeded retries (af={addressFamily}).", debugAction)
         Return IntPtr.Zero
     End Function
 
@@ -2000,7 +2000,7 @@ Public Module HandleEnumerator
         Try
             Dim numEntries As Integer = Marshal.ReadInt32(buffer, 0)
             If numEntries < 0 OrElse numEntries > 200_000 Then
-                AppUtils.DebugLog($"ERROR: Implausible TCP4 entry count: {numEntries}", debugAction)
+                AppUtils.DebugLog("Network", $"ERROR: Implausible TCP4 entry count: {numEntries}", debugAction)
                 Return
             End If
 
@@ -2030,7 +2030,7 @@ Public Module HandleEnumerator
             Next
 
         Catch ex As Exception
-            AppUtils.DebugLog($"ERROR: Parsing TCP4 table: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Network", $"ERROR: Parsing TCP4 table: {ex.Message}", debugAction)
         Finally
             Marshal.FreeHGlobal(buffer)
         End Try
@@ -2043,7 +2043,7 @@ Public Module HandleEnumerator
         Try
             Dim numEntries As Integer = Marshal.ReadInt32(buffer, 0)
             If numEntries < 0 OrElse numEntries > 200_000 Then
-                AppUtils.DebugLog($"ERROR: Implausible TCP6 entry count: {numEntries}", debugAction)
+                AppUtils.DebugLog("Network", $"ERROR: Implausible TCP6 entry count: {numEntries}", debugAction)
                 Return
             End If
 
@@ -2079,7 +2079,7 @@ Public Module HandleEnumerator
             Next
 
         Catch ex As Exception
-            AppUtils.DebugLog($"ERROR: Parsing TCP6 table: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Network", $"ERROR: Parsing TCP6 table: {ex.Message}", debugAction)
         Finally
             Marshal.FreeHGlobal(buffer)
         End Try
@@ -2092,7 +2092,7 @@ Public Module HandleEnumerator
         Try
             Dim numEntries As Integer = Marshal.ReadInt32(buffer, 0)
             If numEntries < 0 OrElse numEntries > 200_000 Then
-                AppUtils.DebugLog($"ERROR: Implausible UDP4 entry count: {numEntries}", debugAction)
+                AppUtils.DebugLog("Network", $"ERROR: Implausible UDP4 entry count: {numEntries}", debugAction)
                 Return
             End If
 
@@ -2119,7 +2119,7 @@ Public Module HandleEnumerator
             Next
 
         Catch ex As Exception
-            AppUtils.DebugLog($"ERROR: Parsing UDP4 table: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Network", $"ERROR: Parsing UDP4 table: {ex.Message}", debugAction)
         Finally
             Marshal.FreeHGlobal(buffer)
         End Try
@@ -2132,7 +2132,7 @@ Public Module HandleEnumerator
         Try
             Dim numEntries As Integer = Marshal.ReadInt32(buffer, 0)
             If numEntries < 0 OrElse numEntries > 200_000 Then
-                AppUtils.DebugLog($"ERROR: Implausible UDP6 entry count: {numEntries}", debugAction)
+                AppUtils.DebugLog("Network", $"ERROR: Implausible UDP6 entry count: {numEntries}", debugAction)
                 Return
             End If
 
@@ -2161,7 +2161,7 @@ Public Module HandleEnumerator
             Next
 
         Catch ex As Exception
-            AppUtils.DebugLog($"ERROR: Parsing UDP6 table: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Network", $"ERROR: Parsing UDP6 table: {ex.Message}", debugAction)
         Finally
             Marshal.FreeHGlobal(buffer)
         End Try
@@ -2181,10 +2181,10 @@ Public Module HandleEnumerator
             ParseUdp4Table(result, pid, debugAction)
             ParseUdp6Table(result, pid, debugAction)
 
-            AppUtils.DebugLog($"[Network] PID {pid} has {result.Count} connection(s)/endpoint(s).", debugAction)
+            AppUtils.DebugLog("Network", $"PID {pid} has {result.Count} connection(s)/endpoint(s).", debugAction)
 
         Catch ex As Exception
-            AppUtils.DebugLog($"ERROR: EnumerateNetworkConnections failed for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Network", $"ERROR: EnumerateNetworkConnections failed for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
         End Try
 
         Return result
@@ -2210,17 +2210,17 @@ Public Module HandleEnumerator
         Dim remoteIp As IPAddress = Nothing
 
         If Not IPAddress.TryParse(localAddress, localIp) OrElse localIp.AddressFamily <> AddressFamily.InterNetwork Then
-            AppUtils.DebugLog($"[-] CloseTcpConnection: local address is not a valid IPv4 address: {localAddress}", debugAction)
+            AppUtils.DebugLog("Network", $"CloseTcpConnection:local address is not a valid IPv4 address: {localAddress}", debugAction)
             Return False
         End If
 
         If Not IPAddress.TryParse(remoteAddress, remoteIp) OrElse remoteIp.AddressFamily <> AddressFamily.InterNetwork Then
-            AppUtils.DebugLog($"[-] CloseTcpConnection: remote address is not a valid IPv4 address: {remoteAddress}", debugAction)
+            AppUtils.DebugLog("Network", $"CloseTcpConnection:remote address is not a valid IPv4 address: {remoteAddress}", debugAction)
             Return False
         End If
 
         If localPort < 0 OrElse localPort > 65535 OrElse remotePort < 0 OrElse remotePort > 65535 Then
-            AppUtils.DebugLog($"[-] CloseTcpConnection: port out of range (local={localPort}, remote={remotePort}).", debugAction)
+            AppUtils.DebugLog("Network", $"CloseTcpConnection:port out of range (local={localPort}, remote={remotePort}).", debugAction)
             Return False
         End If
 
@@ -2236,20 +2236,20 @@ Public Module HandleEnumerator
             Dim ret As UInteger = SetTcpEntry(row)
 
             If ret = 0UI Then
-                AppUtils.DebugLog($"[+] Closed TCP connection {localAddress}:{localPort} -> {remoteAddress}:{remotePort}.", debugAction)
+                AppUtils.DebugLog("Network", $"Closed TCP connection {localAddress}:{localPort} -> {remoteAddress}:{remotePort}.", debugAction)
                 Return True
             End If
 
             If ret = 5UI Then
-                AppUtils.DebugLog($"[-] Access denied closing TCP connection {localAddress}:{localPort} -> {remoteAddress}:{remotePort}. Try running elevated.", debugAction)
+                AppUtils.DebugLog("Network", $"Access denied closing TCP connection {localAddress}:{localPort} -> {remoteAddress}:{remotePort}. Try running elevated.", debugAction)
             Else
-                AppUtils.DebugLog($"[-] SetTcpEntry failed (code={ret}) for {localAddress}:{localPort} -> {remoteAddress}:{remotePort}.", debugAction)
+                AppUtils.DebugLog("Network", $"SetTcpEntry failed (code={ret}) for {localAddress}:{localPort} -> {remoteAddress}:{remotePort}.", debugAction)
             End If
 
             Return False
 
         Catch ex As Exception
-            AppUtils.DebugLog($"[-] CloseTcpConnection failed: {ex.GetType().Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Network", $"CloseTcpConnection failed: {ex.GetType().Name}: {ex.Message}", debugAction)
             Return False
         End Try
     End Function
@@ -2263,7 +2263,7 @@ Public Module HandleEnumerator
 
         Dim ip As IPAddress = Nothing
         If Not IPAddress.TryParse(ipText, ip) Then
-            AppUtils.DebugLog($"[-] ResolveRemoteHost: not a valid IP address: {ipText}", debugAction)
+            AppUtils.DebugLog("DNS", $"ResolveRemoteHost: not a valid IP address: {ipText}", debugAction)
             Return ""
         End If
 
@@ -2271,18 +2271,18 @@ Public Module HandleEnumerator
             Dim entry As IPHostEntry = Dns.GetHostEntry(ip)
 
             If String.IsNullOrWhiteSpace(entry.HostName) Then
-                AppUtils.DebugLog($"[-] ResolveRemoteHost: no hostname returned for {ipText}.", debugAction)
+                AppUtils.DebugLog("DNS", $"ResolveRemoteHost: no hostname returned for {ipText}.", debugAction)
                 Return ""
             End If
 
-            AppUtils.DebugLog($"[+] Resolved {ipText} -> {entry.HostName}", debugAction)
+            AppUtils.DebugLog("DNS", $"Resolved {ipText} -> {entry.HostName}", debugAction)
             Return entry.HostName
 
         Catch ex As SocketException
-            AppUtils.DebugLog($"[-] ResolveRemoteHost: no PTR record for {ipText} ({ex.Message}).", debugAction)
+            AppUtils.DebugLog("DNS", $"ResolveRemoteHost: no PTR record for {ipText} ({ex.Message}).", debugAction)
             Return ""
         Catch ex As Exception
-            AppUtils.DebugLog($"[-] ResolveRemoteHost failed for {ipText}: {ex.GetType().Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("DNS", $"ResolveRemoteHost failed for {ipText}: {ex.GetType().Name}: {ex.Message}", debugAction)
             Return ""
         End Try
     End Function
@@ -2351,13 +2351,13 @@ Public Module HandleEnumerator
         Dim ip As IPAddress = Nothing
         If Not IPAddress.TryParse(ipText, ip) Then
             result.ErrorMessage = "Not a valid IP address."
-            AppUtils.DebugLog($"[-] LookupIpInfoAsync: not a valid IP address: {ipText}", debugAction)
+            AppUtils.DebugLog("IPLookup", $"LookupIpInfoAsync: not a valid IP address: {ipText}", debugAction)
             Return result
         End If
 
         If Not IsPublicRoutableIp(ip) Then
             result.ErrorMessage = "Private/loopback/link-local addresses have no public geolocation data."
-            AppUtils.DebugLog($"[-] LookupIpInfoAsync: skipping non-public address {ipText}.", debugAction)
+            AppUtils.DebugLog("IPLookup", $"LookupIpInfoAsync: skipping non-public address {ipText}.", debugAction)
             Return result
         End If
 
@@ -2375,7 +2375,7 @@ Public Module HandleEnumerator
                 If Not status.Equals("success", StringComparison.OrdinalIgnoreCase) Then
                     Dim msgEl As JsonElement
                     result.ErrorMessage = If(root.TryGetProperty("message", msgEl), msgEl.GetString(), "lookup failed")
-                    AppUtils.DebugLog($"[-] LookupIpInfoAsync: {ipText} -> {result.ErrorMessage}", debugAction)
+                    AppUtils.DebugLog("IPLookup", $"LookupIpInfoAsync: {ipText} -> {result.ErrorMessage}", debugAction)
                     Return result
                 End If
 
@@ -2388,7 +2388,7 @@ Public Module HandleEnumerator
                 result.Asn = GetJsonString(root, "as")
             End Using
 
-            AppUtils.DebugLog($"[+] LookupIpInfoAsync: {ipText} -> {result.City}, {result.RegionName}, {result.Country} ({result.Isp})", debugAction)
+            AppUtils.DebugLog("IPLookup", $"{ipText} -> {result.City}, {result.RegionName}, {result.Country} ({result.Isp})", debugAction)
 
         Catch ex As HttpRequestException
             If ex.StatusCode = HttpStatusCode.TooManyRequests Then
@@ -2396,13 +2396,13 @@ Public Module HandleEnumerator
             Else
                 result.ErrorMessage = $"Network error: {ex.Message}"
             End If
-            AppUtils.DebugLog($"[-] LookupIpInfoAsync: {result.ErrorMessage} ({ipText})", debugAction)
+            AppUtils.DebugLog("IPLookup", $"LookupIpInfoAsync: {result.ErrorMessage} ({ipText})", debugAction)
         Catch ex As TaskCanceledException
             result.ErrorMessage = "Request timed out."
-            AppUtils.DebugLog($"[-] LookupIpInfoAsync: timeout for {ipText}.", debugAction)
+            AppUtils.DebugLog("IPLookup", $"LookupIpInfoAsync: timeout for {ipText}.", debugAction)
         Catch ex As Exception
             result.ErrorMessage = ex.Message
-            AppUtils.DebugLog($"[-] LookupIpInfoAsync failed for {ipText}: {ex.GetType().Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("IPLookup", $"LookupIpInfoAsync failed for {ipText}: {ex.GetType().Name}: {ex.Message}", debugAction)
         End Try
 
         Return result
@@ -2506,12 +2506,12 @@ Public Module HandleEnumerator
 
         ' This implementation assumes the 64-bit layout of SYSTEM_HANDLE_INFORMATION_EX.
         If IntPtr.Size <> 8 Then
-            AppUtils.DebugLog("ERROR: EnumerateHandlesEx currently supports x64 only.", debugAction)
+            AppUtils.DebugLog("Handles", "ERROR: EnumerateHandlesEx currently supports x64 only.", debugAction)
             Return result
         End If
 
         If pid <= 0 Then
-            AppUtils.DebugLog($"ERROR: Invalid PID {pid}.", debugAction)
+            AppUtils.DebugLog("Handles", $"ERROR: Invalid PID {pid}.", debugAction)
             Return result
         End If
 
@@ -2538,7 +2538,7 @@ Public Module HandleEnumerator
                 If status = 0 Then Exit Do
 
                 If status <> STATUS_INFO_LENGTH_MISMATCH Then
-                    AppUtils.DebugLog($"ERROR: NtQuerySystemInformation failed, NTSTATUS=0x{status:X8}", debugAction)
+                    AppUtils.DebugLog("Handles", $"ERROR: NtQuerySystemInformation failed, NTSTATUS=0x{status:X8}", debugAction)
                     Return result
                 End If
 
@@ -2552,7 +2552,7 @@ Public Module HandleEnumerator
                 Const MAX_BUFFER As Int64 = 512L * 1024L * 1024L ' 512 MB
 
                 If newSize64 > MAX_BUFFER Then
-                    AppUtils.DebugLog("ERROR: Required buffer exceeds 512 MB safety cap.", debugAction)
+                    AppUtils.DebugLog("Handles", "ERROR: Required buffer exceeds 512 MB safety cap.", debugAction)
                     Return result
                 End If
 
@@ -2560,17 +2560,17 @@ Public Module HandleEnumerator
 
                 retries += 1
                 If retries > 8 Then
-                    AppUtils.DebugLog("ERROR: NtQuerySystemInformation buffer growth exceeded 8 retries — aborting.", debugAction)
+                    AppUtils.DebugLog("Handles", "ERROR: NtQuerySystemInformation buffer growth exceeded 8 retries — aborting.", debugAction)
                     Return result
                 End If
             Loop
 
-            AppUtils.DebugLog($"[Handles] NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}", debugAction)
+            AppUtils.DebugLog("Handles", $"NtQuerySystemInformation succeeded. Buffer={bufSize \ 1024}KB, retries={retries}", debugAction)
 
             ' ── STEP 2: Open the target process for handle duplication ─────────
             hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_DUP_HANDLE, False, CUInt(pid))
             If hProcess = IntPtr.Zero Then
-                AppUtils.DebugLog($"WARNING: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_DUP_HANDLE) failed for PID {pid} (LastError={GetWin32ErrorMessage()}).", debugAction)
+                AppUtils.DebugLog("Handles", $"WARNING: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_DUP_HANDLE) failed for PID {pid} (LastError={GetWin32ErrorMessage()}).", debugAction)
             End If
 
             ' ── STEP 3: Parse and validate the handle table header ─────────────
@@ -2581,14 +2581,14 @@ Public Module HandleEnumerator
    totalHandleCount > maxEntriesByBuffer OrElse
    totalHandleCount > 10_000_000 Then
 
-                AppUtils.DebugLog(
+                AppUtils.DebugLog("Handles",
         $"ERROR: Implausible handle count: {totalHandleCount} (max by buffer={maxEntriesByBuffer})",
         debugAction)
 
                 Return result
             End If
 
-            AppUtils.DebugLog($"[Handles] Total system handles: {totalHandleCount}", debugAction)
+            AppUtils.DebugLog("Handles", $"Total system handles: {totalHandleCount}", debugAction)
 
             ' ── STEP 4 (single pass): collect handle metadata for the target PID ─
             ' Single pass with a reasonably-sized initial capacity — avoids a
@@ -2604,7 +2604,7 @@ Public Module HandleEnumerator
                     Dim offset As Int64 = i * CLng(EntrySize)
 
                     If offset < 0 OrElse offset > (CLng(bufSize) - HeaderSize) Then
-                        AppUtils.DebugLog($"ERROR: Entry offset out of bounds at index {i}.", debugAction)
+                        AppUtils.DebugLog("Handles", $"ERROR: Entry offset out of bounds at index {i}.", debugAction)
                         Exit For
                     End If
 
@@ -2629,27 +2629,27 @@ Public Module HandleEnumerator
 
                 Catch ex As Exception
                     parseFailures += 1
-                    AppUtils.DebugLog($"ERROR: Parsing handle entry {i}: {ex.Message}", debugAction)
+                    AppUtils.DebugLog("Handles", $"ERROR: Parsing handle entry {i}: {ex.Message}", debugAction)
                     If parseFailures >= MaxParseFailures Then
-                        AppUtils.DebugLog("ERROR: Too many handle-table parse failures — aborting.", debugAction)
+                        AppUtils.DebugLog("Handles", "ERROR: Too many handle-table parse failures — aborting.", debugAction)
                         Exit For
                     End If
                 End Try
             Next
 
-            AppUtils.DebugLog($"[Handles] PID {pid} has {handleList.Count} handle(s).", debugAction)
+            AppUtils.DebugLog("Handles", $"PID {pid} has {handleList.Count} handle(s).", debugAction)
 
             ' ── STEP 5: Decide whether to query names ─────────────────────────
             Dim queryNames As Boolean
             If nameQueryThreshold = -1L Then
                 queryNames = False
-                AppUtils.DebugLog("[Handles] Name queries disabled by threshold=-1.", debugAction)
+                AppUtils.DebugLog("Handles", $"Name queries disabled by threshold=-1.", debugAction)
             ElseIf nameQueryThreshold = 0L Then
                 queryNames = (hProcess <> IntPtr.Zero)
             Else
                 queryNames = (handleList.Count <= nameQueryThreshold) AndAlso (hProcess <> IntPtr.Zero)
                 If Not queryNames AndAlso hProcess <> IntPtr.Zero Then
-                    AppUtils.DebugLog($"WARNING: PID {pid} has {handleList.Count} handles which exceeds threshold {nameQueryThreshold}. Name queries skipped.", debugAction)
+                    AppUtils.DebugLog("Handles", $"WARNING: PID {pid} has {handleList.Count} handles which exceeds threshold {nameQueryThreshold}. Name queries skipped.", debugAction)
                 End If
             End If
 
@@ -2689,7 +2689,7 @@ Public Module HandleEnumerator
                                                      If timeoutMs > 0 AndAlso
                                                         (DateTime.UtcNow - startTime).TotalMilliseconds > timeoutMs Then
                                                          If Interlocked.Exchange(timedOutFlag, 1) = 0 Then
-                                                             AppUtils.DebugLog(
+                                                             AppUtils.DebugLog("Handles",
                                                                  $"WARNING: Name query phase exceeded {timeoutMs}ms. Attempted={attempted}/{handleList.Count}",
                                                                  debugAction)
                                                          End If
@@ -2774,7 +2774,7 @@ Public Module HandleEnumerator
                                                          Dim stuckSoFar As Integer = Interlocked.Increment(stuckQueries)
                                                          If stuckSoFar >= MaxStuckHandleQueries Then
                                                              If Interlocked.Exchange(timedOutFlag, 1) = 0 Then
-                                                                 AppUtils.DebugLog(
+                                                                 AppUtils.DebugLog("Handles",
                                                                      $"WARNING: {stuckSoFar} handle name queries hung past {PerHandleTimeoutMs}ms " &
                                                                      $"(likely half-open pipes or similar) — aborting remaining name queries for PID {pid}. " &
                                                                      $"Note: hung background threads cannot be force-closed and may remain until this process exits.",
@@ -2794,8 +2794,8 @@ Public Module HandleEnumerator
 
                 Task.WaitAll(tasks.ToArray())
 
-                AppUtils.DebugLog(
-                    $"[Handles] Name query complete. Attempted={attempted}, Duplicated={duplicated}, Named={named}, " &
+                AppUtils.DebugLog("Handles",
+                    $"Name query complete. Attempted={attempted}, Duplicated={duplicated}, Named={named}, " &
                     $"DupFailed={dupFailed}, StuckQueries={stuckQueries}, Aborted={timedOutFlag = 1}",
                     debugAction)
             End If
@@ -2810,7 +2810,7 @@ Public Module HandleEnumerator
             Next
 
         Catch ex As Exception
-            AppUtils.DebugLog($"ERROR: Unhandled exception in EnumerateHandlesEx for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("Handles", $"ERROR: Unhandled exception in EnumerateHandlesEx for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
         Finally
             If hProcess <> IntPtr.Zero Then CloseHandle(hProcess)
             If buffer <> IntPtr.Zero Then Marshal.FreeHGlobal(buffer)
@@ -2965,7 +2965,7 @@ Public Module HandleEnumerator
                                 Optional debugAction As Action(Of String) = Nothing) As Boolean
 
         If hVal = 0 Then
-            AppUtils.DebugLog($"[-] Invalid handle value 0 for PID {targetPid}.", debugAction)
+            AppUtils.DebugLog("Handles", $"Invalid handle value 0 for PID {targetPid}.", debugAction)
             Return False
         End If
 
@@ -2976,7 +2976,7 @@ Public Module HandleEnumerator
 
         If hProcess = IntPtr.Zero Then
             Dim err = GetWin32ErrorMessage()
-            AppUtils.DebugLog($"[-] OpenProcess failed for PID {targetPid}. Error={err}", debugAction)
+            AppUtils.DebugLog("Handles", $"OpenProcess failed for PID {targetPid}. Error={err}", debugAction)
             Return False
         End If
 
@@ -3003,12 +3003,12 @@ Public Module HandleEnumerator
                 Dim err = GetWin32ErrorMessage()
 
                 If err = 5 Then
-                    AppUtils.DebugLog($"[-] Access denied closing handle 0x{hVal:X} in PID {targetPid}.", debugAction)
+                    AppUtils.DebugLog("Handles", $"Access denied closing handle 0x{hVal:X} in PID {targetPid}.", debugAction)
                 Else
-                    AppUtils.DebugLog($"[-] DuplicateHandle failed for PID {targetPid} Handle 0x{hVal:X}. Error={err}", debugAction)
+                    AppUtils.DebugLog("Handles", $"DuplicateHandle failed for PID {targetPid} Handle 0x{hVal:X}. Error={err}", debugAction)
                 End If
             Else
-                AppUtils.DebugLog($"[+] Closed handle 0x{hVal:X} in PID {targetPid}.", debugAction)
+                AppUtils.DebugLog("Handles", $"Closed handle 0x{hVal:X} in PID {targetPid}.", debugAction)
             End If
 
             Return ok
@@ -3094,7 +3094,7 @@ Public Module HandleEnumerator
 
         If sourceHandle = 0 OrElse sourceHandle = -1 Then
             r.Message = $"Refusing to duplicate pseudo/invalid handle 0x{sourceHandle:X}."
-            AppUtils.DebugLog($"[Duplicate] {r.Message}", debugAction)
+            AppUtils.DebugLog("Duplicate", $"{r.Message}", debugAction)
             Return r
         End If
 
@@ -3106,8 +3106,8 @@ Public Module HandleEnumerator
         SyncLock _stolenHandlesLock
             Dim existing As StolenHandleEntry = Nothing
             If _stolenHandles.TryGetValue((sourcePid, sourceHandle), existing) Then
-                AppUtils.DebugLog(
-                    $"[Duplicate] PID {sourcePid} handle 0x{sourceHandle:X} already held " &
+                AppUtils.DebugLog("Duplicate",
+                    $"PID {sourcePid} handle 0x{sourceHandle:X} already held " &
                     $"(local 0x{existing.LocalHandle.ToInt64():X}); returning cached copy.", debugAction)
                 r.Succeeded = True
                 r.LocalHandle = existing.LocalHandle
@@ -3122,7 +3122,7 @@ Public Module HandleEnumerator
         If hSource = IntPtr.Zero Then
             r.Win32Error = Marshal.GetLastWin32Error()
             r.Message = $"OpenProcess(PROCESS_DUP_HANDLE) failed for PID {sourcePid}, err=0x{r.Win32Error:X}"
-            AppUtils.DebugLog($"[Duplicate] {r.Message}", debugAction)
+            AppUtils.DebugLog("Duplicate", $"{r.Message}", debugAction)
             Return r
         End If
 
@@ -3141,7 +3141,7 @@ Public Module HandleEnumerator
                 r.Message = $"DuplicateHandle failed, err=0x{r.Win32Error:X} " &
                             "(common causes: source is a protected process, " &
                             "handle is kernel-only, or requested access is denied)."
-                AppUtils.DebugLog($"[Duplicate] {r.Message}", debugAction)
+                AppUtils.DebugLog("Duplicate", $"{r.Message}", debugAction)
                 Return r
             End If
 
@@ -3159,7 +3159,7 @@ Public Module HandleEnumerator
             r.Succeeded = True
             r.LocalHandle = dup
             r.Message = $"Duplicated: PID {sourcePid} handle 0x{sourceHandle:X} → local 0x{dup.ToInt64():X}"
-            AppUtils.DebugLog($"[Duplicate] {r.Message}", debugAction)
+            AppUtils.DebugLog("Duplicate", $"{r.Message}", debugAction)
             Return r
         Finally
             CloseHandle(hSource)
@@ -3188,7 +3188,7 @@ Public Module HandleEnumerator
 
         If sourceHandle = 0 OrElse sourceHandle = -1 Then
             r.Message = $"Refusing to steal pseudo/invalid handle 0x{sourceHandle:X}."
-            AppUtils.DebugLog($"[Steal] {r.Message}", debugAction)
+            AppUtils.DebugLog("Steal", $"{r.Message}", debugAction)
             Return r
         End If
 
@@ -3198,7 +3198,7 @@ Public Module HandleEnumerator
         If hSource = IntPtr.Zero Then
             r.Win32Error = Marshal.GetLastWin32Error()
             r.Message = $"OpenProcess(PROCESS_DUP_HANDLE) failed for PID {sourcePid}, err=0x{r.Win32Error:X}"
-            AppUtils.DebugLog($"[Steal] {r.Message}", debugAction)
+            AppUtils.DebugLog("Steal", $"{r.Message}", debugAction)
             Return r
         End If
 
@@ -3216,7 +3216,7 @@ Public Module HandleEnumerator
                 r.Win32Error = Marshal.GetLastWin32Error()
                 r.Message = $"DuplicateHandle(CLOSE_SOURCE) failed, err=0x{r.Win32Error:X} " &
                             "(source's handle is unchanged on failure — see MSDN DuplicateHandle)."
-                AppUtils.DebugLog($"[Steal] {r.Message}", debugAction)
+                AppUtils.DebugLog("Steal", $"{r.Message}", debugAction)
                 Return r
             End If
 
@@ -3243,7 +3243,7 @@ Public Module HandleEnumerator
             r.LocalHandle = dup
             r.Message = $"Stolen: PID {sourcePid} handle 0x{sourceHandle:X} closed in source, " &
                         $"local 0x{dup.ToInt64():X} held here."
-            AppUtils.DebugLog($"[Steal] {r.Message}", debugAction)
+            AppUtils.DebugLog("Steal", $"{r.Message}", debugAction)
             Return r
         Finally
             CloseHandle(hSource)
@@ -3264,7 +3264,7 @@ Public Module HandleEnumerator
 
         If localHandle = IntPtr.Zero Then
             r.Message = "Local handle is null."
-            AppUtils.DebugLog($"[Plant] {r.Message}", debugAction)
+            AppUtils.DebugLog("Plant", $"{r.Message}", debugAction)
             Return r
         End If
 
@@ -3274,7 +3274,7 @@ Public Module HandleEnumerator
         If hDest = IntPtr.Zero Then
             r.Win32Error = Marshal.GetLastWin32Error()
             r.Message = $"OpenProcess(PROCESS_DUP_HANDLE) failed for dest PID {destPid}, err=0x{r.Win32Error:X}"
-            AppUtils.DebugLog($"[Plant] {r.Message}", debugAction)
+            AppUtils.DebugLog("Plant", $"{r.Message}", debugAction)
             Return r
         End If
 
@@ -3291,7 +3291,7 @@ Public Module HandleEnumerator
             If Not ok Then
                 r.Win32Error = Marshal.GetLastWin32Error()
                 r.Message = $"DuplicateHandle → dest PID {destPid} failed, err=0x{r.Win32Error:X}"
-                AppUtils.DebugLog($"[Plant] {r.Message}", debugAction)
+                AppUtils.DebugLog("Plant", $"{r.Message}", debugAction)
                 Return r
             End If
 
@@ -3299,7 +3299,7 @@ Public Module HandleEnumerator
             r.DestHandle = planted.ToInt64()
             r.Message = $"Planted local 0x{localHandle.ToInt64():X} into PID {destPid} " &
                         $"as handle 0x{r.DestHandle:X}"
-            AppUtils.DebugLog($"[Plant] {r.Message}", debugAction)
+            AppUtils.DebugLog("Plant", $"{r.Message}", debugAction)
             Return r
         Finally
             CloseHandle(hDest)
@@ -3786,7 +3786,7 @@ Public Module HandleEnumerator
 
         If Not fileExists AndAlso Not dirExists Then
             result.ErrorMessage = "Path does not exist."
-            AppUtils.DebugLog($"ERROR: GetFileAccessInfo: '{path}' does not exist.", debugAction)
+            AppUtils.DebugLog("AccessInfo", $"ERROR: GetFileAccessInfo: '{path}' does not exist.", debugAction)
             Return result
         End If
 
@@ -3814,7 +3814,7 @@ Public Module HandleEnumerator
             If status <> 0 Then  ' GetNamedSecurityInfo returns the Win32 error code directly
                 Dim errMsg As String = New Win32Exception(status).Message
                 result.ErrorMessage = $"GetNamedSecurityInfo failed: {errMsg} (code {status})"
-                AppUtils.DebugLog($"ERROR: GetFileAccessInfo: {result.ErrorMessage} for '{path}'.", debugAction)
+                AppUtils.DebugLog("AccessInfo", $"ERROR: GetFileAccessInfo: {result.ErrorMessage} for '{path}'.", debugAction)
                 Return result
             End If
 
@@ -3833,7 +3833,7 @@ Public Module HandleEnumerator
             If pDacl = IntPtr.Zero Then
                 result.DaclPresent = False
                 result.Note = "No DACL present — implicit full access for everyone."
-                AppUtils.DebugLog($"[AccessInfo] '{path}': {result.Note}", debugAction)
+                AppUtils.DebugLog("AccessInfo", $"'{path}': {result.Note}", debugAction)
                 Return result
             End If
 
@@ -3847,7 +3847,7 @@ Public Module HandleEnumerator
                 If Not GetAclInformation(pDacl, aclSizeBuf, aclSizeBytes, AclSizeInformation) Then
                     Dim err = GetWin32ErrorMessage()
                     result.ErrorMessage = $"GetAclInformation failed: {err}"
-                    AppUtils.DebugLog($"ERROR: GetFileAccessInfo: {result.ErrorMessage} for '{path}'.", debugAction)
+                    AppUtils.DebugLog("AccessInfo", $"ERROR: GetFileAccessInfo: {result.ErrorMessage} for '{path}'.", debugAction)
                     Return result
                 End If
 
@@ -3897,7 +3897,7 @@ Public Module HandleEnumerator
                                     })
                             End Select
                         Catch ex As Exception
-                            AppUtils.DebugLog($"WARNING: GetFileAccessInfo: failed to decode ACE #{i} for '{path}': {ex.Message}", debugAction)
+                            AppUtils.DebugLog("AccessInfo", $"WARNING: GetFileAccessInfo: failed to decode ACE #{i} for '{path}': {ex.Message}", debugAction)
                         End Try
                     Next
                 End If
@@ -3906,11 +3906,11 @@ Public Module HandleEnumerator
                 If aclSizeBuf <> IntPtr.Zero Then Marshal.FreeHGlobal(aclSizeBuf)
             End Try
 
-            AppUtils.DebugLog($"[AccessInfo] '{path}': owner={result.OwnerAccountName}, {result.Rules.Count} ACE(s).", debugAction)
+            AppUtils.DebugLog("AccessInfo", $"'{path}': owner={result.OwnerAccountName}, {result.Rules.Count} ACE(s).", debugAction)
 
         Catch ex As Exception
             result.ErrorMessage = $"GetFileAccessInfo: {ex.Message}"
-            AppUtils.DebugLog($"ERROR: GetFileAccessInfo failed for '{path}': {ex.GetType.Name}: {ex.Message}", debugAction)
+            AppUtils.DebugLog("AccessInfo", $"ERROR: GetFileAccessInfo failed for '{path}': {ex.GetType.Name}: {ex.Message}", debugAction)
         Finally
             If pSd <> IntPtr.Zero Then LocalFree(pSd)
         End Try
@@ -4008,7 +4008,7 @@ Public Module HandleEnumerator
 
         Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, CUInt(processId))
         If snap = New IntPtr(-1) Then
-            AppUtils.DebugLog($"EnumerateHeapBlocks: snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("Heap", $"EnumerateHeapBlocks: snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
             Return results
         End If
 
@@ -4044,9 +4044,9 @@ Public Module HandleEnumerator
             CloseHandle(snap)
         End Try
 
-        Dim summary = $"EnumerateHeapBlocks: {results.Count} blocks in PID {processId}"
+        Dim summary = $"{results.Count} blocks in PID {processId}"
         If truncated Then summary &= $" (truncated at {maxBlocks} — process has more)"
-        AppUtils.DebugLog(summary, debugAction)
+        AppUtils.DebugLog("Heap", summary, debugAction)
         Return results
     End Function
 
@@ -4117,7 +4117,7 @@ Public Module HandleEnumerator
 
         Dim bufferPtr As IntPtr = RtlCreateQueryDebugBuffer(DebugBufferSize, False)
         If bufferPtr = IntPtr.Zero Then
-            AppUtils.DebugLog("EnumerateHeapBlocksFast: RtlCreateQueryDebugBuffer failed", debugAction)
+            AppUtils.DebugLog("Heap", "EnumerateHeapBlocksFast: RtlCreateQueryDebugBuffer failed", debugAction)
             Return Nothing
         End If
 
@@ -4125,7 +4125,7 @@ Public Module HandleEnumerator
             Dim status As Integer = RtlQueryProcessDebugInformation(
                 CUInt(processId), PDI_HEAPS Or PDI_HEAP_BLOCKS, bufferPtr)
             If status < 0 Then
-                AppUtils.DebugLog($"EnumerateHeapBlocksFast: RtlQueryProcessDebugInformation status 0x{status:X8}", debugAction)
+                AppUtils.DebugLog("Heap", $"EnumerateHeapBlocksFast: RtlQueryProcessDebugInformation status 0x{status:X8}", debugAction)
                 Return Nothing
             End If
 
@@ -4135,7 +4135,7 @@ Public Module HandleEnumerator
             Dim heapsPtr As IntPtr = Marshal.ReadIntPtr(bufferPtr, DebugBufferHeapInfoOffset)
             Dim heapsPtrVal As Long = heapsPtr.ToInt64()
             If heapsPtr = IntPtr.Zero OrElse heapsPtrVal < bufStart OrElse heapsPtrVal + 8L > bufEnd Then
-                AppUtils.DebugLog("EnumerateHeapBlocksFast: HeapInformation pointer outside debug buffer (layout drift?)", debugAction)
+                AppUtils.DebugLog("Heap", "EnumerateHeapBlocksFast: HeapInformation pointer outside debug buffer (layout drift?)", debugAction)
                 Return Nothing
             End If
 
@@ -4146,7 +4146,7 @@ Public Module HandleEnumerator
                 ' Sanity check — a real process has fewer than a few dozen heaps.
                 ' If we're way outside that range the DEBUG_BUFFER layout has
                 ' drifted and we're reading garbage.
-                AppUtils.DebugLog($"EnumerateHeapBlocksFast: NumberOfHeaps={numHeaps} looks wrong, bailing", debugAction)
+                AppUtils.DebugLog("Heap", $"EnumerateHeapBlocksFast: NumberOfHeaps={numHeaps} looks wrong, bailing", debugAction)
                 Return Nothing
             End If
             Dim heapArrayBase As Long = heapsPtrVal + CLng(IntPtr.Size)
@@ -4161,7 +4161,7 @@ Public Module HandleEnumerator
                 ' inside our debug buffer. If it doesn't, RTL_HEAP_INFORMATION
                 ' has drifted and we'd AV walking further.
                 If heapPtrLong + RtlHeapInfoSize > bufEnd Then
-                    AppUtils.DebugLog($"EnumerateHeapBlocksFast: heap[{i}] descriptor overruns buffer — stopping", debugAction)
+                    AppUtils.DebugLog("Heap", $"EnumerateHeapBlocksFast: heap[{i}] descriptor overruns buffer — stopping", debugAction)
                     Exit For
                 End If
                 Dim heapPtr As IntPtr = New IntPtr(heapPtrLong)
@@ -4173,7 +4173,7 @@ Public Module HandleEnumerator
                 ' above that (or negative) means we're reading garbage from a
                 ' misaligned stride and further reads would AV.
                 If baseVal <= 0L OrElse (IntPtr.Size = 8 AndAlso baseVal >= &H800000000000L) Then
-                    AppUtils.DebugLog($"EnumerateHeapBlocksFast: heap[{i}] BaseAddress 0x{baseVal:X} implausible — stopping", debugAction)
+                    AppUtils.DebugLog("Heap", $"EnumerateHeapBlocksFast: heap[{i}] BaseAddress 0x{baseVal:X} implausible — stopping", debugAction)
                     Exit For
                 End If
 
@@ -4185,7 +4185,7 @@ Public Module HandleEnumerator
                 ' Entries table also lives inside the debug buffer (captured
                 ' data). If it doesn't, layout is wrong — skip this heap.
                 If entriesStart < bufStart OrElse entriesStart >= bufEnd Then
-                    AppUtils.DebugLog($"EnumerateHeapBlocksFast: heap[{i}] Entries pointer outside buffer — skipping heap", debugAction)
+                    AppUtils.DebugLog("Heap", $"EnumerateHeapBlocksFast: heap[{i}] Entries pointer outside buffer — skipping heap", debugAction)
                     Continue For
                 End If
                 ' Cap numEntries by what fits in the buffer so a drifted count
@@ -4232,7 +4232,7 @@ Public Module HandleEnumerator
 
             Dim summary = $"EnumerateHeapBlocksFast: {results.Count} blocks in PID {processId}"
             If truncated Then summary &= $" (truncated at {maxBlocks} — process has more)"
-            AppUtils.DebugLog(summary, debugAction)
+            AppUtils.DebugLog("Heap", summary, debugAction)
             Return results
         Finally
             RtlDestroyQueryDebugBuffer(bufferPtr)
@@ -4590,14 +4590,14 @@ Public Module HandleEnumerator
             ' process; per-process is much smaller.
             guard += 1
             If guard > 20000 Then
-                AppUtils.DebugLog("EnumerateProcessWindows: message-only walk hit iteration cap; aborting sweep.", debugAction)
+                AppUtils.DebugLog("Windows", "EnumerateProcessWindows: message-only walk hit iteration cap; aborting sweep.", debugAction)
                 Exit Do
             End If
         Loop
         Dim msgOnlyCount = results.Count - topLevelCount
 
-        AppUtils.DebugLog(
-            $"EnumerateProcessWindows: {results.Count} window(s) for PID {processId}  " &
+        AppUtils.DebugLog("Windows",
+            $"{results.Count} window(s) for PID {processId}  " &
             $"({topLevelCount} top-level, {msgOnlyCount} message-only)",
             debugAction)
         Return results
@@ -4761,7 +4761,7 @@ Public Module HandleEnumerator
 
         Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(processId))
         If snap = New IntPtr(-1) Then
-            AppUtils.DebugLog($"CheckModuleIntegrity: CreateToolhelp32Snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
+            AppUtils.DebugLog("ModIntegrity", $"CheckModuleIntegrity: CreateToolhelp32Snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
             Return results
         End If
 
@@ -4769,7 +4769,7 @@ Public Module HandleEnumerator
         If hProcess = IntPtr.Zero Then
             Dim gle = Marshal.GetLastWin32Error()
             CloseHandle(snap)
-            AppUtils.DebugLog($"CheckModuleIntegrity: OpenProcess failed (err {gle})", debugAction)
+            AppUtils.DebugLog("ModIntegrity", $"CheckModuleIntegrity: OpenProcess failed (err {gle})", debugAction)
             Return results
         End If
 
@@ -4802,7 +4802,7 @@ Public Module HandleEnumerator
             CloseHandle(hProcess)
         End Try
 
-        AppUtils.DebugLog($"CheckModuleIntegrity: {results.Count} module(s) checked", debugAction)
+        AppUtils.DebugLog("ModIntegrity", $"CheckModuleIntegrity: {results.Count} module(s) checked", debugAction)
         Return results
     End Function
 

@@ -56,7 +56,7 @@ Public Class DisassemblerForm
     Private Sub ToolStripButtonSearch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonSearch.Click
         If DgvDis.Visible = True Then
             Dim sRet As String = AppUtils.FindInDgv(DgvDis)
-            If Not String.IsNullOrEmpty(sRet) Then AppUtils.Log(sRet)
+            If Not String.IsNullOrEmpty(sRet) Then AppUtils.Log("Disassembler", sRet)
         ElseIf TreeView1.Visible = True Then
             SearchCallGraph()
         End If
@@ -76,17 +76,17 @@ Public Class DisassemblerForm
                 Dim bRet = AppUtils.ExportDgvToJsonFile(filepicker.FileName, DgvDis, Me.Text)
 
                 If bRet = True Then
-                    AppUtils.Log($"Exported disassembly grid to {filepicker.FileName}")
+                    AppUtils.Log("Disassembler", $"Exported disassembly grid to {filepicker.FileName}")
                 Else
-                    AppUtils.Log($"Failed to export disassembly grid to {filepicker.FileName}")
+                    AppUtils.Log("Disassembler", $"Failed to export disassembly grid to {filepicker.FileName}")
                 End If
             ElseIf TreeView1.Visible = True Then
                 Dim result = AppUtils.ExportCallGraphToJsonFile(filepicker.FileName, _graph, Me.Text)
 
                 If result Then
-                    AppUtils.Log($"Exported call graph to {filepicker.FileName}")
+                    AppUtils.Log("CallGraph", $"Exported to {filepicker.FileName}")
                 Else
-                    AppUtils.Log("Failed to export call graph.")
+                    AppUtils.Log("CallGraph", "Failed to export.")
                 End If
             End If
         End If
@@ -201,7 +201,7 @@ Public Class DisassemblerForm
         Me.Text = $"Disassembly — {title} ({_instrs.Count} instructions)"
         ShowModuleCallGraph(graph)
 
-        AppUtils.Log($"Displayed {_instrs.Count} instruction(s) for: {title}")
+        AppUtils.Log("Disassembler", $"Displayed {_instrs.Count} instruction(s) for: {title}")
     End Sub
 
     Private Sub SearchCallGraph()
@@ -216,7 +216,7 @@ Public Class DisassemblerForm
         ' and never touches the TreeView at all, so lazy nodes are never
         ' force-expanded just to satisfy a search query.
         If _graph Is Nothing OrElse _graph.Nodes Is Nothing OrElse _graph.Nodes.Count = 0 Then
-            AppUtils.Log("Call graph search: no graph data loaded.")
+            AppUtils.Log("CallGraph", "search: no graph data loaded.")
             Return
         End If
 
@@ -248,7 +248,7 @@ Public Class DisassemblerForm
         End If
 
         If matchName Is Nothing Then
-            AppUtils.Log($"Call graph search: no match found for '{searchText}'.")
+            AppUtils.Log("CallGraph", $"search: no match found for '{searchText}'.")
             Return
         End If
 
@@ -628,14 +628,14 @@ Public Class DisassemblerForm
         ' instead of silently doing nothing.
         If di.TargetRva = 0UL Then
             If Not String.IsNullOrWhiteSpace(di.Operands) AndAlso di.Operands.Contains("!") Then
-                AppUtils.Log($"{di.Operands.Trim()} is an imported function — its code lives in another module, so there's nothing here to jump to.")
+                AppUtils.Log("Disassembler", $"{di.Operands.Trim()} is an imported function — its code lives in another module, so there's nothing here to jump to.")
             End If
             Return
         End If
 
         Dim targetRow As Integer
         If Not _rvaToRowIndex.TryGetValue(di.TargetRva, targetRow) Then
-            AppUtils.Log($"Jump target 0x{di.TargetRva:X} not found in disassembly.")
+            AppUtils.Log("Disassembler", $"Jump target 0x{di.TargetRva:X} not found in disassembly.")
             Return
         End If
 

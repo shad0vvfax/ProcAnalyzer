@@ -59,7 +59,7 @@ Public Module ExportReverser
         ' we got back, UnDecorateSymbolName rejected it and there is nothing
         ' more we can extract from the mangled bytes alone.
         If demangled Is Nothing OrElse demangled = rawName Then
-            AppUtils.DebugLog($"ExportReverser: DemangleMsvc could not decode '{rawName}'.", debugAction)
+            AppUtils.DebugLog("ExportReverser", $"DemangleMsvc could not decode '{rawName}'.", debugAction)
             Return Nothing
         End If
 
@@ -67,8 +67,8 @@ Public Module ExportReverser
         SplitReturnAndName(demangled, rf)
         rf.Parameters = paramParser(demangled)
 
-        AppUtils.DebugLog(
-            $"ExportReverser: demangled '{rawName}' → {rf.ReturnType} {rf.Name}({rf.Parameters.Count} params)",
+        AppUtils.DebugLog("ExportReverser",
+            $"demangled '{rawName}' → {rf.ReturnType} {rf.Name}({rf.Parameters.Count} params)",
             debugAction)
 
         Return New ReverseResult With {
@@ -160,14 +160,14 @@ Public Module ExportReverser
         ' the reader closure) so it can't recurse.
         Dim hdr As Byte() = ReadRemote(processId, remoteBase, 4096, debugAction)
         If hdr Is Nothing OrElse hdr.Length < &H80 Then
-            AppUtils.DebugLog(
-                $"ExportReverser: could not read headers at 0x{remoteBase:X}", debugAction)
+            AppUtils.DebugLog("ExportReverser",
+                $"could not read headers at 0x{remoteBase:X}", debugAction)
             Return Nothing
         End If
         Dim sizeOfImage As UInteger = ExtractSizeOfImage(hdr)
         If sizeOfImage = 0UI Then
-            AppUtils.DebugLog(
-                $"ExportReverser: could not extract SizeOfImage at 0x{remoteBase:X}", debugAction)
+            AppUtils.DebugLog("ExportReverser",
+                $"could not extract SizeOfImage at 0x{remoteBase:X}", debugAction)
             Return Nothing
         End If
 
@@ -190,13 +190,13 @@ Public Module ExportReverser
                                                   functionName As String,
                                                   debugAction As Action(Of String)) As ReverseResult
         If String.IsNullOrEmpty(dllPath) OrElse Not System.IO.File.Exists(dllPath) Then
-            AppUtils.DebugLog($"ExportReverser: DLL not found on disk: '{dllPath}'", debugAction)
+            AppUtils.DebugLog("ExportReverser", $"DLL not found on disk: '{dllPath}'", debugAction)
             Return Nothing
         End If
 
         Dim pe = PeInspector.ParsePe(dllPath)
         If pe Is Nothing OrElse Not pe.IsValidPe Then
-            AppUtils.DebugLog($"ExportReverser: PE parse failed for '{dllPath}': {pe?.ParseError}", debugAction)
+            AppUtils.DebugLog("ExportReverser", $"PE parse failed for '{dllPath}': {pe?.ParseError}", debugAction)
             Return Nothing
         End If
 
@@ -251,8 +251,8 @@ Public Module ExportReverser
 
         Dim signals = AnalyzePrologueX64(rva, reader, sizeOfImage, visited, 0, debugAction)
         If signals Is Nothing Then
-            AppUtils.DebugLog(
-                $"ExportReverser: could not read prologue at RVA 0x{rva:X} (from {source})", debugAction)
+            AppUtils.DebugLog("ExportReverser",
+                $"could not read prologue at RVA 0x{rva:X} (from {source})", debugAction)
             Return Nothing
         End If
 
@@ -273,8 +273,8 @@ Public Module ExportReverser
             })
         Next
 
-        AppUtils.DebugLog(
-            $"ExportReverser: prologue analysis for '{functionName}' at RVA 0x{rva:X} " &
+        AppUtils.DebugLog("ExportReverser",
+            $"prologue analysis for '{functionName}' at RVA 0x{rva:X} " &
             $"(from {source}) → {summary.ArgCount} args, hint '{summary.ReturnHint}'", debugAction)
 
         Dim notes As String
@@ -283,8 +283,8 @@ Public Module ExportReverser
             ' the number is meaningless — the real arg count went to the
             ' kernel unread by the user-mode code.  Every Nt*/Zw*/Rtl*/Ldr*
             ' has a proper signature in phnt, so route the user there.
-            AppUtils.DebugLog(
-                $"ExportReverser: '{functionName}' is a SYSCALL stub — user-mode prologue " &
+            AppUtils.DebugLog("ExportReverser",
+                $"'{functionName}' is a SYSCALL stub — user-mode prologue " &
                 "cannot reveal the real arg count; use Resolve This Function (phnt covers all Nt*/Zw*/Rtl*/Ldr*).",
                 debugAction)
             notes = "SYSCALL stub — user-mode prologue can't reveal the real arg count. " &
@@ -493,8 +493,8 @@ Public Module ExportReverser
                         Dim targetRva As UInteger = 0UI
                         If TryGetInModuleCallTarget(instr, sizeOfImage, targetRva) AndAlso
                            visited.Add(targetRva) Then
-                            AppUtils.DebugLog(
-                                $"ExportReverser: recursing (depth {depth + 1}) into RVA 0x{targetRva:X} " &
+                            AppUtils.DebugLog("ExportReverser",
+                                $"recursing (depth {depth + 1}) into RVA 0x{targetRva:X} " &
                                 $"from callsite at 0x{instr.IP:X}", debugAction)
 
                             ' Snapshot caller's own signals BEFORE the merge so we
@@ -833,8 +833,8 @@ Public Module ExportReverser
                                  debugAction As Action(Of String)) As Byte()
         Dim h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
         If h = IntPtr.Zero Then
-            AppUtils.DebugLog(
-                $"ExportReverser.ReadRemote: OpenProcess failed for PID {pid} " &
+            AppUtils.DebugLog("ExportReverser",
+                $"ReadRemote: OpenProcess failed for PID {pid} " &
                 $"(err {Marshal.GetLastWin32Error()})", debugAction)
             Return Nothing
         End If
@@ -846,8 +846,8 @@ Public Module ExportReverser
                 If read < length Then ReDim Preserve buf(read - 1)
                 Return buf
             End If
-            AppUtils.DebugLog(
-                $"ExportReverser.ReadRemote: ReadProcessMemory failed at 0x{remoteAddr:X} " &
+            AppUtils.DebugLog("ExportReverser",
+                $"ReadRemote: ReadProcessMemory failed at 0x{remoteAddr:X} " &
                 $"(err {Marshal.GetLastWin32Error()})", debugAction)
             Return Nothing
         Finally

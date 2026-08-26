@@ -312,7 +312,7 @@ Public Module EtwPacketCapture
         Dim privResult = HandleEnumerator.SetPrivilegeState(
             Process.GetCurrentProcess().Id, "SeSystemProfilePrivilege", True)
         If Not String.IsNullOrEmpty(privResult) Then
-            AppUtils.DebugLog($"EtwPacketCapture: could not enable SeSystemProfilePrivilege ({privResult}); continuing anyway.", log)
+            AppUtils.DebugLog("EtwPacketCapture", $"could not enable SeSystemProfilePrivilege ({privResult}); continuing anyway.", log)
         End If
 
         ' Pre-stop any leftover kernel logger from a previous run/crash so
@@ -335,7 +335,7 @@ Public Module EtwPacketCapture
             Marshal.FreeHGlobal(s._propsPtr)
             s._propsPtr = IntPtr.Zero
             Dim msg = $"StartTrace failed for kernel logger: {ErrorText(startErr)}"
-            AppUtils.DebugLog(msg, log)
+            AppUtils.DebugLog("EtwPacketCapture", msg, log)
             Throw New Win32Exception(startErr, msg)
         End If
 
@@ -351,7 +351,7 @@ Public Module EtwPacketCapture
         }
         s._consumerThread.Start()
 
-        AppUtils.DebugLog($"EtwPacketCapture: session started (pidFilter={pidFilter}).", log)
+        AppUtils.DebugLog("EtwPacketCapture", $"session started (pidFilter={pidFilter}).", log)
         Return s
     End Function
 
@@ -385,7 +385,7 @@ Public Module EtwPacketCapture
             s._propsPtr = IntPtr.Zero
         End If
 
-        AppUtils.DebugLog($"EtwPacketCapture: session stopped. Total raw events observed by callback: {Interlocked.Read(s._rawEventCount)}.", s._log)
+        AppUtils.DebugLog("EtwPacketCapture", $"session stopped. Total raw events observed by callback: {Interlocked.Read(s._rawEventCount)}.", s._log)
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -429,20 +429,20 @@ Public Module EtwPacketCapture
             Try
                 s._consumerHandle = OpenTrace(logfile)
                 If s._consumerHandle = INVALID_PROCESSTRACE_HANDLE Then
-                    AppUtils.DebugLog($"OpenTrace failed: {ErrorText(Marshal.GetLastWin32Error())}", s._log)
+                    AppUtils.DebugLog("EtwPacketCapture", $"OpenTrace failed: {ErrorText(Marshal.GetLastWin32Error())}", s._log)
                     Return
                 End If
 
                 Dim handleArr As ULong() = {s._consumerHandle}
                 Dim rc As Integer = ProcessTrace(handleArr, 1UI, IntPtr.Zero, IntPtr.Zero)
                 If rc <> ERROR_SUCCESS AndAlso rc <> ERROR_CANCELLED Then
-                    AppUtils.DebugLog($"ProcessTrace returned {ErrorText(rc)}", s._log)
+                    AppUtils.DebugLog("EtwPacketCapture", $"ProcessTrace returned {ErrorText(rc)}", s._log)
                 End If
             Finally
                 If logfile.LoggerName <> IntPtr.Zero Then Marshal.FreeHGlobal(logfile.LoggerName)
             End Try
         Catch ex As Exception
-            AppUtils.DebugLog($"ConsumerLoop crashed: {ex.GetType().Name}: {ex.Message}", s._log)
+            AppUtils.DebugLog("EtwPacketCapture", $"ConsumerLoop crashed: {ex.GetType().Name}: {ex.Message}", s._log)
         End Try
     End Sub
 

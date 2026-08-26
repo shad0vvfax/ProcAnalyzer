@@ -249,7 +249,7 @@ Public Class BatchScanForm
                 Try
                     result = Await Task.Run(Function() MalwareScanner.ScanPeFile(path))
                 Catch ex As Exception
-                    AppUtils.Log($"Batch scan error on {path}: {ex.Message}")
+                    AppUtils.Log("BatchScan", $"error on {path}: {ex.Message}")
                 End Try
 
                 If result IsNot Nothing Then
@@ -270,7 +270,7 @@ Public Class BatchScanForm
                 _lblStatus.Text = $"Done. Scanned {processed} file(s)."
             End If
         Catch ex As Exception
-            AppUtils.Log($"Batch scan failed: {ex.Message}")
+            AppUtils.Log("BatchScan", $"failed: {ex.Message}")
             _lblStatus.Text = $"Failed: {ex.Message}"
         Finally
             _btnStart.Enabled = True

@@ -14,6 +14,18 @@ Public Module AppUtils
         _globalLogger = logger
     End Sub
 
+    ' ── Log line convention ───────────────────────────────────────────────────
+    ' Every log line SHOULD start with a "[Source] " tag identifying the feature
+    ' or module producing it (e.g. [YARA], [Compile], [PE], [ManualMap], [ETW]).
+    ' Use the Log(source, msg) / DebugLog(source, msg, callback) overloads to
+    ' get this formatting for free — do not hand-prefix "[Source] " in call
+    ' sites, and do not include a trailing space after the source name.
+    '
+    ' The single-arg overloads (Log(msg) / DebugLog(msg, callback)) remain for
+    ' backwards compatibility and for lines that are already fully formatted
+    ' (typically re-emitting text that came from another source with its own
+    ' tag, e.g. child-process stdout). Prefer the two-arg form for anything new.
+
     ' Safe global logging (UI-thread aware)
     Public Sub Log(msg As String)
 
@@ -38,12 +50,30 @@ Public Module AppUtils
         End Try
     End Sub
 
+    ' Preferred overload — prefixes msg with "[source] " so every line in the
+    ' UI log identifies which feature emitted it.
+    Public Sub Log(source As String, msg As String)
+        Log(FormatSourceLine(source, msg))
+    End Sub
+
     ' Passes a log message to the caller-supplied callback, if any.
     ' All modules that accept an Optional debugAction As Action(Of String)
     ' delegate to this instead of each having their own identical stub.
     Public Sub DebugLog(msg As String, callback As Action(Of String))
         callback?.Invoke(msg)
     End Sub
+
+    ' Preferred overload — prefixes msg with "[source] " (see Log(source, msg)).
+    Public Sub DebugLog(source As String, msg As String, callback As Action(Of String))
+        callback?.Invoke(FormatSourceLine(source, msg))
+    End Sub
+
+    ' Builds a canonical "[Source] message" line. Kept private so callers can't
+    ' drift from the format; use the Log/DebugLog overloads above instead.
+    Private Function FormatSourceLine(source As String, msg As String) As String
+        If String.IsNullOrEmpty(source) Then Return If(msg, "")
+        Return "[" & source & "] " & If(msg, "")
+    End Function
 
     ' Converts a byte array to space-separated uppercase hex (e.g. "4D 5A 90").
     ' Used by InjectDLL (disassembly display) and HexFileProvider (plain hex column).
@@ -396,7 +426,7 @@ Module TaskExtensions
     <System.Runtime.CompilerServices.Extension>
     Public Sub FireAndForget(task As Task)
         task.ContinueWith(Sub(t)
-                              AppUtils.Log($"Unhandled async error: {t.Exception?.GetBaseException().Message}")
+                              AppUtils.Log("Async", $"Unhandled error: {t.Exception?.GetBaseException().Message}")
                           End Sub, TaskContinuationOptions.OnlyOnFaulted)
     End Sub
 End Module

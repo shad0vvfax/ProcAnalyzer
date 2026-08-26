@@ -219,7 +219,7 @@ Public Module SehViewer
 
                 Dim addResult As Byte = RtlAddFunctionTable(probeRfnBuf, 1UI, PROBE_MIN_ADDRESS)
                 If addResult = 0 Then
-                    AppUtils.DebugLog("SehViewer: RtlAddFunctionTable(probe) returned FALSE.", debugAction)
+                    AppUtils.DebugLog("SEH", "RtlAddFunctionTable(probe) returned FALSE.", debugAction)
                     Return False
                 End If
 
@@ -235,7 +235,7 @@ Public Module SehViewer
                         Dim candidate As ULong = CULng(ntdllBase.ToInt64()) + symRva
                         If VerifyHeadFindsProbe(candidate, debugAction) Then
                             head = candidate
-                            AppUtils.DebugLog($"SehViewer: RtlpDynamicFunctionTable @ 0x{head:X} (via PDB)", debugAction)
+                            AppUtils.DebugLog("SEH", $"RtlpDynamicFunctionTable @ 0x{head:X} (via PDB)", debugAction)
                         End If
                     End If
 
@@ -249,13 +249,13 @@ Public Module SehViewer
                     If head = 0UL Then
                         head = ScanRtlAddFunctionTableForHead(ntdllBase, debugAction)
                         If head <> 0UL Then
-                            AppUtils.DebugLog($"SehViewer: RtlpDynamicFunctionTable @ 0x{head:X} (via pattern scan)", debugAction)
+                            AppUtils.DebugLog("SEH", $"RtlpDynamicFunctionTable @ 0x{head:X} (via pattern scan)", debugAction)
                         End If
                     End If
 
                     If head = 0UL Then
-                        AppUtils.DebugLog(
-                            "SehViewer: could not locate RtlpDynamicFunctionTable via PDB or pattern scan.", debugAction)
+                        AppUtils.DebugLog("SEH",
+                            "could not locate RtlpDynamicFunctionTable via PDB or pattern scan.", debugAction)
                         Return False
                     End If
 
@@ -289,7 +289,7 @@ Public Module SehViewer
     Private Function ScanRtlAddFunctionTableForHead(ntdllBase As IntPtr, debugAction As Action(Of String)) As ULong
         Dim fn = GetProcAddress(ntdllBase, "RtlAddFunctionTable")
         If fn = IntPtr.Zero Then
-            AppUtils.DebugLog("SehViewer scan: RtlAddFunctionTable not exported (unexpected).", debugAction)
+            AppUtils.DebugLog("SEH", "scan:RtlAddFunctionTable not exported (unexpected).", debugAction)
             Return 0UL
         End If
 
@@ -298,7 +298,7 @@ Public Module SehViewer
         Try
             Marshal.Copy(fn, code, 0, ScanLen)
         Catch ex As Exception
-            AppUtils.DebugLog($"SehViewer scan: could not copy RtlAddFunctionTable bytes: {ex.Message}", debugAction)
+            AppUtils.DebugLog("SEH", $"scan:could not copy RtlAddFunctionTable bytes: {ex.Message}", debugAction)
             Return 0UL
         End Try
 
@@ -347,7 +347,7 @@ Public Module SehViewer
 
         Dim headBytes(15) As Byte
         If Not ReadBytes(hProc, New IntPtr(CLng(headVa)), headBytes) Then
-            AppUtils.DebugLog($"SehViewer: read of list head at 0x{headVa:X} failed.", debugAction)
+            AppUtils.DebugLog("SEH", $"read of list head at 0x{headVa:X} failed.", debugAction)
             Return
         End If
         Dim firstFlink As ULong = BitConverter.ToUInt64(headBytes, 0)
@@ -358,7 +358,7 @@ Public Module SehViewer
         Dim entryBuf(DFT_SIZE - 1) As Byte
         While node <> 0UL AndAlso node <> headVa AndAlso idx < MaxNodes
             If Not ReadBytes(hProc, New IntPtr(CLng(node)), entryBuf) Then
-                AppUtils.DebugLog($"SehViewer: read of node 0x{node:X} failed; aborting walk.", debugAction)
+                AppUtils.DebugLog("SEH", $"read of node 0x{node:X} failed; aborting walk.", debugAction)
                 Return
             End If
 
@@ -370,7 +370,7 @@ Public Module SehViewer
             ' Layout will notice the probe didn't match and abort; during
             ' cross-process walk we skip the bad row and keep going.
             If maxAddr < minAddr Then
-                AppUtils.DebugLog($"SehViewer: skipping node 0x{node:X} — Max < Min (likely layout drift).", debugAction)
+                AppUtils.DebugLog("SEH", $"skipping node 0x{node:X} — Max < Min (likely layout drift).", debugAction)
             Else
                 out.Add(New SehTableEntry With {
                     .Index = idx,
@@ -390,7 +390,7 @@ Public Module SehViewer
         End While
 
         If idx = MaxNodes Then
-            AppUtils.DebugLog($"SehViewer: walk truncated at {MaxNodes} nodes.", debugAction)
+            AppUtils.DebugLog("SEH", $"walk truncated at {MaxNodes} nodes.", debugAction)
         End If
     End Sub
 

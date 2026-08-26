@@ -264,7 +264,7 @@ Public Class SyscallViewerForm
             End If
         Catch ex As Exception
             SetStatus($"Scan failed: {ex.Message}", Drawing.Color.Firebrick)
-            AppUtils.Log($"SyscallViewer scan error: {ex}")
+            AppUtils.Log("Syscall", $"scan error: {ex}")
         Finally
             BtnRescan.Enabled = True
             Me.Cursor = Cursors.Default
@@ -456,7 +456,7 @@ Public Class SyscallViewerForm
             Dim startVa As ULong = If(source = "live" AndAlso entry.RemoteVa <> 0UL, entry.RemoteVa, CULng(entry.Rva))
             Dim instrs = PeInspector.DisassembleBytes(bytes, startVa, bitness, 0, 32)
             If instrs Is Nothing OrElse instrs.Count = 0 Then
-                AppUtils.Log($"SyscallViewer: no instructions decoded for {entry.Name}.")
+                AppUtils.Log("Syscall", $"no instructions decoded for {entry.Name}.")
                 Return
             End If
 
@@ -480,7 +480,7 @@ Public Class SyscallViewerForm
                 _disasmForm.BringToFront()
             End If
         Catch ex As Exception
-            AppUtils.Log($"SyscallViewer disassemble error: {ex.Message}")
+            AppUtils.Log("Syscall", $"disassemble error: {ex.Message}")
         End Try
     End Sub
 
@@ -678,18 +678,18 @@ Public Class SyscallViewerForm
                     Next
                     Dim gadgetNote = If(gadgetRva >= 0, $"; NTDLL_SYSCALL_GADGET_RVA=0x{gadgetRva:X8}", "; no gadget found")
                     SetStatus($"Wrote {written} SSN #define(s) to {IO.Path.GetFileName(dlg.FileName)}{gadgetNote}", Drawing.Color.ForestGreen)
-                    AppUtils.Log($"Exported SSN header: {dlg.FileName} ({written} defines{gadgetNote})")
+                    AppUtils.Log("Syscall", $"Exported SSN header: {dlg.FileName} ({written} defines{gadgetNote})")
                 End Using
             Catch ex As Exception
                 SetStatus($"Export failed: {ex.Message}", Drawing.Color.Firebrick)
-                AppUtils.Log($"SSN header export error: {ex}")
+                AppUtils.Log("Syscall", $"SSN header export error: {ex}")
             End Try
         End Using
     End Sub
 
     Private Sub CtxSearchGrid(sender As Object, e As EventArgs)
         Dim sRet As String = AppUtils.FindInDgv(DgvSyscalls)
-        If Not String.IsNullOrEmpty(sRet) Then AppUtils.Log(sRet)
+        If Not String.IsNullOrEmpty(sRet) Then AppUtils.Log("Syscall", sRet)
     End Sub
 
     Private Sub CtxExportGrid(sender As Object, e As EventArgs)
@@ -705,9 +705,9 @@ Public Class SyscallViewerForm
 
         Dim ok = AppUtils.ExportDgvToJsonFile(filepicker.FileName, DgvSyscalls, Me.Text)
         If ok Then
-            AppUtils.Log($"Exported syscall grid to {filepicker.FileName}")
+            AppUtils.Log("Syscall", $"Exported syscall grid to {filepicker.FileName}")
         Else
-            AppUtils.Log($"Failed to export syscall grid to {filepicker.FileName}")
+            AppUtils.Log("Syscall", $"Failed to export syscall grid to {filepicker.FileName}")
         End If
     End Sub
 

@@ -355,7 +355,7 @@ Public Class DecompilerForm
             ContinueWith(Sub(t)
                              Dim r = t.Result
                              If r.Error IsNot Nothing Then
-                                 AppUtils.Log($"Decompiler: failed to load {path}: {r.Error.Message}")
+                                 AppUtils.Log("Decompiler", $"failed to load {path}: {r.Error.Message}")
                                  _tsStatus.Text = $"Load failed: {r.Error.Message}"
                                  MessageBox.Show(Me,
                                      $"Failed to load assembly:{Environment.NewLine}{r.Error.Message}",
@@ -663,7 +663,7 @@ Public Class DecompilerForm
                                              Try
                                                  File.WriteAllText(sfd.FileName, result.Replace(vbTab, IndentSpaces))
                                                  _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  saved {mb:F1} MB to {IO.Path.GetFileName(sfd.FileName)}"
-                                                 AppUtils.Log($"Decompiler: saved whole module ({result.Length:N0} chars) to {sfd.FileName}")
+                                                 AppUtils.Log("Decompiler", $"saved whole module ({result.Length:N0} chars) to {sfd.FileName}")
                                              Catch ex As Exception
                                                  MessageBox.Show(Me, $"Save failed:{Environment.NewLine}{ex.Message}",
                                                      "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Error)
@@ -779,7 +779,7 @@ Public Class DecompilerForm
             If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
             Try
                 File.WriteAllText(sfd.FileName, _txt.Text)
-                AppUtils.Log($"Decompiler: saved {_txt.TextLength} chars to {sfd.FileName}")
+                AppUtils.Log("Decompiler", $"saved {_txt.TextLength} chars to {sfd.FileName}")
             Catch ex As Exception
                 MessageBox.Show(Me, $"Save failed:{Environment.NewLine}{ex.Message}",
                                 "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Error)
@@ -803,7 +803,7 @@ Public Class DecompilerForm
             Clipboard.SetText(payload.TypeName.ReflectionName)
             _tsStatus.Text = $"Copied: {payload.TypeName.ReflectionName}"
         Catch ex As Exception
-            AppUtils.Log($"Decompiler: clipboard write failed — {ex.Message}")
+            AppUtils.Log("Decompiler", $"clipboard write failed — {ex.Message}")
         End Try
     End Sub
 
@@ -836,7 +836,7 @@ Public Class DecompilerForm
                                           End Function)
                 File.WriteAllText(sfd.FileName, text.Replace(vbTab, IndentSpaces))
                 _tsStatus.Text = $"Saved {name.ReflectionName} → {IO.Path.GetFileName(sfd.FileName)}"
-                AppUtils.Log($"Decompiler: saved type {name.ReflectionName} to {sfd.FileName}")
+                AppUtils.Log("Decompiler", $"saved type {name.ReflectionName} to {sfd.FileName}")
             Catch ex As Exception
                 MessageBox.Show(Me, $"Save failed:{Environment.NewLine}{ex.Message}",
                                 "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Error)
@@ -943,7 +943,7 @@ Public Class DecompilerForm
             Dim report = Await Task.Run(Function() ExtractManagedResources(rootDir))
             SetPaneText(report)
             _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  <extracted to {rootDir}>"
-            AppUtils.Log($"Decompiler: extracted managed resources to {rootDir}")
+            AppUtils.Log("Decompiler", $"extracted managed resources to {rootDir}")
         Catch ex As Exception
             MessageBox.Show(Me, $"Extraction failed:{Environment.NewLine}{ex.Message}",
                             "Extract Resources", MessageBoxButtons.OK, MessageBoxIcon.Error)

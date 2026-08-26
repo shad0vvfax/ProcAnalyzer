@@ -204,7 +204,7 @@ Public Class DisplayForm
                     Return If(proc.MainModule?.FileName, "")
                 End Using
             Catch ex As Exception
-                AppUtils.Log($"Could not get executable path for PID {CurrentProcessId}: {ex.Message}")
+                AppUtils.Log("Display", $"Could not get executable path for PID {CurrentProcessId}: {ex.Message}")
             End Try
         End If
         Return ""
@@ -665,7 +665,7 @@ Public Class DisplayForm
 
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
-            AppUtils.Log("No valid PE file currently loaded.")
+            AppUtils.Log("PE", "No valid PE file currently loaded.")
             Return
         End If
         Dim fileInfo = HandleEnumerator.GetFileAccessInfo(path)
@@ -679,7 +679,7 @@ Public Class DisplayForm
             Next
             ShowValuePreviewPopup($"File Access Info — {fileInfo.FilePath}", faResults)
         Else
-            AppUtils.Log($"[-] GetFileAccessInfo failed: {fileInfo.ErrorMessage}")
+            AppUtils.Log("AccessInfo", $"GetFileAccessInfo failed: {fileInfo.ErrorMessage}")
         End If
     End Sub
 
@@ -691,7 +691,7 @@ Public Class DisplayForm
     Private Sub ViewStrings(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("No valid PE file available for string extraction.")
+            AppUtils.Log("Strings", "No valid PE file available for string extraction.")
             Return
         End If
         Me.Cursor = Cursors.WaitCursor
@@ -702,18 +702,18 @@ Public Class DisplayForm
             Me.Cursor = Cursors.Default
         End Try
         If pe Is Nothing OrElse Not pe.IsValidPe Then
-            AppUtils.Log("Could not parse PE file for string extraction.")
+            AppUtils.Log("Strings", "Could not parse PE file for string extraction.")
             Return
         End If
         Dim result = PeInspector.ExtractStrings(pe:=pe, minLength:=4, debugAction:=AddressOf AppUtils.Log)
 
         If Not result.Success Then
-            AppUtils.Log("Failed to extract strings: " & result.ErrorMessage)
+            AppUtils.Log("Strings", "Failed to extract: " & result.ErrorMessage)
             Return
         End If
 
         If result.Truncated Then
-            AppUtils.Log($"ViewStrings: stopped at {result.Strings.Count} string(s) — the file contains more than that; results are partial.")
+            AppUtils.Log("Strings", $"ViewStrings: stopped at {result.Strings.Count} string(s) — the file contains more than that; results are partial.")
         End If
 
         Dim dpiScale As Single = Me.DeviceDpi / 96.0!
@@ -905,9 +905,9 @@ Public Class DisplayForm
                                             Dim bRet = AppUtils.ExportDgvToJsonFile(filepicker.FileName, dgv, Me.Text)
                                             dlg.Cursor = Cursors.Default
                                             If bRet Then
-                                                AppUtils.Log($"Exported {dgv.RowCount} string(s) to {filepicker.FileName}")
+                                                AppUtils.Log("Strings", $"Exported {dgv.RowCount} string(s) to {filepicker.FileName}")
                                             Else
-                                                AppUtils.Log($"Failed to export strings to {filepicker.FileName}")
+                                                AppUtils.Log("Strings", $"Failed to export to {filepicker.FileName}")
                                                 MessageBox.Show(dlg, "Failed to export strings — see the log for details.",
                                                                  "Export Failed", MessageBoxButtons.OK, MessageBoxIcon.Error)
                                             End If
@@ -960,7 +960,7 @@ Public Class DisplayForm
     Private Async Sub MenuAction_ScanForMalware(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("No valid file path for malware scan.")
+            AppUtils.Log("MalwareScanner", "No valid file path for malware scan.")
             Return
         End If
         Await ProcessActions.ScanMalwareAtPath(path, Me, _log, CurrentProcessId)
@@ -973,7 +973,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
         If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
-            AppUtils.Log("No valid module path in selected row.")
+            AppUtils.Log("Display", "No valid module path in selected row.")
             Return
         End If
         ProcessActions.ShowApiHashResolver(Me, modulePath, "", CurrentProcessId)
@@ -986,7 +986,7 @@ Public Class DisplayForm
     Private Async Sub ViewPeChartsFromPe(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("Invalid PE file.")
+            AppUtils.Log("PE", "Invalid PE file.")
             Return
         End If
 
@@ -996,14 +996,14 @@ Public Class DisplayForm
         Try
             Await Task.Run(Sub() pe = GetOrParsePe(path))
         Catch ex As Exception
-            AppUtils.Log($"Failed to parse PE for charting: {ex.Message}")
+            AppUtils.Log("PeCharts", $"Failed to parse PE: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
         End Try
 
         If pe Is Nothing OrElse Not pe.IsValidPe Then
-            AppUtils.Log("Could not parse PE file for charting.")
+            AppUtils.Log("PeCharts", "Could not parse PE file.")
             Return
         End If
 
@@ -1014,7 +1014,7 @@ Public Class DisplayForm
             }
             chartsForm.Show()
         Catch ex As Exception
-            AppUtils.Log($"Failed to open the charts window: {ex.Message}")
+            AppUtils.Log("PeCharts", $"Failed to open the charts window: {ex.Message}")
         End Try
     End Sub
 
@@ -1041,14 +1041,14 @@ Public Class DisplayForm
                 Dim result = XExeAndXDll.EjectDll(CurrentProcessId, modulePath, debugAction:=_log)
 
                 If result.Succeeded Then
-                    AppUtils.Log($"Successfully ejected {modulePath} from PID {CurrentProcessId}.")
+                    AppUtils.Log("Eject", $"Successfully ejected {modulePath} from PID {CurrentProcessId}.")
                     Dgv2.Rows.Remove(Dgv2.CurrentRow)
                 Else
-                    AppUtils.Log($"Failed to eject {modulePath} from PID {CurrentProcessId}. {result.Message}")
+                    AppUtils.Log("Eject", $"Failed to eject {modulePath} from PID {CurrentProcessId}. {result.Message}")
                 End If
 
             Case DialogResult.No
-                AppUtils.Log("DLL ejection cancelled by user.")
+                AppUtils.Log("Eject", "DLL ejection cancelled by user.")
                 Return
 
         End Select
@@ -1057,7 +1057,7 @@ Public Class DisplayForm
     Private Sub EjectManualMappedFromDgv(mi As HandleEnumerator.ModuleInfo)
         Dim baseHex As String = mi.BaseAddress
         If String.IsNullOrEmpty(baseHex) Then
-            AppUtils.Log("Manual-map eject: row has no BaseAddress.")
+            AppUtils.Log("Eject", "Manual-map eject: row has no BaseAddress.")
             Return
         End If
 
@@ -1065,7 +1065,7 @@ Public Class DisplayForm
         If Not Long.TryParse(baseHex.TrimStart("0"c).TrimStart("x"c, "X"c),
                               Globalization.NumberStyles.HexNumber,
                               Globalization.CultureInfo.InvariantCulture, baseVal) Then
-            AppUtils.Log($"Manual-map eject: could not parse base '{baseHex}'.")
+            AppUtils.Log("Eject", $"Manual-map eject: could not parse base '{baseHex}'.")
             Return
         End If
 
@@ -1078,18 +1078,18 @@ Public Class DisplayForm
 
         If MessageBox.Show(Me, prompt, "Confirm Manual-Map Ejection",
                            MessageBoxButtons.YesNo, MessageBoxIcon.Warning) <> DialogResult.Yes Then
-            AppUtils.Log("Manual-map ejection cancelled by user.")
+            AppUtils.Log("Eject", "Manual-map ejection cancelled by user.")
             Return
         End If
 
         Dim result = XExeAndXDll.EjectDllManualMap(CurrentProcessId, New IntPtr(baseVal),
                                                     debugAction:=_log)
         If result.Succeeded Then
-            AppUtils.Log($"Successfully ejected manual-mapped '{displayName}' at 0x{baseVal:X} " &
+            AppUtils.Log("Eject", $"Successfully ejected manual-mapped '{displayName}' at 0x{baseVal:X} " &
                          $"from PID {CurrentProcessId}.")
             Dgv2.Rows.Remove(Dgv2.CurrentRow)
         Else
-            AppUtils.Log($"Failed to eject manual-mapped '{displayName}' at 0x{baseVal:X} " &
+            AppUtils.Log("Eject", $"Failed to eject manual-mapped '{displayName}' at 0x{baseVal:X} " &
                          $"from PID {CurrentProcessId}. {result.Message}")
         End If
     End Sub
@@ -1098,7 +1098,7 @@ Public Class DisplayForm
     Public Sub MenuAction_ViewAsHex(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) Then
-            AppUtils.Log("No file path available for hex view.")
+            AppUtils.Log("HexEditor", "No file path available for hex view.")
             Return
         End If
         Dim f As New HexEditorForm With {
@@ -1116,7 +1116,7 @@ Public Class DisplayForm
     Private Sub ExtractOverlayFromPe(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("Extract Overlay: no valid PE file selected.")
+            AppUtils.Log("PE", "Extract Overlay: no valid PE file selected.")
             Return
         End If
 
@@ -1130,7 +1130,7 @@ Public Class DisplayForm
 
         If pe Is Nothing OrElse Not pe.IsValidPe OrElse
            pe.Overlay Is Nothing OrElse Not pe.Overlay.HasOverlay Then
-            AppUtils.Log("Extract Overlay: selected PE has no overlay.")
+            AppUtils.Log("PE", "Extract Overlay: selected PE has no overlay.")
             Return
         End If
 
@@ -1148,9 +1148,9 @@ Public Class DisplayForm
             Dim res = PeInspector.ExtractOverlayToFile(pe, sfd.FileName, AddressOf AppUtils.Log)
             Me.Cursor = Cursors.Default
             If res.Success Then
-                AppUtils.Log($"Extracted {res.BytesWritten} overlay byte(s) from {path} → {sfd.FileName}")
+                AppUtils.Log("PE", $"Extracted {res.BytesWritten} overlay byte(s) from {path} → {sfd.FileName}")
             Else
-                AppUtils.Log($"Overlay extraction failed for {sfd.FileName} — see prior log entry for cause.")
+                AppUtils.Log("PE", $"Overlay extraction failed for {sfd.FileName} — see prior log entry for cause.")
             End If
         End Using
     End Sub
@@ -1173,7 +1173,7 @@ Public Class DisplayForm
         Dim baseAddr As Long
         If Not Long.TryParse(baseStr, NumberStyles.HexNumber,
                              CultureInfo.InvariantCulture, baseAddr) Then
-            AppUtils.Log($"[-] Could not parse base address: {Dgv2.CurrentRow.Cells(0).Value}")
+            AppUtils.Log("Memory", $"Could not parse base address: {Dgv2.CurrentRow.Cells(0).Value}")
             Return
         End If
 
@@ -1189,7 +1189,7 @@ Public Class DisplayForm
         If Not Long.TryParse(sizeHex, NumberStyles.HexNumber,
                              CultureInfo.InvariantCulture, regionSize) OrElse
            regionSize <= 0 Then
-            AppUtils.Log($"[-] Could not parse region size: {Dgv2.CurrentRow.Cells(1).Value}")
+            AppUtils.Log("Memory", $"Could not parse region size: {Dgv2.CurrentRow.Cells(1).Value}")
             Return
         End If
 
@@ -1197,10 +1197,10 @@ Public Class DisplayForm
         Const MaxReadBytes As Long = 256 * 1024 * 1024L
         Dim readLen As Long = Math.Min(regionSize, MaxReadBytes)
         If regionSize > MaxReadBytes Then
-            AppUtils.Log($"[!] Region is {regionSize \ (1024 * 1024)} MB — capping read to 256 MB.")
+            AppUtils.Log("Memory", $"Region is {regionSize \ (1024 * 1024)} MB — capping read to 256 MB.")
         End If
 
-        AppUtils.Log($"[*] Reading {readLen} bytes from 0x{baseAddr:X16} in PID {CurrentProcessId}…")
+        AppUtils.Log("Memory", $"Reading {readLen} bytes from 0x{baseAddr:X16} in PID {CurrentProcessId}…")
         Me.Cursor = Cursors.WaitCursor
 
         Dim bytes As Byte() = Nothing
@@ -1210,18 +1210,18 @@ Public Class DisplayForm
                                            CurrentProcessId, New IntPtr(baseAddr), CInt(readLen))
                                    End Function)
         Catch ex As Exception
-            AppUtils.Log($"[-] Failed to read memory region: {ex.Message}")
+            AppUtils.Log("Memory", $"Failed to read memory region: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
         End Try
 
         If bytes Is Nothing OrElse bytes.Length = 0 Then
-            AppUtils.Log("[-] No bytes returned — region may no longer be readable.")
+            AppUtils.Log("Memory", "No bytes returned — region may no longer be readable.")
             Return
         End If
 
-        AppUtils.Log($"[+] Read {bytes.Length} bytes. Opening hex editor…")
+        AppUtils.Log("Memory", $"Read {bytes.Length} bytes. Opening hex editor…")
 
         ' ── Open (or reuse) Form4, load raw bytes ────────────────────────────
         Dim title As String = $"PID {CurrentProcessId}  @  0x{baseAddr:X16}"
@@ -1248,24 +1248,24 @@ Public Class DisplayForm
         Dim blockAddr As Long
         If Not Long.TryParse(addrStr, NumberStyles.HexNumber,
                              CultureInfo.InvariantCulture, blockAddr) Then
-            AppUtils.Log($"[-] Could not parse heap block address: {Dgv2.CurrentRow.Cells(1).Value}")
+            AppUtils.Log("Heap", $"Could not parse heap block address: {Dgv2.CurrentRow.Cells(1).Value}")
             Return
         End If
 
         Dim blockSize As Long
         If Not Long.TryParse(sizeStr, NumberStyles.None,
                              CultureInfo.InvariantCulture, blockSize) OrElse blockSize <= 0 Then
-            AppUtils.Log($"[-] Could not parse heap block size: {Dgv2.CurrentRow.Cells(2).Value}")
+            AppUtils.Log("Heap", $"Could not parse heap block size: {Dgv2.CurrentRow.Cells(2).Value}")
             Return
         End If
 
         Const MaxReadBytes As Long = 256 * 1024 * 1024L
         Dim readLen As Long = Math.Min(blockSize, MaxReadBytes)
         If blockSize > MaxReadBytes Then
-            AppUtils.Log($"[!] Block is {blockSize \ (1024 * 1024)} MB — capping read to 256 MB.")
+            AppUtils.Log("Heap", $"Block is {blockSize \ (1024 * 1024)} MB — capping read to 256 MB.")
         End If
 
-        AppUtils.Log($"[*] Reading {readLen} bytes from heap block 0x{blockAddr:X16} in PID {CurrentProcessId}…")
+        AppUtils.Log("Heap", $"Reading {readLen} bytes from heap block 0x{blockAddr:X16} in PID {CurrentProcessId}…")
         Me.Cursor = Cursors.WaitCursor
 
         Dim bytes As Byte() = Nothing
@@ -1275,18 +1275,18 @@ Public Class DisplayForm
                                            CurrentProcessId, New IntPtr(blockAddr), CInt(readLen))
                                    End Function)
         Catch ex As Exception
-            AppUtils.Log($"[-] Failed to read heap block: {ex.Message}")
+            AppUtils.Log("Heap", $"Failed to read heap block: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
         End Try
 
         If bytes Is Nothing OrElse bytes.Length = 0 Then
-            AppUtils.Log("[-] No bytes returned — block may have been freed.")
+            AppUtils.Log("Heap", "No bytes returned — block may have been freed.")
             Return
         End If
 
-        AppUtils.Log($"[+] Read {bytes.Length} bytes. Opening hex editor…")
+        AppUtils.Log("Memory", $"Read {bytes.Length} bytes. Opening hex editor…")
 
         Dim title As String = $"PID {CurrentProcessId}  heap  @  0x{blockAddr:X16}"
         Dim f As New HexEditorForm With {
@@ -1342,15 +1342,15 @@ Public Class DisplayForm
             End Try
 
             Me.Cursor = Cursors.Default
-            AppUtils.Log($"Found {modules.Count} modules for PID {pid}")
+            AppUtils.Log("Modules", $"Found {modules.Count} modules for PID {pid}")
 
         Catch ex As ArgumentException
             Me.Cursor = Cursors.Default
-            AppUtils.Log($"Process {pid} no longer exists.")
+            AppUtils.Log("Display", $"Process {pid} no longer exists.")
 
         Catch ex As Exception
             Me.Cursor = Cursors.Default
-            AppUtils.Log($"ERROR in ShowProcModules for PID {pid}: {ex.GetType.Name}: {ex.Message}")
+            AppUtils.Log("Modules", $"ERROR in ShowProcModules for PID {pid}: {ex.GetType.Name}: {ex.Message}")
 
         Finally
             Me.Cursor = Cursors.Default
@@ -1395,7 +1395,7 @@ Public Class DisplayForm
                                                                    End Function)
 
             If handleList.Count = 0 Then
-                AppUtils.Log($"No handles found for PID {pid}. Try running as Administrator.")
+                AppUtils.Log("Handles", $"No handles found for PID {pid}. Try running as Administrator.")
             Else
                 Dim rowList As New List(Of DataGridViewRow)
 
@@ -1423,11 +1423,11 @@ Public Class DisplayForm
                     End Try
                 End If
 
-                AppUtils.Log($"Found {handleList.Count} handles for PID {pid}")
+                AppUtils.Log("Handles", $"Found {handleList.Count} handles for PID {pid}")
             End If
 
         Catch ex As Exception
-            AppUtils.Log($"Error enumerating handles for PID {pid}: {ex.GetType.Name}: {ex.Message}")
+            AppUtils.Log("Handles", $"Error enumerating handles for PID {pid}: {ex.GetType.Name}: {ex.Message}")
 
         Finally
             Me.Cursor = Cursors.Default
@@ -1438,7 +1438,7 @@ Public Class DisplayForm
     Private Async Sub MenuAction_DisassembleDotText(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) Then
-            AppUtils.Log("No file path available to disassemble.")
+            AppUtils.Log("Disassemble", "No file path available to disassemble.")
             Return
         End If
         Await DisassembleDotText(path)
@@ -1461,7 +1461,7 @@ Public Class DisplayForm
 
     Private Async Sub DisassembleFunction(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then
-            AppUtils.Log("No function row is selected.")
+            AppUtils.Log("Disassemble", "No function row is selected.")
             Return
         End If
 
@@ -1475,7 +1475,7 @@ Public Class DisplayForm
 
         Dim modulePath As String = CurrentModulePath
         If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
-            AppUtils.Log("No valid module path set.")
+            AppUtils.Log("Disassemble", "No valid module path set.")
             Return
         End If
 
@@ -1493,7 +1493,7 @@ Public Class DisplayForm
                                   Globalization.NumberStyles.HexNumber,
                                   Globalization.CultureInfo.InvariantCulture,
                                   funcRva) Then
-                AppUtils.Log($"Could not parse RVA: {rvaStr}")
+                AppUtils.Log("Disassemble", $"Could not parse RVA: {rvaStr}")
                 Return
             End If
 
@@ -1521,7 +1521,7 @@ Public Class DisplayForm
                            End Sub)
 
         Catch ex As Exception
-            AppUtils.Log($"DisassembleFunction: {ex.Message}")
+            AppUtils.Log("Disassemble", $"DisassembleFunction: {ex.Message}")
             Return
 
         Finally
@@ -1569,7 +1569,7 @@ Public Class DisplayForm
     Private Async Sub ExResourcesFromPe(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("Invalid PE file.")
+            AppUtils.Log("PE", "Invalid PE file.")
             Return
         End If
 
@@ -1591,16 +1591,16 @@ Public Class DisplayForm
                                    fileCount = PeInspector.ExtractResourcesAdvanced(pe, selectedPath, _log)
                                End Sub)
             Catch ex As Exception
-                AppUtils.Log($"Resource extraction failed: {ex.Message}")
+                AppUtils.Log("Resources", $"extraction failed: {ex.Message}")
                 Return
             Finally
                 Me.Cursor = Cursors.Default
             End Try
 
             If fileCount = 0 Then
-                AppUtils.Log("No resources found to extract.")
+                AppUtils.Log("Resources", "No resources found to extract.")
             Else
-                AppUtils.Log($"Exported {fileCount} file(s) to {selectedPath}")
+                AppUtils.Log("Resources", $"Exported {fileCount} file(s) to {selectedPath}")
             End If
         End Using
     End Sub
@@ -1611,7 +1611,7 @@ Public Class DisplayForm
         Dim filePath As String = Dgv2.CurrentRow.Cells(1).Value?.ToString()
 
         If String.IsNullOrWhiteSpace(filePath) Then
-            AppUtils.Log("No file path in selected row.")
+            AppUtils.Log("Display", "No file path in selected row.")
             Return
         End If
 
@@ -1621,7 +1621,7 @@ Public Class DisplayForm
     Public Async Function ViewPeInfo(filePath As String, Optional procId As Integer = 0) As Task
 
         If Not File.Exists(filePath) Then
-            AppUtils.Log($"File not found: {filePath}")
+            AppUtils.Log("Display", $"File not found: {filePath}")
             Return
         End If
 
@@ -1669,7 +1669,7 @@ Public Class DisplayForm
                                pe.AppendRows(rows, "PE")
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log($"Error occurred while viewing PE info: {ex.Message}")
+            AppUtils.Log("PE", $"Error occurred while viewing PE info: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
@@ -1696,7 +1696,7 @@ Public Class DisplayForm
 
     Private Function VerifyProcExists(pid As Integer) As Boolean
         If pid <= 0 Then
-            AppUtils.Log("No process selected.")
+            AppUtils.Log("Display", "No process selected.")
             Return False
         End If
         Try
@@ -1704,7 +1704,7 @@ Public Class DisplayForm
                 Return True
             End Using
         Catch
-            AppUtils.Log($"Process {pid} no longer exists")
+            AppUtils.Log("Display", $"Process {pid} no longer exists")
             Return False
         End Try
     End Function
@@ -1769,14 +1769,14 @@ Public Class DisplayForm
                                    maxBytesPerRegion:=Math.Max(memPrevSize, 64))
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log($"Error reading memory regions for PID {procId}: {ex.Message}")
+            AppUtils.Log("Memory", $"Error reading memory regions for PID {procId}: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
         End Try
 
         If regions Is Nothing OrElse regions.Count = 0 Then
-            AppUtils.Log($"No readable memory regions found for PID {procId}.")
+            AppUtils.Log("Memory", $"No readable memory regions found for PID {procId}.")
             Return
         End If
 
@@ -1838,7 +1838,7 @@ Public Class DisplayForm
             Me.Dgv2.ResumeLayout()
         End Try
 
-        AppUtils.Log($"Loaded {rowList.Count} readable memory regions for PID {procId}.")
+        AppUtils.Log("Memory", $"Loaded {rowList.Count} readable memory regions for PID {procId}.")
     End Function
 
     Private Sub SummarizeResourceNode(node As Object,
@@ -2007,7 +2007,7 @@ Public Class DisplayForm
         Try
             Dim s = Dgv2.CurrentRow?.Cells(0)?.Value?.ToString()
             If String.IsNullOrWhiteSpace(s) Then
-                AppUtils.Log("[-] No handle value selected.")
+                AppUtils.Log("Handles", "No handle value selected.")
                 Return
             End If
 
@@ -2016,7 +2016,7 @@ Public Class DisplayForm
 
             Dim hVal As Long
             If Not Long.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, hVal) Then
-                AppUtils.Log($"[-] Not valid hex: {s}")
+                AppUtils.Log("Handles", $"Not valid hex: {s}")
                 Return
             End If
 
@@ -2027,16 +2027,16 @@ Public Class DisplayForm
                                                               typeName, handleName, _log)
             If r.Succeeded Then
                 Dim nameSuffix As String = If(String.IsNullOrEmpty(handleName), "", $" [{handleName}]")
-                AppUtils.Log(
-                    $"[+] Duplicated PID {CurrentProcessId} handle 0x{hVal:X} " &
+                AppUtils.Log("Duplicate",
+                    $"Duplicated PID {CurrentProcessId} handle 0x{hVal:X} " &
                     $"(Type={typeName}{nameSuffix}) → local handle 0x{r.LocalHandle.ToInt64():X}. " &
                     "Held for this session (HandleEnumerator._stolenHandles).")
             Else
-                AppUtils.Log($"[-] Handle duplicate failed: {r.Message}")
+                AppUtils.Log("Duplicate", $"Handle duplicate failed: {r.Message}")
             End If
 
         Catch ex As Exception
-            _log($"[!] Unexpected error in DuplicateHandleFromDgv: {ex.Message}")
+            AppUtils.Log("Duplicate", $"Unexpected error in DuplicateHandleFromDgv: {ex.Message}")
         End Try
     End Sub
 
@@ -2052,7 +2052,7 @@ Public Class DisplayForm
         Try
             Dim s = Dgv2.CurrentRow?.Cells(0)?.Value?.ToString()
             If String.IsNullOrWhiteSpace(s) Then
-                AppUtils.Log("[-] No handle value selected.")
+                AppUtils.Log("Handles", "No handle value selected.")
                 Return
             End If
 
@@ -2061,12 +2061,12 @@ Public Class DisplayForm
 
             Dim hVal As Long
             If Not Long.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, hVal) Then
-                AppUtils.Log($"[-] Not valid hex: {s}")
+                AppUtils.Log("Handles", $"Not valid hex: {s}")
                 Return
             End If
 
             If hVal = 0 OrElse hVal = -1 Then
-                AppUtils.Log($"[-] Refusing to steal pseudo/invalid handle: 0x{hVal:X}")
+                AppUtils.Log("Steal", $"Refusing to steal pseudo/invalid handle: 0x{hVal:X}")
                 Return
             End If
 
@@ -2092,19 +2092,19 @@ Public Class DisplayForm
                                                           typeName, handleName, _log)
             If r.Succeeded Then
                 Dim nameSuffix As String = If(String.IsNullOrEmpty(handleName), "", $" [{handleName}]")
-                AppUtils.Log(
-                    $"[+] Stole PID {CurrentProcessId} handle 0x{hVal:X} " &
+                AppUtils.Log("Steal",
+                    $"Stole PID {CurrentProcessId} handle 0x{hVal:X} " &
                     $"(Type={typeName}{nameSuffix}) → local handle 0x{r.LocalHandle.ToInt64():X}. " &
                     "Source no longer holds this handle.")
                 ' Drop the row from the grid — the source no longer has it,
                 ' so leaving it here would misrepresent live state.
                 If Dgv2.CurrentRow IsNot Nothing Then Dgv2.Rows.Remove(Dgv2.CurrentRow)
             Else
-                AppUtils.Log($"[-] Steal failed: {r.Message}")
+                AppUtils.Log("Steal", $"failed: {r.Message}")
             End If
 
         Catch ex As Exception
-            _log($"[!] Unexpected error in StealHandleFromDgv: {ex.Message}")
+            AppUtils.Log("Steal", $"Unexpected error in StealHandleFromDgv: {ex.Message}")
         End Try
     End Sub
 
@@ -2115,7 +2115,7 @@ Public Class DisplayForm
             Dim s = Dgv2.CurrentRow?.Cells(0)?.Value?.ToString()
 
             If String.IsNullOrWhiteSpace(s) Then
-                AppUtils.Log("[-] No handle value selected.")
+                AppUtils.Log("Handles", "No handle value selected.")
                 Return
             End If
 
@@ -2124,14 +2124,14 @@ Public Class DisplayForm
 
             Dim hVal As Long
             If Not Long.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, hVal) Then
-                AppUtils.Log($"[-] Not valid hex: {s}")
+                AppUtils.Log("Handles", $"Not valid hex: {s}")
                 Return
             End If
 
             ' 0 is always invalid; -1 (0xFFFFFFFFFFFFFFFF) matches Windows pseudo-handle
             ' INVALID_HANDLE_VALUE as a signed 64-bit value, so reject it too.
             If hVal = 0 OrElse hVal = -1 Then
-                AppUtils.Log($"[-] Refusing to close pseudo/invalid handle: 0x{hVal:X}")
+                AppUtils.Log("Handles", $"Refusing to close pseudo/invalid handle: 0x{hVal:X}")
                 Return
             End If
 
@@ -2158,7 +2158,7 @@ Public Class DisplayForm
             End If
 
         Catch ex As Exception
-            _log($"[!] Unexpected error in CloseAHandle: {ex.Message}")
+            AppUtils.Log("Handles", $"Unexpected error in CloseAHandle: {ex.Message}")
         End Try
     End Sub
 
@@ -2177,7 +2177,7 @@ Public Class DisplayForm
 
             Dim mask As UInteger
             If Not UInteger.TryParse(hexDigits, NumberStyles.HexNumber, CultureInfo.InvariantCulture, mask) Then
-                AppUtils.Log($"[-] Could not parse access mask: '{accessText}'")
+                AppUtils.Log("Handles", $"Could not parse access mask: '{accessText}'")
                 Return
             End If
 
@@ -2209,7 +2209,7 @@ Public Class DisplayForm
             ShowValuePreviewPopup($"Access Flags — {handleText}", sb.ToString())
 
         Catch ex As Exception
-            _log($"[!] Unexpected error in DecodeAccessFlagsFromDgv: {ex.Message}")
+            AppUtils.Log("Handles", $"Unexpected error in DecodeAccessFlagsFromDgv: {ex.Message}")
         End Try
     End Sub
 
@@ -2225,13 +2225,13 @@ Public Class DisplayForm
             Dim remotePortText As String = If(Dgv2.CurrentRow?.Cells(4)?.Value?.ToString(), "")
 
             If Not protocol.Equals("TCP", StringComparison.OrdinalIgnoreCase) Then
-                AppUtils.Log("[-] Only TCP connections can be closed (UDP is connectionless).")
+                AppUtils.Log("Network", "Only TCP connections can be closed (UDP is connectionless).")
                 Return
             End If
 
             Dim localPort, remotePort As Integer
             If Not Integer.TryParse(localPortText, localPort) OrElse Not Integer.TryParse(remotePortText, remotePort) Then
-                AppUtils.Log($"[-] Could not parse port numbers for this row (local='{localPortText}', remote='{remotePortText}').")
+                AppUtils.Log("Network", $"Could not parse port numbers for this row (local='{localPortText}', remote='{remotePortText}').")
                 Return
             End If
 
@@ -2250,7 +2250,7 @@ Public Class DisplayForm
             End If
 
         Catch ex As Exception
-            _log($"[!] Unexpected error in CloseAConnection: {ex.Message}")
+            AppUtils.Log("Network", $"Unexpected error in CloseAConnection: {ex.Message}")
         End Try
     End Sub
 
@@ -2263,11 +2263,11 @@ Public Class DisplayForm
 
             If String.IsNullOrEmpty(remoteAddr) OrElse remoteAddr = "*" OrElse
                remoteAddr = "0.0.0.0" OrElse remoteAddr = "::" Then
-                AppUtils.Log("[-] No remote address to resolve for this row.")
+                AppUtils.Log("DNS", "No remote address to resolve for this row.")
                 Return
             End If
 
-            AppUtils.Log($"Resolving {remoteAddr}...")
+            AppUtils.Log("DNS", $"Resolving {remoteAddr}...")
 
             Dim hostName As String = Await Task.Run(Function()
                                                         Return HandleEnumerator.ResolveRemoteHost(remoteAddr, _log)
@@ -2282,7 +2282,7 @@ Public Class DisplayForm
             End If
 
         Catch ex As Exception
-            _log($"[!] Unexpected error in ResolveRemoteHostFromDgv: {ex.Message}")
+            AppUtils.Log("DNS", $"Unexpected error in ResolveRemoteHostFromDgv: {ex.Message}")
         End Try
     End Sub
 
@@ -2295,11 +2295,11 @@ Public Class DisplayForm
 
             If String.IsNullOrEmpty(remoteAddr) OrElse remoteAddr = "*" OrElse
                remoteAddr = "0.0.0.0" OrElse remoteAddr = "::" Then
-                AppUtils.Log("[-] No remote address to look up for this row.")
+                AppUtils.Log("IPLookup", "No remote address to look up for this row.")
                 Return
             End If
 
-            AppUtils.Log($"Looking up {remoteAddr} via ip-api.com...")
+            AppUtils.Log("IPLookup", $"Looking up {remoteAddr} via ip-api.com...")
 
             Dim info = Await HandleEnumerator.LookupIpInfoAsync(remoteAddr, _log)
 
@@ -2321,7 +2321,7 @@ Public Class DisplayForm
             MessageBox.Show(Me, msg, "IP Lookup (ip-api.com)", MessageBoxButtons.OK, MessageBoxIcon.Information)
 
         Catch ex As Exception
-            _log($"[!] Unexpected error in LookupIpInfoFromDgv: {ex.Message}")
+            AppUtils.Log("IPLookup", $"Unexpected error in LookupIpInfoFromDgv: {ex.Message}")
         End Try
     End Sub
 
@@ -2394,7 +2394,7 @@ Public Class DisplayForm
 
         Catch ex As Exception
             Me.Cursor = Cursors.Default
-            AppUtils.Log($"Error occurred while enumerating threads for PID {pid}: {ex.Message}")
+            AppUtils.Log("Threads", $"Error occurred while enumerating threads for PID {pid}: {ex.Message}")
         End Try
     End Function
 
@@ -2459,11 +2459,11 @@ Public Class DisplayForm
 
             Me.Cursor = Cursors.Default
 
-            AppUtils.Log($"Found {connections.Count} network connection(s)/endpoint(s) for PID {pid}")
+            AppUtils.Log("Network", $"Found {connections.Count} network connection(s)/endpoint(s) for PID {pid}")
 
         Catch ex As Exception
             Me.Cursor = Cursors.Default
-            AppUtils.Log($"Error occurred while enumerating network connections for PID {pid}: {ex.Message}")
+            AppUtils.Log("Network", $"Error occurred while enumerating network connections for PID {pid}: {ex.Message}")
         End Try
     End Function
 
@@ -2526,9 +2526,9 @@ Public Class DisplayForm
                 Me.Dgv2.ResumeLayout()
             End Try
 
-            AppUtils.Log($"Found {pipes.Count} named pipe(s) in \\.\pipe\.")
+            AppUtils.Log("PipeAlpc", $"Found {pipes.Count} named pipe(s) in \\.\pipe\.")
         Catch ex As Exception
-            AppUtils.Log($"Error enumerating system named pipes: {ex.Message}")
+            AppUtils.Log("PipeAlpc", $"Error enumerating system named pipes: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -2536,7 +2536,7 @@ Public Class DisplayForm
 
     Private Function VerifyIsDll(filePath As String) As Boolean
         If Not String.Equals(Path.GetExtension(filePath), ".dll", StringComparison.OrdinalIgnoreCase) Then
-            AppUtils.Log($"File is not a DLL: {filePath}")
+            AppUtils.Log("Modules", $"File is not a DLL: {filePath}")
             Return False
         End If
         Return True
@@ -2546,7 +2546,7 @@ Public Class DisplayForm
         If Not VerifyIsDll(modulePath) Then Return
 
         If Not File.Exists(modulePath) Then
-            AppUtils.Log($"Module file not found: {modulePath}")
+            AppUtils.Log("Modules", $"Module file not found: {modulePath}")
             Return
         End If
 
@@ -2585,7 +2585,7 @@ Public Class DisplayForm
 
             If functions Is Nothing OrElse functions.Length = 0 OrElse
        (functions.Length = 1 AndAlso functions(0).StartsWith("Error:")) Then
-                AppUtils.Log($"No exported functions found in {moduleName}.")
+                AppUtils.Log("Modules", $"No exported functions found in {moduleName}.")
                 Return
             End If
 
@@ -2611,12 +2611,12 @@ Public Class DisplayForm
             Next
 
             If validCount = 0 Then
-                AppUtils.Log($"No valid exported functions found in {moduleName}.")
+                AppUtils.Log("Modules", $"No valid exported functions found in {moduleName}.")
             End If
 
         Catch ex As Exception
             ' Include ex.Message so failures are actually diagnosable
-            AppUtils.Log($"Error populating functions for {moduleName}: {ex.GetType.Name}: {ex.Message}")
+            AppUtils.Log("Modules", $"Error populating functions for {moduleName}: {ex.GetType.Name}: {ex.Message}")
 
         Finally
             Me.Cursor = Cursors.Default
@@ -2633,7 +2633,7 @@ Public Class DisplayForm
             Dim baseAddr As Long
             If Not Long.TryParse(mi.BaseAddress.TrimStart("0"c).TrimStart("x"c, "X"c),
                                   Globalization.NumberStyles.HexNumber, Nothing, baseAddr) Then
-                AppUtils.Log($"Could not parse manual-mapped base: {mi.BaseAddress}")
+                AppUtils.Log("MMExports", $"Could not parse manual-mapped base: {mi.BaseAddress}")
                 Return
             End If
             Await ViewManualMappedExportedFunctions(CurrentProcessId, baseAddr, mi.Name)
@@ -2686,7 +2686,7 @@ Public Class DisplayForm
                            End Sub)
 
             If functions Is Nothing OrElse functions.Length = 0 Then
-                AppUtils.Log($"No exported functions found in manual-mapped image at 0x{remoteBase:X}.")
+                AppUtils.Log("MMExports", $"No exported functions found in manual-mapped image at 0x{remoteBase:X}.")
                 Return
             End If
 
@@ -2715,11 +2715,11 @@ Public Class DisplayForm
             Next
 
             If validCount = 0 Then
-                AppUtils.Log($"No valid exported functions parsed from manual-mapped image at 0x{remoteBase:X}.")
+                AppUtils.Log("MMExports", $"No valid exported functions parsed from manual-mapped image at 0x{remoteBase:X}.")
             End If
 
         Catch ex As Exception
-            AppUtils.Log($"Error populating manual-mapped exports for 0x{remoteBase:X}: {ex.GetType.Name}: {ex.Message}")
+            AppUtils.Log("MMExports", $"Error populating manual-mapped exports for 0x{remoteBase:X}: {ex.GetType.Name}: {ex.Message}")
 
         Finally
             Me.Cursor = Cursors.Default
@@ -2736,7 +2736,7 @@ Public Class DisplayForm
         ' RunTargetPtr export path.
         Dim isManualMapped As Boolean = _manualMapBase <> 0UL
         If Not isManualMapped AndAlso String.IsNullOrEmpty(CurrentModulePath) Then
-            AppUtils.Log("No module path set.")
+            AppUtils.Log("Display", "No module path set.")
             Return
         End If
 
@@ -2751,7 +2751,7 @@ Public Class DisplayForm
             ' formatted signature.
             Dim functionName As String = ResolveRowFunctionName(row)
             If String.IsNullOrEmpty(functionName) Then
-                AppUtils.Log("Invalid function information.")
+                AppUtils.Log("CallFunc", "Invalid function information.")
                 Return
             End If
 
@@ -2817,7 +2817,7 @@ Public Class DisplayForm
             End If
 
         Catch ex As Exception
-            AppUtils.Log($"Error calling function: {ex.Message}")
+            AppUtils.Log("CallFunc", $"Error calling function: {ex.Message}")
         End Try
     End Sub
 
@@ -2943,7 +2943,7 @@ Public Class DisplayForm
                                               modulePath As String,
                                               rowIndex As Integer,
                                               Optional targetForm As SnippetCallForm = Nothing)
-        AppUtils.Log($"Resolving parameters for {functionName} via symbol server...")
+        AppUtils.Log("Symbols", $"Resolving parameters for {functionName} via symbol server...")
         Dim debugAction As Action(Of String) = _log
 
         Task.Run(Sub()
@@ -2970,10 +2970,10 @@ Public Class DisplayForm
                                                 End If
                                                 If Dgv2.Rows.Count > rowIndex Then
                                                     Dgv2.Rows(rowIndex).Cells(0).Value = paramStr
-                                                    AppUtils.Log($"Resolved: {paramStr}")
+                                                    AppUtils.Log("Symbols", $"Resolved: {paramStr}")
                                                 End If
                                             Catch ex As Exception
-                                                AppUtils.Log($"ERROR updating grid: {ex.Message}")
+                                                AppUtils.Log("Symbols", $"ERROR updating grid: {ex.Message}")
                                             End Try
                                         End Sub)
 
@@ -3009,7 +3009,7 @@ Public Class DisplayForm
     ' Results are batched and pushed to the UI in one BeginInvoke per chunk
     ' rather than one per row, to avoid flooding the message queue.
     Private Sub ResolveAllParameters(modulePath As String)
-        AppUtils.Log($"Resolving ALL parameters for {IO.Path.GetFileName(modulePath)} — this may take a while...")
+        AppUtils.Log("Symbols", $"Resolving ALL parameters for {IO.Path.GetFileName(modulePath)} — this may take a while...")
         Dim debugAction As Action(Of String) = _log
 
         ' Snapshot grid state on the UI thread before going async.  Use the
@@ -3122,14 +3122,14 @@ Public Class DisplayForm
     Private Sub OnReverseParamsManualMappedClick(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
         If _manualMapBase = 0UL Then
-            AppUtils.Log("Reverse Params: current view is not showing a manually-mapped image.")
+            AppUtils.Log("ExportReverser", "current view is not showing a manually-mapped image.")
             Return
         End If
 
         Dim row = Dgv2.CurrentRow
         Dim tag = TryCast(row.Tag, ExportedFunctionRow)
         If tag Is Nothing OrElse String.IsNullOrEmpty(tag.RawName) Then
-            AppUtils.Log("Reverse Params: row is missing its manual-mapped metadata.")
+            AppUtils.Log("ExportReverser", "row is missing its manual-mapped metadata.")
             Return
         End If
 
@@ -3140,7 +3140,7 @@ Public Class DisplayForm
         Dim baseAddr As ULong = _manualMapBase
         Dim debugAction As Action(Of String) = _log
 
-        AppUtils.Log($"Reversing parameters for {rawName} at RVA 0x{rva:X}...")
+        AppUtils.Log("ExportReverser", $"Reversing parameters for {rawName} at RVA 0x{rva:X}...")
 
         ' The reversers are pure/CPU-bound (demangle is a dbghelp call,
         ' prologue is a single ReadProcessMemory + Iced decode of ~256 bytes)
@@ -3160,7 +3160,7 @@ Public Class DisplayForm
                          End If
 
                          If result Is Nothing OrElse result.Function Is Nothing Then
-                             AppUtils.Log($"Reverse Params: could not recover a signature for {rawName}.")
+                             AppUtils.Log("ExportReverser", $"could not recover a signature for {rawName}.")
                              Return
                          End If
 
@@ -3182,16 +3182,16 @@ Public Class DisplayForm
                                                 End If
                                                 Dim methodLabel = If(result.Method = ExportReverser.ReverseMethod.Demangle,
                                                                      "demangle", "prologue analysis")
-                                                AppUtils.Log($"Reverse Params ({methodLabel}): {paramStr}")
+                                                AppUtils.Log("ExportReverser", $"({methodLabel}): {paramStr}")
                                                 If Not String.IsNullOrEmpty(result.Notes) Then
-                                                    AppUtils.Log($"    Note: {result.Notes}")
+                                                    AppUtils.Log("ExportReverser", $"    Note: {result.Notes}")
                                                 End If
                                             Catch ex As Exception
-                                                AppUtils.Log($"ERROR updating grid after reverse: {ex.Message}")
+                                                AppUtils.Log("ExportReverser", $"ERROR updating grid after reverse: {ex.Message}")
                                             End Try
                                         End Sub)
                      Catch ex As Exception
-                         AppUtils.Log($"ERROR in Reverse Params for {rawName}: {ex.GetType.Name}: {ex.Message}")
+                         AppUtils.Log("ExportReverser", $"ERROR for {rawName}: {ex.GetType.Name}: {ex.Message}")
                      End Try
                  End Sub)
     End Sub
@@ -3206,14 +3206,14 @@ Public Class DisplayForm
     Private Sub OnReverseParamsDiskClick(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
         If String.IsNullOrEmpty(CurrentModulePath) Then
-            AppUtils.Log("Reverse Params: no module path — use Resolve on a manual-mapped view.")
+            AppUtils.Log("ExportReverser", "no module path — use Resolve on a manual-mapped view.")
             Return
         End If
 
         Dim row = Dgv2.CurrentRow
         Dim tag = TryCast(row.Tag, ExportedFunctionRow)
         If tag Is Nothing OrElse String.IsNullOrEmpty(tag.RawName) Then
-            AppUtils.Log("Reverse Params: row is missing its export metadata.")
+            AppUtils.Log("ExportReverser", "row is missing its export metadata.")
             Return
         End If
 
@@ -3223,7 +3223,7 @@ Public Class DisplayForm
         Dim dllPath As String = CurrentModulePath
         Dim debugAction As Action(Of String) = _log
 
-        AppUtils.Log($"Reversing parameters for {rawName} at RVA 0x{rva:X} ({IO.Path.GetFileName(dllPath)})...")
+        AppUtils.Log("ExportReverser", $"Reversing parameters for {rawName} at RVA 0x{rva:X} ({IO.Path.GetFileName(dllPath)})...")
 
         Task.Run(Sub()
                      Try
@@ -3239,7 +3239,7 @@ Public Class DisplayForm
                          End If
 
                          If result Is Nothing OrElse result.Function Is Nothing Then
-                             AppUtils.Log($"Reverse Params: could not recover a signature for {rawName}.")
+                             AppUtils.Log("ExportReverser", $"could not recover a signature for {rawName}.")
                              Return
                          End If
 
@@ -3259,16 +3259,16 @@ Public Class DisplayForm
                                                 End If
                                                 Dim methodLabel = If(result.Method = ExportReverser.ReverseMethod.Demangle,
                                                                      "demangle", "prologue analysis")
-                                                AppUtils.Log($"Reverse Params ({methodLabel}): {paramStr}")
+                                                AppUtils.Log("ExportReverser", $"({methodLabel}): {paramStr}")
                                                 If Not String.IsNullOrEmpty(result.Notes) Then
-                                                    AppUtils.Log($"    Note: {result.Notes}")
+                                                    AppUtils.Log("ExportReverser", $"    Note: {result.Notes}")
                                                 End If
                                             Catch ex As Exception
-                                                AppUtils.Log($"ERROR updating grid after reverse: {ex.Message}")
+                                                AppUtils.Log("ExportReverser", $"ERROR updating grid after reverse: {ex.Message}")
                                             End Try
                                         End Sub)
                      Catch ex As Exception
-                         AppUtils.Log($"ERROR in Reverse Params for {rawName}: {ex.GetType.Name}: {ex.Message}")
+                         AppUtils.Log("ExportReverser", $"ERROR for {rawName}: {ex.GetType.Name}: {ex.Message}")
                      End Try
                  End Sub)
     End Sub
@@ -3311,9 +3311,9 @@ Public Class DisplayForm
             Dim bRet = AppUtils.ExportDgvToJsonFile(filepicker.FileName, Dgv2, Me.Text)
             Me.Cursor = Cursors.Default
             If bRet = True Then
-                AppUtils.Log($"Exported grid to {filepicker.FileName}")
+                AppUtils.Log("Display", $"Exported grid to {filepicker.FileName}")
             Else
-                AppUtils.Log($"Failed to export grid to {filepicker.FileName}")
+                AppUtils.Log("Display", $"Failed to export grid to {filepicker.FileName}")
             End If
         End If
     End Sub
@@ -3335,7 +3335,7 @@ Public Class DisplayForm
     Private Sub ToolStripButtonSearch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonSearch.Click
         Dim sRet As String = AppUtils.FindInDgv(Dgv2)
         If Not String.IsNullOrEmpty(sRet) Then
-            AppUtils.Log(sRet)
+            AppUtils.Log("Search", sRet)
         End If
     End Sub
 
@@ -3351,7 +3351,7 @@ Public Class DisplayForm
                     End If
                 End Using
             Catch ex As Exception
-                AppUtils.Log($"Could not get path for PID {procId}: {ex.Message}")
+                AppUtils.Log("Display", $"Could not get path for PID {procId}: {ex.Message}")
                 Return
             End Try
         End If
@@ -3364,9 +3364,9 @@ Public Class DisplayForm
                 Case DialogResult.OK
                     ViewPeInfo(ofd.FileName).FireAndForget()
                 Case DialogResult.Cancel
-                    AppUtils.Log("Open PE File canceled by user.")
+                    AppUtils.Log("Display", "Open PE File canceled by user.")
                 Case Else
-                    AppUtils.Log("Unexpected dialog result when opening PE file.")
+                    AppUtils.Log("Display", "Unexpected dialog result when opening PE file.")
             End Select
         End Using
     End Sub
@@ -3387,13 +3387,13 @@ Public Class DisplayForm
         Dim tidStr = Dgv2.CurrentRow.Cells("colTID").Value?.ToString()
         Dim tid As UInteger
         If Not UInteger.TryParse(tidStr, tid) Then
-            AppUtils.Log("Could not parse thread ID from selected row.")
+            AppUtils.Log("Threads", "Could not parse thread ID from selected row.")
             Return
         End If
 
         Dim regs = XExeAndXDll.GetThreadRegisters(tid, CurrentProcessId, _log)
         If Not regs.Success Then
-            AppUtils.Log($"GetThreadRegisters failed: {regs.ErrorMessage}")
+            AppUtils.Log("Threads", $"GetThreadRegisters failed: {regs.ErrorMessage}")
             Return
         End If
 
@@ -3429,7 +3429,7 @@ Public Class DisplayForm
     Private Async Sub ThreadMenu_ShowSehChain(sender As Object, e As EventArgs)
         Dim tid = GetSelectedTid()
         If tid = 0UI Then
-            AppUtils.Log("No thread selected.")
+            AppUtils.Log("Threads", "No thread selected.")
             Return
         End If
         Await ShowSehChain(CurrentProcessId, tid)
@@ -3473,7 +3473,7 @@ Public Class DisplayForm
                 Return
             End If
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"SEH chain walk: {r.ErrorMessage}")
+                AppUtils.Log("SEH", $"chain walk: {r.ErrorMessage}")
                 Me.Text = $"SEH Chain — PID {pid} TID {tid}  |  {r.ErrorMessage}"
                 Return
             End If
@@ -3542,9 +3542,9 @@ Public Class DisplayForm
             End If
             Me.Text = $"SEH Chain — PID {pid} TID {tid} ({r.Bitness})  |  " &
                       $"{rows.Count} frame(s)  |  {handlerCount} with handler{tibSuffix}"
-            AppUtils.Log($"SEH chain for PID {pid} TID {tid}: {rows.Count} frame(s), {handlerCount} with handler.")
+            AppUtils.Log("SEH", $"chain for PID {pid} TID {tid}: {rows.Count} frame(s), {handlerCount} with handler.")
         Catch ex As Exception
-            AppUtils.Log($"ShowSehChain error: {ex.Message}")
+            AppUtils.Log("SEH", $"ShowSehChain error: {ex.Message}")
             Me.Text = $"SEH Chain — PID {pid} TID {tid}  |  {ex.Message}"
         Finally
             Me.Cursor = Cursors.Default
@@ -3554,7 +3554,7 @@ Public Class DisplayForm
     Private Sub ThreadMenu_ShowWaitChain(sender As Object, e As EventArgs)
         Dim tid = GetSelectedTid()
         If tid = 0UI Then
-            AppUtils.Log("No thread selected.")
+            AppUtils.Log("Threads", "No thread selected.")
             Return
         End If
         Dim f As New WaitChainForm(tid) With {
@@ -3575,7 +3575,7 @@ Public Class DisplayForm
             .ContinueWith(Sub(t)
                               Me.Cursor = Cursors.Default
                               Dim result = If(t.Exception IsNot Nothing, $"Error: {t.Exception.InnerException?.Message}", t.Result)
-                              AppUtils.Log($"[Resolve] {addrStr} → {result}")
+                              AppUtils.Log("Resolve", $"{addrStr} → {result}")
                               ShowValuePreviewPopup($"Start Address — {addrStr}", result)
                           End Sub, TaskScheduler.FromCurrentSynchronizationContext())
     End Sub
@@ -3585,10 +3585,10 @@ Public Class DisplayForm
         If tid = 0UI Then Return
         Dim err = XExeAndXDll.SuspendThreadById(tid)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Suspended TID {tid}")
+            AppUtils.Log("Threads", $"Suspended TID {tid}")
             ViewThreads(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] SuspendThread TID {tid} failed: {err}")
+            AppUtils.Log("Threads", $"SuspendThread TID {tid} failed: {err}")
             MessageBox.Show(err, "Suspend Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -3598,10 +3598,10 @@ Public Class DisplayForm
         If tid = 0UI Then Return
         Dim err = XExeAndXDll.ResumeThreadById(tid)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Resumed TID {tid}")
+            AppUtils.Log("Threads", $"Resumed TID {tid}")
             ViewThreads(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] ResumeThread TID {tid} failed: {err}")
+            AppUtils.Log("Threads", $"ResumeThread TID {tid} failed: {err}")
             MessageBox.Show(err, "Resume Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -3616,10 +3616,10 @@ Public Class DisplayForm
         If confirm <> DialogResult.Yes Then Return
         Dim err = XExeAndXDll.TerminateThreadById(tid)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Terminated TID {tid}")
+            AppUtils.Log("Threads", $"Terminated TID {tid}")
             ViewThreads(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] TerminateThread TID {tid} failed: {err}")
+            AppUtils.Log("Threads", $"TerminateThread TID {tid} failed: {err}")
             MessageBox.Show(err, "Terminate Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -3673,7 +3673,7 @@ Public Class DisplayForm
                 Me.Dgv2.ResumeLayout()
             End Try
         Catch ex As Exception
-            AppUtils.Log($"ViewTokenInfo error: {ex.Message}")
+            AppUtils.Log("Token", $"ViewTokenInfo error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -3726,7 +3726,7 @@ Public Class DisplayForm
             Dim hookCount = results.Where(Function(r) r.IsHooked).Count()
             Me.Text = $"Hook Scan — PID {pid}  |  {hookCount} hooked / {results.Count} exports scanned"
         Catch ex As Exception
-            AppUtils.Log($"ViewHookScan error: {ex.Message}")
+            AppUtils.Log("HookScan", $"ViewHookScan error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -3780,7 +3780,7 @@ Public Class DisplayForm
             If Not r.Succeeded Then
                 Me.Text = $"Environment Block — PID {pid} ({procName})  |  {r.Message}"
                 _environmentEntries = Nothing
-                AppUtils.Log($"[Environment] PID {pid}: {r.Message}")
+                AppUtils.Log("Environment", $"PID {pid}: {r.Message}")
                 Return
             End If
 
@@ -3801,7 +3801,7 @@ Public Class DisplayForm
 
             Me.Text = $"Environment Block — PID {pid} ({procName})  |  {r.Entries.Count} variables"
         Catch ex As Exception
-            AppUtils.Log($"ViewEnvironmentBlock error: {ex.Message}")
+            AppUtils.Log("Environment", $"ViewEnvironmentBlock error: {ex.Message}")
             Me.Text = $"Environment Block — PID {pid} ({procName})  |  {ex.Message}"
         Finally
             Me.Cursor = Cursors.Default
@@ -3824,7 +3824,7 @@ Public Class DisplayForm
     Public Async Function ViewAuthenticode(path As String, procName As String,
                                            Optional pid As Integer = 0) As Task
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("Verify Signature: no executable path available.")
+            AppUtils.Log("Authenticode", "Verify Signature: no executable path available.")
             Return
         End If
 
@@ -3842,7 +3842,7 @@ Public Class DisplayForm
             _authenticodeResult = Await Task.Run(Function() MalwareScanner.CheckAuthenticode(path, _log))
             PopulateAuthenticodeGrid(_authenticodeResult, procName)
         Catch ex As Exception
-            AppUtils.Log($"ViewAuthenticode error: {ex.Message}")
+            AppUtils.Log("Authenticode", $"ViewAuthenticode error: {ex.Message}")
             Me.Text = $"Authenticode — {IO.Path.GetFileName(path)}  |  {ex.Message}"
         Finally
             Me.Cursor = Cursors.Default
@@ -3975,7 +3975,7 @@ Public Class DisplayForm
             Dim pkgSuffix = If(String.IsNullOrEmpty(r.PackageFullName), "", "  |  packaged")
             Me.Text = $"Security / Containment — PID {pid}{protSuffix}{critSuffix}{pkgSuffix}"
         Catch ex As Exception
-            AppUtils.Log($"ViewSecurityInfo error: {ex.Message}")
+            AppUtils.Log("SecurityInfo", $"ViewSecurityInfo error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4034,7 +4034,7 @@ Public Class DisplayForm
                 Me.Text = $"Process Mitigations — PID {pid}  |  no injection-affecting mitigations detected"
             End If
         Catch ex As Exception
-            AppUtils.Log($"ViewMitigations error: {ex.Message}")
+            AppUtils.Log("Mitigations", $"ViewMitigations error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4070,7 +4070,7 @@ Public Class DisplayForm
             Dim r = Await Task.Run(Function() PebLdrWalker.Walk(pid))
 
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"ViewPebLdrWalk: {r.ErrorMessage}")
+                AppUtils.Log("PebLdrWalk", $"{r.ErrorMessage}")
                 Me.Text = $"PEB LDR Walk — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
@@ -4121,7 +4121,7 @@ Public Class DisplayForm
                                  "")
             Me.Text = $"PEB LDR Walk — PID {pid}  |  {r.Entries.Count} module(s)  |  {suspiciousCount} list-inconsistency{unavailNote}"
         Catch ex As Exception
-            AppUtils.Log($"ViewPebLdrWalk error: {ex.Message}")
+            AppUtils.Log("PebLdrWalk", $"error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4151,7 +4151,7 @@ Public Class DisplayForm
         Try
             Dim r = Await Task.Run(Function() AmsiEtwPatchScanner.Scan(pid))
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"ViewAmsiEtwPatchScan: {r.ErrorMessage}")
+                AppUtils.Log("AmsiEtwPatch", $"{r.ErrorMessage}")
                 Me.Text = $"AMSI / ETW-TI Patch Scan — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
@@ -4185,7 +4185,7 @@ Public Class DisplayForm
 
             Me.Text = $"AMSI / ETW-TI Patch Scan — PID {pid}  |  {patchedCount} patched / {r.Findings.Count} checked"
         Catch ex As Exception
-            AppUtils.Log($"ViewAmsiEtwPatchScan error: {ex.Message}")
+            AppUtils.Log("AmsiEtwPatch", $"error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4214,7 +4214,7 @@ Public Class DisplayForm
         Try
             Dim r = Await Task.Run(Function() AntiDebugScanner.Scan(pid))
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"ViewAntiDebugScan: {r.ErrorMessage}")
+                AppUtils.Log("AntiDebug", $"{r.ErrorMessage}")
                 Me.Text = $"Anti-Debug Scan — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
@@ -4261,7 +4261,7 @@ Public Class DisplayForm
 
             Me.Text = $"Anti-Debug Scan — PID {pid}  |  {highCount} high  |  {medCount} medium  |  {r.Findings.Count} total findings"
         Catch ex As Exception
-            AppUtils.Log($"ViewAntiDebugScan error: {ex.Message}")
+            AppUtils.Log("AntiDebug", $"error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4294,7 +4294,7 @@ Public Class DisplayForm
         Try
             Dim r = Await Task.Run(Function() ClrRuntimeScanner.Scan(pid))
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"ViewManagedRuntime: {r.ErrorMessage}")
+                AppUtils.Log("CLR", $"{r.ErrorMessage}")
                 Me.Text = $"Managed Runtime — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
@@ -4338,7 +4338,7 @@ Public Class DisplayForm
 
             Me.Text = $"Managed Runtime — PID {pid}  |  {r.RuntimeCount} runtime(s)  |  {r.DomainCount} domain(s)  |  {rowList.Count} assemblies  |  {dynamicCount} dynamic"
         Catch ex As Exception
-            AppUtils.Log($"ViewManagedRuntime error: {ex.Message}")
+            AppUtils.Log("CLR", $"error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4372,7 +4372,7 @@ Public Class DisplayForm
         Try
             Dim r = Await Task.Run(Function() SuspiciousMemoryScanner.Scan(pid))
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"ViewSuspiciousMemoryScan: {r.ErrorMessage}")
+                AppUtils.Log("SuspMem", $"{r.ErrorMessage}")
                 Me.Text = $"Suspicious Executable Memory — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
@@ -4416,7 +4416,7 @@ Public Class DisplayForm
             Dim managedNote = If(r.TargetIsManaged, "  |  managed target (JIT noise downgraded)", "")
             Me.Text = $"Suspicious Executable Memory — PID {pid}  |  {highCount} high  |  {medCount} medium  |  {r.RegionsScanned} unbacked RX region(s) scanned{managedNote}"
         Catch ex As Exception
-            AppUtils.Log($"ViewSuspiciousMemoryScan error: {ex.Message}")
+            AppUtils.Log("SuspMem", $"error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4452,7 +4452,7 @@ Public Class DisplayForm
             Await Task.Run(Sub() r = VehViewer.EnumerateVeh(pid, _log))
 
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"VectoredHandlersToDgv3: {r.ErrorMessage}")
+                AppUtils.Log("VEH", $"{r.ErrorMessage}")
                 Me.Text = $"Vectored Exception Handlers — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
@@ -4489,7 +4489,7 @@ Public Class DisplayForm
             Dim flagged = rowList.Where(Function(rr) rr.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick).Count()
             Me.Text = $"Vectored Exception Handlers — PID {pid}  |  {r.Handlers.Count} handler(s)  |  {flagged} non-image  |  Cookie=0x{r.ProcessCookie:X}  |  VehHead=0x{r.VehListEntryVa:X}  |  VchHead=0x{r.VchListEntryVa:X}"
         Catch ex As Exception
-            AppUtils.Log($"VectoredHandlersToDgv3 error: {ex.Message}")
+            AppUtils.Log("VEH", $"error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4549,7 +4549,7 @@ Public Class DisplayForm
             Await Task.Run(Sub() r = SehViewer.EnumerateDynamicFunctionTables(pid, _log))
 
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log($"SehTablesToDgv3: {r.ErrorMessage}")
+                AppUtils.Log("SEH", $"tables: {r.ErrorMessage}")
                 Me.Text = $"SEH Function Tables — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
@@ -4627,7 +4627,7 @@ Public Class DisplayForm
             ' VA would vanish on the first filter click.
             Me.Text = $"SEH Function Tables — PID {pid} (ListHead=0x{r.TableHeadVa:X})  |  {r.Tables.Count} table(s)  |  {flagged} non-image"
         Catch ex As Exception
-            AppUtils.Log($"SehTablesToDgv3 error: {ex.Message}")
+            AppUtils.Log("SEH", $"tables error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -4804,7 +4804,7 @@ Public Class DisplayForm
         Else
             Me.Text = $"{baseTitle}  |  {shown} shown  |  {hidden} hidden (not owned by PID {pidStr})"
         End If
-        AppUtils.Log(
+        AppUtils.Log("PipeAlpc",
             If(currentlyFiltered,
                $"System pipes view: filter cleared, showing all {shown} pipe(s).",
                $"System pipes view: filtered to PID {pidStr} — {shown} shown, {hidden} hidden."))
@@ -4945,7 +4945,7 @@ Public Class DisplayForm
                 flagged += 1
             End If
         Next
-        AppUtils.Log(
+        AppUtils.Log("PipeAlpc",
             $"Highlighted {flagged} pipe(s) matching known offensive-tool name patterns " &
             "(Cobalt Strike, PsExec, Covenant, etc.). Pattern-based: a hit warrants a look, " &
             "and absence of a hit is not proof of safety.")
@@ -5019,12 +5019,12 @@ Public Class DisplayForm
         End Try
 
         RefreshSehTitleFromVisibility()
-        AppUtils.Log($"SEH view: {If(hide, "hidden", "shown")} {jitCount} CoreCLR JIT stub(s).")
+        AppUtils.Log("SEH", $"view: {If(hide, "hidden", "shown")} {jitCount} CoreCLR JIT stub(s).")
     End Sub
 
     Private Sub SehMenu_ToggleJitCodeHeaps(sender As Object, e As EventArgs)
         If _sehModulesSnapshot Is Nothing OrElse _sehModulesSnapshot.Count = 0 Then
-            AppUtils.Log("SEH view: no module snapshot available (target inaccessible), " &
+            AppUtils.Log("SEH", "view: no module snapshot available (target inaccessible), " &
                          "cannot classify JIT code heaps.")
             Return
         End If
@@ -5052,7 +5052,7 @@ Public Class DisplayForm
         End Try
 
         RefreshSehTitleFromVisibility()
-        AppUtils.Log($"SEH view: {If(hide, "hidden", "shown")} {heapCount} CoreCLR JIT code heap(s).")
+        AppUtils.Log("SEH", $"view: {If(hide, "hidden", "shown")} {heapCount} CoreCLR JIT code heap(s).")
     End Sub
 
     ' Rebuilds the SEH-view title suffix from the current row-visibility
@@ -5099,7 +5099,7 @@ Public Class DisplayForm
 
     Private Async Function DisassembleTargetAddress(addr As ULong, label As String) As Task
         If addr = 0UL Then
-            AppUtils.Log($"{label}: address is 0.")
+            AppUtils.Log("Display", $"{label}: address is 0.")
             Return
         End If
         Const ReadBytes As Integer = 256
@@ -5117,7 +5117,7 @@ Public Class DisplayForm
                                End If
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log($"{label} disassemble: {ex.Message}")
+            AppUtils.Log("Disassemble", $"{label}: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
@@ -5127,7 +5127,7 @@ Public Class DisplayForm
 
     Private Async Function OpenTargetAddressInHex(addr As ULong, label As String) As Task
         If addr = 0UL Then
-            AppUtils.Log($"{label}: address is 0.")
+            AppUtils.Log("Display", $"{label}: address is 0.")
             Return
         End If
         Const ReadBytes As Integer = 4096
@@ -5142,7 +5142,7 @@ Public Class DisplayForm
                                bytes = res.Data
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log($"{label} hex-edit: {ex.Message}")
+            AppUtils.Log("HexEditor", $"{label}: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
@@ -5215,7 +5215,7 @@ Public Class DisplayForm
             Dim msgOnly = windows.Count - topLevel
             Me.Text = $"Windows — PID {pid}  |  {windows.Count} window(s)  ({topLevel} top-level, {msgOnly} message-only)"
         Catch ex As Exception
-            AppUtils.Log($"ViewWindowList error: {ex.Message}")
+            AppUtils.Log("Windows", $"ViewWindowList error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -5267,7 +5267,7 @@ Public Class DisplayForm
                     Dim fast = HandleEnumerator.EnumerateHeapBlocksFast(
                         pid, maxBlocks:=500000, debugAction:=_log, onProgress:=onProgress)
                     If fast IsNot Nothing Then Return fast
-                    AppUtils.Log("[!] Fast heap enumeration failed — falling back to Heap32Next.")
+                    AppUtils.Log("Heap", "Fast heap enumeration failed — falling back to Heap32Next.")
                     Return HandleEnumerator.EnumerateHeapBlocks(
                         pid, maxBlocks:=50000, debugAction:=_log, onProgress:=onProgress)
                 End Function)
@@ -5283,7 +5283,7 @@ Public Class DisplayForm
 
             Me.Text = $"Heap Blocks — PID {pid}  |  {blocks.Count:N0} blocks{If(blocks.Count >= 500000, " (capped at 500k)", "")}"
         Catch ex As Exception
-            AppUtils.Log($"ViewHeap error: {ex.Message}")
+            AppUtils.Log("Heap", $"ViewHeap error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -5399,7 +5399,7 @@ Public Class DisplayForm
             Dim tampered = _integrityResults.Where(Function(r) r.IsTampered).Count()
             Me.Text = $"Module Integrity — PID {pid}  |  {tampered} tampered / {_integrityResults.Count} modules"
         Catch ex As Exception
-            AppUtils.Log($"ViewModuleIntegrity error: {ex.Message}")
+            AppUtils.Log("ModIntegrity", $"error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -5431,7 +5431,7 @@ Public Class DisplayForm
         Try
             Process.Start(New ProcessStartInfo("explorer.exe", $"/select,""{name}""") With {.UseShellExecute = True})
         Catch ex As Exception
-            AppUtils.Log($"Open in Explorer failed: {ex.Message}")
+            AppUtils.Log("Display", $"Open in Explorer failed: {ex.Message}")
         End Try
     End Sub
 
@@ -5439,7 +5439,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim name = If(Dgv2.CurrentRow.Cells(3)?.Value?.ToString(), "")
         If String.IsNullOrWhiteSpace(name) OrElse Not IO.File.Exists(name) Then
-            AppUtils.Log($"File not found: {name}")
+            AppUtils.Log("Display", $"File not found: {name}")
             Return
         End If
         ViewPeInfo(name).FireAndForget()
@@ -5498,7 +5498,7 @@ Public Class DisplayForm
             row.DefaultCellStyle.Font = boldFont
             flagged += 1
         Next
-        AppUtils.Log(
+        AppUtils.Log("Memory",
             $"Flagged {flagged} MEM_PRIVATE region(s) with executable protection — " &
             "the canonical manual-map / reflective-loader signature. " &
             "JIT allocations (CLR, V8, Java) can look similar; check the region data.")
@@ -5525,10 +5525,10 @@ Public Class DisplayForm
         If String.IsNullOrEmpty(baseHex) OrElse sizeBytes = 0 Then Return
         Dim err = XExeAndXDll.ChangeMemoryProtection(CurrentProcessId, baseHex, sizeBytes, newProtect)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Changed protection of {baseHex} (0x{sizeBytes:X} bytes) to 0x{newProtect:X}")
+            AppUtils.Log("MemProtect", $"Changed protection of {baseHex} (0x{sizeBytes:X} bytes) to 0x{newProtect:X}")
             MemRegionsToDgv3(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] ChangeMemoryProtection failed: {err}")
+            AppUtils.Log("MemProtect", $"ChangeMemoryProtection failed: {err}")
             MessageBox.Show(err, "Protection Change Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -5551,17 +5551,17 @@ Public Class DisplayForm
                 .ContinueWith(Sub(t)
                                   Me.Cursor = Cursors.Default
                                   If t.Exception IsNot Nothing Then
-                                      AppUtils.Log($"DumpToFile error: {t.Exception.InnerException?.Message}")
+                                      AppUtils.Log("MemDump", $"DumpToFile error: {t.Exception.InnerException?.Message}")
                                       Return
                                   End If
                                   Dim result = t.Result
                                   If result.Data Is Nothing Then
-                                      AppUtils.Log($"[-] Dump failed: {result.ErrorMessage}")
+                                      AppUtils.Log("MemDump", $"failed: {result.ErrorMessage}")
                                       MessageBox.Show(result.ErrorMessage, "Dump Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
                                       Return
                                   End If
                                   IO.File.WriteAllBytes(savePath, result.Data)
-                                  AppUtils.Log($"[+] Dumped {result.Data.Length:N0} bytes from {baseHex} to {savePath}")
+                                  AppUtils.Log("MemDump", $"Dumped {result.Data.Length:N0} bytes from {baseHex} to {savePath}")
                               End Sub, TaskScheduler.FromCurrentSynchronizationContext())
         End Using
     End Sub
@@ -5592,7 +5592,7 @@ Public Class DisplayForm
                                End If
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log($"MemRegion disassemble: {ex.Message}")
+            AppUtils.Log("Disassemble", $"MemRegion disassemble: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
@@ -5610,10 +5610,10 @@ Public Class DisplayForm
         Dim isVisible = If(Dgv2.CurrentRow.Cells("colVisible").Value?.ToString(), "") = "Yes"
         Dim err = HandleEnumerator.SetWindowVisibility(hwnd, Not isVisible)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] {If(isVisible, "Hidden", "Shown")} window {hwnd}")
+            AppUtils.Log("Windows", $"{If(isVisible, "Hidden", "Shown")} window {hwnd}")
             ViewWindowList(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] SetWindowVisibility failed: {err}")
+            AppUtils.Log("Windows", $"SetWindowVisibility failed: {err}")
         End If
     End Sub
 
@@ -5621,7 +5621,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim hwnd = If(Dgv2.CurrentRow.Cells("colHwnd").Value?.ToString(), "")
         HandleEnumerator.BringWindowToFront(hwnd)
-        AppUtils.Log($"[+] Brought window {hwnd} to front")
+        AppUtils.Log("Windows", $"Brought window {hwnd} to front")
     End Sub
 
     Private Sub WindowsMenu_RenameTitle(sender As Object, e As EventArgs)
@@ -5639,10 +5639,10 @@ Public Class DisplayForm
 
         Dim err = HandleEnumerator.SetWindowTitle(hwnd, newTitle)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Renamed window {hwnd}: ""{oldTitle}"" → ""{newTitle}""")
+            AppUtils.Log("Windows", $"Renamed window {hwnd}: ""{oldTitle}"" → ""{newTitle}""")
             ViewWindowList(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] Rename window {hwnd} failed: {err}")
+            AppUtils.Log("Windows", $"Rename window {hwnd} failed: {err}")
             MessageBox.Show(err, "Rename Window Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -5657,10 +5657,10 @@ Public Class DisplayForm
         If confirm <> DialogResult.Yes Then Return
         Dim err = HandleEnumerator.SendWindowClose(hwnd)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] WM_CLOSE sent to {hwnd}")
+            AppUtils.Log("Windows", $"WM_CLOSE sent to {hwnd}")
             ViewWindowList(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] SendWindowClose failed: {err}")
+            AppUtils.Log("Windows", $"SendWindowClose failed: {err}")
             MessageBox.Show(err, "Send WM_CLOSE Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -5675,7 +5675,7 @@ Public Class DisplayForm
         Me.Cursor = Cursors.Default
 
         If result.Image Is Nothing Then
-            AppUtils.Log($"[-] Screenshot failed: {result.ErrorMessage}")
+            AppUtils.Log("Screenshot", $"failed: {result.ErrorMessage}")
             MessageBox.Show(result.ErrorMessage, "Screenshot Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
@@ -5732,7 +5732,7 @@ Public Class DisplayForm
 
         AddHandler btnCopy.Click, Sub(s As Object, ce As EventArgs)
                                       Clipboard.SetImage(bmp)
-                                      AppUtils.Log($"[+] Screenshot of {hwnd} copied to clipboard")
+                                      AppUtils.Log("Screenshot", $"of {hwnd} copied to clipboard")
                                   End Sub
 
         AddHandler btnSave.Click, Sub(s As Object, se As EventArgs)
@@ -5747,7 +5747,7 @@ Public Class DisplayForm
                                                               Drawing.Imaging.ImageFormat.Bmp,
                                                               Drawing.Imaging.ImageFormat.Png))
                                               bmp.Save(sfd.FileName, fmt)
-                                              AppUtils.Log($"[+] Screenshot saved to {sfd.FileName}")
+                                              AppUtils.Log("Screenshot", $"saved to {sfd.FileName}")
                                           End If
                                       End Using
                                   End Sub
@@ -5787,9 +5787,9 @@ Public Class DisplayForm
             }
             Dim proc = Process.Start(psi)
             proc?.WaitForExit(5000)
-            AppUtils.Log($"[+] Firewall rule added: block outbound to {ip}  (rule: {ruleName})")
+            AppUtils.Log("Firewall", $"rule added: block outbound to {ip}  (rule: {ruleName})")
         Catch ex As Exception
-            AppUtils.Log($"[-] Firewall block failed: {ex.Message}")
+            AppUtils.Log("Firewall", $"block failed: {ex.Message}")
             MessageBox.Show($"Failed to add firewall rule: {ex.Message}",
                             "Firewall Block Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End Try
@@ -5857,7 +5857,7 @@ Public Class DisplayForm
         Dim va As Long = 0
         If Not Long.TryParse(vaStr.TrimStart("0"c).TrimStart("x"c, "X"c),
                              Globalization.NumberStyles.HexNumber, Nothing, va) Then
-            AppUtils.Log($"Could not parse VA: {vaStr}")
+            AppUtils.Log("HookScan", $"Could not parse VA: {vaStr}")
             Return
         End If
 
@@ -5889,7 +5889,7 @@ Public Class DisplayForm
                                    maxPerFunctionInstructions:=-1, maxNodes:=-1, scanTextForSeeds:=False)
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log($"HookScan disassemble: {ex.Message}")
+            AppUtils.Log("HookScan", $"disassemble: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
@@ -5906,7 +5906,7 @@ Public Class DisplayForm
         Dim modName = If(Dgv2.CurrentRow.Cells("colModule").Value?.ToString(), "")
         Dim res = _integrityResults.FirstOrDefault(Function(r) r.ModuleName = modName)
         If res Is Nothing OrElse Not IO.File.Exists(res.ModulePath) Then
-            AppUtils.Log($"Module file not found for '{modName}'")
+            AppUtils.Log("Modules", $"Module file not found for '{modName}'")
             Return
         End If
         ViewPeInfo(res.ModulePath).FireAndForget()
@@ -5924,12 +5924,12 @@ Public Class DisplayForm
             .ContinueWith(Sub(t)
                               Me.Cursor = Cursors.Default
                               If t.Exception IsNot Nothing Then
-                                  AppUtils.Log($"GetModuleTamperedDiff error: {t.Exception.InnerException?.Message}")
+                                  AppUtils.Log("ModDiff", $"GetModuleTamperedDiff error: {t.Exception.InnerException?.Message}")
                                   Return
                               End If
                               Dim diff = t.Result
                               If Not diff.Success Then
-                                  AppUtils.Log($"GetModuleTamperedDiff: {diff.ErrorMessage}")
+                                  AppUtils.Log("ModDiff", $"{diff.ErrorMessage}")
                                   Return
                               End If
                               Dim sb As New Text.StringBuilder()
@@ -5973,7 +5973,7 @@ Public Class DisplayForm
     End Sub
 
     Private Sub ProcMenu_ViewProcessTree(sender As Object, e As EventArgs)
-        If CurrentProcessId <= 0 Then AppUtils.Log("No process loaded.") : Return
+        If CurrentProcessId <= 0 Then AppUtils.Log("Display", "No process loaded.") : Return
         ProcessActions.ShowProcessTree(CurrentProcessId, Me)
     End Sub
 
@@ -5993,10 +5993,10 @@ Public Class DisplayForm
 
         Dim err = HandleEnumerator.SetPrivilegeState(CurrentProcessId, privName, enable)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] {If(enable, "Enabled", "Disabled")} privilege '{privName}' on PID {CurrentProcessId}")
+            AppUtils.Log("Privilege", $"{If(enable, "Enabled", "Disabled")} privilege '{privName}' on PID {CurrentProcessId}")
             ViewTokenInfo(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] Failed to {If(enable, "enable", "disable")} privilege '{privName}': {err}")
+            AppUtils.Log("Privilege", $"Failed to {If(enable, "enable", "disable")} privilege '{privName}': {err}")
             MessageBox.Show(err, "Privilege Edit Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -6014,7 +6014,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim modulePath = If(Dgv2.CurrentRow.Cells(1)?.Value?.ToString(), "")
         If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
-            AppUtils.Log("TLS Callbacks: module path unavailable.")
+            AppUtils.Log("TLS", "Callbacks: module path unavailable.")
             Return
         End If
 
@@ -6058,7 +6058,7 @@ Public Class DisplayForm
         Dim sizeText = If(Dgv2.CurrentRow.Cells(3)?.Value?.ToString(), "")
 
         If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
-            AppUtils.Log("Diff Live vs Disk: on-disk module path unavailable.")
+            AppUtils.Log("ModDiff", "Diff Live vs Disk: on-disk module path unavailable.")
             Return
         End If
 
@@ -6067,11 +6067,11 @@ Public Class DisplayForm
         Dim baseClean = baseText.Trim()
         If baseClean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then baseClean = baseClean.Substring(2)
         If Not ULong.TryParse(baseClean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr) Then
-            AppUtils.Log($"Diff Live vs Disk: could not parse base address '{baseText}'.")
+            AppUtils.Log("ModDiff", $"Diff Live vs Disk: could not parse base address '{baseText}'.")
             Return
         End If
         If Not UInteger.TryParse(sizeText, size) Then
-            AppUtils.Log($"Diff Live vs Disk: could not parse module size '{sizeText}'.")
+            AppUtils.Log("ModDiff", $"Diff Live vs Disk: could not parse module size '{sizeText}'.")
             Return
         End If
         If CurrentProcessId <= 0 Then Return
@@ -6084,7 +6084,7 @@ Public Class DisplayForm
             Me.Cursor = Cursors.Default
         End Try
         If bytes Is Nothing OrElse bytes.Length = 0 Then
-            AppUtils.Log($"Diff Live vs Disk: could not read module image at 0x{baseAddr:X} for PID {CurrentProcessId}.")
+            AppUtils.Log("ModDiff", $"Diff Live vs Disk: could not read module image at 0x{baseAddr:X} for PID {CurrentProcessId}.")
             Return
         End If
 
@@ -6093,7 +6093,7 @@ Public Class DisplayForm
         Try
             IO.File.WriteAllBytes(tempPath, bytes)
         Catch ex As Exception
-            AppUtils.Log($"Diff Live vs Disk: failed to write temp snapshot: {ex.Message}")
+            AppUtils.Log("ModDiff", $"Diff Live vs Disk: failed to write temp snapshot: {ex.Message}")
             Return
         End Try
 
@@ -6103,7 +6103,7 @@ Public Class DisplayForm
         }
         f.Show()
         f.LoadFiles(modulePath, tempPath)
-        AppUtils.Log($"Diff Live vs Disk: comparing {modulePath} against live snapshot ({bytes.Length:N0} bytes).")
+        AppUtils.Log("ModDiff", $"Diff Live vs Disk: comparing {modulePath} against live snapshot ({bytes.Length:N0} bytes).")
     End Sub
 
     ' Environment view: dumps every parsed NAME=VALUE pair to the
@@ -6112,7 +6112,7 @@ Public Class DisplayForm
     ' doesn't silently drop entries from the copy.
     Private Sub EnvironmentMenu_CopyAll(sender As Object, e As EventArgs)
         If _environmentEntries Is Nothing OrElse _environmentEntries.Count = 0 Then
-            AppUtils.Log("[Environment] Nothing to copy.")
+            AppUtils.Log("Environment", "Nothing to copy.")
             Return
         End If
         Dim sb As New Text.StringBuilder()
@@ -6121,9 +6121,9 @@ Public Class DisplayForm
         Next
         Try
             Clipboard.SetText(sb.ToString())
-            AppUtils.Log($"[Environment] Copied {_environmentEntries.Count} entries to clipboard.")
+            AppUtils.Log("Environment", $"Copied {_environmentEntries.Count} entries to clipboard.")
         Catch ex As Exception
-            AppUtils.Log($"[Environment] Clipboard set failed: {ex.Message}")
+            AppUtils.Log("Environment", $"Clipboard set failed: {ex.Message}")
         End Try
     End Sub
 
@@ -6133,7 +6133,7 @@ Public Class DisplayForm
     ' "Revocation" note among the findings.
     Private Sub AuthenticodeMenu_CheckRevocation(sender As Object, e As EventArgs)
         If _authenticodeResult Is Nothing Then
-            AppUtils.Log("Check Revocation: no Authenticode result loaded.")
+            AppUtils.Log("Revocation", "Check: no Authenticode result loaded.")
             Return
         End If
         Me.Cursor = Cursors.WaitCursor
@@ -6167,7 +6167,7 @@ Public Class DisplayForm
 
         Dim baseAddr As ULong = 0UL
         If Not ULong.TryParse(baseText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr) Then
-            AppUtils.Log($"Scan Region: could not parse base '{baseText}'.")
+            AppUtils.Log("MemScan", $"Scan Region: could not parse base '{baseText}'.")
             Return
         End If
         ' colSize is formatted "0x1000 (4 KB)" — GetMemRegionSizeBytes
@@ -6175,7 +6175,7 @@ Public Class DisplayForm
         ' the first space).
         Dim sizeLong = GetMemRegionSizeBytes()
         If sizeLong <= 0L OrElse sizeLong > Integer.MaxValue Then
-            AppUtils.Log($"Scan Region: could not parse size '{rawSize}'.")
+            AppUtils.Log("MemScan", $"Scan Region: could not parse size '{rawSize}'.")
             Return
         End If
         Dim size As Integer = CInt(sizeLong)
@@ -6190,7 +6190,7 @@ Public Class DisplayForm
         Dim needle As Byte() = Nothing
         Dim mask As Boolean() = Nothing
         If Not ParseScanPattern(pattern, needle, mask) Then
-            AppUtils.Log("Scan Region: pattern parse failed.")
+            AppUtils.Log("MemScan", "Scan Region: pattern parse failed.")
             Return
         End If
 
@@ -6198,7 +6198,7 @@ Public Class DisplayForm
         Dim regionBytes = HandleEnumerator.ReadModuleImage(CUInt(CurrentProcessId), baseAddr, CUInt(size))
         Me.Cursor = Cursors.Default
         If regionBytes Is Nothing OrElse regionBytes.Length = 0 Then
-            AppUtils.Log($"Scan Region: could not read {size:N0} bytes at 0x{baseAddr:X}.")
+            AppUtils.Log("MemScan", $"Scan Region: could not read {size:N0} bytes at 0x{baseAddr:X}.")
             Return
         End If
 
@@ -6319,7 +6319,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr")?.Value?.ToString(), "").Trim()
         If String.IsNullOrWhiteSpace(ip) OrElse ip = "—" Then
-            AppUtils.Log("Reverse DNS: no remote address.")
+            AppUtils.Log("DNS", "Reverse DNS: no remote address.")
             Return
         End If
         Dim ipOnly = ip
@@ -6328,13 +6328,13 @@ Public Class DisplayForm
             ipOnly = ipOnly.Substring(0, colonIdx)
         End If
 
-        AppUtils.Log($"[DNS] Reverse-resolving {ipOnly}…")
+        AppUtils.Log("DNS", $"Reverse-resolving {ipOnly}…")
         Task.Run(Async Function()
                      Try
                          Dim entry = Await System.Net.Dns.GetHostEntryAsync(ipOnly)
-                         AppUtils.Log($"[DNS] {ipOnly} → {entry.HostName}")
+                         AppUtils.Log("DNS", $"{ipOnly} → {entry.HostName}")
                      Catch ex As Exception
-                         AppUtils.Log($"[DNS] {ipOnly} → resolution failed ({ex.Message})")
+                         AppUtils.Log("DNS", $"{ipOnly} → resolution failed ({ex.Message})")
                      End Try
                  End Function).FireAndForget()
     End Sub
@@ -6345,7 +6345,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr")?.Value?.ToString(), "").Trim()
         If String.IsNullOrWhiteSpace(ip) OrElse ip = "—" Then
-            AppUtils.Log("Trace Route: no remote address.")
+            AppUtils.Log("TraceRoute", "no remote address.")
             Return
         End If
         Dim ipOnly = ip
@@ -6354,7 +6354,7 @@ Public Class DisplayForm
             ipOnly = ipOnly.Substring(0, colonIdx)
         End If
 
-        AppUtils.Log($"[TraceRoute] tracert -d -h 20 {ipOnly}")
+        AppUtils.Log("TraceRoute", $"tracert -d -h 20 {ipOnly}")
         Task.Run(Sub()
                      Try
                          Dim psi As New ProcessStartInfo("tracert.exe", $"-d -h 20 {ipOnly}") With {
@@ -6366,12 +6366,12 @@ Public Class DisplayForm
                          Using p = Process.Start(psi)
                              While Not p.StandardOutput.EndOfStream
                                  Dim line = p.StandardOutput.ReadLine()
-                                 If Not String.IsNullOrEmpty(line) Then AppUtils.Log($"[TR] {line}")
+                                 If Not String.IsNullOrEmpty(line) Then AppUtils.Log("TraceRoute", $"{line}")
                              End While
                              p.WaitForExit()
                          End Using
                      Catch ex As Exception
-                         AppUtils.Log($"[TraceRoute] failed: {ex.Message}")
+                         AppUtils.Log("TraceRoute", $"failed: {ex.Message}")
                      End Try
                  End Sub).FireAndForget()
     End Sub
@@ -6386,7 +6386,7 @@ Public Class DisplayForm
         Dim tidText = If(Dgv2.CurrentRow.Cells("colTID")?.Value?.ToString(), "").Trim()
         Dim tid As UInteger
         If Not UInteger.TryParse(tidText, tid) Then
-            AppUtils.Log($"Dump Stack: bad TID '{tidText}'.")
+            AppUtils.Log("StackDump", $"bad TID '{tidText}'.")
             Return
         End If
 
@@ -6484,10 +6484,10 @@ Public Class DisplayForm
         If tid = 0UI Then Return
         Dim err = ThreadContextFeatures.SetPriority(tid, priority)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Set priority of TID {tid} to {priority}.")
+            AppUtils.Log("Threads", $"Set priority of TID {tid} to {priority}.")
             ViewThreads(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] Set priority TID {tid}: {err}")
+            AppUtils.Log("Threads", $"Set priority TID {tid}: {err}")
             MessageBox.Show(err, "Set Thread Priority Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -6508,9 +6508,9 @@ Public Class DisplayForm
         If desc Is Nothing Then Return   ' user hit Cancel
         Dim err = ThreadContextFeatures.SetDescription(tid, desc)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] TID {tid} description set to ""{desc}"".")
+            AppUtils.Log("Threads", $"TID {tid} description set to ""{desc}"".")
         Else
-            AppUtils.Log($"[-] Set description TID {tid}: {err}")
+            AppUtils.Log("Threads", $"Set description TID {tid}: {err}")
             MessageBox.Show(err, "Set Thread Description Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -6559,7 +6559,7 @@ Public Class DisplayForm
         If handleText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then handleText = handleText.Substring(2)
         Dim hVal As Long
         If Not Long.TryParse(handleText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, hVal) Then
-            AppUtils.Log($"[-] Handle graph: could not parse handle '{handleText}'.")
+            AppUtils.Log("Handles", $"Handle graph: could not parse handle '{handleText}'.")
             Return
         End If
 
@@ -6597,7 +6597,7 @@ Public Class DisplayForm
         If handleClean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then handleClean = handleClean.Substring(2)
         Dim hVal As Long
         If Not Long.TryParse(handleClean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, hVal) Then
-            AppUtils.Log($"[-] Bad handle '{handleText}'.")
+            AppUtils.Log("Handles", $"Bad handle '{handleText}'.")
             Return
         End If
         Dim currentMaskClean = currentAccessText.Trim()
@@ -6611,11 +6611,11 @@ Public Class DisplayForm
 
         Dim r = HandleContextFeatures.DuplicateWithAccess(CUInt(CurrentProcessId), hVal, mask)
         If r.Ok Then
-            AppUtils.Log(
-                $"[+] Duplicated PID {CurrentProcessId} handle 0x{hVal:X} → local 0x{r.Local.ToInt64():X} " &
+            AppUtils.Log("Duplicate",
+                $"Duplicated PID {CurrentProcessId} handle 0x{hVal:X} → local 0x{r.Local.ToInt64():X} " &
                 $"with access 0x{mask:X8}. (Not tracked in the stolen-handles registry — this is a raw dup.)")
         Else
-            AppUtils.Log($"[-] Custom-access duplicate failed: {r.Err}")
+            AppUtils.Log("Duplicate", $"Custom-access duplicate failed: {r.Err}")
             MessageBox.Show(r.Err, "Duplicate Handle Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -6628,7 +6628,7 @@ Public Class DisplayForm
         Dim ip = If(Dgv2.CurrentRow.Cells("colRemoteAddr").Value?.ToString(), "").Trim()
         If String.IsNullOrWhiteSpace(ip) OrElse ip = "—" OrElse ip = "*" Then Return
 
-        AppUtils.Log($"[Whois] Querying {ip}…")
+        AppUtils.Log("Whois", $"Querying {ip}…")
         Me.Cursor = Cursors.WaitCursor
         Dim text As String
         Try
@@ -6648,7 +6648,7 @@ Public Class DisplayForm
         If String.IsNullOrWhiteSpace(ip) OrElse ip = "—" OrElse ip = "*" Then Return
         Dim port As Integer
         If Not Integer.TryParse(portText, port) OrElse port <= 0 Then
-            AppUtils.Log($"[TLS] Bad remote port '{portText}'.")
+            AppUtils.Log("TLS", $"Bad remote port '{portText}'.")
             Return
         End If
 
@@ -6659,7 +6659,7 @@ Public Class DisplayForm
         If sni Is Nothing Then Return
         If String.IsNullOrWhiteSpace(sni) Then sni = ip
 
-        AppUtils.Log($"[TLS] Handshaking with {ip}:{port} (SNI={sni})…")
+        AppUtils.Log("TLS", $"Handshaking with {ip}:{port} (SNI={sni})…")
         Me.Cursor = Cursors.WaitCursor
         Dim r As NetworkContextFeatures.TlsCertResult
         Try
@@ -6700,7 +6700,7 @@ Public Class DisplayForm
         Dim portText = If(Dgv2.CurrentRow.Cells("colLocalPort").Value?.ToString(), "").Trim()
         Dim port As Integer
         If Not Integer.TryParse(portText, port) OrElse port <= 0 Then
-            AppUtils.Log($"[Firewall] Bad local port '{portText}'.")
+            AppUtils.Log("Firewall", $"Bad local port '{portText}'.")
             Return
         End If
         Dim confirm = MessageBox.Show(
@@ -6711,9 +6711,9 @@ Public Class DisplayForm
         Dim ruleName = $"ProcAnalyzer_Port_{protocol}_{port}"
         Dim err = NetworkContextFeatures.BlockPort(port, protocol, "in", ruleName)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Firewall rule '{ruleName}' added.")
+            AppUtils.Log("Firewall", $"rule '{ruleName}' added.")
         Else
-            AppUtils.Log($"[-] netsh block failed: {err}")
+            AppUtils.Log("Firewall", $"netsh block failed: {err}")
             MessageBox.Show(err, "Block Port Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -6727,9 +6727,9 @@ Public Class DisplayForm
         Dim ruleName = $"ProcAnalyzer_Port_{protocol}_{port}"
         Dim err = NetworkContextFeatures.UnblockPort(ruleName)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Firewall rule '{ruleName}' removed (if it existed).")
+            AppUtils.Log("Firewall", $"rule '{ruleName}' removed (if it existed).")
         Else
-            AppUtils.Log($"[-] netsh delete failed: {err}")
+            AppUtils.Log("Firewall", $"netsh delete failed: {err}")
             MessageBox.Show(err, "Unblock Port Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub
@@ -6757,10 +6757,10 @@ Public Class DisplayForm
         Dim wasTopmost = (exVal And &H8L) <> 0    ' WS_EX_TOPMOST = 0x8
         Dim err = WindowsContextFeatures.SetTopmost(hwnd, Not wasTopmost)
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Window 0x{hwnd.ToInt64():X} topmost -> {Not wasTopmost}.")
+            AppUtils.Log("Windows", $"Window 0x{hwnd.ToInt64():X} topmost -> {Not wasTopmost}.")
             ViewWindowList(CurrentProcessId).FireAndForget()
         Else
-            AppUtils.Log($"[-] Topmost toggle failed: {err}")
+            AppUtils.Log("Windows", $"Topmost toggle failed: {err}")
         End If
     End Sub
 
@@ -6773,14 +6773,14 @@ Public Class DisplayForm
         If String.IsNullOrWhiteSpace(input) Then Return
         Dim alpha As Integer
         If Not Integer.TryParse(input, alpha) OrElse alpha < 0 OrElse alpha > 255 Then
-            AppUtils.Log($"[-] Bad alpha '{input}'.")
+            AppUtils.Log("Windows", $"Bad alpha '{input}'.")
             Return
         End If
         Dim err = WindowsContextFeatures.SetOpacity(hwnd, CByte(alpha))
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Window 0x{hwnd.ToInt64():X} opacity set to {alpha}/255.")
+            AppUtils.Log("Windows", $"Window 0x{hwnd.ToInt64():X} opacity set to {alpha}/255.")
         Else
-            AppUtils.Log($"[-] Set opacity failed: {err}")
+            AppUtils.Log("Windows", $"Set opacity failed: {err}")
         End If
     End Sub
 
@@ -6814,7 +6814,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("[-] Module path unavailable or file missing.")
+            AppUtils.Log("Display", "Module path unavailable or file missing.")
             Return
         End If
         Me.Cursor = Cursors.WaitCursor
@@ -6845,7 +6845,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("[-] Module path unavailable or file missing.")
+            AppUtils.Log("Display", "Module path unavailable or file missing.")
             Return
         End If
         Me.Cursor = Cursors.WaitCursor
@@ -6887,7 +6887,7 @@ Public Class DisplayForm
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("[-] Module path unavailable or file missing.")
+            AppUtils.Log("Display", "Module path unavailable or file missing.")
             Return
         End If
 
@@ -6919,7 +6919,7 @@ Public Class DisplayForm
     ' =========================================================================
     Private Async Sub PeInfoMenu_DiffAgainstMsSymbolServer(sender As Object, e As EventArgs)
         If String.IsNullOrWhiteSpace(_peInfoPath) OrElse Not IO.File.Exists(_peInfoPath) Then
-            AppUtils.Log("[-] No PE currently loaded.")
+            AppUtils.Log("PE", "No PE currently loaded.")
             Return
         End If
         Me.Cursor = Cursors.WaitCursor
@@ -6958,7 +6958,7 @@ Public Class DisplayForm
     ' path the caller pulled from their current view.
     Private Sub ShowCertChainForPath(pePath As String)
         If String.IsNullOrWhiteSpace(pePath) OrElse Not IO.File.Exists(pePath) Then
-            AppUtils.Log("[-] No PE path available or file missing.")
+            AppUtils.Log("PE", "No PE path available or file missing.")
             Return
         End If
         Me.Cursor = Cursors.WaitCursor
@@ -7062,9 +7062,9 @@ Public Class DisplayForm
             Me.Cursor = Cursors.Default
         End Try
         If String.IsNullOrEmpty(err) Then
-            AppUtils.Log($"[+] Spawned {exePath} with PID {CurrentProcessId}'s token.")
+            AppUtils.Log("Impersonate", $"Spawned {exePath} with PID {CurrentProcessId}'s token.")
         Else
-            AppUtils.Log($"[-] Impersonate/spawn failed: {err}")
+            AppUtils.Log("Impersonate", $"spawn failed: {err}")
             MessageBox.Show(err, "Impersonate & Spawn Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
     End Sub

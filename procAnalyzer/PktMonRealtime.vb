@@ -421,7 +421,7 @@ Public Module PktMonRealtime
                                        AllKeywords, 0UL,
                                        0UI, IntPtr.Zero)
         If enableErr <> ERROR_SUCCESS Then
-            AppUtils.DebugLog($"PktMonRealtime EnableTraceEx2 failed: {ErrorText(enableErr)}", log)
+            AppUtils.DebugLog("PktMon", $"EnableTraceEx2 failed: {ErrorText(enableErr)}", log)
             StopSession(s)
             Throw New Win32Exception(enableErr, $"EnableTraceEx2 failed: {ErrorText(enableErr)}")
         End If
@@ -537,20 +537,20 @@ Public Module PktMonRealtime
             Try
                 s._consumerHandle = OpenTrace(logfile)
                 If s._consumerHandle = INVALID_PROCESSTRACE_HANDLE Then
-                    AppUtils.DebugLog($"OpenTrace failed: {ErrorText(Marshal.GetLastWin32Error())}", s._log)
+                    AppUtils.DebugLog("PktMon", $"OpenTrace failed: {ErrorText(Marshal.GetLastWin32Error())}", s._log)
                     Return
                 End If
 
                 Dim handleArr As ULong() = {s._consumerHandle}
                 Dim rc = ProcessTrace(handleArr, 1UI, IntPtr.Zero, IntPtr.Zero)
                 If rc <> ERROR_SUCCESS AndAlso rc <> ERROR_CANCELLED Then
-                    AppUtils.DebugLog($"ProcessTrace returned {ErrorText(rc)}", s._log)
+                    AppUtils.DebugLog("PktMon", $"ProcessTrace returned {ErrorText(rc)}", s._log)
                 End If
             Finally
                 If logfile.LoggerName <> IntPtr.Zero Then Marshal.FreeHGlobal(logfile.LoggerName)
             End Try
         Catch ex As Exception
-            AppUtils.DebugLog($"PktMonRealtime ConsumerLoop crashed: {ex.GetType().Name}: {ex.Message}", s._log)
+            AppUtils.DebugLog("PktMon", $"ConsumerLoop crashed: {ex.GetType().Name}: {ex.Message}", s._log)
         End Try
     End Sub
 

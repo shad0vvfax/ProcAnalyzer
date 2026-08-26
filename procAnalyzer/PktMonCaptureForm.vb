@@ -436,7 +436,7 @@ Public Class PktMonCaptureForm
                 _txtFilter.BackColor = SystemColors.Window
             Catch ex As Exception
                 _txtFilter.BackColor = Color.MistyRose
-                AppUtils.Log($"Filter error: {ex.Message}")
+                AppUtils.Log("PktMon", $"Filter error: {ex.Message}")
             End Try
         End If
         _componentToWriterIface = New Dictionary(Of Integer, Integer)()
@@ -630,7 +630,7 @@ Public Class PktMonCaptureForm
         If Not _liveWarnedNoEvents AndAlso raw = 0 AndAlso
            (DateTime.UtcNow - _liveStartedAtUtc).TotalSeconds >= 5 Then
             _liveWarnedNoEvents = True
-            AppUtils.Log("pktmon-rt: 5s in, zero events. Either the PktMon manifest " &
+            AppUtils.Log("PktMon", "5s in, zero events. Either the PktMon manifest " &
                          "provider isn't fanning packets out to secondary sessions on " &
                          "this Windows build, or the session/provider enable didn't " &
                          "stick.")
@@ -916,7 +916,7 @@ Public Class PktMonCaptureForm
             If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
             Try
                 File.Copy(_capturePath, sfd.FileName, overwrite:=True)
-                AppUtils.Log($"Saved capture to {sfd.FileName}")
+                AppUtils.Log("PktMon", $"Saved capture to {sfd.FileName}")
             Catch ex As Exception
                 MessageBox.Show(Me, $"Save failed: {ex.Message}", "pktmon",
                                 MessageBoxButtons.OK, MessageBoxIcon.Error)

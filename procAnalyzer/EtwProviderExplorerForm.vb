@@ -405,7 +405,7 @@ Public Class EtwProviderExplorerForm
         Try
             toStop.Stop()
         Catch ex As Exception
-            AppUtils.Log($"[ETW] Stop threw {ex.Message}")
+            AppUtils.Log("ETW", $"Stop threw {ex.Message}")
         End Try
         ' One last drain in case the consumer thread queued rows
         ' between the last Tick and the Stop.

@@ -160,7 +160,7 @@ Public Module ApiHashResolver
                 Next
             End If
         Catch ex As Exception
-            AppUtils.Log($"ApiHashResolver: failed to parse '{canon}': {ex.Message}")
+            AppUtils.Log("ApiHashResolver", $"failed to parse '{canon}': {ex.Message}")
         End Try
 
         SyncLock _cacheLock

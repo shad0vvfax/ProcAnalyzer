@@ -224,7 +224,7 @@ Public Class ObjectNamespaceForm
                 sb.AppendLine($"{n},{t},{g}")
             Next
             IO.File.WriteAllText(sfd.FileName, sb.ToString())
-            AppUtils.Log($"[+] Exported {_dgv.Rows.Count} object namespace entries → {sfd.FileName}")
+            AppUtils.Log("ObjectNamespace", $"Exported {_dgv.Rows.Count} entries → {sfd.FileName}")
         End Using
     End Sub
 

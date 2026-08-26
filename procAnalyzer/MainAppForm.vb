@@ -64,13 +64,13 @@ Public Class MainAppForm
             End Using
         Catch ex As Exception
             LaunchProc = -1
-            AppUtils.Log($"ERROR: {ex.GetType.FullName}: {ex.Message}")
+            AppUtils.Log("MainApp", $"ERROR: {ex.GetType.FullName}: {ex.Message}")
         End Try
     End Function
 
     Private Async Sub EnumProcs()
 
-        AppUtils.Log("=== EnumProcs START ===")
+        AppUtils.Log("EnumProcs", "=== START ===")
 
         ' Disable the button while the enumeration runs so the user can't
         ' trigger a second concurrent scan.
@@ -136,7 +136,7 @@ Public Class MainAppForm
                                                debugAction:=AddressOf DebugLog)
                                        End Function)
 
-            AppUtils.Log($"Retrieved {procs.Count} processes")
+            AppUtils.Log("EnumProcs", $"Retrieved {procs.Count} processes")
 
             ' Bitness/CFG/Sandbox each need a per-process OpenProcess + query
             ' — compute them off the UI thread alongside the rest of the
@@ -184,14 +184,14 @@ Public Class MainAppForm
             End Try
 
         Catch ex As Exception
-            AppUtils.Log($"FATAL ERROR in process enumeration: {ex.GetType.FullName}: {ex.Message}")
-            AppUtils.Log($"StackTrace: {ex.StackTrace}")
+            AppUtils.Log("EnumProcs", $"FATAL ERROR in process enumeration: {ex.GetType.FullName}: {ex.Message}")
+            AppUtils.Log("EnumProcs", $"StackTrace: {ex.StackTrace}")
         Finally
             ToolStripButtonEnumProcs.Enabled = True
             Me.Cursor = Cursors.Default
         End Try
 
-        AppUtils.Log("=== EnumProcs COMPLETE ===")
+        AppUtils.Log("EnumProcs", "=== COMPLETE ===")
 
     End Sub
 
@@ -207,7 +207,7 @@ Public Class MainAppForm
     Private Sub Button4_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFind.Click
         Dim sRet As String = AppUtils.FindInDgv(Dgv1)
         If Not String.IsNullOrEmpty(sRet) Then
-            AppUtils.Log(sRet)
+            AppUtils.Log("Search", sRet)
         End If
     End Sub
 
@@ -261,14 +261,14 @@ Public Class MainAppForm
 
     Private Function CheckDgv1PidSelection() As Integer
         If Dgv1.CurrentRow Is Nothing OrElse Dgv1.CurrentRow.Index < 0 Then
-            AppUtils.Log("Please select a process from the list.")
+            AppUtils.Log("MainApp", "Please select a process from the list.")
             Return -1
         End If
 
         Dim pidObj = Dgv1.CurrentRow.Cells(0).Value
 
         If pidObj Is Nothing Then
-            AppUtils.Log("Invalid process ID selected.")
+            AppUtils.Log("MainApp", "Invalid process ID selected.")
             Return -1
         End If
 
@@ -331,9 +331,9 @@ Public Class MainAppForm
             Dim bRet = AppUtils.ExportDgvToJsonFile(filepicker.FileName, Dgv1, Me.Text)
             Me.Cursor = Cursors.Default
             If bRet = True Then
-                AppUtils.Log($"Exported grid to {filepicker.FileName}")
+                AppUtils.Log("MainApp", $"Exported grid to {filepicker.FileName}")
             Else
-                AppUtils.Log($"Failed to export grid to {filepicker.FileName}")
+                AppUtils.Log("MainApp", $"Failed to export grid to {filepicker.FileName}")
             End If
         End If
     End Sub
@@ -383,7 +383,7 @@ Public Class MainAppForm
         AddHandler dgv1Menu.Opening, AddressOf Dgv1ContextMenu_Opening
         Dgv1.ContextMenuStrip = dgv1Menu
 
-        AppUtils.Log("Right-click the process grid or child-form grids for more features.")
+        AppUtils.Log("MainApp", "Right-click the process grid or child-form grids for more features.")
 
         ' Populate the Designer-bound sandbox combos next to TextBox1.
         cbSandbox.DropDownStyle = ComboBoxStyle.DropDownList
@@ -539,17 +539,17 @@ Public Class MainAppForm
         Try
             Dim sdkDirs = SymbolResolver.GetSdkIncludeDirs(log)
             If sdkDirs.Count = 0 Then
-                AppUtils.Log("Install the Windows 10/11 SDK for full feature access " &
+                AppUtils.Log("MainApp", "Install the Windows 10/11 SDK for full feature access " &
                              "(snippet compilation and phnt-based struct decoding).")
             End If
         Catch ex As Exception
-            AppUtils.Log($"Windows SDK: detection failed — {ex.Message}")
+            AppUtils.Log("MainApp", $"Windows SDK: detection failed — {ex.Message}")
         End Try
 
         Try
             MsvcLocator.IsAvailable(log)
         Catch ex As Exception
-            AppUtils.Log($"Visual Studio Build Tools: detection failed — {ex.Message}")
+            AppUtils.Log("MainApp", $"Visual Studio Build Tools: detection failed — {ex.Message}")
         End Try
     End Sub
 
@@ -705,7 +705,7 @@ Public Class MainAppForm
         Dim result = SymbolResolver.ClearSymbolCache()
         Dim summary = $"Cleared {result.Deleted} file(s), {result.Failed} failed."
         If Not String.IsNullOrEmpty(result.Note) Then summary &= " " & result.Note
-        AppUtils.Log(summary)
+        AppUtils.Log("SymCache", summary)
         MessageBox.Show(Me, summary, "Clear symbols cache", MessageBoxButtons.OK, MessageBoxIcon.Information)
     End Sub
 
@@ -775,17 +775,17 @@ Public Class MainAppForm
             Return
         End If
 
-        AppUtils.Log($"Combined HTML report written: {outPath}")
+        AppUtils.Log("Report", $"Combined HTML report written: {outPath}")
         Try
             Process.Start(New ProcessStartInfo(outPath) With {.UseShellExecute = True})
         Catch ex As Exception
-            AppUtils.Log($"Could not open the report in the default browser: {ex.Message}")
+            AppUtils.Log("Report", $"Could not open the report in the default browser: {ex.Message}")
         End Try
     End Sub
 
     Private Sub ToolStripMenuItemReloadYaraRules_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemReloadYaraRules.Click
         YaraEngine.ReloadDefaultRules()
-        AppUtils.Log("YARA rule cache dropped — the next malware scan will re-compile from disk.")
+        AppUtils.Log("YARA", "rule cache dropped — the next malware scan will re-compile from disk.")
     End Sub
 
     ' Verbose per-file rule-load logging is off by default (~570 lines every
@@ -794,7 +794,7 @@ Public Class MainAppForm
     ' the process dies is the offender.
     Private Sub ToolStripMenuItemYaraDebug_CheckedChanged(sender As Object, e As EventArgs) Handles ToolStripMenuItemYaraDebug.CheckedChanged
         YaraEngine.VerboseRuleLoading = ToolStripMenuItemYaraDebug.Checked
-        AppUtils.Log($"YARA per-file loading log is now {If(ToolStripMenuItemYaraDebug.Checked, "ON", "off")}.")
+        AppUtils.Log("YARA", $"per-file loading log is now {If(ToolStripMenuItemYaraDebug.Checked, "ON", "off")}.")
     End Sub
 
     ' Full Packet Capture lives in More... rather than the per-process
@@ -865,7 +865,7 @@ Public Class MainAppForm
         End If
 
         If Not System.IO.File.Exists(exePath) Then
-            AppUtils.Log($"ERROR: Executable not found at '{exePath}'")
+            AppUtils.Log("Launch", $"ERROR: Executable not found at '{exePath}'")
             Return
         End If
 
@@ -873,7 +873,7 @@ Public Class MainAppForm
             Dim f As New DebuggerForm(exePath, args)
             f.Show()
         Catch ex As Exception
-            AppUtils.Log($"ERROR in ToolStripButtonLaunchDebug_Click: {ex.GetType.Name}: {ex.Message}")
+            AppUtils.Log("Launch", $"ERROR in ToolStripButtonLaunchDebug_Click: {ex.GetType.Name}: {ex.Message}")
         End Try
     End Sub
 
@@ -881,7 +881,7 @@ Public Class MainAppForm
         Dim inputText As String = TextBox1.Text.Trim()
 
         If inputText = "" Then
-            AppUtils.Log("Please enter an executable path!")
+            AppUtils.Log("Launch", "Please enter an executable path!")
             Return
         End If
 
@@ -901,7 +901,7 @@ Public Class MainAppForm
 
             ' Validate that the executable exists
             If Not System.IO.File.Exists(exePath) Then
-                AppUtils.Log($"ERROR: Executable not found at '{exePath}'")
+                AppUtils.Log("Launch", $"ERROR: Executable not found at '{exePath}'")
                 Return
             End If
 
@@ -916,18 +916,18 @@ Public Class MainAppForm
             }
             Dim launchResult = SandboxLauncher.Launch(exePath, args, opts)
             If Not launchResult.Success Then
-                AppUtils.Log($"Failed to launch [{opts.Level}]: {launchResult.Message}")
+                AppUtils.Log("Launch", $"Failed to launch [{opts.Level}]: {launchResult.Message}")
             Else
                 Dim capTag = If(opts.Level = SandboxLauncher.SandboxLevel.AppContainer AndAlso
                                 opts.Capabilities <> SandboxLauncher.AcCapabilities.None,
                                 $"+{opts.Capabilities}", "")
                 Dim tag = If(opts.Level = SandboxLauncher.SandboxLevel.None, "",
                               $" [{opts.Level}{capTag}{If(opts.KillOnClose, "+kill-on-close", "")}]")
-                AppUtils.Log($"Process launched successfully with PID {launchResult.Pid}{tag}")
+                AppUtils.Log("Launch", $"Process launched successfully with PID {launchResult.Pid}{tag}")
             End If
 
         Catch ex As Exception
-            AppUtils.Log($"ERROR in Button2_Click: {ex.GetType.Name}: {ex.Message}")
+            AppUtils.Log("Launch", $"ERROR in Button2_Click: {ex.GetType.Name}: {ex.Message}")
         End Try
     End Sub
 

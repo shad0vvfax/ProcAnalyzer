@@ -299,17 +299,17 @@ Public Class ProcessTreeForm
                     Using proc = Process.GetProcessById(p.ProcessId)
                         proc.Kill()
                         killed += 1
-                        AppUtils.Log($"[+] Terminated PID {p.ProcessId} ({p.ImageName})")
+                        AppUtils.Log("ProcessTree", $"Terminated PID {p.ProcessId} ({p.ImageName})")
                     End Using
                 Catch ex As ArgumentException
                     ' Process already exited between enumeration and Kill —
                     ' that's the goal here anyway, not a failure.
                 Catch ex As Exception
                     failed += 1
-                    AppUtils.Log($"[-] Failed to terminate PID {p.ProcessId} ({p.ImageName}): {ex.Message}")
+                    AppUtils.Log("ProcessTree", $"Failed to terminate PID {p.ProcessId} ({p.ImageName}): {ex.Message}")
                 End Try
             Next
-            AppUtils.Log($"Terminate Tree: {killed} killed, {failed} failed{If(skippingSelf, " (self skipped)", "")}.")
+            AppUtils.Log("ProcessTree", $"Terminate Tree: {killed} killed, {failed} failed{If(skippingSelf, " (self skipped)", "")}.")
         Finally
             Me.Cursor = Cursors.Default
         End Try

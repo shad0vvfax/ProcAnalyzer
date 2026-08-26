@@ -74,7 +74,7 @@ Public Module SehChainViewer
             End If
         Catch ex As Exception
             result.ErrorMessage = $"{ex.GetType().Name}: {ex.Message}"
-            AppUtils.DebugLog($"WalkSehChain({pid},{threadId}): {ex}", debugAction)
+            AppUtils.DebugLog("SEH", $"WalkSehChain({pid},{threadId}): {ex}", debugAction)
         End Try
 
         Return result
@@ -108,7 +108,7 @@ Public Module SehChainViewer
             ' needs to know the snapshot isn't frozen.
             Dim prevSuspend As UInteger = SuspendThread(hThread)
             If prevSuspend = &HFFFFFFFFUI Then
-                AppUtils.DebugLog($"WalkX86Chain: SuspendThread({threadId}) failed (err {Marshal.GetLastWin32Error()}); walking a running thread — chain may be unstable", debugAction)
+                AppUtils.DebugLog("SEH", $"WalkX86Chain: SuspendThread({threadId}) failed (err {Marshal.GetLastWin32Error()}); walking a running thread — chain may be unstable", debugAction)
             End If
             Try
                 ' Wow64GetThreadContext returns the 32-bit register state — SegFs
@@ -318,7 +318,7 @@ Public Module SehChainViewer
                     Try
                         pe = PeInspector.ParsePe(modInfo.FileName)
                     Catch ex As Exception
-                        AppUtils.DebugLog($"WalkX64Chain: ParsePe({modInfo.FileName}) threw: {ex.Message}", debugAction)
+                        AppUtils.DebugLog("SEH", $"WalkX64Chain: ParsePe({modInfo.FileName}) threw: {ex.Message}", debugAction)
                     End Try
                     peCache(modBase) = pe
                 End If

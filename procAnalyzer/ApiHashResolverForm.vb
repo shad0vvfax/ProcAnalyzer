@@ -330,7 +330,7 @@ Public Class ApiHashResolverForm
             Clipboard.SetText(sb.ToString())
             LblStatus.Text = $"Copied {DgvHits.SelectedRows.Count} row(s) to clipboard."
         Catch ex As Exception
-            AppUtils.Log($"Clipboard write failed: {ex.Message}")
+            AppUtils.Log("ApiHashResolver", $"Clipboard write failed: {ex.Message}")
         End Try
     End Sub
 
@@ -415,10 +415,10 @@ Public Class ApiHashResolverForm
             Next
 
             LblStatus.Text = $"{results.Count} match(es) against 0x{target:X8} in {dllPaths.Count} DLL(s)."
-            AppUtils.Log(LblStatus.Text)
+            AppUtils.Log("ApiHashResolver", LblStatus.Text)
         Catch ex As Exception
             LblStatus.Text = $"Resolve failed: {ex.Message}"
-            AppUtils.Log($"ApiHashResolver: {ex}")
+            AppUtils.Log("ApiHashResolver", $"{ex}")
         Finally
             _busy = False
             BtnResolve.Enabled = True
@@ -449,7 +449,7 @@ Public Class ApiHashResolverForm
                     End If
                 Next
             Catch ex As Exception
-                AppUtils.Log($"ApiHashResolver: enumerating modules for PID {_initialPid} failed: {ex.Message}")
+                AppUtils.Log("ApiHashResolver", $"enumerating modules for PID {_initialPid} failed: {ex.Message}")
             End Try
         End If
 

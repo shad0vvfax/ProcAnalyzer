@@ -127,7 +127,7 @@ Public Class AutorunsForm
 
     Private Sub OnExport(sender As Object, e As EventArgs)
         If _dgv.RowCount = 0 Then
-            AppUtils.Log("Autoruns: nothing to export.")
+            AppUtils.Log("Autoruns", "nothing to export.")
             Return
         End If
         Using sfd As New SaveFileDialog() With {
@@ -142,7 +142,7 @@ Public Class AutorunsForm
             Me.Cursor = Cursors.WaitCursor
             Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
             Me.Cursor = Cursors.Default
-            AppUtils.Log(If(ok,
+            AppUtils.Log("Autoruns", If(ok,
                 $"Exported {_dgv.RowCount} row(s) to {sfd.FileName}",
                 $"Export failed writing {sfd.FileName}"))
         End Using

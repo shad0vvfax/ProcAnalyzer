@@ -780,20 +780,20 @@ Public Module ApiTracer
     Public Function StartTracing(pid As Integer, apiBitmap As UInteger,
                                  Optional debugAction As Action(Of String) = Nothing) As TraceSession
         If XExeAndXDll.IsRemoteProcess32Bit(pid) Then
-            AppUtils.DebugLog("ApiTracer: target is 32-bit; only x64 targets are supported in v1.", debugAction)
+            AppUtils.DebugLog("ApiTracer", $"target is 32-bit; only x64 targets are supported in v1.", debugAction)
             Return Nothing
         End If
 
         Dim src As String = GetTracerSourcePath()
         If Not File.Exists(src) Then
-            AppUtils.DebugLog($"ApiTracer: tracer source not found at {src}", debugAction)
+            AppUtils.DebugLog("ApiTracer", $"tracer source not found at {src}", debugAction)
             Return Nothing
         End If
 
-        AppUtils.DebugLog("ApiTracer: compiling tracer DLL…", debugAction)
+        AppUtils.DebugLog("ApiTracer", $"compiling tracer DLL…", debugAction)
         Dim compiled = CompileAndRun.CompileSnippet(src, 8, debugAction)
         If Not compiled.Succeeded Then
-            AppUtils.DebugLog($"ApiTracer: compile failed:{Environment.NewLine}{compiled.CompilerStdErr}", debugAction)
+            AppUtils.DebugLog("ApiTracer", $"compile failed:{Environment.NewLine}{compiled.CompilerStdErr}", debugAction)
             Return Nothing
         End If
 
@@ -804,16 +804,16 @@ Public Module ApiTracer
             .EnabledBitmap = apiBitmap
         }
 
-        AppUtils.DebugLog($"ApiTracer: injecting {s.DllFileName} into PID {pid}…", debugAction)
+        AppUtils.DebugLog("ApiTracer", $"injecting {s.DllFileName} into PID {pid}…", debugAction)
         Dim inject = XExeAndXDll.InjectDllEx(pid, s.DllPath, 5000UI, debugAction)
         If Not inject.Succeeded Then
-            AppUtils.DebugLog($"ApiTracer: inject failed: {inject.Message}", debugAction)
+            AppUtils.DebugLog("ApiTracer", $"inject failed: {inject.Message}", debugAction)
             Return Nothing
         End If
 
         Dim hProcess As IntPtr = XExeAndXDll.OpenProcessForWrite(pid)
         If hProcess = IntPtr.Zero Then
-            AppUtils.DebugLog("ApiTracer: OpenProcess failed after inject; ejecting.", debugAction)
+            AppUtils.DebugLog("ApiTracer", $"OpenProcess failed after inject; ejecting.", debugAction)
             XExeAndXDll.EjectDll(pid, s.DllFileName, 5000UI, debugAction)
             Return Nothing
         End If
@@ -821,7 +821,7 @@ Public Module ApiTracer
         Try
             Dim installAddr = XExeAndXDll.GetRemoteFunctionAddr(pid, s.DllFileName, "Install", debugAction)
             If installAddr = IntPtr.Zero Then
-                AppUtils.DebugLog("ApiTracer: could not resolve Install export.", debugAction)
+                AppUtils.DebugLog("ApiTracer", $"could not resolve Install export.", debugAction)
                 XExeAndXDll.EjectDll(pid, s.DllFileName, 5000UI, debugAction)
                 Return Nothing
             End If
@@ -834,7 +834,7 @@ Public Module ApiTracer
                 Nothing, XExeAndXDll.CallingConvention32.Cdecl)
 
             If Not call1.Succeeded OrElse call1.ReturnValue <> 0 Then
-                AppUtils.DebugLog($"ApiTracer: Install returned {call1.ReturnValue} (call ok={call1.Succeeded}, LastError=0x{call1.LastError:X})", debugAction)
+                AppUtils.DebugLog("ApiTracer", $"Install returned {call1.ReturnValue} (call ok={call1.Succeeded}, LastError=0x{call1.LastError:X})", debugAction)
                 XExeAndXDll.EjectDll(pid, s.DllFileName, 5000UI, debugAction)
                 Return Nothing
             End If
@@ -845,12 +845,12 @@ Public Module ApiTracer
         ' Open the ring buffer for reading from our side.  Try Global\ first
         ' (matches the tracer's preference) and fall back to Local\.
         If Not OpenReaderMapping(s, debugAction) Then
-            AppUtils.DebugLog("ApiTracer: could not open shared ring buffer from host — stopping.", debugAction)
+            AppUtils.DebugLog("ApiTracer", $"could not open shared ring buffer from host — stopping.", debugAction)
             StopTracing(s, debugAction)
             Return Nothing
         End If
 
-        AppUtils.DebugLog($"ApiTracer: tracing PID {pid} (bitmap=0x{apiBitmap:X})", debugAction)
+        AppUtils.DebugLog("ApiTracer", $"tracing PID {pid} (bitmap=0x{apiBitmap:X})", debugAction)
         Return s
     End Function
 
@@ -872,7 +872,7 @@ Public Module ApiTracer
                         Nothing, XExeAndXDll.CallingConvention32.Cdecl)
                 End If
             Catch ex As Exception
-                AppUtils.DebugLog($"ApiTracer.StopTracing: Uninstall call failed: {ex.Message}", debugAction)
+                AppUtils.DebugLog("ApiTracer", $"StopTracing:Uninstall call failed: {ex.Message}", debugAction)
             Finally
                 XExeAndXDll.CloseProcessHandle(hProcess)
             End Try
@@ -888,10 +888,10 @@ Public Module ApiTracer
         Try
             XExeAndXDll.EjectDll(session.Pid, session.DllFileName, 5000UI, debugAction)
         Catch ex As Exception
-            AppUtils.DebugLog($"ApiTracer.StopTracing: EjectDll failed: {ex.Message}", debugAction)
+            AppUtils.DebugLog("ApiTracer", $"StopTracing:EjectDll failed: {ex.Message}", debugAction)
         End Try
 
-        AppUtils.DebugLog($"ApiTracer: stopped for PID {session.Pid}.", debugAction)
+        AppUtils.DebugLog("ApiTracer", $"stopped for PID {session.Pid}.", debugAction)
     End Sub
 
     ' Drains events available since the previous call.  Returns a list of
@@ -946,7 +946,7 @@ Public Module ApiTracer
                     s._hReaderMap = h
                     s._readerView = v
                     s.Namespace_ = If(name.StartsWith("Global"), "Global", "Local")
-                    AppUtils.DebugLog($"ApiTracer: opened reader mapping {name}", debugAction)
+                    AppUtils.DebugLog("ApiTracer", $"opened reader mapping {name}", debugAction)
                     Return True
                 End If
                 CloseHandle(h)

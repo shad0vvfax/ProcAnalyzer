@@ -210,7 +210,7 @@ Friend Class ProcMenuBuilder
         If PidProvider Is Nothing Then Return -1
         Dim pid = PidProvider.Invoke()
         If pid <= 0 Then
-            AppUtils.Log("No process selected.")
+            AppUtils.Log("ProcMenu", "No process selected.")
             Return -1
         End If
         Return pid
@@ -382,7 +382,7 @@ Friend Class ProcMenuBuilder
     Private Sub OnOpenInHexEditor(sender As Object, e As EventArgs)
         Dim path As String = If(ExecutablePathProvider?.Invoke(), "")
         If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
-            AppUtils.Log("No executable path available for the selected process.")
+            AppUtils.Log("ProcMenu", "No executable path available for the selected process.")
             Return
         End If
         Dim f As New HexEditorForm() With {
@@ -396,7 +396,7 @@ Friend Class ProcMenuBuilder
     Private Async Sub OnOpenInDisassembler(sender As Object, e As EventArgs)
         Dim path As String = If(ExecutablePathProvider?.Invoke(), "")
         If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
-            AppUtils.Log("No executable path available for the selected process.")
+            AppUtils.Log("ProcMenu", "No executable path available for the selected process.")
             Return
         End If
         Await ProcessActions.ShowModuleDisassembly(path, Owner)
@@ -409,7 +409,7 @@ Friend Class ProcMenuBuilder
     Private Async Sub OnOpenInDecompiler(sender As Object, e As EventArgs)
         Dim path As String = If(ExecutablePathProvider?.Invoke(), "")
         If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
-            AppUtils.Log("No executable path available for the selected process.")
+            AppUtils.Log("ProcMenu", "No executable path available for the selected process.")
             Return
         End If
 
@@ -445,7 +445,7 @@ Friend Class ProcMenuBuilder
         Dim path As String = ""
         If ExecutablePathProvider IsNot Nothing Then path = ExecutablePathProvider.Invoke()
         If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
-            AppUtils.Log("No executable path available for the selected process.")
+            AppUtils.Log("ProcMenu", "No executable path available for the selected process.")
             Return
         End If
         ' Forward the PID (when we have one) so the spawned DisplayForm's
@@ -462,7 +462,7 @@ Friend Class ProcMenuBuilder
         If ExecutablePathProvider IsNot Nothing Then path = ExecutablePathProvider.Invoke()
 
         If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
-            AppUtils.Log("No executable path available for the selected process.")
+            AppUtils.Log("ProcMenu", "No executable path available for the selected process.")
             Return
         End If
 

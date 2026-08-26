@@ -37,7 +37,7 @@ Public Module JsonReportBuilder
             File.WriteAllText(outPath, sb.ToString(), Encoding.UTF8)
             Return True
         Catch ex As Exception
-            AppUtils.Log($"BuildCombinedHtmlReport failed: {ex.Message}")
+            AppUtils.Log("Report", $"BuildCombinedHtmlReport failed: {ex.Message}")
             Return False
         End Try
     End Function

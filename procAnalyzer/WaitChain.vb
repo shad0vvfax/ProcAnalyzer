@@ -135,7 +135,7 @@ Public Module WaitChain
         If session = IntPtr.Zero Then
             Dim err = Marshal.GetLastWin32Error()
             result.ErrorMessage = $"OpenThreadWaitChainSession failed (err {err}: {New Win32Exception(err).Message})"
-            AppUtils.DebugLog(result.ErrorMessage, debugAction)
+            AppUtils.DebugLog("WaitChain", result.ErrorMessage, debugAction)
             Return result
         End If
 
@@ -149,7 +149,7 @@ Public Module WaitChain
             If Not ok Then
                 Dim err = Marshal.GetLastWin32Error()
                 result.ErrorMessage = $"GetThreadWaitChain failed (err {err}: {New Win32Exception(err).Message})"
-                AppUtils.DebugLog(result.ErrorMessage, debugAction)
+                AppUtils.DebugLog("WaitChain", result.ErrorMessage, debugAction)
                 Return result
             End If
 

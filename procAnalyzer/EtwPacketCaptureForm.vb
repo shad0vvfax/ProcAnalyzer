@@ -321,7 +321,7 @@ Public Class EtwPacketCaptureForm
 
     Private Sub OnExport(sender As Object, e As EventArgs)
         If _dgv.RowCount = 0 Then
-            AppUtils.Log("Network trace: nothing to export.")
+            AppUtils.Log("NetTrace", "nothing to export.")
             Return
         End If
         Using sfd As New SaveFileDialog() With {
@@ -336,7 +336,7 @@ Public Class EtwPacketCaptureForm
             Me.Cursor = Cursors.WaitCursor
             Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
             Me.Cursor = Cursors.Default
-            AppUtils.Log(If(ok,
+            AppUtils.Log("NetTrace", If(ok,
                 $"Exported {_dgv.RowCount} row(s) to {sfd.FileName}",
                 $"Export failed writing {sfd.FileName}"))
         End Using
@@ -373,7 +373,7 @@ Public Class EtwPacketCaptureForm
             _hTarget = OpenProcess(PROCESS_SYNCHRONIZE Or PROCESS_QUERY_LIMITED_INFORMATION,
                                     False, CUInt(pid))
             If _hTarget = IntPtr.Zero Then
-                AppUtils.Log($"Network trace: could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); trace will keep running until Stop.")
+                AppUtils.Log("NetTrace", $"could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); trace will keep running until Stop.")
             End If
         End If
 
@@ -403,7 +403,7 @@ Public Class EtwPacketCaptureForm
         _txtPid.Enabled = True
         _btnStop.Enabled = False
         _lblStatus.Text = $"Target PID {_filteredPid} exited. Total events: {_totalEvents}"
-        AppUtils.Log($"Network trace: target PID {_filteredPid} exited; capture stopped automatically.")
+        AppUtils.Log("NetTrace", $"target PID {_filteredPid} exited; capture stopped automatically.")
     End Sub
 
     Private Sub CloseTargetHandle()

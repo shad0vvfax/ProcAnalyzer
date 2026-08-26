@@ -116,7 +116,7 @@ Public Module EtwManifestSession
         Dim needed As UInteger = 0UI
         Dim status = TdhEnumerateProviders(IntPtr.Zero, needed)
         If status <> ERROR_INSUFFICIENT_BUFFER OrElse needed = 0UI Then
-            AppUtils.Log($"[ETW] TdhEnumerateProviders probe returned {status} / needed={needed}.")
+            AppUtils.Log("ETW", $"TdhEnumerateProviders probe returned {status} / needed={needed}.")
             Return result
         End If
 
@@ -129,7 +129,7 @@ Public Module EtwManifestSession
                 Marshal.FreeHGlobal(buf)
                 buf = IntPtr.Zero
                 If status <> ERROR_INSUFFICIENT_BUFFER Then
-                    AppUtils.Log($"[ETW] TdhEnumerateProviders failed with 0x{status:X8}.")
+                    AppUtils.Log("ETW", $"TdhEnumerateProviders failed with 0x{status:X8}.")
                     Return result
                 End If
                 ' needed was updated by the second call — loop with the
@@ -527,7 +527,7 @@ Public Module EtwManifestSession
         If startErr <> ERROR_SUCCESS Then
             Marshal.FreeHGlobal(s._propsPtr)
             s._propsPtr = IntPtr.Zero
-            AppUtils.DebugLog($"[ETW] StartTrace failed: 0x{startErr:X8}", log)
+            AppUtils.DebugLog("ETW", $"StartTrace failed: 0x{startErr:X8}", log)
             Throw New System.ComponentModel.Win32Exception(startErr,
                 $"StartTrace failed for '{s._sessionName}' (Win32 err 0x{startErr:X8}).  Admin required.")
         End If
@@ -539,7 +539,7 @@ Public Module EtwManifestSession
             If rc = ERROR_SUCCESS Then
                 s._enabledProviders.Add(g)
             Else
-                AppUtils.DebugLog($"[ETW] EnableTraceEx2({g:B}) failed 0x{rc:X8}", log)
+                AppUtils.DebugLog("ETW", $"EnableTraceEx2({g:B}) failed 0x{rc:X8}", log)
             End If
         Next
 
@@ -556,7 +556,7 @@ Public Module EtwManifestSession
         }
         s._consumerThread.Start()
 
-        AppUtils.DebugLog($"[ETW] session '{s._sessionName}' started with {s._enabledProviders.Count} provider(s).", log)
+        AppUtils.DebugLog("ETW", $"session '{s._sessionName}' started with {s._enabledProviders.Count} provider(s).", log)
         Return s
     End Function
 
@@ -606,7 +606,7 @@ Public Module EtwManifestSession
             s._propsPtr = IntPtr.Zero
         End If
 
-        AppUtils.DebugLog($"[ETW] session '{s._sessionName}' stopped.", s._log)
+        AppUtils.DebugLog("ETW", $"session '{s._sessionName}' stopped.", s._log)
     End Sub
 
     ' EVENT_TRACE_PROPERTIES buffer allocation: struct + logger name +
@@ -661,7 +661,7 @@ Public Module EtwManifestSession
                 s._consumerHandle = OpenTrace(logfile)
                 If s._consumerHandle = INVALID_PROCESSTRACE_HANDLE Then
                     Dim err = Marshal.GetLastWin32Error()
-                    AppUtils.DebugLog($"[ETW] OpenTrace failed err=0x{err:X8}", s._log)
+                    AppUtils.DebugLog("ETW", $"OpenTrace failed err=0x{err:X8}", s._log)
                     Volatile.Write(s._running, 0)
                     Return
                 End If
@@ -669,13 +669,13 @@ Public Module EtwManifestSession
                 Dim traceHandles = New ULong() {s._consumerHandle}
                 Dim pt = ProcessTrace(traceHandles, 1UI, IntPtr.Zero, IntPtr.Zero)
                 If pt <> ERROR_SUCCESS AndAlso pt <> ERROR_CANCELLED Then
-                    AppUtils.DebugLog($"[ETW] ProcessTrace returned 0x{pt:X8}", s._log)
+                    AppUtils.DebugLog("ETW", $"ProcessTrace returned 0x{pt:X8}", s._log)
                 End If
             Finally
                 Marshal.FreeHGlobal(namePtr)
             End Try
         Catch ex As Exception
-            AppUtils.DebugLog($"[ETW] ConsumerLoop threw {ex.GetType().Name}: {ex.Message}", s._log)
+            AppUtils.DebugLog("ETW", $"ConsumerLoop threw {ex.GetType().Name}: {ex.Message}", s._log)
         Finally
             Volatile.Write(s._running, 0)
         End Try
@@ -712,7 +712,7 @@ Public Module EtwManifestSession
             }
             s._onArrival?.Invoke(arrival)
         Catch ex As Exception
-            AppUtils.DebugLog($"[ETW] OnEventRecord threw {ex.GetType().Name}: {ex.Message}", s._log)
+            AppUtils.DebugLog("ETW", $"OnEventRecord threw {ex.GetType().Name}: {ex.Message}", s._log)
         End Try
     End Sub
 

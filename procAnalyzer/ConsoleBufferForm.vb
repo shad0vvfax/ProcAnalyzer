@@ -219,7 +219,7 @@ Public Class ConsoleBufferForm
             sfd.FileName = $"conbuf_pid{_pid}_{DateTime.Now:yyyyMMdd_HHmmss}.txt"
             If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
             File.WriteAllText(sfd.FileName, _txt.Text)
-            AppUtils.Log($"[+] Console buffer saved → {sfd.FileName}")
+            AppUtils.Log("ConsoleBuffer", $"saved → {sfd.FileName}")
         End Using
     End Sub
 
