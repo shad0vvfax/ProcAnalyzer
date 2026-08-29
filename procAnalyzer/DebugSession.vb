@@ -1029,6 +1029,26 @@ Public Class DebugSession
                         ' Block until UI sends a command.
                         Dim cmd = _cmds.Take()
 
+                        ' Second AAD arm gate — fires when the user turned AAD
+                        ' on DURING the current stop (state = Stopped, so the
+                        ' dropdown handler skips SendBreak, and the first arm
+                        ' gate above already ran with the old AadMode = Off).
+                        ' Without this second check, the target resumes with
+                        ' _aadArmed still False and if it never stops again
+                        ' (fire-and-exit launcher stubs like firefox.exe do
+                        ' exactly this), AAD would never engage at all.
+                        ' _aadArmed latches so this is a no-op after the
+                        ' first successful arm.
+                        If AadMode <> AntiAntiDebugMode.Off AndAlso Not _aadArmed Then
+                            RaiseEvent EventLogged($"[AAD] arming on resume (mode={AadMode})…")
+                            Try
+                                _aadInstance = AntiAntiDebug.Arm(Me, AadMode, AddressOf AadLog)
+                            Catch ex As Exception
+                                RaiseEvent EventLogged($"[AAD] Arm threw: {ex.Message}")
+                            End Try
+                            _aadArmed = True
+                        End If
+
                         ' Re-zero PEB.BeingDebugged if we lifted it to make
                         ' the break-in fire.  Do it BEFORE ContinueDebugEvent
                         ' so the target sees the AAD-patched value on its
