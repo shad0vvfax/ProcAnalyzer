@@ -255,10 +255,14 @@ Public Class UnpackerForm
         ' Poll the DebugSession's filtered-hit counter so the user sees a
         ' live "N R/W hits absorbed" number and can tell whether the target
         ' is still churning through decompression vs. gone quiet (the cue
-        ' for when it's time to click Re-arm range).
+        ' for when it's time to click Re-arm range).  Only runs while a
+        ' watcher is armed — started in OnArmClick, stopped in OnDisarmClick.
         _hitCountTimer = New Timer() With {.Interval = 500}
         AddHandler _hitCountTimer.Tick, AddressOf OnHitCountTick
-        _hitCountTimer.Start()
+
+        ' Track the form width so the status label's wrap width grows when
+        ' the user resizes larger (MaximumSize is set once at construction).
+        AddHandler Me.Resize, AddressOf OnFormResizeSyncStatusWrap
 
         AddHandler Me.FormClosed, Sub(sender, e)
                                       _hitCountTimer.Stop()
@@ -273,7 +277,17 @@ Public Class UnpackerForm
 
     ' ── Handle-management ────────────────────────────────────────────────────
 
-    Private Const PROCESS_ALL_ACCESS As UInteger = &H1F0FFFUI
+    ' Only the rights the unpacker actually exercises:
+    '   VM_READ         → ReadProcessMemory (dump + IAT scan)
+    '   QUERY_INFORMATION → VirtualQueryEx (page protection lookups)
+    '   VM_OPERATION    → VirtualProtectEx (arm/disarm/re-arm PAGE_GUARD)
+    ' Asking for PROCESS_ALL_ACCESS previously blocked non-admin sessions
+    ' against targets we could otherwise legitimately open.
+    Private Const PROCESS_VM_READ As UInteger = &H10UI
+    Private Const PROCESS_QUERY_INFORMATION As UInteger = &H400UI
+    Private Const PROCESS_VM_OPERATION As UInteger = &H8UI
+    Private Const PROCESS_UNPACK_ACCESS As UInteger =
+        PROCESS_VM_READ Or PROCESS_QUERY_INFORMATION Or PROCESS_VM_OPERATION
 
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Shared Function OpenProcess(dwDesiredAccess As UInteger,
@@ -302,6 +316,12 @@ Public Class UnpackerForm
             End Try
             _activeArm = Nothing
         End If
+        ' Timer only runs during an active arm — stop it here so a subsequent
+        ' Attach starts cold (OnArmClick restarts it when needed).
+        If _hitCountTimer IsNot Nothing AndAlso _hitCountTimer.Enabled Then
+            _hitCountTimer.Stop()
+        End If
+        If _btnReArm IsNot Nothing Then _btnReArm.Text = "Re-arm range"
         ' Always restore the debugger's default guard-page behavior on the
         ' way out — if this form set it to ExecuteOnly while armed, leaving
         ' it that way would silently swallow legitimate guard-page stops
@@ -393,7 +413,7 @@ Public Class UnpackerForm
             SetStatus("Enter a valid PID first.")
             Return
         End If
-        _hProcess = OpenProcess(PROCESS_ALL_ACCESS, False, pid)
+        _hProcess = OpenProcess(PROCESS_UNPACK_ACCESS, False, pid)
         If _hProcess = IntPtr.Zero Then
             SetStatus($"OpenProcess({pid}) failed (err {Marshal.GetLastWin32Error()}) — try Run as Administrator.")
             Return
@@ -476,10 +496,16 @@ Public Class UnpackerForm
             Unpacker.DisarmSectionJumpWatcher(_hProcess, _activeArm)
             _activeArm = Nothing
         End If
+        ' Fresh arm — reset the button label so a stale "(N R/W hits so far)"
+        ' from the previous arm session doesn't linger until the timer's next
+        ' non-zero tick.
+        _btnReArm.Text = "Re-arm range"
         _activeArm = Unpacker.ArmSectionJumpWatcher(_hProcess, m.BaseAddress,
                                                      pickedSec.VirtualAddress,
                                                      pickedSec.VirtualSize,
                                                      scope_)
+        ' Timer only runs while there's an armed watcher to poll for.
+        If Not _hitCountTimer.Enabled Then _hitCountTimer.Start()
         If _activeArm.Warnings.Count > 0 Then
             For Each w In _activeArm.Warnings : Log("arm: " & w) : Next
         End If
@@ -520,15 +546,6 @@ Public Class UnpackerForm
         Log($"Armed section-jump watcher: scope={scope_}, pages={_activeArm.PagesArmed}, picked section={pickedSec.Name} @ RVA=0x{pickedSec.VirtualAddress:X}, filter={filterMode}")
     End Sub
 
-    ' Re-apply PAGE_GUARD to every page in the declared range that lost it
-    ' to the packer's decompression pass.  Intended workflow: continue the
-    ' target after arming, let the filtered-hit counter tick up as the
-    ' packer decompresses, then click this once the counter goes quiet
-    ' (target idle / GPU-Z window painted).  Any subsequent EXECUTE on a
-    ' re-armed page (in particular, code running post-OEP) will surface
-    ' as exactly one guard-page stop.  If nothing fires, decompression
-    ' likely touched every OEP-adjacent page and the dump is still usable
-    ' with a blank OEP for analysis.
     ' Feature 1: hook ntdll!NtProtectVirtualMemory with a HW execute BP that
     ' has a silent handler.  Handler reads the call's arguments; when the
     ' packer flips a page inside this module to a code-friendly protection
@@ -605,7 +622,7 @@ Public Class UnpackerForm
             SetStatus("No active debug session for this PID.")
             Return
         End If
-        Dim oepText = _txtOepRva.Text.Trim().TrimStart({"0"c, "x"c, "X"c})
+        Dim oepText = StripHexPrefix(_txtOepRva.Text.Trim())
         If String.IsNullOrEmpty(oepText) Then
             SetStatus("Enter an OEP RVA (hex) first.")
             Return
@@ -629,6 +646,15 @@ Public Class UnpackerForm
         Log($"HW BP: execute @ 0x{absAddr.ToInt64():X} (module RVA 0x{oepRva:X}).")
     End Sub
 
+    ' Re-apply PAGE_GUARD to every page in the declared range that lost it
+    ' to the packer's decompression pass.  Intended workflow: continue the
+    ' target after arming, let the filtered-hit counter tick up as the
+    ' packer decompresses, then click this once the counter goes quiet
+    ' (target idle / GPU-Z window painted).  Any subsequent EXECUTE on a
+    ' re-armed page (in particular, code running post-OEP) will surface
+    ' as exactly one guard-page stop.  If nothing fires, decompression
+    ' likely touched every OEP-adjacent page and the dump is still usable
+    ' with a blank OEP for analysis.
     Private Sub OnReArmClick(sender As Object, e As EventArgs)
         If _activeArm Is Nothing Then
             SetStatus("Arm the watcher first.")
@@ -670,7 +696,14 @@ Public Class UnpackerForm
         ApplyGuardFilter(DebugSession.GuardPageFilterMode.SurfaceAll)
         SetReArmRange(IntPtr.Zero, IntPtr.Zero)
         _btnReArm.Text = "Re-arm range"
+        _hitCountTimer.Stop()
         SetStatus("Disarmed.")
+    End Sub
+
+    Private Sub OnFormResizeSyncStatusWrap(sender As Object, e As EventArgs)
+        If _lblStatus Is Nothing Then Return
+        Dim wrap = Math.Max(200, Me.ClientSize.Width - 20)
+        _lblStatus.MaximumSize = New Size(wrap, 0)
     End Sub
 
     Private Sub OnBrowseClick(sender As Object, e As EventArgs)
@@ -697,7 +730,7 @@ Public Class UnpackerForm
         End If
 
         Dim oepRva As UInteger = 0UI
-        Dim oepText = _txtOepRva.Text.Trim().TrimStart({"0"c, "x"c, "X"c})
+        Dim oepText = StripHexPrefix(_txtOepRva.Text.Trim())
         If Not String.IsNullOrEmpty(oepText) Then
             If Not UInteger.TryParse(oepText, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, oepRva) Then
                 SetStatus("OEP RVA is not valid hex.")
@@ -801,6 +834,17 @@ Public Class UnpackerForm
             Return Nothing
         End If
         Return pe
+    End Function
+
+    ' Strip a leading "0x" / "0X" prefix if present.  Deliberately does NOT
+    ' trim leading zeros — a value like "0x000" would otherwise collapse to
+    ' the empty string and fail to parse as zero.
+    Private Shared Function StripHexPrefix(s As String) As String
+        If s Is Nothing Then Return ""
+        If s.Length >= 2 AndAlso s(0) = "0"c AndAlso (s(1) = "x"c OrElse s(1) = "X"c) Then
+            Return s.Substring(2)
+        End If
+        Return s
     End Function
 
     Private Sub SetStatus(msg As String)

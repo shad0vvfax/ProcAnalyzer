@@ -308,6 +308,11 @@ Public Module Unpacker
             totalSize = firstSectionVa
         End If
 
+        If totalSize = 0UI OrElse totalSize > CUInt(Integer.MaxValue) Then
+            r.ErrorMessage = $"dumped file size out of range (0x{totalSize:X})"
+            Return r
+        End If
+
         Dim output(CInt(totalSize) - 1) As Byte
 
         ' Copy the mapped headers into the output.  We only own the first
@@ -614,17 +619,8 @@ Public Module Unpacker
     ' loader would ultimately land.
     Private Class ExportIndex
         Public ReadOnly Table As New Dictionary(Of ULong, ExportHit)()
-        ' Sorted list of (base, endExclusive, shortName) for the "is this a
-        ' pointer into any module at all" fast check that runs on every slot.
-        Public ReadOnly Ranges As New List(Of ModuleRange)()
-
-        Public Function FindModuleFor(addr As ULong) As ModuleRange
-            ' Small N (a few hundred modules max); linear scan is fine.
-            For Each mr In Ranges
-                If addr >= mr.BaseAddr AndAlso addr < mr.EndAddr Then Return mr
-            Next
-            Return Nothing
-        End Function
+        ' Count of modules the index was built from — cosmetic, for the log.
+        Public ModuleCount As Integer
     End Class
 
     Private Class ExportHit
@@ -634,21 +630,11 @@ Public Module Unpacker
         Public IsByOrdinal As Boolean
     End Class
 
-    Private Class ModuleRange
-        Public BaseAddr As ULong
-        Public EndAddr As ULong
-        Public ShortName As String = ""
-    End Class
-
     Private Function BuildExportIndex(modules As List(Of LoadedModule),
                                        log As List(Of String)) As ExportIndex
         Dim idx As New ExportIndex()
+        idx.ModuleCount = modules.Count
         For Each m In modules
-            idx.Ranges.Add(New ModuleRange() With {
-                .BaseAddr = CULng(m.BaseAddress.ToInt64()),
-                .EndAddr = CULng(m.BaseAddress.ToInt64()) + CULng(m.Size),
-                .ShortName = m.ShortName
-            })
             If String.IsNullOrWhiteSpace(m.FullPath) OrElse Not File.Exists(m.FullPath) Then
                 Continue For
             End If
@@ -678,7 +664,7 @@ Public Module Unpacker
                 }
             Next
         Next
-        log.Add($"exports: indexed {idx.Table.Count} function addresses across {idx.Ranges.Count} modules")
+        log.Add($"exports: indexed {idx.Table.Count} function addresses across {idx.ModuleCount} modules")
         Return idx
     End Function
 
@@ -882,7 +868,12 @@ Public Module Unpacker
         End If
 
         ' Grow the file to accommodate the new section's raw bytes.
-        Dim newFileSize As Integer = CInt(newSectionRaw + newSectionSize)
+        Dim newFileSize64 As Long = CLng(newSectionRaw) + CLng(newSectionSize)
+        If newFileSize64 <= 0L OrElse newFileSize64 > CLng(Integer.MaxValue) Then
+            r.ErrorMessage = $"rebuilt file would exceed 2 GB (raw=0x{newSectionRaw:X}, size=0x{newSectionSize:X})"
+            Return r
+        End If
+        Dim newFileSize As Integer = CInt(newFileSize64)
         ReDim Preserve image(newFileSize - 1)
 
         ' Copy the blob into the new section's raw slot FIRST, THEN relocate.
@@ -893,7 +884,7 @@ Public Module Unpacker
         ' blob happened to record locally, which resolves back into the PE
         ' header area as garbage.
         Buffer.BlockCopy(blob.Bytes, 0, image, CInt(newSectionRaw), blob.Bytes.Length)
-        RelocateBlobRvas(blob, image, newSectionRva)
+        RelocateBlobRvas(blob, image, CInt(newSectionRaw), newSectionRva)
 
         ' Emit the new section header.  Name ".idata2" (7 chars, fits in 8).
         Dim nameBytes = New Byte(7) {}
@@ -926,8 +917,12 @@ Public Module Unpacker
         WriteU32(image, importDirOff, newSectionRva + CUInt(blob.DescriptorArrayOffset))
         WriteU32(image, importDirOff + 4, CUInt((runs.Count + 1) * 20))   ' incl. null terminator record
 
-        ' Try:
-        File.WriteAllBytes(r.OutputPath, image)
+        Try
+            File.WriteAllBytes(r.OutputPath, image)
+        Catch ex As Exception
+            r.ErrorMessage = "write rebuilt PE: " & ex.Message
+            Return r
+        End Try
         r.Success = True
         r.DllsResolved = runs.Count
         r.Log.Add($"Wrote rebuilt PE ({image.Length:N0} bytes) → {r.OutputPath}")
@@ -953,27 +948,35 @@ Public Module Unpacker
         Public DescriptorArrayOffset As Integer
         ' Offsets inside Bytes whose U32 value needs `newSectionRva` added
         ' to convert them from "offset within blob" to "RVA in image".
+        ' FirstThunk slots are ABSENT from this list on purpose — they hold
+        ' the original in-image IAT VA the packer already resolved into,
+        ' which is already a valid RVA and must not be shifted.
         Public RvaFixups As New List(Of Integer)()
-        ' Descriptors whose FirstThunk should NOT be relocated (they already
-        ' hold an existing in-image RVA — the original IAT VA the packer
-        ' resolved into).  Tracked so RelocateBlobRvas can skip them.
-        Public AbsoluteFields As New HashSet(Of Integer)()
     End Class
 
     Private Function BuildImportBlob(runs As List(Of List(Of RebuiltImport)),
                                        is64 As Boolean,
                                        r As RebuildImportsResult) As ImportBlob
         Dim blob As New ImportBlob()
-        Dim ms As New MemoryStream()
 
         Dim nDlls = runs.Count
         blob.DescriptorArrayOffset = 0
+
+        ' Rough capacity estimate to avoid MemoryStream's grow-and-copy cycles:
+        '   descriptor table + per-DLL (thunks + name + per-fn hint/name).
+        Dim ptrSizeEst As Integer = If(is64, 8, 4)
+        Dim totalFnsEst As Integer = 0
+        For Each g In runs : totalFnsEst += g.Count : Next
+        Dim capEst As Integer = (nDlls + 1) * 20 _
+                              + nDlls * (32 + ptrSizeEst) _
+                              + totalFnsEst * (ptrSizeEst + 32)
+        Dim ms As New MemoryStream(capEst)
 
         ' Reserve descriptor array up front (nDlls+1 records × 20 bytes).
         Dim descTableLen = (nDlls + 1) * 20
         ms.Write(New Byte(descTableLen - 1) {}, 0, descTableLen)
 
-        Dim ptrSize As Integer = If(is64, 8, 4)
+        Dim ptrSize As Integer = ptrSizeEst
 
         For d = 0 To nDlls - 1
             Dim group = runs(d)
@@ -1025,8 +1028,9 @@ Public Module Unpacker
                     Else
                         WriteU32(buf, thunkSlot, CUInt(ibnOffset))
                     End If
-                    ' For 64-bit, mark the low 4 bytes for +newSectionRva
-                    ' fixup.  (High 4 bytes are 0 and stay 0.)
+                    ' Record the low-4-byte U32 for +newSectionRva fixup.
+                    ' Applies to both 32- and 64-bit — on 64-bit the high 4
+                    ' bytes of the thunk are already zero and stay zero.
                     blob.RvaFixups.Add(thunkSlot)
                 End If
             Next
@@ -1050,7 +1054,8 @@ Public Module Unpacker
 
             blob.RvaFixups.Add(descOff + 0)
             blob.RvaFixups.Add(descOff + 12)
-            blob.AbsoluteFields.Add(descOff + 16)
+            ' descOff + 16 (FirstThunk) intentionally NOT added — see
+            ' ImportBlob.RvaFixups comment; it already holds an in-image RVA.
         Next
 
         blob.Bytes = New Byte(CInt(ms.Length) - 1) {}
@@ -1152,10 +1157,12 @@ Public Module Unpacker
         Return arm
     End Function
 
-    ' Walk a section page-by-page.  For each committed page, add PAGE_GUARD to
-    ' its existing protection.  Pages that aren't committed (rare for a live
-    ' image but possible near section tails) get silently skipped — you can't
-    ' guard-arm nothing.
+    ' Walk a section region-by-region using VirtualQueryEx's RegionSize hint
+    ' to skip over uncommitted / no-access spans in one query, then within
+    ' each committed guardable region VirtualProtectEx one page at a time so
+    ' each page fires independently on first access (PAGE_GUARD is per-page,
+    ' but batching the whole region would still work — the per-page loop
+    ' is kept to make the "pages armed" count truthful).
     Private Sub ArmRangeGuardPages(hProcess As IntPtr,
                                      moduleBase As IntPtr,
                                      startRva As UInteger,
@@ -1164,22 +1171,37 @@ Public Module Unpacker
         Const PAGE_SIZE As UInteger = &H1000UI
         Dim pageStart As UInteger = AlignDown(startRva, PAGE_SIZE)
         Dim rangeEnd As UInteger = startRva + size
+        Dim mbiSize As New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION)))
         While pageStart < rangeEnd
             Dim addr = New IntPtr(moduleBase.ToInt64() + CLng(pageStart))
             Dim mbi As New MEMORY_BASIC_INFORMATION()
-            Dim mbiSize As New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION)))
             If VirtualQueryEx(hProcess, addr, mbi, mbiSize) <> mbiSize Then
                 pageStart += PAGE_SIZE
                 Continue While
             End If
-            If mbi.State = MEM_COMMIT AndAlso mbi.Protect <> 0UI AndAlso (mbi.Protect And PAGE_NOACCESS) = 0UI Then
-                Dim oldProt As UInteger = 0
-                Dim newProt = mbi.Protect Or PAGE_GUARD
-                If VirtualProtectEx(hProcess, addr, New UIntPtr(PAGE_SIZE), newProt, oldProt) Then
-                    arm.PagesArmed += 1
-                End If
+            Dim regionBytes As ULong = CULng(mbi.RegionSize.ToInt64())
+            If regionBytes = 0UL Then
+                pageStart += PAGE_SIZE
+                Continue While
             End If
-            pageStart += PAGE_SIZE
+            Dim regionEnd As ULong = CULng(pageStart) + regionBytes
+            If regionEnd > CULng(rangeEnd) Then regionEnd = CULng(rangeEnd)
+
+            Dim guardable As Boolean =
+                mbi.State = MEM_COMMIT AndAlso mbi.Protect <> 0UI AndAlso mbi.Protect <> PAGE_NOACCESS
+            If guardable Then
+                Dim p As UInteger = pageStart
+                While CULng(p) < regionEnd
+                    Dim pa = New IntPtr(moduleBase.ToInt64() + CLng(p))
+                    Dim oldProt As UInteger = 0
+                    Dim newProt = mbi.Protect Or PAGE_GUARD
+                    If VirtualProtectEx(hProcess, pa, New UIntPtr(PAGE_SIZE), newProt, oldProt) Then
+                        arm.PagesArmed += 1
+                    End If
+                    p += PAGE_SIZE
+                End While
+            End If
+            pageStart = CUInt(regionEnd)
         End While
     End Sub
 
@@ -1189,21 +1211,36 @@ Public Module Unpacker
     Public Sub DisarmSectionJumpWatcher(hProcess As IntPtr, arm As SectionJumpArm)
         If arm Is Nothing OrElse hProcess = IntPtr.Zero Then Return
         Const PAGE_SIZE As UInteger = &H1000UI
+        Dim mbiSize As New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION)))
         For Each range In arm.ArmedRanges
             Dim pageStart = AlignDown(range.Item1, PAGE_SIZE)
             Dim rangeEnd = range.Item1 + range.Item2
             While pageStart < rangeEnd
                 Dim addr = New IntPtr(arm.ModuleBase.ToInt64() + CLng(pageStart))
                 Dim mbi As New MEMORY_BASIC_INFORMATION()
-                Dim mbiSize As New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION)))
-                If VirtualQueryEx(hProcess, addr, mbi, mbiSize) = mbiSize Then
-                    If mbi.State = MEM_COMMIT AndAlso (mbi.Protect And PAGE_GUARD) <> 0UI Then
+                If VirtualQueryEx(hProcess, addr, mbi, mbiSize) <> mbiSize Then
+                    pageStart += PAGE_SIZE
+                    Continue While
+                End If
+                Dim regionBytes As ULong = CULng(mbi.RegionSize.ToInt64())
+                If regionBytes = 0UL Then
+                    pageStart += PAGE_SIZE
+                    Continue While
+                End If
+                Dim regionEnd As ULong = CULng(pageStart) + regionBytes
+                If regionEnd > CULng(rangeEnd) Then regionEnd = CULng(rangeEnd)
+
+                If mbi.State = MEM_COMMIT AndAlso (mbi.Protect And PAGE_GUARD) <> 0UI Then
+                    Dim p As UInteger = pageStart
+                    While CULng(p) < regionEnd
+                        Dim pa = New IntPtr(arm.ModuleBase.ToInt64() + CLng(p))
                         Dim oldProt As UInteger = 0
                         Dim newProt = mbi.Protect And (Not PAGE_GUARD)
-                        VirtualProtectEx(hProcess, addr, New UIntPtr(PAGE_SIZE), newProt, oldProt)
-                    End If
+                        VirtualProtectEx(hProcess, pa, New UIntPtr(PAGE_SIZE), newProt, oldProt)
+                        p += PAGE_SIZE
+                    End While
                 End If
-                pageStart += PAGE_SIZE
+                pageStart = CUInt(regionEnd)
             End While
         Next
     End Sub
@@ -1254,19 +1291,14 @@ Public Module Unpacker
     End Function
 
     ' Adds `newSectionRva` to every U32 fixup site inside the blob AFTER it's
-    ' been copied into the final image buffer.  Skips slots the blob marked
-    ' as "already absolute" (FirstThunk pointing at the packed IAT VA).
-    Private Sub RelocateBlobRvas(blob As ImportBlob, image As Byte(), newSectionRva As UInteger)
-        Dim blobBaseInImage As Integer = -1
-        ' Find where the blob was placed: it's contiguous, so any RVA fixup
-        ' offset + copyDest = imageOffset; we already have the copy caller
-        ' compute newSectionRaw and copy at that offset.  We derive it here
-        ' by scanning: the caller wrote the blob at `newSectionRaw` bytes
-        ' in.  Since we don't have direct access to newSectionRaw here, take
-        ' it from the argument implicitly: memory-aligned dumps have raw =
-        ' rva, so blob raw offset = newSectionRva.
-        blobBaseInImage = CInt(newSectionRva)
-
+    ' been copied into the final image buffer at `blobBaseInImage` bytes.
+    ' Fixup slots hold offsets within the blob; adding the section RVA turns
+    ' them into image-relative RVAs.  FirstThunk slots are absent from the
+    ' fixup list by design (they already hold the packed IAT's in-image RVA).
+    Private Sub RelocateBlobRvas(blob As ImportBlob,
+                                   image As Byte(),
+                                   blobBaseInImage As Integer,
+                                   newSectionRva As UInteger)
         For Each localOff In blob.RvaFixups
             Dim imgOff = blobBaseInImage + localOff
             Dim cur = BitConverter.ToUInt32(image, imgOff)
@@ -1382,7 +1414,8 @@ Public Module Unpacker
                 Dim rawBuf = Marshal.AllocHGlobal(ctxSize + 16)
                 Dim aligned = New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
                 Try
-                    For i = 0 To ctxSize - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    Dim zero(ctxSize - 1) As Byte
+                    Marshal.Copy(zero, 0, aligned, ctxSize)
                     If is32Bit Then
                         Marshal.WriteInt32(aligned, WOW64_CTX_FLAGS_OFF, CInt(WOW64_CONTEXT_FULL_C))
                         If Not Wow64GetThreadContextU(hThread, aligned) Then Return Nothing
