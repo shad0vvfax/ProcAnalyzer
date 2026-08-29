@@ -201,16 +201,29 @@ Public Class BrowserHijackScanForm
 
         _result = r
         RefreshCategoryFilter()
-        Repopulate()
+        ' When the scan turned up nothing above Info level, drop the default
+        ' Low-and-above filter so the scan-summary row is visible immediately.
+        ' Otherwise a clean-machine scan shows an empty grid and looks broken.
+        Dim actionableCount = r.Findings.Where(Function(f) f.Severity > BrowserHijackScanner.Severity.Info).Count()
+        If actionableCount = 0 AndAlso _cboSev.SelectedIndex > 0 Then
+            _cboSev.SelectedIndex = 0    ' triggers Repopulate via SelectedIndexChanged
+        Else
+            Repopulate()
+        End If
 
         Dim crit = r.CountBySeverity(BrowserHijackScanner.Severity.Critical)
         Dim high = r.CountBySeverity(BrowserHijackScanner.Severity.High)
         Dim med = r.CountBySeverity(BrowserHijackScanner.Severity.Medium)
-        _lblStatus.Text = $"Scan complete — {r.Findings.Count} finding(s):  " &
-                          $"{crit} critical, {high} high, {med} medium.  " &
+        Dim low = r.CountBySeverity(BrowserHijackScanner.Severity.Low)
+        Dim info = r.CountBySeverity(BrowserHijackScanner.Severity.Info)
+        Dim actionable = crit + high + med + low
+        Dim summarySuffix = If(info > 0 AndAlso _cboSev.SelectedIndex > 0,
+            $"   ({info} info row(s) — pick 'All (incl. Info)' to see the scan summary)", "")
+        _lblStatus.Text = $"Scan complete — {actionable} actionable finding(s):  " &
+                          $"{crit} critical, {high} high, {med} medium, {low} low.  " &
                           $"({r.InspectedProfiles.Count} browser profile(s) inspected, " &
                           $"{r.Errors.Count} probe error(s)).  " &
-                          $"Elapsed {(r.CompletedUtc - r.StartedUtc).TotalSeconds:F1}s"
+                          $"Elapsed {(r.CompletedUtc - r.StartedUtc).TotalSeconds:F1}s" & summarySuffix
         If r.IsManagedDevice Then
             _lblManaged.Text = $"⚠ Managed device: {r.ManagedReason} — policy/CA findings downgraded."
             _lblManaged.Visible = True

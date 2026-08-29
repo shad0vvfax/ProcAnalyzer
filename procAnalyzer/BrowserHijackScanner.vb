@@ -58,6 +58,17 @@ Public Module BrowserHijackScanner
         Public Property InspectedProfiles As New List(Of String)
         Public Property Errors As New List(Of String)
 
+        ' Per-check tallies for the scan-summary finding. Populated by the
+        ' individual Check* methods as they run so a clean-machine scan can
+        ' still tell the user WHAT was looked at, not just "0 findings".
+        Public Property InspectionCounts As New Dictionary(Of String, Integer)()
+
+        Public Sub Bump(key As String, Optional by As Integer = 1)
+            Dim cur As Integer = 0
+            InspectionCounts.TryGetValue(key, cur)
+            InspectionCounts(key) = cur + by
+        End Sub
+
         Public Function CountBySeverity(sev As Severity) As Integer
             Return Findings.Where(Function(f) f.Severity = sev).Count()
         End Function
@@ -91,9 +102,57 @@ Public Module BrowserHijackScanner
         SafeRun(r, "appinit-ifeo", Sub() CheckAppInitAndIfeo(r, log))
         SafeRun(r, "root-certificates", Sub() CheckRootCertificates(r, log))
 
+        EmitScanSummary(r)
+
         r.CompletedUtc = DateTime.UtcNow
         log($"Scan complete — {r.Findings.Count} finding(s) in {(r.CompletedUtc - r.StartedUtc).TotalSeconds:F1}s.")
         Return r
+    End Function
+
+    ' One Info-level finding that names every check that ran and what it saw —
+    ' so a clean-machine scan doesn't look like the tool did nothing.
+    Private Sub EmitScanSummary(r As ScanResult)
+        Dim sb As New StringBuilder()
+        sb.AppendLine("What was inspected:")
+        sb.AppendLine($"  Shortcuts (.lnk) parsed:       {GetCount(r, "shortcuts")} across {GetCount(r, "shortcutDirs")} folder(s)")
+        sb.AppendLine($"  Browser profiles inspected:    {r.InspectedProfiles.Count}")
+        For Each p In r.InspectedProfiles
+            sb.AppendLine($"      {p}")
+        Next
+        sb.AppendLine($"  Chromium extensions seen:      {GetCount(r, "chromiumExtensions")}  (only sideloaded/unpacked/policy-installed are reported as findings)")
+        sb.AppendLine($"  Firefox add-ons seen:          {GetCount(r, "firefoxAddons")}")
+        sb.AppendLine($"  Registry policy keys checked:  {GetCount(r, "policyKeysProbed")}   (of {_policyProfiles.Length * 2} known locations)")
+        sb.AppendLine($"  Sideload-registry probes:      {GetCount(r, "sideloadProbes")}")
+        sb.AppendLine($"  Hosts-file entries parsed:     {GetCount(r, "hostsEntries")}")
+        sb.AppendLine($"  DNS-carrying adapters:         {GetCount(r, "dnsAdapters")}   ({GetCount(r, "dnsServersInspected")} total DNS server(s) seen)")
+        sb.AppendLine($"  Autorun values examined:       {GetCount(r, "autorunValues")}")
+        sb.AppendLine($"  Root certificates seen:        {GetCount(r, "rootCertsUnique")} unique  ({GetCount(r, "rootCertsRaw")} raw entries across stores)")
+        sb.AppendLine($"  Root certs on allowlist:       {GetCount(r, "rootCertsRecognised")}")
+        sb.AppendLine($"  AppInit_DLLs / IFEO probes:    {GetCount(r, "appInitIfeoProbes")}")
+        sb.AppendLine()
+        sb.AppendLine($"Managed device: {r.IsManagedDevice}  {r.ManagedReason}")
+        If r.Errors.Count > 0 Then
+            sb.AppendLine()
+            sb.AppendLine($"{r.Errors.Count} probe error(s) — see the Errors section of the exported report.")
+        End If
+
+        Dim summary As New Finding With {
+            .Category = "Summary",
+            .Title = $"Scan summary — {r.Findings.Count} finding(s) above Info level",
+            .Severity = Severity.Info,
+            .Location = "(scan-wide)",
+            .Detail = sb.ToString().TrimEnd(),
+            .Remediation = If(r.Findings.Count = 0,
+                              "No hijack indicators found. Clean-machine scans are supposed to look like this.",
+                              "Review the findings above by severity.")
+        }
+        r.Findings.Add(summary)
+    End Sub
+
+    Private Function GetCount(r As ScanResult, key As String) As Integer
+        Dim v As Integer = 0
+        r.InspectionCounts.TryGetValue(key, v)
+        Return v
     End Function
 
     Private Sub SafeRun(r As ScanResult, name As String, body As Action)
@@ -186,6 +245,7 @@ Public Module BrowserHijackScanner
         End Try
 
         For Each root In roots.Distinct().Where(Function(p) Not String.IsNullOrEmpty(p) AndAlso Directory.Exists(p))
+            r.Bump("shortcutDirs")
             Dim files As IEnumerable(Of String)
             Try
                 files = Directory.EnumerateFiles(root, "*.lnk", SearchOption.AllDirectories)
@@ -195,6 +255,7 @@ Public Module BrowserHijackScanner
             End Try
 
             For Each lnkPath In files
+                r.Bump("shortcuts")
                 Try
                     Dim lnk = sh.CreateShortcut(lnkPath)
                     Dim target As String = ""
@@ -329,6 +390,7 @@ Public Module BrowserHijackScanner
         For Each hive In {RegistryHive.LocalMachine, RegistryHive.CurrentUser}
             Dim base = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64)
             For Each p In _policyProfiles
+                r.Bump("policyKeysProbed")
                 Try
                     Using k = base.OpenSubKey(p.SubPath)
                         If k Is Nothing Then Continue For
@@ -553,6 +615,7 @@ Public Module BrowserHijackScanner
         For Each ext In node.EnumerateObject()
             Dim id = ext.Name
             If id.Length <> 32 Then Continue For    ' component/hosted-app IDs are skipped
+            r.Bump("chromiumExtensions")
 
             Dim locVal As Integer = -1
             Dim locEl As JsonElement
@@ -728,6 +791,7 @@ Public Module BrowserHijackScanner
                 If Not TryDescend(doc.RootElement, addons, "addons") Then Return
                 If addons.ValueKind <> JsonValueKind.Array Then Return
                 For Each a In addons.EnumerateArray()
+                    r.Bump("firefoxAddons")
                     Dim id = TryGetString(a, "id")
                     Dim name = TryGetString(a, "defaultLocale", "name")
                     If String.IsNullOrEmpty(name) Then name = TryGetString(a, "id")
@@ -813,6 +877,7 @@ Public Module BrowserHijackScanner
             For Each view In {RegistryView.Registry64, RegistryView.Registry32}
                 Dim base = RegistryKey.OpenBaseKey(hive, view)
                 For Each p In _sideloadPaths
+                    r.Bump("sideloadProbes")
                     Try
                         Using k = base.OpenSubKey(p.SubKey)
                             If k Is Nothing Then Continue For
@@ -898,6 +963,7 @@ Public Module BrowserHijackScanner
             Next
         Next
 
+        r.Bump("hostsEntries", entries.Count)
         If entries.Count = 0 Then Return
         Dim hijackSet = New HashSet(Of String)(_hijackDomains, StringComparer.OrdinalIgnoreCase)
 
@@ -987,8 +1053,10 @@ Public Module BrowserHijackScanner
             If nic.OperationalStatus <> OperationalStatus.Up Then Continue For
             If nic.NetworkInterfaceType = NetworkInterfaceType.Loopback Then Continue For
             Dim props = nic.GetIPProperties()
+            If props.DnsAddresses.Count > 0 Then r.Bump("dnsAdapters")
             For Each dns In props.DnsAddresses
                 Dim s = dns.ToString()
+                r.Bump("dnsServersInspected")
                 If IsPrivateOrGateway(s) Then Continue For
                 If known.Contains(s) Then Continue For
                 r.Findings.Add(New Finding With {
@@ -1056,6 +1124,7 @@ Public Module BrowserHijackScanner
                                 Dim cmd = CStr(k.GetValue(name, ""))
                                 Dim dedupKey = $"{hive}|{rk}|{name}|{cmd}"
                                 If Not seen.Add(dedupKey) Then Continue For
+                                r.Bump("autorunValues")
                                 InspectAutorunCommand(r, exes, $"{HiveLabel(hive)}\{rk}", name, cmd)
                             Next
                         End Using
@@ -1129,6 +1198,7 @@ Public Module BrowserHijackScanner
 
     Private Sub CheckAppInitAndIfeo(r As ScanResult, log As Action(Of String))
         For Each view In {RegistryView.Registry64, RegistryView.Registry32}
+            r.Bump("appInitIfeoProbes")
             Try
                 Using base = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view),
                       k = base.OpenSubKey("Software\Microsoft\Windows NT\CurrentVersion\Windows")
@@ -1230,12 +1300,14 @@ Public Module BrowserHijackScanner
         Dim seen As New Dictionary(Of String, CertObservation)(StringComparer.OrdinalIgnoreCase)
         CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.Root)
         CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.Root)
+        r.Bump("rootCertsUnique", seen.Count)
 
         Dim unfamiliar As New List(Of CertObservation)
         For Each obs In seen.Values
             Dim cert = obs.Cert
             Try
                 Dim subject = cert.Subject, issuer = cert.Issuer
+                If IsWellKnownRoot(subject) Then r.Bump("rootCertsRecognised")
                 If IsKnownRogueRoot(subject) OrElse IsKnownRogueRoot(issuer) Then
                     r.Findings.Add(New Finding With {
                         .Category = "RootCA",
@@ -1290,6 +1362,7 @@ Public Module BrowserHijackScanner
             Using store As New X509Store(name, loc)
                 store.Open(OpenFlags.ReadOnly Or OpenFlags.OpenExistingOnly)
                 For Each cert As X509Certificate2 In store.Certificates
+                    r.Bump("rootCertsRaw")
                     Dim label = $"{loc}\{name}"
                     Dim obs As CertObservation = Nothing
                     If seen.TryGetValue(cert.Thumbprint, obs) Then
