@@ -1317,6 +1317,30 @@ Public Class DebugSession
         Return False
     End Function
 
+    ' Path-suffix module lookup — case-insensitive endsWith match against the
+    ' full on-disk paths cached in _modules.  Needed by AntiAntiDebug to
+    ' distinguish "the SysWOW64 ntdll.dll" from "the native ntdll.dll" in
+    ' a WoW64 target's module map (both entries have the same short name
+    ' 'ntdll.dll', so the by-short-name resolver picks nondeterministically).
+    ' Caller typically passes "\syswow64\ntdll.dll" or "\system32\ntdll.dll".
+    Public Function TryResolveModuleByPathSuffix(pathSuffix As String,
+                                                   ByRef baseAddr As IntPtr,
+                                                   ByRef fullPath As String) As Boolean
+        If String.IsNullOrEmpty(pathSuffix) Then Return False
+        Dim needle = pathSuffix.ToLowerInvariant()
+        SyncLock _modules
+            For Each kvp In _modules
+                Dim p = If(kvp.Value, "").ToLowerInvariant()
+                If p.EndsWith(needle) Then
+                    baseAddr = New IntPtr(kvp.Key)
+                    fullPath = kvp.Value
+                    Return True
+                End If
+            Next
+        End SyncLock
+        Return False
+    End Function
+
     ' Turns a user-typed breakpoint target string into an absolute address.
     ' Three accepted formats:
     '   0x7FFB3A9C1C0A         raw absolute address (0x optional)

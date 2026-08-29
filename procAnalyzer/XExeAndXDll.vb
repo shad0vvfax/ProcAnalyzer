@@ -5603,6 +5603,60 @@ Public Module XExeAndXDll
         End Try
     End Function
 
+    ' Bulk write of RIP / RSP / RAX (or EIP / ESP / EAX on WoW64) on the
+    ' given thread — three values in one Get/Set round-trip.  Used by the
+    ' AntiAntiDebug syscall-bypass path: rewrite RIP to the caller's return
+    ' address, pop the syscall's frame from RSP, and stuff a fake NTSTATUS
+    ' into RAX, all in one shot so the target's very next instruction runs
+    ' back in the caller with the answer we wanted, without ever entering
+    ' the kernel side of NtQueryInformationProcess.  Both native x64 and
+    ' WoW64 supported; on WoW64 the high 32 bits of each ULong are ignored
+    ' (the CPU only sees EIP/ESP/EAX).  Returns "" on success.
+    Public Function SetThreadRipRspRax(threadId As UInteger, processId As Integer,
+                                        rip As ULong, rsp As ULong, rax As ULong) As String
+        Dim is32 As Boolean = IsRemoteProcess32Bit(processId)
+        Dim hThread As IntPtr = OpenThread(
+            THREAD_GET_CONTEXT Or THREAD_SET_CONTEXT, False, threadId)
+        If hThread = IntPtr.Zero Then Return $"OpenThread failed (err {Marshal.GetLastWin32Error()})"
+        Try
+            If is32 Then
+                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(WOW64_CONTEXT_SIZE + 16)
+                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i As Integer = 0 To WOW64_CONTEXT_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    Marshal.WriteInt32(aligned, WOW64_CTX_FLAGS_OFF, CInt(WOW64_CONTEXT_FULL))
+                    If Not Wow64GetThreadContext(hThread, aligned) Then Return $"Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                    Marshal.WriteInt32(aligned, WOW64_CTX_EIP_OFF, CInt(rip And &HFFFFFFFFUL))
+                    Marshal.WriteInt32(aligned, WOW64_CTX_ESP_OFF, CInt(rsp And &HFFFFFFFFUL))
+                    Marshal.WriteInt32(aligned, WOW64_CTX_EAX_OFF, CInt(rax And &HFFFFFFFFUL))
+                    If Not Wow64SetThreadContext(hThread, aligned) Then Return $"Wow64SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            Else
+                Dim rawBuf As IntPtr = Marshal.AllocHGlobal(CONTEXT64_SIZE + 16)
+                Dim aligned As New IntPtr((rawBuf.ToInt64() + 15L) And (Not 15L))
+                Try
+                    For i As Integer = 0 To CONTEXT64_SIZE - 1 : Marshal.WriteByte(aligned, i, 0) : Next
+                    ' CONTEXT_INTEGER (0x100002) | CONTEXT_CONTROL (0x100001)
+                    ' = 0x100003.  Enough to read/write RIP, RSP, RAX without
+                    ' paying for FP/XSAVE state on every hit.
+                    Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(&H100003UI))
+                    If Not GetThreadContext(hThread, aligned) Then Return $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                    Marshal.WriteInt64(aligned, CTX_RIP_OFF, CLng(rip))
+                    Marshal.WriteInt64(aligned, CTX_RSP_OFF, CLng(rsp))
+                    Marshal.WriteInt64(aligned, CTX_RAX_OFF, CLng(rax))
+                    If Not SetThreadContext(hThread, aligned) Then Return $"SetThreadContext failed (err {Marshal.GetLastWin32Error()})"
+                Finally
+                    Marshal.FreeHGlobal(rawBuf)
+                End Try
+            End If
+            Return ""
+        Finally
+            CloseHandle(hThread)
+        End Try
+    End Function
+
     Public Function SetThreadTrapFlag(threadId As UInteger, processId As Integer) As String
         Dim is32 As Boolean = IsRemoteProcess32Bit(processId)
         Dim hThread As IntPtr = OpenThread(

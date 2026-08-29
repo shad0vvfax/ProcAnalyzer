@@ -23,19 +23,34 @@ Imports System.Runtime.InteropServices
 '      flowing.
 '
 '   3) NtQueryInformationProcess(ProcessDebugPort/Handle/Flags) filter
-'      INT3 at ntdll!NtQueryInformationProcess.  Silent entry-handler checks
-'      RDX (ProcessInformationClass); if it's one of the debug-probe classes,
-'      it grabs the caller's return address from [rsp] and plants a one-shot
-'      INT3 there.  When the syscall returns to the caller, the one-shot fires
-'      and the exit-handler rewrites the output buffer to look like a
-'      not-debugged answer (0 for port/handle, 1 for flags).  Defeats
+'      INT3 at ntdll!NtQueryInformationProcess.  When the target enters with
+'      one of the debug-probe classes, the entry handler:
+'        (a) writes the not-debugged answer straight into the target's output
+'            buffer (0 for port/handle, 1 for flags),
+'        (b) patches the thread's context so RIP jumps to the caller's return
+'            address, RSP pops the syscall frame, and RAX carries STATUS_SUCCESS,
+'        (c) returns True so the SW-BP silent handler dance re-arms the INT3
+'            without ever telling the UI a stop happened.
+'      Net effect: the syscall NEVER runs.  The caller returns from what looks
+'      like a successful NtQIP call with our pre-filled buffer as the answer.
+'      No return-address BPs, no per-thread pending state, no race on shared
+'      callers — impossible by construction since nothing about the fix
+'      involves a second BP that could be raced.  Defeats
 '      CheckRemoteDebuggerPresent and every hand-rolled NtQIP debugger sniff.
 '
-' Scope: x64 targets only for the syscall filters — the WoW64 stdcall
-' equivalents pass args on the stack, and the ntdll entrypoint is a
-' different address inside SysWOW64\ntdll.dll.  PEB patching handles both
-' bitnesses (WoW64 targets have BOTH a 64-bit and a 32-bit PEB and we
-' patch both).  A wow64 syscall filter is a straight extension for later.
+' Scope: native x64 AND WoW64 targets.  On WoW64 the syscall filters hook
+' the SysWOW64\ntdll.dll copies of NtSetInformationThread /
+' NtQueryInformationProcess (resolved by path suffix, not short name, since
+' a WoW64 process has TWO ntdll.dll modules); args are read from the target
+' stack per stdcall instead of RCX/RDX/R8/R9 per fastcall.  PEB patching
+' handles both bitnesses in one arm — WoW64 targets have both PEB64 and
+' PEB32 and we patch both.
+'
+' Not covered — heaven's gate transitions.  A WoW64 app that manually
+' switches to 64-bit mode and calls the 64-bit NtQIP directly bypasses the
+' wow64 filter.  Rare in normal userland code, occasionally seen in
+' packers; adding it would need a per-thread bitness detector (segcs check)
+' and is out of scope here.
 '
 ' Threading: all silent handlers run on the debug-loop thread while every
 ' other thread in the target is OS-suspended.  Read/WriteProcessMemory
@@ -111,18 +126,6 @@ Public Class AntiAntiDebug
     Private ReadOnly _session As DebugSession
     Private ReadOnly _log As Action(Of String)
     Private ReadOnly _is32 As Boolean
-
-    ' NtQIP correlation: an entry in _pending means "this thread just entered
-    ' NtQIP with a class we care about, and its return-address one-shot BP is
-    ' armed."  Cleared when the one-shot fires and we've rewritten the buffer.
-    ' Keyed by TID since a single thread only has one NtQIP call in flight
-    ' (syscalls don't nest).
-    Private Class PendingQip
-        Public Cls As Integer
-        Public OutBuf As IntPtr
-        Public OutLen As Integer
-    End Class
-    Private ReadOnly _pending As New Dictionary(Of UInteger, PendingQip)()
 
     ' ── Public entry point ────────────────────────────────────────────────
 
@@ -263,13 +266,43 @@ Public Class AntiAntiDebug
         End If
     End Sub
 
+    ' ── WoW64 ntdll resolver ──────────────────────────────────────────────
+
+    ' A WoW64 process has TWO ntdll.dll modules loaded — the 64-bit one at a
+    ' high address (SysArm32 / native ntdll, used by ntdll fastcall stubs and
+    ' by any code that transitioned via heaven's gate) and the 32-bit one in
+    ' SysWOW64\ntdll.dll that the actual application code calls into.  The
+    ' by-short-name resolver picks one at random since both share "ntdll.dll",
+    ' so for WoW64 filters we resolve by path suffix and look the export up
+    ' explicitly via SymbolResolver.  Returns "" on success (addr set to the
+    ' absolute VA of the export), or an error string suitable to log.
+    Private Function ResolveWow64NtdllExport(exportName As String,
+                                              ByRef addr As IntPtr) As String
+        addr = IntPtr.Zero
+        Dim base As IntPtr = IntPtr.Zero
+        Dim fullPath As String = Nothing
+        If Not _session.TryResolveModuleByPathSuffix("\syswow64\ntdll.dll", base, fullPath) Then
+            Return "SysWOW64\ntdll.dll not found in module map"
+        End If
+        Dim rva As ULong = 0UL
+        If Not SymbolResolver.LookupSymbolRva(fullPath, exportName, rva, Nothing) Then
+            Return $"export '{exportName}' not found in {fullPath}"
+        End If
+        addr = New IntPtr(base.ToInt64() + CLng(rva))
+        Return ""
+    End Function
+
     ' ── (2) NtSetInformationThread(ThreadHideFromDebugger) rewrite ────────
 
     Private Sub ArmNtSitFilter()
         If _is32 Then
-            Log("NtSetInformationThread filter skipped: WoW64 target (not yet supported)")
-            Return
+            ArmNtSitFilterWow64()
+        Else
+            ArmNtSitFilterX64()
         End If
+    End Sub
+
+    Private Sub ArmNtSitFilterX64()
         Dim addr As IntPtr = IntPtr.Zero
         Dim label As String = ""
         Dim err = _session.ResolveBreakpointTarget("ntdll!NtSetInformationThread", addr, label)
@@ -284,7 +317,25 @@ Public Class AntiAntiDebug
         If r <> "" Then
             Log("arm NtSIT BP failed: " & r)
         Else
-            Log($"armed NtSIT filter @ 0x{addr.ToInt64():X}")
+            Log($"armed NtSIT (x64) filter @ 0x{addr.ToInt64():X}")
+        End If
+    End Sub
+
+    Private Sub ArmNtSitFilterWow64()
+        Dim addr As IntPtr = IntPtr.Zero
+        Dim err = ResolveWow64NtdllExport("NtSetInformationThread", addr)
+        If err <> "" Then
+            Log("resolve wow64 NtSetInformationThread failed: " & err)
+            Return
+        End If
+
+        Dim r = _session.Breakpoints.Set(addr, "AAD/NtSIT-enter-w64",
+            oneShot:=False,
+            silentHandler:=AddressOf OnNtSitEnterWow64)
+        If r <> "" Then
+            Log("arm wow64 NtSIT BP failed: " & r)
+        Else
+            Log($"armed NtSIT (wow64) filter @ 0x{addr.ToInt64():X}")
         End If
     End Sub
 
@@ -309,13 +360,48 @@ Public Class AntiAntiDebug
         Return True
     End Function
 
+    ' WoW64 NtSetInformationThread silent handler.  x86 stdcall — args live
+    ' on the target's stack:
+    '   [esp+0]  = return address
+    '   [esp+4]  = hThread
+    '   [esp+8]  = ThreadInformationClass  ← the one we care about
+    '   [esp+C]  = ThreadInformation buf
+    '   [esp+10] = ThreadInformationLength
+    ' If [esp+8] == ThreadHideFromDebugger, patch it to ThreadBasicInformation
+    ' via a plain WriteProcessMemory — cleaner than the x64 SetThreadRdx path
+    ' since the arg lives in target memory, not in a register we'd have to
+    ' Get/SetThreadContext through.  ESP for a WoW64 thread lives in the low
+    ' 32 bits of regs.Rsp (GetThreadRegisters maps it there).
+    Private Function OnNtSitEnterWow64(bp As BreakpointManager.Breakpoint,
+                                        hProc As IntPtr, tid As UInteger) As Boolean
+        Dim regs = XExeAndXDll.GetThreadRegisters(tid, CInt(_session.Pid))
+        Dim clsAddr As New IntPtr(CLng(regs.Rsp + 8UL))
+        Dim clsBytes = XExeAndXDll.ReadRemoteBytes(hProc, clsAddr, 4)
+        If clsBytes Is Nothing Then Return True
+        Dim cls As Integer = BitConverter.ToInt32(clsBytes, 0)
+        If cls <> ThreadHideFromDebugger Then Return True
+
+        Dim zeros As Byte() = BitConverter.GetBytes(CUInt(ThreadBasicInformation))
+        Dim n As UInteger = 0
+        If Not WriteProcessMemory(hProc, clsAddr, zeros, 4UI, n) Then
+            Log($"wow64 NtSIT rewrite failed on tid {tid} (err {Marshal.GetLastWin32Error()})")
+            Return True
+        End If
+        Log($"wow64 NtSIT ThreadHideFromDebugger neutralised on tid {tid}")
+        Return True
+    End Function
+
     ' ── (3) NtQueryInformationProcess filter ──────────────────────────────
 
     Private Sub ArmNtQipFilter()
         If _is32 Then
-            Log("NtQueryInformationProcess filter skipped: WoW64 target (not yet supported)")
-            Return
+            ArmNtQipFilterWow64()
+        Else
+            ArmNtQipFilterX64()
         End If
+    End Sub
+
+    Private Sub ArmNtQipFilterX64()
         Dim addr As IntPtr = IntPtr.Zero
         Dim label As String = ""
         Dim err = _session.ResolveBreakpointTarget("ntdll!NtQueryInformationProcess", addr, label)
@@ -330,17 +416,41 @@ Public Class AntiAntiDebug
         If r <> "" Then
             Log("arm NtQIP BP failed: " & r)
         Else
-            Log($"armed NtQIP filter @ 0x{addr.ToInt64():X}")
+            Log($"armed NtQIP (x64) filter @ 0x{addr.ToInt64():X}")
         End If
     End Sub
 
-    ' Silent handler at NtQueryInformationProcess entry.  x64 fastcall:
+    Private Sub ArmNtQipFilterWow64()
+        Dim addr As IntPtr = IntPtr.Zero
+        Dim err = ResolveWow64NtdllExport("NtQueryInformationProcess", addr)
+        If err <> "" Then
+            Log("resolve wow64 NtQueryInformationProcess failed: " & err)
+            Return
+        End If
+
+        Dim r = _session.Breakpoints.Set(addr, "AAD/NtQIP-enter-w64",
+            oneShot:=False,
+            silentHandler:=AddressOf OnNtQipEnterWow64)
+        If r <> "" Then
+            Log("arm wow64 NtQIP BP failed: " & r)
+        Else
+            Log($"armed NtQIP (wow64) filter @ 0x{addr.ToInt64():X}")
+        End If
+    End Sub
+
+    ' Silent handler at NtQueryInformationProcess entry — x64 syscall bypass.
+    ' x64 fastcall on entry:
     '   RCX = hProcess, RDX = ProcessInformationClass,
     '   R8  = ProcessInformation, R9 = ProcessInformationLength.
     '   [RSP]         = return address (into the caller)
-    ' If the class isn't one we care about, pass through.  Otherwise stash
-    ' (class, buf, len) keyed by TID and arm a ONE-SHOT INT3 at the caller's
-    ' return address.  When that fires we rewrite the output buffer.
+    '
+    ' For a class we don't care about: silent pass-through, syscall runs
+    ' normally.  For a debug-probe class: pre-fill the output buffer with the
+    ' "not debugged" answer, then rewrite the thread context so RIP jumps
+    ' straight to the caller's return address, RSP pops the syscall frame,
+    ' and RAX carries STATUS_SUCCESS.  The kernel side of NtQIP is never
+    ' entered — from the target's view the call returned instantly with the
+    ' answer we wanted.  No return-address BP; nothing to race.
     Private Function OnNtQipEnter(bp As BreakpointManager.Breakpoint,
                                    hProc As IntPtr, tid As UInteger) As Boolean
         Dim regs = XExeAndXDll.GetThreadRegisters(tid, CInt(_session.Pid))
@@ -352,81 +462,94 @@ Public Class AntiAntiDebug
         End If
 
         Dim outBuf As New IntPtr(CLng(regs.R8))
-        Dim outLen As Integer = CInt(regs.R9 And &HFFFFFFFFL)
 
-        ' Read return address off the top of the stack.  x64 CALL pushes an
-        ' 8-byte return address and NtQIP is a leaf-ish stub that hasn't
-        ' allocated its own frame yet (first instruction is `mov r10, rcx`),
-        ' so [rsp] IS the caller's return address at this exact BP hit.
+        ' NtQIP is a leaf-ish stub — first instruction is `mov r10, rcx`,
+        ' no own frame, so [rsp] IS the caller's return address at this hit.
         Dim retBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(regs.Rsp)), 8)
         If retBytes Is Nothing Then
             Log($"NtQIP read return-addr @ 0x{regs.Rsp:X} failed on tid {tid}")
             Return True
         End If
-        Dim retAddr As New IntPtr(BitConverter.ToInt64(retBytes, 0))
+        Dim retAddr As ULong = BitConverter.ToUInt64(retBytes, 0)
 
-        SyncLock _pending
-            _pending(tid) = New PendingQip() With {
-                .Cls = cls,
-                .OutBuf = outBuf,
-                .OutLen = outLen
-            }
-        End SyncLock
+        FillNotDebuggedBuffer(hProc, cls, outBuf, is32Target:=False)
 
-        ' Arm the one-shot return BP.  Two threads racing NtQIP with the
-        ' same caller (rare — different callsites are the norm) would both
-        ' try to Set() at the same address; Set() is idempotent and both
-        ' hits get correlated by TID via _pending, so nothing crashes,
-        ' but the second thread's buffer rewrite may be missed if the BP
-        ' has already OneShot-cleared before the second thread reaches
-        ' the return.  Acceptable for v1 — the vast majority of NtQIP
-        ' callers are unique callsites.
-        Dim r = _session.Breakpoints.Set(retAddr, "AAD/NtQIP-ret",
-            oneShot:=True,
-            silentHandler:=AddressOf OnNtQipReturn)
-        If r <> "" Then
-            Log($"NtQIP ret-BP set @ 0x{retAddr.ToInt64():X} failed: {r}")
-            SyncLock _pending
-                _pending.Remove(tid)
-            End SyncLock
+        ' RSP += 8 pops the return address that would normally be consumed
+        ' by the `ret` at the end of NtQIP; RAX = 0 = STATUS_SUCCESS.
+        Dim ctxErr = XExeAndXDll.SetThreadRipRspRax(tid, CInt(_session.Pid),
+                                                     retAddr, regs.Rsp + 8UL, 0UL)
+        If ctxErr <> "" Then
+            Log($"NtQIP bypass SetThreadRipRspRax failed on tid {tid}: {ctxErr}")
+            Return True   ' fall back to letting the syscall run
         End If
+        Log($"NtQIP class 0x{cls:X} on tid {tid}: bypassed (buffer pre-filled)")
         Return True
     End Function
 
-    ' Silent handler at the NtQIP caller's return address.  Fires exactly
-    ' once per NtQIP call to a class we care about.  RAX = NTSTATUS.  When
-    ' the call succeeded, blank the output buffer so the caller sees
-    ' "not debugged"; for ProcessDebugFlags the not-debugged value is 1,
-    ' not 0 (yes, inverted — see MSDN).
-    Private Function OnNtQipReturn(bp As BreakpointManager.Breakpoint,
-                                    hProc As IntPtr, tid As UInteger) As Boolean
-        Dim pending As PendingQip = Nothing
-        SyncLock _pending
-            If Not _pending.TryGetValue(tid, pending) Then Return True
-            _pending.Remove(tid)
-        End SyncLock
-
+    ' WoW64 NtQueryInformationProcess entry handler — same syscall-bypass
+    ' pattern as x64, but with x86 stdcall geometry.  Args on the target's
+    ' stack:
+    '   [esp+0]  = return address  (into the caller)
+    '   [esp+4]  = hProcess
+    '   [esp+8]  = ProcessInformationClass  ← the class we care about
+    '   [esp+C]  = ProcessInformation buffer
+    '   [esp+10] = ProcessInformationLength
+    ' If the class is one of the debug-probe values, pre-fill the output
+    ' buffer with the not-debugged answer and skip the syscall by rewriting
+    ' EIP/ESP/EAX.  Stdcall NtQIP has 5 args (20 bytes) plus the return
+    ' address (4 bytes) — so a full "ret 14h" pops 24 bytes, which is what
+    ' we do here by adding 24 to ESP.
+    Private Function OnNtQipEnterWow64(bp As BreakpointManager.Breakpoint,
+                                        hProc As IntPtr, tid As UInteger) As Boolean
         Dim regs = XExeAndXDll.GetThreadRegisters(tid, CInt(_session.Pid))
-        Dim ntstatus As Integer = CInt(regs.Rax And &HFFFFFFFFL)
-        If ntstatus <> 0 Then Return True   ' call failed; leave error path alone
+        ' Slurp the first 5 dwords (retaddr + 4 args) in one read to avoid
+        ' four round-trips into the target for a hot path.
+        Dim frame = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(regs.Rsp)), 20)
+        If frame Is Nothing OrElse frame.Length < 20 Then Return True
 
-        Select Case pending.Cls
+        Dim retAddr As UInteger = BitConverter.ToUInt32(frame, 0)
+        Dim cls As Integer = BitConverter.ToInt32(frame, 8)
+        Dim outBuf As New IntPtr(CLng(BitConverter.ToUInt32(frame, 12)))
+
+        If cls <> ProcessDebugPort _
+           AndAlso cls <> ProcessDebugObjectHandle _
+           AndAlso cls <> ProcessDebugFlags Then
+            Return True
+        End If
+
+        FillNotDebuggedBuffer(hProc, cls, outBuf, is32Target:=True)
+
+        ' ESP += 24 = ret_addr(4) + 5 args * 4.  Matches the stdcall
+        ' NtQIP stub's own `ret 14h` cleanup.  EAX = 0 = STATUS_SUCCESS.
+        Dim newEsp As ULong = regs.Rsp + 24UL
+        Dim ctxErr = XExeAndXDll.SetThreadRipRspRax(tid, CInt(_session.Pid),
+                                                     CULng(retAddr), newEsp, 0UL)
+        If ctxErr <> "" Then
+            Log($"wow64 NtQIP bypass SetThreadRipRspRax failed on tid {tid}: {ctxErr}")
+            Return True
+        End If
+        Log($"wow64 NtQIP class 0x{cls:X} on tid {tid}: bypassed (buffer pre-filled)")
+        Return True
+    End Function
+
+    ' Pre-fills the target's output buffer with the not-debugged answer for
+    ' the given ProcessInformationClass, before we bypass the syscall.  For
+    ' Port / Object-Handle the payload is a pointer-sized 0 (native 8B on x64,
+    ' 4B on WoW64); for Flags it's a 4-byte 1 (yes, inverted — see MSDN).
+    Private Sub FillNotDebuggedBuffer(hProc As IntPtr, cls As Integer,
+                                        outBuf As IntPtr, is32Target As Boolean)
+        If outBuf = IntPtr.Zero Then Return
+        Dim n As UInteger = 0
+        Select Case cls
             Case ProcessDebugPort, ProcessDebugObjectHandle
-                ' Both write a single pointer-sized value.  Zero it — no debug
-                ' port and no debug object is exactly the not-debugged answer.
-                Dim zeros(IntPtr.Size - 1) As Byte
-                Dim n As UInteger = 0
-                WriteProcessMemory(hProc, pending.OutBuf, zeros, CUInt(IntPtr.Size), n)
-                Log($"NtQIP class 0x{pending.Cls:X} on tid {tid}: buffer zeroed")
-
+                Dim sz As Integer = If(is32Target, 4, 8)
+                Dim zeros(sz - 1) As Byte
+                WriteProcessMemory(hProc, outBuf, zeros, CUInt(sz), n)
             Case ProcessDebugFlags
                 Dim ones = BitConverter.GetBytes(1UI)
-                Dim n As UInteger = 0
-                WriteProcessMemory(hProc, pending.OutBuf, ones, 4UI, n)
-                Log($"NtQIP class 0x{pending.Cls:X} on tid {tid}: buffer set to 1 (not-debugged)")
+                WriteProcessMemory(hProc, outBuf, ones, 4UI, n)
         End Select
-        Return True
-    End Function
+    End Sub
 
     ' ── log helper ────────────────────────────────────────────────────────
 
