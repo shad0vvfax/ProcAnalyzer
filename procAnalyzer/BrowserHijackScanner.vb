@@ -1304,7 +1304,8 @@ Public Module BrowserHijackScanner
         "Blizzard Entertainment", "Battle.net",
         "libwdi", "USB\VID_",
         "Caido", "Burp Suite", "OWASP ZAP", "Fiddler",
-        "Skytech", "_SFX"
+        "Skytech", "_SFX",
+        "Root Agency"
     }
 
     Private ReadOnly _knownRogueRootNames As String() = {
@@ -1748,21 +1749,39 @@ Public Module BrowserHijackScanner
         ("Firefox", "Software\Mozilla\NativeMessagingHosts")
     }
 
+    ' Substring/prefix match, case-insensitive, against the NMH's host id.
+    ' Entries ending in "." are prefix matches for vendor families. Groups:
+    ' Google/Chromium; Microsoft (browser SSO, Defender for Endpoint, OneDrive,
+    ' Office, Edge); Mozilla; password managers; file-sync / cloud storage;
+    ' security vendors; media apps; conferencing; dev / power-user extensions.
     Private ReadOnly _knownNmhIds As String() = {
-        "com.google.chrome.", "com.microsoft.edge.", "com.microsoft.autoupdate2",
-        "com.google.native_messaging.updater",
-        "com.1password.1password", "com.dashlane.dashlaneApp",
-        "com.bitwarden.desktop", "com.lastpass.lasspass",
-        "com.enpass.native", "com.keepassxc.keepassxc_browser",
-        "com.roboform.rf-browser-connector", "com.roboform.rfnativemessaging",
-        "com.avast.avastbrowserextension", "com.malwarebytes.native.messaging.browser",
-        "org.jdownloader.myjdownloader.chromeextension",
-        "com.honey.honey-messaging-host", "org.videolan.vlc",
-        "org.tampermonkey.native_messaging",
-        "com.tresorit.tresorit_messaging_host"
+        "com.google.chrome.", "com.google.native_messaging.",
+        "org.chromium.chromoting",
+        "com.microsoft.edge.", "com.microsoft.browsercore",
+        "com.microsoft.defender.", "com.microsoft.onedrive.",
+        "com.microsoft.autoupdate", "com.microsoft.mediakey",
+        "com.mozilla.",
+        "com.1password.", "com.bitwarden.", "com.dashlane.",
+        "com.lastpass.", "com.enpass.", "com.keepassxc.",
+        "com.keeper.", "com.siber.roboform",
+        "com.dropbox.nmh", "com.tresorit.", "com.box.",
+        "com.avast.", "com.avg.", "com.malwarebytes.",
+        "com.bitdefender.", "com.eset.",
+        "org.videolan.vlc", "com.plex.", "com.spotify.",
+        "com.zoom.", "com.cisco.webex.", "com.logitech.",
+        "org.jdownloader.", "org.tampermonkey.", "com.honey."
     }
 
     Private Sub CheckNativeMessagingHosts(r As ScanResult, log As Action(Of String))
+        ' NMHs are commonly registered under HKLM AND HKCU AND both 32/64-bit
+        ' views (installers hedge to cover all Chrome/Edge variants). Emit ONE
+        ' finding per (browser, hostName) pair and list every source hive/view
+        ' it was found in.
+        Dim seen As New Dictionary(Of String, (host As String, browser As String,
+                                                manifestPath As String,
+                                                sources As List(Of String)))(
+            StringComparer.OrdinalIgnoreCase)
+
         For Each hive In {RegistryHive.LocalMachine, RegistryHive.CurrentUser}
             For Each view In {RegistryView.Registry64, RegistryView.Registry32}
                 Dim base = RegistryKey.OpenBaseKey(hive, view)
@@ -1772,11 +1791,21 @@ Public Module BrowserHijackScanner
                             If k Is Nothing Then Continue For
                             For Each hostName In k.GetSubKeyNames()
                                 r.Bump("nmHosts")
+                                Dim manifestPath As String = ""
                                 Using sk = k.OpenSubKey(hostName)
-                                    Dim manifestPath = If(sk Is Nothing, "", CStr(sk.GetValue("", "")))
-                                    InspectNativeMessagingHost(r, nm.browser, hive, view,
-                                                                nm.subKey, hostName, manifestPath)
+                                    manifestPath = If(sk Is Nothing, "", CStr(sk.GetValue("", "")))
                                 End Using
+                                Dim key = $"{nm.browser}|{hostName}"
+                                Dim src = $"{HiveLabel(hive)}\{nm.subKey}\{hostName} ({RegistryViewLabel(view)})"
+                                Dim existing As (host As String, browser As String,
+                                                  manifestPath As String,
+                                                  sources As List(Of String)) = Nothing
+                                If seen.TryGetValue(key, existing) Then
+                                    existing.sources.Add(src)
+                                Else
+                                    seen(key) = (hostName, nm.browser, manifestPath,
+                                                 New List(Of String) From {src})
+                                End If
                             Next
                         End Using
                     Catch ex As Exception
@@ -1785,18 +1814,19 @@ Public Module BrowserHijackScanner
                 Next
             Next
         Next
+
+        For Each obs In seen.Values
+            InspectNativeMessagingHost(r, obs.browser, obs.host, obs.manifestPath, obs.sources)
+        Next
     End Sub
 
     Private Sub InspectNativeMessagingHost(r As ScanResult, browser As String,
-                                            hive As RegistryHive, view As RegistryView,
-                                            subKey As String, hostName As String,
-                                            manifestPath As String)
-        Dim isKnown = _knownNmhIds.Any(Function(k) hostName.StartsWith(k, StringComparison.OrdinalIgnoreCase))
-        Dim location = $"{HiveLabel(hive)}\{subKey}\{hostName} ({RegistryViewLabel(view)})"
+                                            hostName As String, manifestPath As String,
+                                            sources As List(Of String))
+        Dim isKnown = _knownNmhIds.Any(
+            Function(k) hostName.StartsWith(k, StringComparison.OrdinalIgnoreCase) OrElse
+                        hostName.Equals(k, StringComparison.OrdinalIgnoreCase))
 
-        ' Try to peek at the manifest — it names the actual exe path and the
-        ' extension IDs allowed to connect. If we can't read it, that alone
-        ' is suspicious.
         Dim exePath As String = "(unreadable manifest)"
         Dim allowed As String = ""
         If Not String.IsNullOrWhiteSpace(manifestPath) AndAlso File.Exists(manifestPath) Then
@@ -1811,29 +1841,24 @@ Public Module BrowserHijackScanner
             End Try
         End If
 
-        Dim sev As Severity
-        Dim reason As String
-        If isKnown Then
-            ' Even known-good NMHs are worth noting at Info so an analyst can
-            ' see the whole picture.
-            sev = Severity.Info
-            reason = "Recognised (password manager / vendor tool / browser vendor)."
-        Else
-            sev = Severity.High
-            reason = "Unrecognised native messaging host — extensions can spawn this exe outside the sandbox."
-        End If
+        ' Recognised NMHs are inventory noise — not worth even an Info row per
+        ' host once the summary tally shows the total count. Only surface
+        ' unknown ones.
+        If isKnown Then Return
 
+        Dim sourceList = String.Join(vbCrLf, sources.Select(Function(s) "  " & s))
         r.Findings.Add(New Finding With {
             .Category = "NativeHost",
             .Title = $"{browser} native messaging host: {hostName}",
-            .Severity = sev,
-            .Location = location,
+            .Severity = Severity.High,
+            .Location = sources(0) & If(sources.Count > 1, $"  (+ {sources.Count - 1} more registration(s))", ""),
             .Detail = $"Manifest: {manifestPath}" & vbCrLf &
                       $"Target exe: {exePath}" & vbCrLf &
                       $"Allowed origins/extensions: {allowed}" & vbCrLf &
-                      $"Assessment: {reason}",
+                      $"Registered at:" & vbCrLf & sourceList & vbCrLf &
+                      $"Assessment: Unrecognised native messaging host — extensions can spawn this exe outside the sandbox.",
             .Remediation = "Native messaging hosts let extensions run local programs outside the sandbox. " &
-                           "If you don't recognise the host id or the target exe, delete the registry key and the referenced manifest / exe."
+                           "If you don't recognise the host id or the target exe, delete the registry key(s) above and the referenced manifest / exe."
         })
     End Sub
 
@@ -2077,13 +2102,17 @@ Public Module BrowserHijackScanner
         ' Zone 2 = Trusted, Zone 4 = Restricted. Trusted for an unknown domain
         ' is the hijack; Restricted is defensive and safe to ignore.
         If maxZone <> 2 Then Return
+        Dim sev = If(r.IsManagedDevice, Severity.Info, Severity.High)
+        Dim managedNote = If(r.IsManagedDevice,
+                             "  (device is managed — the trusted-site entry may be a legitimate corporate / school policy)",
+                             "")
         r.Findings.Add(New Finding With {
             .Category = "ZoneMap",
             .Title = $"Domain in IE Trusted Sites zone: {host}",
-            .Severity = Severity.High,
+            .Severity = sev,
             .Location = $"{HiveLabel(hive)}\...\ZoneMap\Domains\{domain}" &
                         If(String.IsNullOrEmpty(subdomain), "", $"\{subdomain}"),
-            .Detail = String.Join(", ", zoneEntries),
+            .Detail = String.Join(", ", zoneEntries) & managedNote,
             .Remediation = "Trusted-zone domains bypass IE / Edge (legacy mode) / Office security prompts. " &
                            "Open Internet Options → Security → Trusted Sites → Sites, and remove this entry."
         })
@@ -2178,8 +2207,17 @@ Public Module BrowserHijackScanner
             For Each waRoot In profiles
                 Try
                     For Each appDir In Directory.EnumerateDirectories(waRoot)
-                        r.Bump("pwaFolders")
                         Dim appName = Path.GetFileName(appDir)
+                        ' Edge/Chromium reserve a few names inside Web Applications
+                        ' for their own storage — Manifest Resources holds
+                        ' icons/manifests for other apps, Temp is a workspace.
+                        ' Neither is a PWA anyone installed.
+                        If String.Equals(appName, "Manifest Resources", StringComparison.OrdinalIgnoreCase) OrElse
+                           String.Equals(appName, "Temp", StringComparison.OrdinalIgnoreCase) OrElse
+                           String.Equals(appName, "IconDatabase", StringComparison.OrdinalIgnoreCase) Then
+                            Continue For
+                        End If
+                        r.Bump("pwaFolders")
                         ' PWA folder names are typically "_crx_<extension-id>" or an app id.
                         Dim manifest = Path.Combine(appDir, "manifest.json")
                         Dim detail = $"Folder: {appDir}" & vbCrLf
@@ -2219,11 +2257,13 @@ Public Module BrowserHijackScanner
             If Not File.Exists(db) Then Continue For
             r.Bump("ffPermDbs")
 
+            Dim readable As String = Nothing
             Try
+                readable = CopyLockedSqlite(db)
                 Dim notifyAllow As New List(Of String)
                 Dim allPerms As Integer = 0
                 Using conn As New Microsoft.Data.Sqlite.SqliteConnection(
-                    $"Data Source={db};Mode=ReadOnly")
+                    $"Data Source={readable};Mode=ReadOnly")
                     conn.Open()
                     Using cmd = conn.CreateCommand()
                         cmd.CommandText = "SELECT origin, type, permission FROM moz_perms"
@@ -2258,6 +2298,8 @@ Public Module BrowserHijackScanner
                 End If
             Catch ex As Exception
                 r.Errors.Add($"permissions.sqlite {db}: {ex.Message}")
+            Finally
+                TryDeleteTemp(readable, db)
             End Try
         Next
     End Sub
@@ -2282,42 +2324,170 @@ Public Module BrowserHijackScanner
             For Each pdir In profiles
                 Dim db = Path.Combine(pdir, "Web Data")
                 r.Bump("webDataDbs")
+                Dim readable As String = Nothing
                 Try
+                    readable = CopyLockedSqlite(db)
                     Using conn As New Microsoft.Data.Sqlite.SqliteConnection(
-                        $"Data Source={db};Mode=ReadOnly")
+                        $"Data Source={readable};Mode=ReadOnly")
                         conn.Open()
-                        Using cmd = conn.CreateCommand()
-                            cmd.CommandText = "SELECT short_name, keyword, url FROM keywords"
-                            Using rdr = cmd.ExecuteReader()
-                                While rdr.Read()
-                                    r.Bump("searchEngines")
-                                    Dim shortName = If(rdr.IsDBNull(0), "", rdr.GetString(0))
-                                    Dim keyword = If(rdr.IsDBNull(1), "", rdr.GetString(1))
-                                    Dim url = If(rdr.IsDBNull(2), "", rdr.GetString(2))
-                                    If IsKnownSearchEngineUrl(url) Then Continue While
-                                    ' Prepopulated engines that are shipped
-                                    ' with the browser are usually harmless
-                                    ' even if unfamiliar; only flag ones added
-                                    ' by the user or an installer.
-                                    r.Findings.Add(New Finding With {
-                                        .Category = "SearchEngine",
-                                        .Title = $"{br.DisplayName}: unfamiliar search engine registered",
-                                        .Severity = Severity.Medium,
-                                        .Location = $"{db}  (keywords)",
-                                        .Detail = $"Name: {shortName}" & vbCrLf &
-                                                  $"Keyword: {keyword}" & vbCrLf &
-                                                  $"URL: {url}",
-                                        .Remediation = $"{br.DisplayName} → Settings → Search engine → Manage search engines and site search. " &
-                                                       "Delete unfamiliar entries."
-                                    })
-                                End While
-                            End Using
-                        End Using
+                        InspectKeywordsTable(r, br, db, conn)
                     End Using
                 Catch ex As Exception
                     r.Errors.Add($"Web Data {db}: {ex.Message}")
+                Finally
+                    TryDeleteTemp(readable, db)
                 End Try
             Next
+        Next
+    End Sub
+
+    ' Chromium's keywords table has grown a lot of provenance columns over
+    ' the years — some ship the browser default (Google, Bing), some are the
+    ' built-in "@history/@tabs/@favorites" starter-pack shortcuts, some are
+    ' OpenSearch-discovered site searches Chromium adds silently when you
+    ' visit a site that offers one. None of those are hijacks. Only truly
+    ' user-visible unknown engines with a resolvable hostname get reported,
+    ' and even then only at Low severity — this is a "you might want to
+    ' review these" signal, not a "you've been hijacked" alarm.
+    Private Sub InspectKeywordsTable(r As ScanResult, br As BrowserInfo,
+                                      dbPath As String,
+                                      conn As Microsoft.Data.Sqlite.SqliteConnection)
+        Dim cols As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        Using pragma = conn.CreateCommand()
+            pragma.CommandText = "PRAGMA table_info(keywords)"
+            Using rdr = pragma.ExecuteReader()
+                While rdr.Read()
+                    cols.Add(rdr.GetString(1))
+                End While
+            End Using
+        End Using
+        If cols.Count = 0 Then Return    ' Table missing on this schema version.
+        If Not cols.Contains("url") OrElse Not cols.Contains("short_name") Then Return
+
+        Dim wants = {"short_name", "keyword", "url",
+                     "prepopulate_id", "starter_pack_id", "is_active",
+                     "created_by_policy", "safe_for_autoreplace"}
+        Dim take = wants.Where(Function(c) cols.Contains(c)).ToList()
+
+        Using cmd = conn.CreateCommand()
+            cmd.CommandText = "SELECT " & String.Join(", ", take) & " FROM keywords"
+            Using rdr = cmd.ExecuteReader()
+                Dim ord As New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
+                For i = 0 To rdr.FieldCount - 1
+                    ord(rdr.GetName(i)) = i
+                Next
+
+                While rdr.Read()
+                    r.Bump("searchEngines")
+                    Dim shortName = SqlStr(rdr, ord, "short_name")
+                    Dim keyword = SqlStr(rdr, ord, "keyword")
+                    Dim url = SqlStr(rdr, ord, "url")
+                    Dim prepopId = SqlInt(rdr, ord, "prepopulate_id")
+                    Dim starterPack = SqlInt(rdr, ord, "starter_pack_id")
+                    Dim byPolicy = SqlInt(rdr, ord, "created_by_policy")
+                    ' is_active is Integer NOT NULL DEFAULT 1 in modern schemas;
+                    ' in older schemas the column is absent — treat missing as active.
+                    Dim isActive As Integer = 1
+                    If ord.ContainsKey("is_active") Then isActive = SqlInt(rdr, ord, "is_active")
+
+                    ' 1. Shipped-with-the-browser engines (prepopulate_id != 0) —
+                    '    Google=1, Yahoo=2, Bing=3, etc. Their URLs use runtime
+                    '    template placeholders ({google:baseURL}...) that won't
+                    '    match a hostname allowlist. Skip.
+                    If prepopId <> 0 Then Continue While
+                    ' 2. Built-in Edge/Chrome starter-pack keywords (@history,
+                    '    @tabs, @favorites, @copilot). Skip.
+                    If starterPack <> 0 Then Continue While
+                    ' 3. Inactive keywords (hidden/deleted from the UI). Skip.
+                    If isActive = 0 Then Continue While
+                    ' 4. Policy-installed engines on managed devices are almost
+                    '    always corporate SharePoint/intranet site searches.
+                    If byPolicy <> 0 AndAlso r.IsManagedDevice Then Continue While
+                    ' 5. Internal-scheme URLs (edge://, chrome://, etc.) — never
+                    '    hijacks.
+                    If url.StartsWith("edge://", StringComparison.OrdinalIgnoreCase) OrElse
+                       url.StartsWith("chrome://", StringComparison.OrdinalIgnoreCase) OrElse
+                       url.StartsWith("brave://", StringComparison.OrdinalIgnoreCase) OrElse
+                       url.StartsWith("about:", StringComparison.OrdinalIgnoreCase) Then Continue While
+                    ' 6. Template-only URLs with no resolvable host ({vendor:baseURL}...).
+                    If url.StartsWith("{") Then Continue While
+                    ' 7. Recognised search-engine hosts.
+                    If IsKnownSearchEngineUrl(url) Then Continue While
+
+                    ' Remainder: user-added site search, or OpenSearch that
+                    ' Chromium auto-discovered when the user visited the site.
+                    ' Almost always legitimate; surface at Low so a suspicious
+                    ' one still shows up but the ad-blocker or work-tool
+                    ' additions don't scream.
+                    r.Findings.Add(New Finding With {
+                        .Category = "SearchEngine",
+                        .Title = $"{br.DisplayName}: user-added site search '{shortName}'",
+                        .Severity = Severity.Low,
+                        .Location = $"{dbPath}  (keywords)",
+                        .Detail = $"Name: {shortName}" & vbCrLf &
+                                  $"Keyword: {keyword}" & vbCrLf &
+                                  $"URL: {url}",
+                        .Remediation = $"Chromium auto-adds a keyword whenever you visit a site that offers an OpenSearch descriptor, " &
+                                       $"and stores anything you set up via '+' in {br.DisplayName} → Settings → Search engine → Site search. " &
+                                       "If you don't recognise the site, delete the entry there."
+                    })
+                End While
+            End Using
+        End Using
+    End Sub
+
+    Private Function SqlStr(rdr As Microsoft.Data.Sqlite.SqliteDataReader,
+                             ord As Dictionary(Of String, Integer), name As String) As String
+        Dim i As Integer
+        If Not ord.TryGetValue(name, i) Then Return ""
+        If rdr.IsDBNull(i) Then Return ""
+        Return rdr.GetString(i)
+    End Function
+
+    Private Function SqlInt(rdr As Microsoft.Data.Sqlite.SqliteDataReader,
+                             ord As Dictionary(Of String, Integer), name As String) As Integer
+        Dim i As Integer
+        If Not ord.TryGetValue(name, i) Then Return 0
+        If rdr.IsDBNull(i) Then Return 0
+        Try
+            Return rdr.GetInt32(i)
+        Catch
+            Return 0
+        End Try
+    End Function
+
+    ' Chromium holds an exclusive lock on Web Data while the browser is
+    ' running. Firefox is friendlier but permissions.sqlite can occasionally
+    ' be locked mid-write too. Copy to %TEMP% and open the copy — this is
+    ' the same trick every forensic browser-parser uses. Returns the path
+    ' the caller should actually open (either the copy or the original if
+    ' copying failed and the original happens to be openable anyway).
+    Private Function CopyLockedSqlite(originalPath As String) As String
+        Try
+            Dim tmpDir = Path.Combine(Path.GetTempPath(), "ProcAnalyzer_BHS")
+            Directory.CreateDirectory(tmpDir)
+            Dim tmp = Path.Combine(tmpDir, $"{Guid.NewGuid():N}_{Path.GetFileName(originalPath)}")
+            File.Copy(originalPath, tmp, overwrite:=True)
+            ' -wal / -shm sidecars have to come along or SQLite complains
+            ' the DB is inconsistent (WAL journal missing).
+            For Each suffix In {"-wal", "-shm"}
+                Dim side = originalPath & suffix
+                If File.Exists(side) Then File.Copy(side, tmp & suffix, overwrite:=True)
+            Next
+            Return tmp
+        Catch
+            Return originalPath
+        End Try
+    End Function
+
+    Private Sub TryDeleteTemp(copyPath As String, originalPath As String)
+        If String.IsNullOrEmpty(copyPath) OrElse copyPath = originalPath Then Return
+        For Each suffix In {"", "-wal", "-shm"}
+            Try
+                Dim p = copyPath & suffix
+                If File.Exists(p) Then File.Delete(p)
+            Catch
+            End Try
         Next
     End Sub
 
