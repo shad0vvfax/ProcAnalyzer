@@ -230,4 +230,28 @@
     <Delete Files="@(_StaleDestFiles)" ContinueOnError="true" />
     <Copy SourceFiles="@(IncludesFiles)" DestinationFiles="@(IncludesFiles->'$(TargetDir)Includes\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
+
+  <!--
+    Trim non-Windows RID subfolders from bin\...\runtimes\.
+
+    Microsoft.Data.Sqlite (via SQLitePCLRaw.bundle_e_sqlite3) ships native
+    e_sqlite3 binaries for every supported RID — Linux glibc + musl on
+    seven architectures, macOS Intel + Apple Silicon, Mac Catalyst, iOS,
+    Android, browser-wasm, plus Windows x64/x86/arm64.  A net10.0-windows
+    WinExe can only ever run on Windows, so the ~40 MB of non-Windows
+    runtimes is dead weight in every Debug and Release output.
+
+    This target runs after Build AND Publish and removes any
+    runtimes\<rid>\ subfolder whose name doesn't start with "win".
+    The GetDirectories call is guarded so the target no-ops on the very
+    first (pre-restore) build when the runtimes\ folder doesn't exist yet.
+  -->
+  <Target Name="TrimNonWindowsRuntimes" AfterTargets="Build;Publish"
+          Condition="Exists('$(OutDir)runtimes')">
+    <ItemGroup>
+      <_NonWinRuntimeDirs Include="$([System.IO.Directory]::GetDirectories('$(OutDir)runtimes'))"
+                          Exclude="$(OutDir)runtimes\win;$(OutDir)runtimes\win-x64;$(OutDir)runtimes\win-x86;$(OutDir)runtimes\win-arm64" />
+    </ItemGroup>
+    <RemoveDir Directories="@(_NonWinRuntimeDirs)" ContinueOnError="true" />
+  </Target>
 </Project>
