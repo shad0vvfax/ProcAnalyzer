@@ -121,6 +121,35 @@ Public Class AntiAntiDebug
                                                 ByRef written As UInteger) As Boolean
     End Function
 
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function VirtualAllocEx(hProcess As IntPtr, lpAddress As IntPtr,
+                                            dwSize As UIntPtr, flAllocationType As UInteger,
+                                            flProtect As UInteger) As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function VirtualFreeEx(hProcess As IntPtr, lpAddress As IntPtr,
+                                            dwSize As UIntPtr,
+                                            dwFreeType As UInteger) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function VirtualProtectEx(hProcess As IntPtr, lpAddress As IntPtr,
+                                              dwSize As UIntPtr, flNewProtect As UInteger,
+                                              ByRef lpflOldProtect As UInteger) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function FlushInstructionCache(hProcess As IntPtr, lpBaseAddress As IntPtr,
+                                                    dwSize As UIntPtr) As Boolean
+    End Function
+
+    Private Const MEM_COMMIT As UInteger = &H1000UI
+    Private Const MEM_RESERVE As UInteger = &H2000UI
+    Private Const MEM_RELEASE As UInteger = &H8000UI
+    Private Const PAGE_EXECUTE_READWRITE As UInteger = &H40UI
+    Private Const PAGE_EXECUTE_READ As UInteger = &H20UI
+
     ' ── Per-session state ─────────────────────────────────────────────────
 
     Private ReadOnly _session As DebugSession
@@ -129,17 +158,35 @@ Public Class AntiAntiDebug
 
     ' ── Public entry point ────────────────────────────────────────────────
 
-    ' Static kickoff so DebugSession doesn't have to hold the instance —
-    ' we self-attach via a field on the session's tag-alongs (per-session
-    ' state stays in the AntiAntiDebug instance) but nothing outside this
-    ' file needs to see it.  Idempotent-friendly: DebugSession already
-    ' gates this behind _aadArmed so a second call would only happen on a
-    ' fresh session.
-    Public Shared Sub Arm(session As DebugSession, log As Action(Of String))
+    ' Mode-aware arm.  Returns the instance so DebugSession can hold it
+    ' across the target's lifetime and call Deinit() on cleanup — matters
+    ' for FullPatch mode, which needs to revert its inline stub overwrites.
+    ' Mode → subsystem mapping:
+    '   Basic     → PEB + NtQIP
+    '   FullBp    → Basic + NtSIT via INT3 breakpoint
+    '   FullPatch → Basic + NtSIT via inline stub patch
+    ' Off never reaches this — the caller gates on it before invoking.
+    Public Shared Function Arm(session As DebugSession,
+                                mode As DebugSession.AntiAntiDebugMode,
+                                log As Action(Of String)) As AntiAntiDebug
         Dim aad As New AntiAntiDebug(session, log)
         aad.PatchPeb()
-        aad.ArmNtSitFilter()
         aad.ArmNtQipFilter()
+        Select Case mode
+            Case DebugSession.AntiAntiDebugMode.FullBp
+                aad.ArmNtSitFilter()
+            Case DebugSession.AntiAntiDebugMode.FullPatch
+                aad.InlinePatchNtSit()
+        End Select
+        Return aad
+    End Function
+
+    ' Reverts any state that survives the target beyond BP cleanup.  Currently
+    ' only inline patches — PEB writes are per-target-lifetime and BPs are
+    ' cleared by DebugSession's own BP-manager pass before this fires.  Safe
+    ' to call multiple times (idempotent).
+    Public Sub Deinit()
+        RevertInlinePatches()
     End Sub
 
     ' Public write of just PEB.BeingDebugged on both 64-bit and (for a WoW64
@@ -550,6 +597,266 @@ Public Class AntiAntiDebug
                 WriteProcessMemory(hProc, outBuf, ones, 4UI, n)
         End Select
     End Sub
+
+    ' ── (4) NtSetInformationThread inline stub patch ──────────────────────
+    '
+    ' Alternative to the INT3-based NtSIT filter with zero per-call overhead.
+    ' We overwrite NtSIT's entry with a JMP to a small trampoline we allocated
+    ' in the target.  The trampoline reads the class-arg directly and either
+    '   (a) returns STATUS_SUCCESS immediately if the class is 0x11
+    '       (ThreadHideFromDebugger) — the target's call silently no-ops, or
+    '   (b) runs the original bytes we overwrote and JMPs back into NtSIT
+    '       past the patched region — the real syscall runs normally.
+    '
+    ' No BP, no debug event, no round-trip.  On detach we restore the original
+    ' NtSIT bytes and free the trampoline; the target continues with a
+    ' pristine ntdll.  Falls back to the INT3 filter if any step fails so the
+    ' analyst always gets *some* hide-from-debugger coverage.
+
+    Private Class InlinePatch
+        Public PatchAddr As IntPtr        ' where we overwrote (NtSIT entry)
+        Public OriginalBytes() As Byte    ' bytes we saved from PatchAddr
+        Public TrampolineAddr As IntPtr   ' allocated block to free on revert
+    End Class
+    Private ReadOnly _inlinePatches As New List(Of InlinePatch)()
+
+    Private Sub InlinePatchNtSit()
+        If _is32 Then
+            InlinePatchNtSitWow64()
+        Else
+            InlinePatchNtSitX64()
+        End If
+    End Sub
+
+    ' x64 NtSIT stub prologue on modern Win10/11 is uniformly:
+    '   4C 8B D1               mov r10, rcx
+    '   B8 <syscall#>          mov eax, imm32
+    '   F6 04 25 08 03 FE 7F 01 test byte [SharedUserData+0x308], 1
+    '   ...
+    ' We overwrite the first 8 bytes (the two mov instructions — full-
+    ' instruction boundary) with E9 rel32 + 3 NOPs, and the trampoline
+    ' re-executes those 8 bytes before jumping back to NtSIT+8.  The
+    ' trampoline MUST land within 2GB of NtSIT so E9 rel32 reaches; we hint
+    ' the allocator at ntdll_base + 16MB, which is nearly always free and
+    ' well within reach.
+    Private Sub InlinePatchNtSitX64()
+        Dim hProc = _session.ProcessHandle
+        Dim entryAddr As IntPtr = IntPtr.Zero
+        Dim label As String = ""
+        Dim err = _session.ResolveBreakpointTarget("ntdll!NtSetInformationThread", entryAddr, label)
+        If err <> "" Then
+            Log("inline-patch NtSIT: resolve failed: " & err & " — falling back to BP filter")
+            ArmNtSitFilterX64()
+            Return
+        End If
+
+        Dim original = XExeAndXDll.ReadRemoteBytes(hProc, entryAddr, 8)
+        If original Is Nothing OrElse original.Length < 8 Then
+            Log("inline-patch NtSIT: prologue read failed — falling back to BP filter")
+            ArmNtSitFilterX64()
+            Return
+        End If
+
+        Dim ntdllBase As IntPtr = IntPtr.Zero
+        Dim ntdllPath As String = Nothing
+        _session.TryResolveModuleByPathSuffix("\system32\ntdll.dll", ntdllBase, ntdllPath)
+
+        Dim tramp As IntPtr = AllocateNear(hProc, ntdllBase, 64UI)
+        If tramp = IntPtr.Zero Then
+            Log("inline-patch NtSIT: trampoline alloc failed — falling back to BP filter")
+            ArmNtSitFilterX64()
+            Return
+        End If
+
+        ' Verify trampoline is within 2GB of NtSIT entry so E9 rel32 works.
+        Dim reach As Long = tramp.ToInt64() - (entryAddr.ToInt64() + 5L)
+        If reach < -&H7FFFFFFFL OrElse reach > &H7FFFFFFFL Then
+            Log($"inline-patch NtSIT: trampoline 0x{tramp.ToInt64():X} out of 2GB reach — falling back to BP filter")
+            VirtualFreeEx(hProc, tramp, UIntPtr.Zero, MEM_RELEASE)
+            ArmNtSitFilterX64()
+            Return
+        End If
+
+        ' Build trampoline body:
+        '   83 FA 11                cmp    edx, 0x11         (class arg)
+        '   75 03                   jne    fallback
+        '   31 C0                   xor    eax, eax          (STATUS_SUCCESS)
+        '   C3                      ret
+        ' fallback:
+        '   <8 bytes original>
+        '   FF 25 00 00 00 00       jmp    qword [rip+0]
+        '   <8 bytes absolute target = NtSIT + 8>
+        Dim body As New List(Of Byte)()
+        body.AddRange({&H83, &HFA, &H11})
+        body.AddRange({&H75, &H3})
+        body.AddRange({&H31, &HC0})
+        body.Add(&HC3)
+        body.AddRange(original)
+        body.AddRange({&HFF, &H25, &H0, &H0, &H0, &H0})
+        body.AddRange(BitConverter.GetBytes(entryAddr.ToInt64() + 8L))
+
+        Dim n As UInteger = 0
+        If Not WriteProcessMemory(hProc, tramp, body.ToArray(), CUInt(body.Count), n) Then
+            Log($"inline-patch NtSIT: trampoline write failed (err {Marshal.GetLastWin32Error()}) — falling back to BP filter")
+            VirtualFreeEx(hProc, tramp, UIntPtr.Zero, MEM_RELEASE)
+            ArmNtSitFilterX64()
+            Return
+        End If
+
+        ' Build the entry patch: E9 rel32 + 3 NOPs = 8 bytes (matches the
+        ' two mov instructions we're replacing).
+        Dim patch(7) As Byte
+        patch(0) = &HE9
+        Array.Copy(BitConverter.GetBytes(CInt(reach)), 0, patch, 1, 4)
+        patch(5) = &H90 : patch(6) = &H90 : patch(7) = &H90
+
+        If Not WriteCodeBytes(hProc, entryAddr, patch) Then
+            Log($"inline-patch NtSIT: entry overwrite failed (err {Marshal.GetLastWin32Error()}) — falling back to BP filter")
+            VirtualFreeEx(hProc, tramp, UIntPtr.Zero, MEM_RELEASE)
+            ArmNtSitFilterX64()
+            Return
+        End If
+
+        _inlinePatches.Add(New InlinePatch() With {
+            .PatchAddr = entryAddr,
+            .OriginalBytes = original,
+            .TrampolineAddr = tramp
+        })
+        Log($"inline-patched NtSIT (x64) @ 0x{entryAddr.ToInt64():X} → trampoline 0x{tramp.ToInt64():X}")
+    End Sub
+
+    ' WoW64 NtSIT stub always starts with `B8 XX XX XX XX` (mov eax, imm32)
+    ' — exactly 5 bytes, exactly the size of an E9 rel32 near jump.  No
+    ' padding needed.  x86 has a flat 4GB address space so any allocation
+    ' is trivially within reach — we don't need an alloc-near dance.
+    Private Sub InlinePatchNtSitWow64()
+        Dim hProc = _session.ProcessHandle
+        Dim entryAddr As IntPtr = IntPtr.Zero
+        Dim err = ResolveWow64NtdllExport("NtSetInformationThread", entryAddr)
+        If err <> "" Then
+            Log("inline-patch NtSIT (wow64): resolve failed: " & err & " — falling back to BP filter")
+            ArmNtSitFilterWow64()
+            Return
+        End If
+
+        Dim original = XExeAndXDll.ReadRemoteBytes(hProc, entryAddr, 5)
+        If original Is Nothing OrElse original.Length < 5 Then
+            Log("inline-patch NtSIT (wow64): prologue read failed — falling back to BP filter")
+            ArmNtSitFilterWow64()
+            Return
+        End If
+
+        ' Any RWX allocation inside the WoW64 4GB space is reachable via
+        ' a rel32 near jump.  Hint at NULL and let the allocator pick.
+        Dim tramp As IntPtr = VirtualAllocEx(hProc, IntPtr.Zero, New UIntPtr(64UI),
+            MEM_COMMIT Or MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        If tramp = IntPtr.Zero Then
+            Log("inline-patch NtSIT (wow64): trampoline alloc failed — falling back to BP filter")
+            ArmNtSitFilterWow64()
+            Return
+        End If
+
+        ' Build trampoline body (x86 stdcall):
+        '   83 7C 24 08 11        cmp    dword [esp+8], 0x11
+        '   75 03                 jne    fallback
+        '   31 C0                 xor    eax, eax                (STATUS_SUCCESS)
+        '   C2 10 00              ret    10h  (pop 4 args, then RET)
+        ' fallback:
+        '   <5 bytes original>                                   (mov eax, imm32)
+        '   E9 rel32              jmp    NtSIT+5
+        Dim jmpBack As Long = entryAddr.ToInt64() + 5L
+        Dim jmpBackRel As Long = jmpBack - (tramp.ToInt64() + 15L + 5L + 5L)  ' target - (tramp + prefixLen + originalLen + jmpInsLen)
+        Dim body As New List(Of Byte)()
+        body.AddRange({&H83, &H7C, &H24, &H8, &H11})
+        body.AddRange({&H75, &H3})
+        body.AddRange({&H31, &HC0})
+        body.AddRange({&HC2, &H10, &H0})
+        body.AddRange(original)
+        body.Add(&HE9)
+        body.AddRange(BitConverter.GetBytes(CInt(jmpBackRel)))
+
+        Dim n As UInteger = 0
+        If Not WriteProcessMemory(hProc, tramp, body.ToArray(), CUInt(body.Count), n) Then
+            Log($"inline-patch NtSIT (wow64): trampoline write failed (err {Marshal.GetLastWin32Error()}) — falling back to BP filter")
+            VirtualFreeEx(hProc, tramp, UIntPtr.Zero, MEM_RELEASE)
+            ArmNtSitFilterWow64()
+            Return
+        End If
+
+        Dim patch(4) As Byte
+        patch(0) = &HE9
+        Dim entryRel As Integer = CInt(tramp.ToInt64() - (entryAddr.ToInt64() + 5L))
+        Array.Copy(BitConverter.GetBytes(entryRel), 0, patch, 1, 4)
+
+        If Not WriteCodeBytes(hProc, entryAddr, patch) Then
+            Log($"inline-patch NtSIT (wow64): entry overwrite failed (err {Marshal.GetLastWin32Error()}) — falling back to BP filter")
+            VirtualFreeEx(hProc, tramp, UIntPtr.Zero, MEM_RELEASE)
+            ArmNtSitFilterWow64()
+            Return
+        End If
+
+        _inlinePatches.Add(New InlinePatch() With {
+            .PatchAddr = entryAddr,
+            .OriginalBytes = original,
+            .TrampolineAddr = tramp
+        })
+        Log($"inline-patched NtSIT (wow64) @ 0x{entryAddr.ToInt64():X} → trampoline 0x{tramp.ToInt64():X}")
+    End Sub
+
+    Private Sub RevertInlinePatches()
+        Dim hProc = _session.ProcessHandle
+        If hProc = IntPtr.Zero Then _inlinePatches.Clear() : Return
+        For Each p In _inlinePatches
+            Try
+                WriteCodeBytes(hProc, p.PatchAddr, p.OriginalBytes)
+                If p.TrampolineAddr <> IntPtr.Zero Then
+                    VirtualFreeEx(hProc, p.TrampolineAddr, UIntPtr.Zero, MEM_RELEASE)
+                End If
+                Log($"reverted inline patch @ 0x{p.PatchAddr.ToInt64():X}")
+            Catch ex As Exception
+                Log($"revert inline patch @ 0x{p.PatchAddr.ToInt64():X} failed: {ex.Message}")
+            End Try
+        Next
+        _inlinePatches.Clear()
+    End Sub
+
+    ' VirtualProtect(RWX) → WriteProcessMemory → FlushInstructionCache →
+    ' VirtualProtect(restore).  Ntdll code sections are PAGE_EXECUTE_READ;
+    ' WriteProcessMemory through a debug handle usually patches through
+    ' anyway, but explicitly flipping is portable and doesn't rely on that
+    ' kernel leniency.  Same pattern BreakpointManager uses.
+    Private Shared Function WriteCodeBytes(hProc As IntPtr, addr As IntPtr, bytes As Byte()) As Boolean
+        Dim size = New UIntPtr(CUInt(bytes.Length))
+        Dim oldProt As UInteger = 0
+        If Not VirtualProtectEx(hProc, addr, size, PAGE_EXECUTE_READWRITE, oldProt) Then Return False
+        Try
+            Dim wrote As UInteger = 0
+            If Not WriteProcessMemory(hProc, addr, bytes, CUInt(bytes.Length), wrote) Then Return False
+            FlushInstructionCache(hProc, addr, size)
+            Return True
+        Finally
+            Dim ignored As UInteger = 0
+            VirtualProtectEx(hProc, addr, size, oldProt, ignored)
+        End Try
+    End Function
+
+    ' Allocate a scratch RWX block near `nearHint` so a rel32 jump can reach.
+    ' Walks upward in 64KB (allocation-granularity) steps starting 16MB past
+    ' the hint; falls through to any allocation if the near attempts all
+    ' fail (caller then decides whether the reach is acceptable).
+    Private Shared Function AllocateNear(hProc As IntPtr, nearHint As IntPtr, size As UInteger) As IntPtr
+        If nearHint <> IntPtr.Zero Then
+            Dim baseHint As Long = (nearHint.ToInt64() + &H1000000L) And Not &HFFFFL
+            For step_ = 0 To 63   ' probe up to 4MB above the initial hint
+                Dim tryAddr As New IntPtr(baseHint + CLng(step_) * &H10000L)
+                Dim r As IntPtr = VirtualAllocEx(hProc, tryAddr, New UIntPtr(size),
+                    MEM_COMMIT Or MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                If r <> IntPtr.Zero Then Return r
+            Next
+        End If
+        Return VirtualAllocEx(hProc, IntPtr.Zero, New UIntPtr(size),
+            MEM_COMMIT Or MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+    End Function
 
     ' ── log helper ────────────────────────────────────────────────────────
 

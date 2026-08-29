@@ -26,11 +26,12 @@ Public Class DebuggerForm
     Private WithEvents BtnDetach As Button
     Private WithEvents BtnSetBp As Button
     Private WithEvents BtnUnpacker As Button
-    ' Anti-anti-debug toggle.  Checked BEFORE the session's initial attach
-    ' breakpoint is the only case that takes effect — the loop arms
-    ' AntiAntiDebug at first stop and then latches _aadArmed, so toggling
-    ' later is essentially a display-only reminder for next time.
-    Private WithEvents ChkAad As CheckBox
+    ' Anti-anti-debug mode selector.  Combo instead of a checkbox because we
+    ' have four modes now — Off, Basic (PEB + NtQIP), Full-BP (adds NtSIT
+    ' via INT3 — slow), Full-Patch (adds NtSIT via inline stub — fast).
+    ' Take effect is latched at first stop after enable; see DebugSession's
+    ' _aadArmed comment for why later toggles are display-only.
+    Private WithEvents CmbAad As ComboBox
 
     Private TxtLog As Scintilla      ' event log — appended in order
     Private TxtRegs As TextBox       ' register snapshot on stop
@@ -141,34 +142,40 @@ Public Class DebuggerForm
         ' this session's DebugSession to be attached to make sense.
         ' Enabled only after the initial attach breakpoint fires.
         BtnUnpacker = New Button() With {.Text = "Unpacker…", .Left = 596, .Top = 6, .Width = 100, .Height = 28, .Enabled = False}
-        ' AAD is a pre-attach preference — flip it on before the target's
-        ' initial breakpoint fires and it kicks in.  Enabled from the start
-        ' (unlike the action buttons) so the user can arm it during the
-        ' brief window between constructor and first stop.
-        ChkAad = New CheckBox() With {
-            .Text = "Anti-Anti-Debug", .Left = 706, .Top = 10, .Width = 140, .Height = 24,
-            .Checked = False
+        ' AAD dropdown.  Small "AAD:" label + a compact combo — same footprint
+        ' as the old checkbox but exposes four modes.  DropDownStyle=DropDownList
+        ' so the user can't type garbage in.  Items map 1:1 to the enum;
+        ' SelectedIndex IS the enum ordinal.
+        Dim lblAad As New Label() With {
+            .Text = "AAD:", .Left = 706, .Top = 12, .Width = 34, .Height = 20,
+            .TextAlign = Drawing.ContentAlignment.MiddleLeft
         }
-        AddHandler ChkAad.CheckedChanged,
+        CmbAad = New ComboBox() With {
+            .Left = 740, .Top = 8, .Width = 130, .Height = 24,
+            .DropDownStyle = ComboBoxStyle.DropDownList
+        }
+        CmbAad.Items.AddRange(New Object() {
+            "Off", "Basic", "Full — BP", "Full — Patch"
+        })
+        CmbAad.SelectedIndex = 0
+        AddHandler CmbAad.SelectedIndexChanged,
             Sub()
                 If _session Is Nothing Then Return
-                _session.AntiAntiDebugEnabled = ChkAad.Checked
+                _session.AadMode = CType(CmbAad.SelectedIndex, DebugSession.AntiAntiDebugMode)
                 ' The arm gate lives inside the debug loop's exception path —
                 ' if the target is currently running (no stop pending), arm
                 ' would never fire.  Inject a break-in so the loop gets a
                 ' stop event; it arms AAD on that stop, the user can then
-                ' Continue.  A cleaner autoflow (auto-continue after arm) is
-                ' next-iteration work; a visible stop is at least honest.
-                If ChkAad.Checked _
+                ' Continue.  Skip when selecting Off (nothing to arm).
+                If _session.AadMode <> DebugSession.AntiAntiDebugMode.Off _
                    AndAlso _session.State = DebugSession.SessionState.Running Then
                     _session.SendBreak()
                 End If
             End Sub
-        ' Push initial state into the session so an early tick before the
-        ' user touches the checkbox reflects the (unchecked) default.
-        _session.AntiAntiDebugEnabled = ChkAad.Checked
+        ' Push initial state so an early tick sees the (Off) default.
+        _session.AadMode = CType(CmbAad.SelectedIndex, DebugSession.AntiAntiDebugMode)
 
-        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnDetach, BtnSetBp, BtnUnpacker, ChkAad})
+        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnDetach, BtnSetBp, BtnUnpacker, lblAad, CmbAad})
 
         ' ── Outer top/bottom split ───────────────────────────────────────────
         ' Orientation.Horizontal = a horizontal splitter bar = panels stacked

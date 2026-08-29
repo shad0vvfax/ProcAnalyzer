@@ -107,14 +107,28 @@ Public Class DebugSession
         End Get
     End Property
 
-    ' Anti-anti-debug: user-toggled from DebuggerForm.  When true, the loop
-    ' arms AntiAntiDebug at the initial attach breakpoint — that's the first
-    ' moment ntdll is loaded (so ntdll!NtQueryInformationProcess resolves)
-    ' AND the target hasn't executed its own code yet (so PEB flags haven't
-    ' been observed).  Idempotent — flipping this after attach only takes
-    ' effect on the next attach; not a runtime kill switch.
-    Public Property AntiAntiDebugEnabled As Boolean = False
+    ' Anti-anti-debug mode.  User-picked from a dropdown in DebuggerForm;
+    ' the loop arms the corresponding subset of AAD subsystems on the first
+    ' stop after enabling.  See AntiAntiDebug.vb for what each mode arms.
+    '   Off       — no AAD at all.
+    '   Basic     — PEB patch + NtQIP syscall-bypass filter (fast).
+    '   FullBp    — Basic + NtSIT hide-from-debugger via INT3 BP
+    '               (compatible, ~5-50ms per NtSIT call on every thread —
+    '               noticeable slowdown for chatty targets).
+    '   FullPatch — Basic + NtSIT hide-from-debugger via inline stub patch
+    '               (fast — zero per-call overhead — more invasive, patches
+    '               ntdll code and reverts on detach).
+    Public Enum AntiAntiDebugMode
+        [Off] = 0
+        Basic = 1
+        FullBp = 2
+        FullPatch = 3
+    End Enum
+    Public Property AadMode As AntiAntiDebugMode = AntiAntiDebugMode.Off
     Private _aadArmed As Boolean = False
+    ' Retained after arm so Finally can call Deinit() (reverts inline
+    ' patches).  Nothing until the first stop after the user enables AAD.
+    Private _aadInstance As AntiAntiDebug = Nothing
     ' Set by SendBreak / SendDetach when they lifted PEB.BeingDebugged from 0
     ' to 1 so the DbgUiRemoteBreakin thread would actually fire its INT3
     ' (that thread checks BeingDebugged and no-ops if zero, defeating both
@@ -975,10 +989,10 @@ Public Class DebugSession
                         ' is that PEB.BeingDebugged etc. may have been observed
                         ' by the target once — acceptable given the alternative
                         ' is "you had 200ms to click a checkbox after attach".
-                        If AntiAntiDebugEnabled AndAlso Not _aadArmed Then
-                            RaiseEvent EventLogged("[AAD] arming (first stop after enable)…")
+                        If AadMode <> AntiAntiDebugMode.Off AndAlso Not _aadArmed Then
+                            RaiseEvent EventLogged($"[AAD] arming (mode={AadMode})…")
                             Try
-                                AntiAntiDebug.Arm(Me, AddressOf AadLog)
+                                _aadInstance = AntiAntiDebug.Arm(Me, AadMode, AddressOf AadLog)
                             Catch ex As Exception
                                 RaiseEvent EventLogged($"[AAD] Arm threw: {ex.Message}")
                             End Try
@@ -1127,6 +1141,18 @@ Public Class DebugSession
                 If _hwBpMgr IsNot Nothing Then _hwBpMgr.ClearAll()
             Catch
             End Try
+            ' Revert AAD's inline stub patches (FullPatch mode) — leaving the
+            ' target's ntdll with a permanent hide-from-debugger neutraliser
+            ' would silently distort later analysis on the same process, and
+            ' leak the trampoline allocation.  BP-mode subsystems are cleaned
+            ' up by the BP loop above; PEB patches are per-target-lifetime
+            ' and don't need explicit reversion (target is either exiting or
+            ' being detached with them still in place, which is correct).
+            Try
+                If _aadInstance IsNot Nothing Then _aadInstance.Deinit()
+            Catch
+            End Try
+            _aadInstance = Nothing
             Marshal.FreeHGlobal(buf)
             DeregisterFromGlobalRegistry()
         End Try
