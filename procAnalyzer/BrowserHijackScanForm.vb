@@ -58,19 +58,24 @@ Public Class BrowserHijackScanForm
         root.RowStyles.Add(New RowStyle(SizeType.AutoSize))     ' buttons
         Me.Controls.Add(root)
 
-        ' Row 0 — status + managed banner
+        ' Row 0 — status line above, managed-device banner below (each full-width).
+        ' The managed banner stays hidden (Visible=False) until a scan actually
+        ' finds a managed device, so it doesn't claim any vertical space
+        ' otherwise.
         Dim topPanel As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill, .ColumnCount = 2, .RowCount = 1, .AutoSize = True,
+            .Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 2, .AutoSize = True,
             .Margin = New Padding(0, 0, 0, 4)
         }
-        topPanel.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 60.0!))
-        topPanel.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 40.0!))
+        topPanel.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        topPanel.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        topPanel.RowStyles.Add(New RowStyle(SizeType.AutoSize))
         _lblStatus = New Label() With {.Dock = DockStyle.Fill, .AutoEllipsis = True,
                                        .Text = "Ready. Click 'Scan now' to begin."}
-        _lblManaged = New Label() With {.Dock = DockStyle.Fill, .TextAlign = ContentAlignment.MiddleRight,
-                                        .ForeColor = Color.DimGray, .Text = ""}
+        _lblManaged = New Label() With {.Dock = DockStyle.Fill, .AutoEllipsis = True,
+                                        .ForeColor = Color.DarkOrange, .Text = "",
+                                        .Visible = False, .Margin = New Padding(0, 2, 0, 0)}
         topPanel.Controls.Add(_lblStatus, 0, 0)
-        topPanel.Controls.Add(_lblManaged, 1, 0)
+        topPanel.Controls.Add(_lblManaged, 0, 1)
         root.Controls.Add(topPanel, 0, 0)
 
         ' Row 1 — filters
@@ -208,7 +213,9 @@ Public Class BrowserHijackScanForm
                           $"Elapsed {(r.CompletedUtc - r.StartedUtc).TotalSeconds:F1}s"
         If r.IsManagedDevice Then
             _lblManaged.Text = $"⚠ Managed device: {r.ManagedReason} — policy/CA findings downgraded."
-            _lblManaged.ForeColor = Color.DarkOrange
+            _lblManaged.Visible = True
+        Else
+            _lblManaged.Visible = False
         End If
         _btnScan.Enabled = True
         _btnExport.Enabled = r.Findings.Count > 0

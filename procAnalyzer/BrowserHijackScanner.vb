@@ -577,6 +577,11 @@ Public Module BrowserHijackScanner
             Dim sev As Severity = Severity.Info
             Dim reason As String = ""
 
+            ' Only *install locations* are a hijack signal. Broad permissions on
+            ' their own aren't — every password manager, ad-blocker, and VPN
+            ' legitimately needs webRequest / <all_urls> / cookies to function.
+            ' Reserve findings for locations that indicate the extension arrived
+            ' by a route the user didn't drive from the Web Store UI.
             Select Case locVal
                 Case 2, 3    ' EXTERNAL_PREF, EXTERNAL_REGISTRY — sideloaded
                     sev = Severity.High
@@ -587,14 +592,11 @@ Public Module BrowserHijackScanner
                 Case 7, 9    ' EXTERNAL_POLICY_DOWNLOAD, EXTERNAL_POLICY
                     sev = If(r.IsManagedDevice, Severity.Low, Severity.Critical)
                     reason = "Extension is force-installed by an admin policy. On a home PC this is a hijack."
+                Case Else
+                    ' Internal (1), Component (5), ExternalPrefDownload (6),
+                    ' CommandLine (8), ExternalComponent (10) — all normal.
+                    Continue For
             End Select
-
-            If HasDangerousPermissions(perms) Then
-                If sev < Severity.Medium Then sev = Severity.Medium
-                reason = (reason & " Broad permissions requested.").Trim()
-            End If
-
-            If sev = Severity.Info Then Continue For
 
             r.Findings.Add(New Finding With {
                 .Category = "Extension", .Title = $"{br.DisplayName}: {name} ({locLabel})",
@@ -624,24 +626,6 @@ Public Module BrowserHijackScanner
             Case 10 : Return "External component"
             Case Else : Return $"Unknown ({loc})"
         End Select
-    End Function
-
-    Private ReadOnly _dangerousPerms As String() = {
-        "<all_urls>", "webRequest", "webRequestBlocking", "declarativeNetRequest",
-        "declarativeNetRequestWithHostAccess", "cookies", "history", "webNavigation",
-        "management", "proxy", "privacy", "debugger"
-    }
-
-    Private Function HasDangerousPermissions(perms As List(Of String)) As Boolean
-        For Each p In perms
-            If _dangerousPerms.Contains(p, StringComparer.OrdinalIgnoreCase) Then Return True
-            If p.StartsWith("http://", StringComparison.OrdinalIgnoreCase) OrElse
-               p.StartsWith("https://", StringComparison.OrdinalIgnoreCase) OrElse
-               p.StartsWith("*://", StringComparison.OrdinalIgnoreCase) Then
-                If p.Contains("*") Then Return True
-            End If
-        Next
-        Return False
     End Function
 
     Private Sub InspectChromiumExtensionsDir(r As ScanResult, br As BrowserInfo, profileDir As String)
@@ -748,16 +732,39 @@ Public Module BrowserHijackScanner
                     Dim name = TryGetString(a, "defaultLocale", "name")
                     If String.IsNullOrEmpty(name) Then name = TryGetString(a, "id")
                     Dim location = TryGetString(a, "location")
-                    Dim signed = TryGetString(a, "signedState")
                     Dim sourceUri = TryGetString(a, "sourceURI")
 
-                    ' signedState: 0=missing, 1=preliminary, 2=signed, ..., -1=unknown
-                    Dim signedInt = 0
-                    Integer.TryParse(signed, signedInt)
+                    ' Firefox ships a large family of built-in / system add-ons
+                    ' (themes, Web Compatibility Interventions, IPP Activator,
+                    ' Add-ons Search Detection, ...) at locations that all
+                    ' start with "app-" — those are Mozilla-shipped, not
+                    ' user-installed, and are not signed the same way. Skip
+                    ' them wholesale so the scanner doesn't fire on the
+                    ' baseline Firefox install.
+                    If Not String.IsNullOrEmpty(location) AndAlso
+                       location.StartsWith("app-", StringComparison.OrdinalIgnoreCase) Then
+                        Continue For
+                    End If
+
+                    ' signedState is stored as a JSON *number* in extensions.json
+                    ' (-1 missing, 0 unknown, 1 preliminary, 2 signed, 3 system,
+                    ' 4 privileged). TryGetString returns Nothing on a Number,
+                    ' which used to leave every add-on looking unsigned — read
+                    ' it as an integer directly.
+                    Dim signedInt As Integer = 0
+                    Dim signedEl As JsonElement
+                    If TryDescend(a, signedEl, "signedState") Then
+                        If signedEl.ValueKind = JsonValueKind.Number Then
+                            signedEl.TryGetInt32(signedInt)
+                        ElseIf signedEl.ValueKind = JsonValueKind.String Then
+                            Integer.TryParse(signedEl.GetString(), signedInt)
+                        End If
+                    End If
+
                     Dim sev As Severity = Severity.Info
                     Dim reason As String = ""
 
-                    If signedInt <= 0 AndAlso Not String.Equals(location, "app-system-defaults", StringComparison.OrdinalIgnoreCase) Then
+                    If signedInt <= 0 Then
                         sev = Severity.High
                         reason = "Add-on is not signed by Mozilla."
                     End If
@@ -771,7 +778,7 @@ Public Module BrowserHijackScanner
                     r.Findings.Add(New Finding With {
                         .Category = "Extension", .Title = $"Firefox add-on '{name}' — {reason}",
                         .Severity = sev, .Location = ext,
-                        .Detail = $"ID: {id}   Location: {location}   Source: {sourceUri}",
+                        .Detail = $"ID: {id}   Location: {location}   SignedState: {signedInt}   Source: {sourceUri}",
                         .Remediation = "Firefox → about:addons → Remove."
                     })
                 Next
@@ -1001,9 +1008,14 @@ Public Module BrowserHijackScanner
         If ip.StartsWith("192.168.") Then Return True
         If ip.StartsWith("127.") Then Return True
         If ip.StartsWith("169.254.") Then Return True
+        If ip = "::1" OrElse ip = "::" Then Return True
         If ip.StartsWith("fe80:", StringComparison.OrdinalIgnoreCase) Then Return True
         If ip.StartsWith("fc", StringComparison.OrdinalIgnoreCase) OrElse
            ip.StartsWith("fd", StringComparison.OrdinalIgnoreCase) Then Return True
+        ' Windows populates virtual adapters (VMware, Hyper-V, WSL, loopback)
+        ' with well-known site-local IPv6 DNS placeholders when no real DNS
+        ' is configured. Never a hijack — filter the whole fec0:: block.
+        If ip.StartsWith("fec0:", StringComparison.OrdinalIgnoreCase) Then Return True
         If ip.StartsWith("172.") Then
             Dim parts = ip.Split("."c)
             Dim second As Integer
@@ -1026,9 +1038,15 @@ Public Module BrowserHijackScanner
             "Software\Microsoft\Windows\CurrentVersion\Run",
             "Software\Microsoft\Windows\CurrentVersion\RunOnce"
         }
+        ' HKCU isn't WOW64-redirected — scanning it twice gets the same values
+        ' back twice and produces duplicate findings. Only HKLM has 32/64 split.
+        Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
 
         For Each hive In {RegistryHive.LocalMachine, RegistryHive.CurrentUser}
-            For Each view In {RegistryView.Registry64, RegistryView.Registry32}
+            Dim views = If(hive = RegistryHive.LocalMachine,
+                           {RegistryView.Registry64, RegistryView.Registry32},
+                           {RegistryView.Registry64})
+            For Each view In views
                 Dim base = RegistryKey.OpenBaseKey(hive, view)
                 For Each rk In runKeys
                     Try
@@ -1036,6 +1054,8 @@ Public Module BrowserHijackScanner
                             If k Is Nothing Then Continue For
                             For Each name In k.GetValueNames()
                                 Dim cmd = CStr(k.GetValue(name, ""))
+                                Dim dedupKey = $"{hive}|{rk}|{name}|{cmd}"
+                                If Not seen.Add(dedupKey) Then Continue For
                                 InspectAutorunCommand(r, exes, $"{HiveLabel(hive)}\{rk}", name, cmd)
                             Next
                         End Using
@@ -1045,15 +1065,19 @@ Public Module BrowserHijackScanner
                 Next
             Next
         Next
-
-        For Each startup In {Environment.GetFolderPath(Environment.SpecialFolder.Startup),
-                             Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)}
-            If String.IsNullOrEmpty(startup) OrElse Not Directory.Exists(startup) Then Continue For
-            For Each lnk In Directory.EnumerateFiles(startup, "*.lnk")
-                ' Handled by CheckShortcuts; no duplicate scan here.
-            Next
-        Next
     End Sub
+
+    ' Anything on this list in the argument string is the actual hijack signal.
+    ' Bare argument presence isn't — Edge legitimately auto-launches with
+    ' "--no-startup-window --win-session-start", Chrome with "--profile-directory",
+    ' etc. We're looking for the switches that redirect traffic, inject
+    ' extensions, or open specific URLs.
+    Private ReadOnly _suspiciousAutorunFlags As String() = {
+        "--load-extension", "--proxy-server", "--proxy-pac-url",
+        "--user-data-dir", "--disable-web-security",
+        "--disable-features=IsolateOrigins", "--disable-site-isolation-trials",
+        "--app=http"
+    }
 
     Private Sub InspectAutorunCommand(r As ScanResult, exes As HashSet(Of String),
                                        source As String, name As String, cmd As String)
@@ -1061,7 +1085,6 @@ Public Module BrowserHijackScanner
         Dim exePart As String = cmd
         Dim rest As String = ""
 
-        ' Try to split "C:\...\chrome.exe" args
         If cmd.StartsWith("""") Then
             Dim endQ = cmd.IndexOf(""""c, 1)
             If endQ > 0 Then
@@ -1080,8 +1103,19 @@ Public Module BrowserHijackScanner
         If Not exes.Contains(exe) Then Return
         If String.IsNullOrWhiteSpace(rest) Then Return
 
+        Dim hasUrl = _urlLike.IsMatch(rest)
+        Dim flaggedFlag As String = Nothing
+        For Each f In _suspiciousAutorunFlags
+            If rest.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0 Then
+                flaggedFlag = f
+                Exit For
+            End If
+        Next
+        If Not hasUrl AndAlso flaggedFlag Is Nothing Then Return
+
+        Dim what = If(hasUrl, "opens a specific URL", $"uses {flaggedFlag}")
         r.Findings.Add(New Finding With {
-            .Category = "Autorun", .Title = $"Autorun opens {exe} with arguments on login",
+            .Category = "Autorun", .Title = $"Autorun launches {exe} and {what} on login",
             .Severity = Severity.High, .Location = $"{source}\{name}",
             .Detail = $"Command: {cmd}",
             .Remediation = "Delete this autorun entry. A browser being launched with a URL / --load-extension / --proxy-server " &
@@ -1154,17 +1188,27 @@ Public Module BrowserHijackScanner
     ' against a coarse allow-list of known CA operators, and flag anything
     ' unfamiliar as Low. Known-malicious CA names get Critical.
 
+    ' Substrings matched (case-insensitive) against the cert's Subject DN.
+    ' Groups: well-known commercial CAs; extra commercial roots earlier
+    ' allowlists missed; consumer software local roots; USB-driver autogen
+    ' (Zadig / libwdi); analyst-installed security-tool CAs (Burp, Caido,
+    ' ZAP, Fiddler); OEM manufacturer cert patterns.
     Private ReadOnly _wellKnownRootIssuers As String() = {
         "DigiCert", "GlobalSign", "Sectigo", "GeoTrust", "thawte", "VeriSign",
-        "Symantec", "Entrust", "GoDaddy", "Starfield", "Baltimore", "Certum",
-        "USERTrust", "COMODO", "ISRG", "Let's Encrypt", "Amazon", "IdenTrust",
-        "Microsoft", "T-TeleSec", "QuoVadis", "SwissSign", "Actalis", "HARICA",
-        "Buypass", "Chunghwa", "Hongkong Post", "TWCA", "Certigna", "TrustCor",
-        "D-TRUST", "TeliaSonera", "Deutsche Telekom", "NetLock", "AC Camerfirma",
-        "AffirmTrust", "SecureTrust", "Cybertrust", "Trustis", "AC RAIZ",
-        "ePKI", "OISTE", "SwissCom", "TÜBİTAK", "Government Root", "E-Tugra",
-        "Autoridad", "Atos TrustedRoot", "Entrust.net", "Network Solutions",
-        "GTS Root", "Google Trust Services"
+        "Symantec", "Entrust", "GoDaddy", "Go Daddy", "Starfield", "Baltimore",
+        "Certum", "USERTrust", "COMODO", "ISRG", "Let's Encrypt", "Amazon",
+        "IdenTrust", "Microsoft", "T-TeleSec", "QuoVadis", "SwissSign", "Actalis",
+        "HARICA", "Buypass", "Chunghwa", "Hongkong Post", "TWCA", "Certigna",
+        "TrustCor", "D-TRUST", "TeliaSonera", "Deutsche Telekom", "NetLock",
+        "AC Camerfirma", "AffirmTrust", "SecureTrust", "Cybertrust", "Trustis",
+        "AC RAIZ", "ePKI", "OISTE", "SwissCom", "TÜBİTAK", "Government Root",
+        "E-Tugra", "Autoridad", "Atos TrustedRoot", "Entrust.net",
+        "Network Solutions", "GTS Root", "Google Trust Services",
+        "SSL.com", "SSL Corporation", "SECOM", "StartCom", "AddTrust",
+        "Blizzard Entertainment", "Battle.net",
+        "libwdi", "USB\VID_",
+        "Caido", "Burp Suite", "OWASP ZAP", "Fiddler",
+        "Skytech", "_SFX"
     }
 
     Private ReadOnly _knownRogueRootNames As String() = {
@@ -1174,63 +1218,88 @@ Public Module BrowserHijackScanner
         "Qihoo", "360 Total Security", "Kometa"
     }
 
+    Private Class CertObservation
+        Public Property Cert As X509Certificate2
+        Public Property Stores As New List(Of String)
+    End Class
+
     Private Sub CheckRootCertificates(r As ScanResult, log As Action(Of String))
-        InspectCertStore(r, StoreLocation.LocalMachine, StoreName.Root)
-        InspectCertStore(r, StoreLocation.CurrentUser, StoreName.Root)
+        ' The same root cert typically appears in both LocalMachine\Root and
+        ' CurrentUser\Root (CU inherits system trust). Dedup by thumbprint so
+        ' we don't report each cert twice.
+        Dim seen As New Dictionary(Of String, CertObservation)(StringComparer.OrdinalIgnoreCase)
+        CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.Root)
+        CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.Root)
+
+        Dim unfamiliar As New List(Of CertObservation)
+        For Each obs In seen.Values
+            Dim cert = obs.Cert
+            Try
+                Dim subject = cert.Subject, issuer = cert.Issuer
+                If IsKnownRogueRoot(subject) OrElse IsKnownRogueRoot(issuer) Then
+                    r.Findings.Add(New Finding With {
+                        .Category = "RootCA",
+                        .Title = $"Known adware root certificate present: {ExtractCn(subject)}",
+                        .Severity = Severity.Critical,
+                        .Location = String.Join(" + ", obs.Stores),
+                        .Detail = $"Subject: {subject}" & vbCrLf &
+                                  $"Issuer:  {issuer}" & vbCrLf &
+                                  $"Thumbprint: {cert.Thumbprint}" & vbCrLf &
+                                  $"Valid: {cert.NotBefore:u} — {cert.NotAfter:u}",
+                        .Remediation = "Open certmgr.msc → Trusted Root Certification Authorities → find this cert → Delete. " &
+                                       "Any HTTPS site can be silently MITM'd while this remains trusted."
+                    })
+                    Continue For
+                End If
+                ' Only self-signed roots are candidates for the unfamiliar list.
+                If Not String.Equals(subject, issuer, StringComparison.OrdinalIgnoreCase) Then Continue For
+                If IsWellKnownRoot(subject) Then Continue For
+                unfamiliar.Add(obs)
+            Catch ex As Exception
+                r.Errors.Add($"cert {cert.Thumbprint}: {ex.Message}")
+            End Try
+        Next
+
+        If unfamiliar.Count = 0 Then Return
+
+        ' Collapse into ONE summary finding instead of N rows. Detail lists them
+        ' all; the analyst can eyeball for anything unexpected.
+        Dim sb As New StringBuilder()
+        For Each obs In unfamiliar.OrderBy(Function(o) o.Cert.Subject)
+            sb.AppendLine($"[{obs.Cert.Thumbprint}]  {obs.Cert.Subject}")
+            sb.AppendLine($"    Valid {obs.Cert.NotBefore:yyyy-MM-dd} — {obs.Cert.NotAfter:yyyy-MM-dd}   " &
+                          $"Store(s): {String.Join(", ", obs.Stores)}")
+        Next
+
+        r.Findings.Add(New Finding With {
+            .Category = "RootCA",
+            .Title = $"{unfamiliar.Count} unfamiliar root certificate(s) trusted on this machine",
+            .Severity = If(r.IsManagedDevice, Severity.Info, Severity.Low),
+            .Location = "Root certificate stores (LocalMachine + CurrentUser)",
+            .Detail = sb.ToString().TrimEnd(),
+            .Remediation = "Skim the list for anything you don't recognise, then delete via certmgr.msc. " &
+                           "Expected here: enterprise / school CAs, AV suites (Kaspersky, ESET, Bitdefender), " &
+                           "game launchers (Blizzard, Riot), USB driver tools (Zadig / libwdi), security-research tools " &
+                           "(Burp, Caido, ZAP, Fiddler), and OEM manufacturer certs."
+        })
     End Sub
 
-    Private Sub InspectCertStore(r As ScanResult, loc As StoreLocation, name As StoreName)
+    Private Sub CollectCertStore(r As ScanResult, seen As Dictionary(Of String, CertObservation),
+                                  loc As StoreLocation, name As StoreName)
         Try
             Using store As New X509Store(name, loc)
                 store.Open(OpenFlags.ReadOnly Or OpenFlags.OpenExistingOnly)
-                Dim unfamiliar As Integer = 0
-
                 For Each cert As X509Certificate2 In store.Certificates
-                    Try
-                        Dim subject = cert.Subject
-                        Dim issuer = cert.Issuer
-
-                        If IsKnownRogueRoot(subject) OrElse IsKnownRogueRoot(issuer) Then
-                            r.Findings.Add(New Finding With {
-                                .Category = "RootCA", .Title = $"Known adware root certificate present: {ExtractCn(subject)}",
-                                .Severity = Severity.Critical,
-                                .Location = $"{loc}\{name}",
-                                .Detail = $"Subject: {subject}" & vbCrLf &
-                                          $"Issuer:  {issuer}" & vbCrLf &
-                                          $"Thumbprint: {cert.Thumbprint}" & vbCrLf &
-                                          $"Valid: {cert.NotBefore:u} — {cert.NotAfter:u}",
-                                .Remediation = "Open certmgr.msc → Trusted Root Certification Authorities → find this cert → Delete. " &
-                                               "Any HTTPS site can be silently MITM'd while this remains trusted."
-                            })
-                            Continue For
-                        End If
-
-                        ' Self-signed = subject equals issuer; only true root certs are worth flagging.
-                        If Not String.Equals(subject, issuer, StringComparison.OrdinalIgnoreCase) Then Continue For
-                        If IsWellKnownRoot(subject) Then Continue For
-
-                        unfamiliar += 1
-                        Dim baseSev = If(r.IsManagedDevice, Severity.Info, Severity.Low)
-                        r.Findings.Add(New Finding With {
-                            .Category = "RootCA", .Title = $"Unfamiliar root certificate: {ExtractCn(subject)}",
-                            .Severity = baseSev,
-                            .Location = $"{loc}\{name}",
-                            .Detail = $"Subject: {subject}" & vbCrLf &
-                                      $"Issuer:  {issuer}" & vbCrLf &
-                                      $"Thumbprint: {cert.Thumbprint}" & vbCrLf &
-                                      $"Valid: {cert.NotBefore:u} — {cert.NotAfter:u}" &
-                                      If(r.IsManagedDevice, vbCrLf & "(device is managed — this may be a corporate MITM CA installed intentionally)", ""),
-                            .Remediation = "If you don't recognise the issuer, delete via certmgr.msc. " &
-                                           "Legitimate enterprise CAs (school, employer, some AV suites) will also appear here."
-                        })
-                    Catch ex As Exception
-                        r.Errors.Add($"cert {cert.Thumbprint}: {ex.Message}")
-                    End Try
+                    Dim label = $"{loc}\{name}"
+                    Dim obs As CertObservation = Nothing
+                    If seen.TryGetValue(cert.Thumbprint, obs) Then
+                        obs.Stores.Add(label)
+                    Else
+                        Dim newObs As New CertObservation With {.Cert = cert}
+                        newObs.Stores.Add(label)
+                        seen(cert.Thumbprint) = newObs
+                    End If
                 Next
-
-                If unfamiliar > 0 Then
-                    log($"{loc}\{name}: {unfamiliar} unfamiliar root cert(s) flagged.")
-                End If
             End Using
         Catch ex As Exception
             r.Errors.Add($"cert store {loc}\{name}: {ex.Message}")
