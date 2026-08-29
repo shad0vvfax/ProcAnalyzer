@@ -152,7 +152,7 @@ Public Module BrowserHijackScanner
         sb.AppendLine($"  Firefox distribution files:    {GetCount(r, "ffDistFiles")}")
         sb.AppendLine($"  IE Zone Map domains:           {GetCount(r, "zoneMapDomains")}")
         sb.AppendLine($"  Chromium bookmarks scanned:    {GetCount(r, "bookmarksNodes")}")
-        sb.AppendLine($"  Chromium PWA folders:          {GetCount(r, "pwaFolders")}")
+        sb.AppendLine($"  Chromium PWA folders:          {GetCount(r, "pwaFolders")}   ({GetCount(r, "pwaOrphans")} orphan shim(s) from uninstalled extensions ignored)")
         sb.AppendLine($"  Firefox permissions.sqlite:    {GetCount(r, "ffPermDbs")} DB(s), {GetCount(r, "ffPermRows")} row(s)")
         sb.AppendLine($"  Chromium search engines seen:  {GetCount(r, "searchEngines")} across {GetCount(r, "webDataDbs")} Web Data DB(s)")
         sb.AppendLine()
@@ -2225,6 +2225,16 @@ Public Module BrowserHijackScanner
                            String.Equals(appName, "IconDatabase", StringComparison.OrdinalIgnoreCase) Then
                             Continue For
                         End If
+
+                        ' Skip orphaned shim folders left behind after an extension
+                        ' or PWA was uninstalled. Real PWAs carry a manifest.json
+                        ' plus assets; orphans typically contain only an .ico/.png
+                        ' (with an optional .md5 sidecar) and nothing else.
+                        If IsOrphanedPwaFolder(appDir) Then
+                            r.Bump("pwaOrphans")
+                            Continue For
+                        End If
+
                         r.Bump("pwaFolders")
                         Dim manifest = Path.Combine(appDir, "manifest.json")
                         Dim detail = $"Folder: {appDir}" & vbCrLf
@@ -2474,6 +2484,28 @@ Public Module BrowserHijackScanner
             Return rdr.GetInt32(i)
         Catch
             Return 0
+        End Try
+    End Function
+
+    ' A "real" PWA folder has a manifest.json plus something more than icons.
+    ' Uninstall usually removes the extension entry from Preferences but
+    ' leaves the Web Applications\_crx__<id> shim behind with just the icon.
+    Private ReadOnly _pwaIconExts As String() = {".ico", ".png", ".jpg", ".jpeg",
+                                                  ".webp", ".gif", ".md5"}
+
+    Private Function IsOrphanedPwaFolder(appDir As String) As Boolean
+        Try
+            If File.Exists(Path.Combine(appDir, "manifest.json")) Then Return False
+            Dim allFiles = Directory.GetFiles(appDir, "*", SearchOption.AllDirectories)
+            If allFiles.Length = 0 Then Return True
+            For Each f In allFiles
+                If Not _pwaIconExts.Contains(Path.GetExtension(f), StringComparer.OrdinalIgnoreCase) Then
+                    Return False
+                End If
+            Next
+            Return True
+        Catch
+            Return False
         End Try
     End Function
 
