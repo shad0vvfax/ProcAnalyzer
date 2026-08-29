@@ -443,8 +443,16 @@ Public Class MainAppForm
                                     }
                                     f.Show()
                                 End Sub
+        Dim miBrowserHijack = New ToolStripMenuItem("Browser Hijack Scanner")
+        AddHandler miBrowserHijack.Click, Sub()
+                                              Dim f As New BrowserHijackScanForm() With {
+                                                  .StartPosition = FormStartPosition.Manual,
+                                                  .Location = New Point(Me.Left + 60, Me.Top - 100)
+                                              }
+                                              f.Show()
+                                          End Sub
 
-        BuildMoreMenuStructure(miDrivers, miAutoruns, miHijack, miEtw)
+        BuildMoreMenuStructure(miDrivers, miAutoruns, miHijack, miEtw, miBrowserHijack)
 
         LogToolchainStatus()
 
@@ -460,7 +468,8 @@ Public Class MainAppForm
     Private Sub BuildMoreMenuStructure(miDrivers As ToolStripMenuItem,
                                         miAutoruns As ToolStripMenuItem,
                                         miHijack As ToolStripMenuItem,
-                                        miEtw As ToolStripMenuItem)
+                                        miEtw As ToolStripMenuItem,
+                                        miBrowserHijack As ToolStripMenuItem)
         Dim more = ToolStripDropDownButtonMore.DropDownItems
         more.Clear()
 
@@ -487,7 +496,7 @@ Public Class MainAppForm
 
         Dim systemViews As New ToolStripMenuItem("System-Wide Views")
         systemViews.DropDownItems.AddRange(New ToolStripItem() {
-            miDrivers, miAutoruns, miHijack, miEtw
+            miDrivers, miAutoruns, miHijack, miBrowserHijack, miEtw
         })
 
         Dim settings As New ToolStripMenuItem("App Settings")
