@@ -793,8 +793,15 @@ Public Class DebugSession
                         ' re-arm path, because a software BP's re-arm single-
                         ' step never touches DR6, and skipping this check would
                         ' misroute a real hw-BP hit into the silent re-arm path.
+                        ' STATUS_WX86_SINGLE_STEP (0x4000001E) is the WoW64
+                        ' counterpart — a 32-bit thread that trap-flag stepped
+                        ' inside SysWOW64 code delivers this code, not the
+                        ' native SINGLE_STEP; treat both identically or the
+                        ' HW-BP hit-report gets misrouted to the "not ours"
+                        ' path on wow64 targets.
                         Dim hwHit As HardwareBreakpointManager.HitInfo = Nothing
-                        If exCode = EXCEPTION_SINGLE_STEP AndAlso _hwBpMgr IsNot Nothing Then
+                        If (exCode = EXCEPTION_SINGLE_STEP OrElse exCode = STATUS_WX86_SINGLE_STEP) _
+                           AndAlso _hwBpMgr IsNot Nothing Then
                             hwHit = _hwBpMgr.OnHit(evtTid)
                             If hwHit IsNot Nothing AndAlso hwHit.BpType = HardwareBreakpointManager.HwBpType.Execute Then
                                 ' Execute BP: RIP is AT the offending instruction.
@@ -838,7 +845,13 @@ Public Class DebugSession
                         ' see a spurious "stopped" between a Continue and
                         ' the next real event.  Skip this suppression if it
                         ' was actually a hw BP hit (we still want to stop).
-                        If hwHit Is Nothing AndAlso exCode = EXCEPTION_SINGLE_STEP AndAlso _bpMgr IsNot Nothing AndAlso _bpMgr.OnSingleStep(evtTid) Then
+                        ' WoW64 32-bit code paths deliver STATUS_WX86_SINGLE_STEP
+                        ' instead of native SINGLE_STEP — both are our
+                        ' trap-flag firing, so accept either.
+                        If hwHit Is Nothing _
+                           AndAlso (exCode = EXCEPTION_SINGLE_STEP OrElse exCode = STATUS_WX86_SINGLE_STEP) _
+                           AndAlso _bpMgr IsNot Nothing _
+                           AndAlso _bpMgr.OnSingleStep(evtTid) Then
                             continueStatus = DBG_CONTINUE
                             Exit Select
                         End If
@@ -879,8 +892,17 @@ Public Class DebugSession
                         End If
 
                         ' ── Step-over-BP head: is this one of our BPs? ───────
+                        ' STATUS_WX86_BREAKPOINT (0x4000001F) is what a 32-bit
+                        ' thread inside SysWOW64 code delivers when it trips
+                        ' our 0xCC (native x64 threads deliver EXCEPTION_
+                        ' BREAKPOINT).  Match both, or a WoW64 target's BP
+                        ' hit falls through to the "not our BP" path — the
+                        ' 0xCC never gets restored, Continue resumes into
+                        ' the middle of the patched instruction, and the
+                        ' next byte decodes as garbage → AV → target dies.
                         Dim ourBp As BreakpointManager.Breakpoint = Nothing
-                        If exCode = EXCEPTION_BREAKPOINT AndAlso _bpMgr IsNot Nothing Then
+                        If (exCode = EXCEPTION_BREAKPOINT OrElse exCode = STATUS_WX86_BREAKPOINT) _
+                           AndAlso _bpMgr IsNot Nothing Then
                             ourBp = _bpMgr.OnBreakpointHit(exAddr, evtTid)
                             If ourBp IsNot Nothing Then
                                 ' Windows already advanced RIP past the 0xCC (INT3 is
