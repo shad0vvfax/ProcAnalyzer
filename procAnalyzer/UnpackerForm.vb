@@ -9,17 +9,42 @@ Imports ScintillaNET
 
 ' UnpackerForm — driver UI for Unpacker.vb.
 '
-' Workflow the form supports (all steps optional; user picks):
-'   1. Enter PID (or launch from a selected row in the main grid), Enumerate
-'      to populate the loaded-module list, pick a module.
-'   2. (Optional) Arm the section-jump watcher on all sections EXCEPT the
-'      highest-entropy section (the packer source guess).  User keeps
-'      running the target in the existing debugger; when it stops on
-'      EXCEPTION_GUARD_PAGE inside an armed section, that's the OEP.
-'   3. (Optional) Type an OEP RVA (or leave blank to keep the header's
-'      current AddressOfEntryPoint).
-'   4. Click Dump — writes a memory-aligned PE.
-'   5. (Optional) Rebuild imports on the dump.
+' Recommended workflow (one-click path):
+'   1. Attach & Enumerate → pick module → click Auto-Unpack.
+'      Auto-Unpack combines Arm + Auto-catch OEP + auto-dump, so a single
+'      click covers the whole flow.  OEP catch auto-populates the RVA field
+'      and (with Auto-dump on) writes the memory-aligned PE + rebuilds
+'      imports the moment the target hits OEP.
+'
+' Manual workflow (individual buttons, order-dependent):
+'   1. Attach & Enumerate — mandatory first step (opens the process handle
+'      and subscribes to the DebugSession so target-exit / debugger-detach
+'      auto-clear this form's state).
+'   2. Pick a module in the loaded-modules list — required for every button
+'      below.  Section list refreshes to show entropy per section; the
+'      highest-entropy row is auto-selected as the packer-source guess.
+'   3. Arm section-jump watcher (needs step 1+2).  Puts PAGE_GUARD on the
+'      picked section or its inverse.  Requires a debugger already attached
+'      to the target — the form checks this before arming, since without a
+'      debugger the first guard-page hit kills the target.
+'   4. Auto-catch OEP (needs step 1+2, layers cleanly on top of step 3).
+'      Hooks NtProtectVirtualMemory; both mechanisms feed the same OEP
+'      callback, so whichever converges first wins.
+'   5. Re-arm range (needs step 3, only useful while armed).  Re-applies
+'      PAGE_GUARD to pages the packer's decompression pass stripped off;
+'      click once the target has gone quiet.
+'   6. HW BP at OEP RVA (needs step 1+2 + typed RVA).  Advanced override
+'      when the analyst already knows the OEP from prior analysis.
+'   7. Dump (needs step 1+2 + output path).  Reads mapped memory into a
+'      PE file.  If Auto-catch OEP or the section-jump watcher already
+'      fired, _txtOepRva is pre-populated with the caught RVA.
+'   8. Disarm (needs step 3).  Clears PAGE_GUARD and restores the
+'      debugger's default guard-page behavior.
+'
+' Detach detection: on target-exit / debugger-detach the form auto-clears
+' its state (Arm, HW BPs, handle) and logs [SESSION-END].  Buttons check
+' target liveness via GetExitCodeProcess before operating, so a stale
+' zombie handle produces a clear error rather than a silent no-op.
 '
 ' Built as pure code — no Designer / .resx — matching StolenHandlesForm's
 ' pattern.  The rest of the app can stay in Designer-driven forms; this one
@@ -68,6 +93,15 @@ Public Class UnpackerForm
     ' DebugSession we're currently subscribed to for guard-page OEP catches
     ' from the section-jump watcher path.  Tracked so we can unhook cleanly.
     Private _subscribedSession As DebugSession = Nothing
+    ' True while _txtOutputPath still holds a value this form filled in.
+    ' Flipped to False the moment the user types or Browses, so their choice
+    ' is preserved across module re-picks; flipped back to True whenever we
+    ' auto-fill from a module selection.
+    Private _outputPathIsAutoFilled As Boolean = False
+    ' Set while we're writing to _txtOutputPath from code, so the
+    ' TextChanged handler doesn't mistake our own auto-fill for a
+    ' user edit.
+    Private _suppressPathChange As Boolean = False
     Private ReadOnly _txtLog As Scintilla
     Private ReadOnly _lblStatus As Label
 
@@ -249,6 +283,10 @@ Public Class UnpackerForm
         }
         _btnBrowse = New Button() With {.Text = "Browse...", .Left = Me.ClientSize.Width - P - 90, .Top = y - 2, .Width = 90, .Height = BtnH, .Anchor = AnchorStyles.Top Or AnchorStyles.Right}
         AddHandler _btnBrowse.Click, AddressOf OnBrowseClick
+        ' Any user-driven change to the path counts as "they meant it" — stop
+        ' auto-overwriting on module re-picks after that.  Handler is not
+        ' wired for auto-fills; we suppress it there via _suppressPathChange.
+        AddHandler _txtOutputPath.TextChanged, AddressOf OnOutputPathChanged
         Me.Controls.AddRange({lblOut, _txtOutputPath, _btnBrowse})
 
         y += RowH + P
@@ -339,6 +377,23 @@ Public Class UnpackerForm
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Shared Function CheckRemoteDebuggerPresent(hProcess As IntPtr,
                                                         ByRef pbDebuggerPresent As Boolean) As Boolean
+    End Function
+
+    ' Verifies the target is still alive.  Windows keeps the handle valid
+    ' after the process exits, so `_hProcess != Zero` alone doesn't prove
+    ' liveness — GetExitCodeProcess returning STILL_ACTIVE (259) is the
+    ' real check.  If the API itself fails, we assume the worst (dead).
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function GetExitCodeProcess(hProcess As IntPtr,
+                                                 ByRef lpExitCode As UInteger) As Boolean
+    End Function
+    Private Const STILL_ACTIVE As UInteger = 259UI
+
+    Private Function IsTargetAlive() As Boolean
+        If _hProcess = IntPtr.Zero Then Return False
+        Dim code As UInteger = 0UI
+        If Not GetExitCodeProcess(_hProcess, code) Then Return False
+        Return code = STILL_ACTIVE
     End Function
 
     Private Sub DetachTarget()
@@ -461,6 +516,9 @@ Public Class UnpackerForm
             _lstModules.Items.Add($"0x{m.BaseAddress.ToInt64():X16}  {m.Size,10:X}  {m.ShortName}")
         Next
         If _lstModules.Items.Count > 0 Then _lstModules.SelectedIndex = 0
+        ' Subscribe now (not only on Arm) so we hear Detached / ExitedByTarget
+        ' as soon as they happen — no more silent zombie-handle behavior.
+        SubscribeToDebugSession()
         SetStatus($"Attached to PID {pid}, enumerated {_modules.Count} module(s).")
         Log($"Attached to PID {pid}, {_modules.Count} loaded module(s).")
     End Sub
@@ -500,6 +558,84 @@ Public Class UnpackerForm
         If maxIdx >= 0 Then _lstSections.SelectedIndex = maxIdx
         Log($"Module {m.ShortName}: {pe.Sections.Count} sections, packer-source guess = " &
             If(maxIdx >= 0, $"{pe.Sections(maxIdx).Name} (entropy {maxEnt:F3})", "n/a"))
+        ' Pre-fill an output path so Auto-Unpack works without the user
+        ' having to Browse.  Only overwrite when the box is empty or still
+        ' holds a value we auto-filled ourselves — never clobber a path
+        ' the user typed or picked via the Save dialog.
+        If String.IsNullOrWhiteSpace(_txtOutputPath.Text) OrElse _outputPathIsAutoFilled Then
+            SetAutoFilledOutputPath(BuildDefaultOutputPath(m))
+        End If
+    End Sub
+
+    ' Build a sensible default output path for the given module.  Try the
+    ' source module's own directory first (Scylla convention) — that's where
+    ' the analyst usually keeps the packed EXE and the dump side-by-side.
+    ' If that dir is unwritable or unavailable (System32-hosted DLL, no
+    ' on-disk file), fall back to the user's Desktop, which is universally
+    ' writable and easy to find.
+    Private Shared Function BuildDefaultOutputPath(m As Unpacker.LoadedModule) As String
+        Dim baseName As String
+        If Not String.IsNullOrEmpty(m.ShortName) Then
+            baseName = Path.GetFileNameWithoutExtension(m.ShortName)
+            If String.IsNullOrEmpty(baseName) Then baseName = m.ShortName
+        Else
+            baseName = "module_" & m.BaseAddress.ToInt64().ToString("X")
+        End If
+        Dim ext = ".exe"
+        If Not String.IsNullOrEmpty(m.ShortName) Then
+            Dim srcExt = Path.GetExtension(m.ShortName)
+            If Not String.IsNullOrEmpty(srcExt) Then ext = srcExt
+        End If
+        Dim fileName = baseName & "_unpacked" & ext
+
+        ' Prefer the source module's directory if we can write to it.
+        If Not String.IsNullOrEmpty(m.FullPath) Then
+            Dim dir = Path.GetDirectoryName(m.FullPath)
+            If Not String.IsNullOrEmpty(dir) AndAlso Directory.Exists(dir) AndAlso IsDirWritable(dir) Then
+                Return Path.Combine(dir, fileName)
+            End If
+        End If
+
+        ' Fall back to Desktop.
+        Dim desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
+        If Not String.IsNullOrEmpty(desktop) AndAlso Directory.Exists(desktop) Then
+            Return Path.Combine(desktop, fileName)
+        End If
+
+        ' Last resort: temp.
+        Return Path.Combine(Path.GetTempPath(), fileName)
+    End Function
+
+    ' Cheap write-permission probe: try to create+delete a zero-byte file.
+    ' Cheaper than a full ACL walk and matches what File.WriteAllBytes will
+    ' actually do at dump time.
+    Private Shared Function IsDirWritable(dir As String) As Boolean
+        Dim probe = Path.Combine(dir, "._pa_write_probe_" & Guid.NewGuid().ToString("N") & ".tmp")
+        Try
+            File.WriteAllBytes(probe, Array.Empty(Of Byte)())
+            File.Delete(probe)
+            Return True
+        Catch
+            Return False
+        End Try
+    End Function
+
+    ' Sets _txtOutputPath from code and flags it as auto-filled.  The
+    ' _suppressPathChange guard keeps OnOutputPathChanged from flipping the
+    ' auto-filled flag back off when we're the ones writing.
+    Private Sub SetAutoFilledOutputPath(path As String)
+        _suppressPathChange = True
+        Try
+            _txtOutputPath.Text = path
+        Finally
+            _suppressPathChange = False
+        End Try
+        _outputPathIsAutoFilled = True
+    End Sub
+
+    Private Sub OnOutputPathChanged(sender As Object, e As EventArgs)
+        If _suppressPathChange Then Return
+        _outputPathIsAutoFilled = False
     End Sub
 
     Private Sub OnArmClick(sender As Object, e As EventArgs)
@@ -649,7 +785,8 @@ Public Class UnpackerForm
             Return
         End If
         SetStatus($"Auto-OEP armed. NtProtectVirtualMemory ({If(is32, "wow64", "x64")}) hooked at 0x{ntProtectAddr.ToInt64():X}. Continue the target; code-friendly VirtualProtect on this module will arm an OEP candidate BP and surface on execute.")
-        Log($"Auto-OEP: hooked ntdll!NtProtectVirtualMemory @ 0x{ntProtectAddr.ToInt64():X} (target is {If(is32, "32-bit", "64-bit")}).")
+        Log($"Auto-OEP: hooked ntdll!NtProtectVirtualMemory @ 0x{ntProtectAddr.ToInt64():X} (target is {If(is32, "32-bit", "64-bit")}); watching module {m.ShortName} " &
+            $"@ 0x{m.BaseAddress.ToInt64():X}..0x{m.BaseAddress.ToInt64() + CLng(m.Size):X}.")
     End Sub
 
     ' Feature 2: plain execute HW BP at a caller-specified RVA.  No silent
@@ -710,8 +847,14 @@ Public Class UnpackerForm
             Return
         End If
         Dim count = s.ReArmDeclaredRange()
+        Dim modBase = _activeArm.ModuleBase.ToInt64()
+        ' Pull the module size straight from the picker without SelectedModule()'s
+        ' side-effect (it SetStatus's when nothing is selected — noise here).
+        Dim modSize As Long = 0L
+        Dim i = _lstModules.SelectedIndex
+        If i >= 0 AndAlso i < _modules.Count Then modSize = CLng(_modules(i).Size)
         SetStatus($"Re-armed {count} page(s) in module range. Continue the target; first execute on a re-armed page surfaces as your OEP candidate.")
-        Log($"Re-armed {count} pages via VirtualProtectEx.")
+        Log($"Re-armed {count} page(s) via VirtualProtectEx across module range 0x{modBase:X}..0x{modBase + modSize:X}.")
     End Sub
 
     Private Sub OnHitCountTick(sender As Object, e As EventArgs)
@@ -730,8 +873,12 @@ Public Class UnpackerForm
             SetStatus("Nothing to disarm.")
             Return
         End If
+        Dim pagesBefore = _activeArm.PagesArmed
+        Dim ranges = _activeArm.ArmedRanges.Count
+        Dim modBase = _activeArm.ModuleBase.ToInt64()
         Unpacker.DisarmSectionJumpWatcher(_hProcess, _activeArm)
-        Log("Disarmed section-jump watcher.")
+        Log($"Disarmed section-jump watcher: cleared PAGE_GUARD across {ranges} range(s), " &
+            $"{pagesBefore} originally-armed page(s), module base 0x{modBase:X}.")
         _activeArm = Nothing
         UnsubscribeFromDebugSession()
         ' Restore the debugger's normal guard-page behavior so an unrelated
@@ -853,6 +1000,15 @@ Public Class UnpackerForm
     Private Function CheckAttached() As Boolean
         If _hProcess = IntPtr.Zero Then
             SetStatus("Attach to a target first.")
+            Return False
+        End If
+        ' A stale handle to an exited process still tests non-zero — probe
+        ' the real state so buttons don't quietly operate on nothing.  On
+        ' first detection we log once, clear our own state, and refuse.
+        If Not IsTargetAlive() Then
+            Log($"[TARGET-GONE] PID {_pid} has exited or is no longer accessible — cleaning up.")
+            SetStatus($"Target PID {_pid} is gone (exited or handle invalidated). Attach a new one.")
+            DetachTarget()
             Return False
         End If
         Return True
@@ -981,6 +1137,30 @@ Public Class UnpackerForm
     Private Sub OnDebugSessionStateChanged(state As DebugSession.SessionState,
                                             snap As DebugSession.StopSnapshot,
                                             message As String)
+        ' Debugger detached or target died — tear down our own state so
+        ' subsequent button clicks fail with a clear message instead of
+        ' operating on a zombie handle.
+        If state = DebugSession.SessionState.Detached _
+           OrElse state = DebugSession.SessionState.ExitedByTarget _
+           OrElse state = DebugSession.SessionState.AttachFailed Then
+            Try
+                If Me.IsHandleCreated Then
+                    Me.BeginInvoke(Sub()
+                                       Dim reason = If(state = DebugSession.SessionState.ExitedByTarget,
+                                                        "target exited",
+                                                        If(state = DebugSession.SessionState.Detached,
+                                                            "debugger detached",
+                                                            "attach failed"))
+                                       Log($"[SESSION-END] {reason} ({message}) — clearing unpacker state.")
+                                       SetStatus($"Session ended: {reason}. Re-attach to continue.")
+                                       DetachTarget()
+                                   End Sub)
+                End If
+            Catch
+            End Try
+            Return
+        End If
+
         If snap Is Nothing Then Return
         If snap.ExceptionCode <> EXCEPTION_GUARD_PAGE Then Return
         Dim arm = _activeArm
