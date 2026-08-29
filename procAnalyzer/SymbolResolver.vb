@@ -2959,7 +2959,7 @@ Public Module SymbolResolver
                     If reloaded = 0UL Then
                         Dim err = Marshal.GetLastWin32Error()
                         If err <> 0 Then
-                            AppUtils.DebugLog("Symbols", $"Prewarm{IO.Path.GetFileName(imagePath)}: SymLoadModuleEx failed (err {err}) [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]", debugAction)
+                            AppUtils.DebugLog("Symbols", $"Prewarm {IO.Path.GetFileName(imagePath)}: SymLoadModuleEx failed (err {err}) [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]", debugAction)
                         End If
                     End If
                 Finally
@@ -2977,16 +2977,16 @@ Public Module SymbolResolver
                     ' Elapsed includes any PDB download; > ~50ms usually means
                     ' a network fetch, single-digit ms means disk-cache hit.
                     If mi.SymType = 3UI Then    ' SymPdb — the healthy state
-                        AppUtils.DebugLog("Symbols", $"Prewarm{modName}: {symTypeText} [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]  {pdbLoc}", debugAction)
+                        AppUtils.DebugLog("Symbols", $"Prewarm {modName}: {symTypeText} [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]  {pdbLoc}", debugAction)
                     Else
-                        AppUtils.DebugLog("Symbols", $"Prewarm{modName}: {symTypeText} [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]  {pdbLoc}  (unmatched={mi.PdbUnmatched})", debugAction)
+                        AppUtils.DebugLog("Symbols", $"Prewarm {modName}: {symTypeText} [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]  {pdbLoc}  (unmatched={mi.PdbUnmatched})", debugAction)
                     End If
                 Else
-                    AppUtils.DebugLog("Symbols", $"Prewarm{modName}: SymGetModuleInfo failed after reload [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]", debugAction)
+                    AppUtils.DebugLog("Symbols", $"Prewarm {modName}: SymGetModuleInfo failed after reload [work={sw.ElapsedMilliseconds}ms wait={waitMs}ms]", debugAction)
                 End If
             End SyncLock
         Catch ex As Exception
-            AppUtils.DebugLog("Symbols", $"Prewarm0x{baseAddr:X}: exception {ex.Message} [total={swTotal.ElapsedMilliseconds}ms]", debugAction)
+            AppUtils.DebugLog("Symbols", $"Prewarm 0x{baseAddr:X}: exception {ex.Message} [total={swTotal.ElapsedMilliseconds}ms]", debugAction)
         End Try
         Return True
     End Function
