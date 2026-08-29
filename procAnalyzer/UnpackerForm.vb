@@ -53,9 +53,21 @@ Public Class UnpackerForm
     Private ReadOnly _btnReArm As Button
     Private ReadOnly _btnAutoOep As Button
     Private ReadOnly _btnHwBpOep As Button
+    Private ReadOnly _btnAutoUnpack As Button
+    Private ReadOnly _chkAutoDumpOnOep As CheckBox
     Private ReadOnly _hitCountTimer As Timer
     Private ReadOnly _btnRebuildOnly As Button
     Private _autoOepArm As Unpacker.AutoOepArm = Nothing
+    ' Latched by whichever OEP-detection mechanism fires first; guards
+    ' auto-dump against re-firing (execute BPs can hit again if the OS
+    ' schedules the same thread through the entry a second time).
+    Private _oepCaught As Boolean = False
+    ' Set when the caller kicked off Auto-Unpack — controls whether an
+    ' OEP catch triggers the dump automatically.
+    Private _autoDumpArmed As Boolean = False
+    ' DebugSession we're currently subscribed to for guard-page OEP catches
+    ' from the section-jump watcher path.  Tracked so we can unhook cleanly.
+    Private _subscribedSession As DebugSession = Nothing
     Private ReadOnly _txtLog As Scintilla
     Private ReadOnly _lblStatus As Label
 
@@ -184,6 +196,27 @@ Public Class UnpackerForm
         }
         AddHandler _btnHwBpOep.Click, AddressOf OnHwBpOepClick
         Me.Controls.AddRange({_btnAutoOep, _btnHwBpOep})
+
+        y += RowH + P
+
+        ' One-click "do everything": arm section-jump watcher on the selected
+        ' section, arm the NtProtectVM auto-catch, and turn on Auto-dump so
+        ' the first OEP catch triggers Dump + Rebuild automatically.  Both
+        ' detection paths auto-populate the OEP RVA field regardless of
+        ' whether the user reached them via this button or the individual
+        ' arms — the wiring lives in the callback, not here.
+        _btnAutoUnpack = New Button() With {
+            .Text = "Auto-Unpack (arm + wait + dump)",
+            .Left = P, .Top = y, .Width = 300, .Height = BtnH,
+            .BackColor = Color.FromArgb(220, 245, 220)
+        }
+        AddHandler _btnAutoUnpack.Click, AddressOf OnAutoUnpackClick
+
+        _chkAutoDumpOnOep = New CheckBox() With {
+            .Text = "Auto-dump && rebuild when OEP is caught",
+            .Left = _btnAutoUnpack.Right + 10, .Top = y + 5, .Width = 320, .Checked = True
+        }
+        Me.Controls.AddRange({_btnAutoUnpack, _chkAutoDumpOnOep})
 
         y += RowH + P
 
@@ -316,6 +349,9 @@ Public Class UnpackerForm
             End Try
             _activeArm = Nothing
         End If
+        UnsubscribeFromDebugSession()
+        _autoDumpArmed = False
+        _oepCaught = False
         ' Timer only runs during an active arm — stop it here so a subsequent
         ' Attach starts cold (OnArmClick restarts it when needed).
         If _hitCountTimer IsNot Nothing AndAlso _hitCountTimer.Enabled Then
@@ -500,10 +536,16 @@ Public Class UnpackerForm
         ' from the previous arm session doesn't linger until the timer's next
         ' non-zero tick.
         _btnReArm.Text = "Re-arm range"
+        ' Reset one-shot OEP-catch latch — a new arm is a new hunt.
+        _oepCaught = False
         _activeArm = Unpacker.ArmSectionJumpWatcher(_hProcess, m.BaseAddress,
                                                      pickedSec.VirtualAddress,
                                                      pickedSec.VirtualSize,
                                                      scope_)
+        ' Subscribe to the debugger's stop events so an EXECUTE guard-page
+        ' hit inside an armed range auto-populates the OEP field without
+        ' the user having to type it in by hand.
+        SubscribeToDebugSession()
         ' Timer only runs while there's an armed watcher to poll for.
         If Not _hitCountTimer.Enabled Then _hitCountTimer.Start()
         If _activeArm.Warnings.Count > 0 Then
@@ -595,7 +637,8 @@ Public Class UnpackerForm
                 End Try
             End Sub
 
-        Dim handler = Unpacker.MakeNtProtectHandler(s.HwBreakpoints, _autoOepArm, logger)
+        Dim onOepCaught As Unpacker.OepCaughtCallback = AddressOf OnOepCaughtFromDebugThread
+        Dim handler = Unpacker.MakeNtProtectHandler(s.HwBreakpoints, _autoOepArm, logger, onOepCaught)
         Dim setErr = s.HwBreakpoints.Set(ntProtectAddr,
                                            HardwareBreakpointManager.HwBpType.Execute,
                                            HardwareBreakpointManager.HwBpLen.Byte1,
@@ -690,6 +733,7 @@ Public Class UnpackerForm
         Unpacker.DisarmSectionJumpWatcher(_hProcess, _activeArm)
         Log("Disarmed section-jump watcher.")
         _activeArm = Nothing
+        UnsubscribeFromDebugSession()
         ' Restore the debugger's normal guard-page behavior so an unrelated
         ' guard-page hit later (unlikely, but not impossible) surfaces
         ' normally instead of being silently swallowed by a stale filter.
@@ -835,6 +879,134 @@ Public Class UnpackerForm
         End If
         Return pe
     End Function
+
+    ' ── OEP auto-capture / auto-unpack ──────────────────────────────────────
+
+    ' One-click orchestration: arm both OEP-detection mechanisms with auto-
+    ' dump on, then wait for the target to trip one of them.  All the same
+    ' preconditions the individual buttons check (attach, module picked,
+    ' debugger attached to target) apply — errors go to SetStatus.
+    Private Sub OnAutoUnpackClick(sender As Object, e As EventArgs)
+        If Not CheckAttached() Then Return
+        Dim m = SelectedModule()
+        If m Is Nothing Then Return
+        If String.IsNullOrWhiteSpace(_txtOutputPath.Text) Then
+            SetStatus("Set an output path first (Browse...) — Auto-Unpack needs somewhere to write the dump.")
+            Return
+        End If
+        _oepCaught = False
+        _autoDumpArmed = _chkAutoDumpOnOep.Checked
+        ' Arm the section-jump watcher on the selected section.  Errors are
+        ' surfaced via SetStatus by OnArmClick — if that path fails, drop
+        ' the auto-dump flag so the user doesn't get a surprise dump later.
+        OnArmClick(Nothing, Nothing)
+        If _activeArm Is Nothing Then
+            _autoDumpArmed = False
+            Return
+        End If
+        ' Layer the VirtualProtect-hook mechanism on top.  Both fire into
+        ' the same OnOepCaught path, whichever converges first wins.
+        OnAutoOepClick(Nothing, Nothing)
+        If _autoDumpArmed Then
+            SetStatus("Auto-Unpack armed. Continue the target in the debugger; OEP catch will dump + rebuild automatically.")
+        Else
+            SetStatus("Auto-Unpack armed (auto-dump off — OEP catch will only populate the RVA field).")
+        End If
+        Log("[AUTO-UNPACK] armed: section-jump watcher + VirtualProtect hook; auto-dump=" & _autoDumpArmed.ToString())
+    End Sub
+
+    ' Called from the debug-loop thread when the auto-OEP HW BP fires.
+    ' Marshals to the UI thread and forwards to the shared OEP handler.
+    Private Sub OnOepCaughtFromDebugThread(absAddr As IntPtr, rva As UInteger)
+        Try
+            If Me.IsHandleCreated Then
+                Me.BeginInvoke(Sub() HandleOepCaught(absAddr, rva, "VirtualProtect hook"))
+            End If
+        Catch
+        End Try
+    End Sub
+
+    ' Shared OEP-capture path.  Both mechanisms — the HW execute BP fired
+    ' by the VirtualProtect hook and the guard-page hit fired by the
+    ' section-jump watcher — route here.  We latch on the first hit so a
+    ' second execute at the same address (thread rescheduling, second call
+    ' to entry) doesn't kick off a duplicate dump.
+    Private Sub HandleOepCaught(absAddr As IntPtr, rva As UInteger, source As String)
+        If _oepCaught Then Return
+        _oepCaught = True
+        _txtOepRva.Text = rva.ToString("X")
+        Log($"*** OEP CAUGHT AT RVA 0x{rva:X} (abs 0x{absAddr.ToInt64():X}, via {source}) ***")
+        SetStatus($"OEP caught: RVA 0x{rva:X}. " &
+                  If(_autoDumpArmed, "Dumping…", "Click Dump to write it out."))
+        If _autoDumpArmed Then
+            ' Fire the same code path the Dump button uses — it already
+            ' handles the Rebuild-imports checkbox and status updates.
+            _autoDumpArmed = False
+            Try
+                OnDumpClick(Nothing, Nothing)
+            Catch ex As Exception
+                Log("[AUTO-UNPACK] dump failed: " & ex.Message)
+                SetStatus("Auto-Unpack: dump failed — " & ex.Message)
+            End Try
+        End If
+    End Sub
+
+    Private Sub SubscribeToDebugSession()
+        UnsubscribeFromDebugSession()
+        If _pid = 0UI Then Return
+        Dim s = DebugSession.TryGetForPid(_pid)
+        If s Is Nothing Then Return
+        _subscribedSession = s
+        AddHandler s.StateChanged, AddressOf OnDebugSessionStateChanged
+    End Sub
+
+    Private Sub UnsubscribeFromDebugSession()
+        If _subscribedSession Is Nothing Then Return
+        Try
+            RemoveHandler _subscribedSession.StateChanged, AddressOf OnDebugSessionStateChanged
+        Catch
+        End Try
+        _subscribedSession = Nothing
+    End Sub
+
+    ' Fires on the debug-loop thread.  We only care about EXCEPTION_GUARD_PAGE
+    ' stops (0x80000001) whose exception address falls inside a range we
+    ' armed — that's a real OEP candidate from the section-jump watcher.
+    ' Non-execute guard-page hits are already filtered out inside the
+    ' DebugSession loop when the execute-only filter is on, so anything
+    ' reaching us here should be an execute access.  We defensively re-check
+    ' by consulting ArmedRanges rather than trusting the filter state.
+    Private Const EXCEPTION_GUARD_PAGE As UInteger = &H80000001UI
+
+    Private Sub OnDebugSessionStateChanged(state As DebugSession.SessionState,
+                                            snap As DebugSession.StopSnapshot,
+                                            message As String)
+        If snap Is Nothing Then Return
+        If snap.ExceptionCode <> EXCEPTION_GUARD_PAGE Then Return
+        Dim arm = _activeArm
+        If arm Is Nothing Then Return
+        Dim modBase = arm.ModuleBase.ToInt64()
+        If modBase = 0L Then Return
+        Dim absVal = snap.ExceptionAddress.ToInt64()
+        If absVal < modBase Then Return
+        Dim rvaL = absVal - modBase
+        If rvaL > UInteger.MaxValue Then Return
+        Dim rva = CUInt(rvaL)
+        Dim inRange As Boolean = False
+        For Each range In arm.ArmedRanges
+            If rva >= range.Item1 AndAlso rva < range.Item1 + range.Item2 Then
+                inRange = True
+                Exit For
+            End If
+        Next
+        If Not inRange Then Return
+        Try
+            If Me.IsHandleCreated Then
+                Me.BeginInvoke(Sub() HandleOepCaught(snap.ExceptionAddress, rva, "section-jump watcher"))
+            End If
+        Catch
+        End Try
+    End Sub
 
     ' Strip a leading "0x" / "0X" prefix if present.  Deliberately does NOT
     ' trim leading zeros — a value like "0x000" would otherwise collapse to

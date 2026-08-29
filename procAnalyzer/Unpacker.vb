@@ -1478,6 +1478,12 @@ Public Module Unpacker
         Public Property CurrentCandidate As IntPtr
     End Class
 
+    ' Fired from a debug-loop thread when either OEP-detection mechanism
+    ' converges on an actual execute inside the target module.  `absAddr`
+    ' is the caught RIP; `rva` is the module-relative offset.  Handler must
+    ' marshal to its own UI thread before touching WinForms controls.
+    Public Delegate Sub OepCaughtCallback(absAddr As IntPtr, rva As UInteger)
+
     ' Resolve target's ntdll (correct bitness) and grab NtProtectVirtualMemory
     ' from its export table.  Returns IntPtr.Zero on failure with reason in
     ' `err`; caller surfaces the reason in the UI.
@@ -1528,9 +1534,14 @@ Public Module Unpacker
     ' captures the arm state so it can rewrite CurrentCandidate as new
     ' code-friendly protection calls come in, plus the AsyncLogger so it
     ' can report from the debug-loop thread back into the caller's UI.
+    ' `onOepCaught` (optional) is invoked when the follow-up execute BP
+    ' actually fires — the caller uses it to auto-fill an OEP field or
+    ' kick off a dump.  When Nothing, the candidate BP still surfaces
+    ' normally in the debugger, just without a UI callback.
     Public Function MakeNtProtectHandler(hwMgr As HardwareBreakpointManager,
                                           arm As AutoOepArm,
-                                          logger As AsyncLogger) _
+                                          logger As AsyncLogger,
+                                          Optional onOepCaught As OepCaughtCallback = Nothing) _
                                           As Func(Of HardwareBreakpointManager.HitInfo, IntPtr, UInteger, Boolean)
         Return Function(hi As HardwareBreakpointManager.HitInfo, hProc As IntPtr, tid As UInteger) As Boolean
                    Try
@@ -1589,9 +1600,33 @@ Public Module Unpacker
                            hwMgr.Clear(arm.CurrentCandidate)
                        End If
                        Dim newBp = New IntPtr(CLng(baseAddr))
+                       ' The follow-up execute BP surfaces normally in the
+                       ' debugger (return False), but on the way through we
+                       ' invoke onOepCaught so the UI can auto-fill the OEP
+                       ' field and (optionally) kick off a dump.  We take
+                       ' the RIP from the HitInfo.Address so the reported
+                       ' RVA is exactly the byte the target was about to
+                       ' execute.
+                       Dim candidateHandler As Func(Of HardwareBreakpointManager.HitInfo, IntPtr, UInteger, Boolean) = Nothing
+                       If onOepCaught IsNot Nothing Then
+                           Dim capturedArm = arm
+                           Dim capturedCb = onOepCaught
+                           candidateHandler = Function(hi2 As HardwareBreakpointManager.HitInfo, hp2 As IntPtr, tid2 As UInteger) As Boolean
+                                                  Try
+                                                      Dim absHit As IntPtr = hi2.Address
+                                                      Dim modBase2 = capturedArm.ModuleBase.ToInt64()
+                                                      Dim absVal = absHit.ToInt64()
+                                                      If absVal >= modBase2 AndAlso absVal < modBase2 + CLng(capturedArm.ModuleSize) Then
+                                                          capturedCb.Invoke(absHit, CUInt(absVal - modBase2))
+                                                      End If
+                                                  Catch
+                                                  End Try
+                                                  Return False    ' surface the stop in the debugger too
+                                              End Function
+                       End If
                        Dim setErr = hwMgr.Set(newBp, HardwareBreakpointManager.HwBpType.Execute,
                                                  HardwareBreakpointManager.HwBpLen.Byte1,
-                                                 "unpacker:oep-candidate")
+                                                 "unpacker:oep-candidate", candidateHandler)
                        If setErr = "" Then
                            arm.CurrentCandidate = newBp
                            logger.Invoke($"[AUTO-OEP] code-friendly VirtualProtect on 0x{baseAddr:X} (size 0x{sizeVal:X}, prot 0x{newProt:X}); execute BP armed. Next execute here surfaces as OEP.")
