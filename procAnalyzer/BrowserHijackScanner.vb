@@ -2206,6 +2206,14 @@ Public Module BrowserHijackScanner
 
             For Each waRoot In profiles
                 Try
+                    ' Read the profile's extension name map ONCE per Web
+                    ' Applications root, then look up the id extracted from
+                    ' each _crx__<id> folder. Falls back to the raw folder
+                    ' name when the extension isn't (or is no longer) in
+                    ' extensions.settings.
+                    Dim profileDir = Path.GetDirectoryName(waRoot)
+                    Dim extNames = LoadChromiumExtensionNames(profileDir)
+
                     For Each appDir In Directory.EnumerateDirectories(waRoot)
                         Dim appName = Path.GetFileName(appDir)
                         ' Edge/Chromium reserve a few names inside Web Applications
@@ -2218,15 +2226,28 @@ Public Module BrowserHijackScanner
                             Continue For
                         End If
                         r.Bump("pwaFolders")
-                        ' PWA folder names are typically "_crx_<extension-id>" or an app id.
                         Dim manifest = Path.Combine(appDir, "manifest.json")
                         Dim detail = $"Folder: {appDir}" & vbCrLf
                         If File.Exists(manifest) Then
                             detail &= "Manifest: " & SafeReadFirst(manifest, 1024)
                         End If
+
+                        ' _crx__<32-char-extid>[_<hash>] naming convention Chromium
+                        ' uses for extension-hosted apps. Strip prefix and any
+                        ' trailing suffix to isolate the id.
+                        Dim displayName = appName
+                        If appName.StartsWith("_crx__", StringComparison.OrdinalIgnoreCase) Then
+                            Dim rest = appName.Substring(6)
+                            Dim extId = If(rest.Length >= 32, rest.Substring(0, 32), rest)
+                            Dim resolvedName As String = Nothing
+                            If extNames.TryGetValue(extId, resolvedName) Then
+                                displayName = $"{resolvedName}  ({appName})"
+                            End If
+                        End If
+
                         r.Findings.Add(New Finding With {
                             .Category = "PWA",
-                            .Title = $"{br.DisplayName} PWA installed: {appName}",
+                            .Title = $"{br.DisplayName} PWA installed: {displayName}",
                             .Severity = Severity.Info,
                             .Location = appDir,
                             .Detail = detail,
@@ -2454,6 +2475,36 @@ Public Module BrowserHijackScanner
         Catch
             Return 0
         End Try
+    End Function
+
+    ' Returns a case-insensitive map of extension-id → display name, drawn
+    ' from both Preferences and Secure Preferences for the given Chromium
+    ' profile. Used by the PWA check to turn "_crx__jdklklfpinionkg..." into
+    ' the human-readable extension name. Best-effort: returns an empty dict
+    ' on any failure so callers can just fall back to the raw folder name.
+    Private Function LoadChromiumExtensionNames(profileDir As String) As Dictionary(Of String, String)
+        Dim out As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        For Each name In {"Preferences", "Secure Preferences"}
+            Dim p = Path.Combine(profileDir, name)
+            If Not File.Exists(p) Then Continue For
+            Try
+                Using doc = JsonDocument.Parse(File.ReadAllText(p))
+                    Dim settingsEl As JsonElement
+                    If Not TryDescend(doc.RootElement, settingsEl, "extensions", "settings") Then Continue For
+                    If settingsEl.ValueKind <> JsonValueKind.Object Then Continue For
+                    For Each ext In settingsEl.EnumerateObject()
+                        Dim nameEl As JsonElement
+                        If TryDescend(ext.Value, nameEl, "manifest", "name") AndAlso
+                           nameEl.ValueKind = JsonValueKind.String Then
+                            out(ext.Name) = nameEl.GetString()
+                        End If
+                    Next
+                End Using
+            Catch
+                ' Best-effort; skip a corrupt or unreadable prefs file.
+            End Try
+        Next
+        Return out
     End Function
 
     ' Chromium holds an exclusive lock on Web Data while the browser is
