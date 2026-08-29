@@ -1314,24 +1314,35 @@ Public Class DebugSession
         SyncLock _modules
             _modules(baseAddr.ToInt64()) = If(fullPath, "")
         End SyncLock
-        ' Register with DbgHelp too so SymFromAddr / StackWalk find symbols.
-        ' Cheap under SYMOPT_DEFERRED_LOADS — no PDB fetch until first query.
+        ' DbgHelp registration goes to a background Task, NOT the debug loop
+        ' thread.  Reason: LoadModule and PrewarmModule share DbgHelp's
+        ' single-threaded lock (_dbgHelpLock), and PrewarmModule holds it
+        ' for the entire synchronous PDB fetch — which can be seconds-to-
+        ' tens-of-seconds on a cold cache.  Doing LoadModule inline here
+        ' would freeze the debug loop for that whole window: every
+        ' subsequent LOAD_DLL / CREATE_THREAD / CREATE_PROCESS event stalls,
+        ' the target's DLL loader eats OS-level timeouts, and nothing
+        ' progresses in the UI.  Deferring to Task.Run means the loop is
+        ' back to processing events immediately; symbol queries against
+        ' the module get their answers as soon as the registration Task
+        ' completes.  Priority modules skip the LoadModule step entirely
+        ' since PrewarmModule already does SymLoadModuleExW as part of its
+        ' fetch-with-real-loads dance.
         If _symHandle <> IntPtr.Zero AndAlso Not String.IsNullOrEmpty(fullPath) Then
-            SymbolResolver.LoadModule(_symHandle, fullPath, CULng(baseAddr.ToInt64()),
-                                       debugAction:=AddressOf SymDiagLog)
-            ' Fire-and-forget PDB pre-warm for priority modules.  The DbgHelp
-            ' calls all serialise through SymbolResolver's shared lock, so
-            ' multiple prewarm tasks queue up rather than racing — and the
-            ' debug loop's own symbolisation waits its turn if it collides
-            ' with a download in progress (bounded to one PDB download).
+            Dim capturedBase As ULong = CULng(baseAddr.ToInt64())
+            Dim capturedHandle As IntPtr = _symHandle
+            Dim capturedPath As String = fullPath
+            Dim capturedLog As Action(Of String) = AddressOf SymDiagLog
+
             Dim shortName = IO.Path.GetFileName(fullPath)
-            If Array.IndexOf(_prewarmPriority, shortName) >= 0 _
-               OrElse _prewarmPriority.Any(Function(p) String.Equals(p, shortName, StringComparison.OrdinalIgnoreCase)) Then
-                Dim capturedBase As ULong = CULng(baseAddr.ToInt64())
-                Dim capturedHandle As IntPtr = _symHandle
-                Dim capturedPath As String = fullPath
-                Dim capturedLog As Action(Of String) = AddressOf SymDiagLog
+            Dim isPriority As Boolean = Array.IndexOf(_prewarmPriority, shortName) >= 0 _
+                OrElse _prewarmPriority.Any(Function(p) String.Equals(p, shortName, StringComparison.OrdinalIgnoreCase))
+
+            If isPriority Then
                 Task.Run(Sub() SymbolResolver.PrewarmModule(capturedHandle, capturedBase, capturedPath, capturedLog))
+            Else
+                Task.Run(Sub() SymbolResolver.LoadModule(capturedHandle, capturedPath, capturedBase,
+                                                          debugAction:=capturedLog))
             End If
         End If
     End Sub

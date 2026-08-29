@@ -2941,6 +2941,15 @@ Public Module SymbolResolver
     Public Function PrewarmModule(hSym As IntPtr, baseAddr As ULong, imagePath As String,
                                    Optional debugAction As Action(Of String) = Nothing) As Boolean
         If hSym = IntPtr.Zero OrElse baseAddr = 0UL OrElse String.IsNullOrEmpty(imagePath) Then Return False
+        ' Announce BEFORE we enter the shared DbgHelp lock so the user sees
+        ' which module is being fetched during the wait — cache-hit prewarms
+        ' finish in single-digit ms and the two log lines land back-to-back,
+        ' but a first-time PDB download can take seconds-to-tens-of-seconds
+        ' (network + symsrv unpack) and without this line the log shows a
+        ' silent gap of "why is nothing happening".  The "may fetch" hint
+        ' distinguishes this from "loading a known-cached PDB" without lying
+        ' — we genuinely don't know until symsrv returns.
+        AppUtils.DebugLog("Symbols", $"Prewarm {IO.Path.GetFileName(imagePath)}: loading PDB (may fetch)…", debugAction)
         ' Track wait-in-queue separately from actual DbgHelp work — otherwise
         ' a fast module that just got stuck behind a slow one looks slow too.
         Dim swTotal = Stopwatch.StartNew()
