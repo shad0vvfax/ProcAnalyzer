@@ -123,7 +123,7 @@ Public Class DebuggerForm
     Private Sub InitForm()
         Me.Text = $"Debugger — PID {_pid}"
         Me.Size = New Drawing.Size(1100, 720)
-        Me.MinimumSize = New Drawing.Size(720, 400)
+        Me.MinimumSize = New Drawing.Size(920, 400)
         Me.StartPosition = FormStartPosition.CenterScreen
         Me.AutoScaleMode = AutoScaleMode.Dpi
         Me.AutoScaleDimensions = New Drawing.SizeF(96.0!, 96.0!)
