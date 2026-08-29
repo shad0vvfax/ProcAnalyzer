@@ -284,6 +284,12 @@ Public Class BrowserHijackScanForm
                 _dgv.Rows(idx).DefaultCellStyle.ForeColor = Color.White
             End If
         Next
+
+        ' WinForms auto-selects the first row as it's added, so SelectionChanged
+        ' already fired ONCE — but that was before the loop above set the row's
+        ' .Tag. The handler read Nothing and blanked the detail panes. Kick it
+        ' once now that every row has its Tag populated.
+        Dgv_SelectionChanged(_dgv, EventArgs.Empty)
     End Sub
 
     Private Function ColorForSeverity(sev As BrowserHijackScanner.Severity) As Color

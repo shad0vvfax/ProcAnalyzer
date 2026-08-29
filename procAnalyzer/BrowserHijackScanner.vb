@@ -102,6 +102,21 @@ Public Module BrowserHijackScanner
         SafeRun(r, "appinit-ifeo", Sub() CheckAppInitAndIfeo(r, log))
         SafeRun(r, "root-certificates", Sub() CheckRootCertificates(r, log))
 
+        ' New checks (added in the second wave, once dependency-free surfaces
+        ' were covered).
+        SafeRun(r, "scheduled-tasks", Sub() CheckScheduledTasks(r, log))
+        SafeRun(r, "url-handlers", Sub() CheckUrlAndFileHandlers(r, log))
+        SafeRun(r, "native-messaging-hosts", Sub() CheckNativeMessagingHosts(r, log))
+        SafeRun(r, "master-preferences", Sub() CheckChromiumMasterPreferences(r, log))
+        SafeRun(r, "external-extensions", Sub() CheckExternalExtensionsFiles(r, log))
+        SafeRun(r, "firefox-distribution", Sub() CheckFirefoxDistribution(r, log))
+        SafeRun(r, "ie-zonemap", Sub() CheckIeZoneMap(r, log))
+        SafeRun(r, "bookmarks-js", Sub() CheckBookmarksJavaScript(r, log))
+        SafeRun(r, "chromium-pwas", Sub() CheckChromiumPwas(r, log))
+        ' SQLite-backed:
+        SafeRun(r, "firefox-permissions-db", Sub() CheckFirefoxPermissionsDb(r, log))
+        SafeRun(r, "chromium-search-engines", Sub() CheckChromiumSearchEngines(r, log))
+
         EmitScanSummary(r)
 
         r.CompletedUtc = DateTime.UtcNow
@@ -129,6 +144,17 @@ Public Module BrowserHijackScanner
         sb.AppendLine($"  Root certificates seen:        {GetCount(r, "rootCertsUnique")} unique  ({GetCount(r, "rootCertsRaw")} raw entries across stores)")
         sb.AppendLine($"  Root certs on allowlist:       {GetCount(r, "rootCertsRecognised")}")
         sb.AppendLine($"  AppInit_DLLs / IFEO probes:    {GetCount(r, "appInitIfeoProbes")}")
+        sb.AppendLine($"  Scheduled tasks scanned:       {GetCount(r, "schTasks")}")
+        sb.AppendLine($"  URL / file handlers checked:   {GetCount(r, "urlHandlers")}")
+        sb.AppendLine($"  Native messaging hosts:        {GetCount(r, "nmHosts")}")
+        sb.AppendLine($"  master_preferences files:      {GetCount(r, "masterPrefsFiles")}")
+        sb.AppendLine($"  External Extensions files:     {GetCount(r, "extExtFiles")}")
+        sb.AppendLine($"  Firefox distribution files:    {GetCount(r, "ffDistFiles")}")
+        sb.AppendLine($"  IE Zone Map domains:           {GetCount(r, "zoneMapDomains")}")
+        sb.AppendLine($"  Chromium bookmarks scanned:    {GetCount(r, "bookmarksNodes")}")
+        sb.AppendLine($"  Chromium PWA folders:          {GetCount(r, "pwaFolders")}")
+        sb.AppendLine($"  Firefox permissions.sqlite:    {GetCount(r, "ffPermDbs")} DB(s), {GetCount(r, "ffPermRows")} row(s)")
+        sb.AppendLine($"  Chromium search engines seen:  {GetCount(r, "searchEngines")} across {GetCount(r, "webDataDbs")} Web Data DB(s)")
         sb.AppendLine()
         sb.AppendLine($"Managed device: {r.IsManagedDevice}  {r.ManagedReason}")
         If r.Errors.Count > 0 Then
@@ -1298,8 +1324,17 @@ Public Module BrowserHijackScanner
         ' CurrentUser\Root (CU inherits system trust). Dedup by thumbprint so
         ' we don't report each cert twice.
         Dim seen As New Dictionary(Of String, CertObservation)(StringComparer.OrdinalIgnoreCase)
+        ' Root: the classic trust anchor set.
         CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.Root)
         CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.Root)
+        ' CA: intermediate CAs — a rogue intermediate that chains to nothing
+        ' is still a valid MITM path when the endpoint pins to the intermediate.
+        CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.CertificateAuthority)
+        CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.CertificateAuthority)
+        ' AuthRoot: pending / third-party roots not fully trusted by default,
+        ' but that state can be flipped by policy.
+        CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.AuthRoot)
+        CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.AuthRoot)
         r.Bump("rootCertsUnique", seen.Count)
 
         Dim unfamiliar As New List(Of CertObservation)
@@ -1528,5 +1563,762 @@ Public Module BrowserHijackScanner
         reason = ""
         Return False
     End Function
+
+    ' =========================================================================
+    ' 11. Scheduled tasks
+    ' =========================================================================
+    ' Windows stores scheduled-task definitions as XML under %WINDIR%\System32\
+    ' Tasks (mirroring the visible tree in Task Scheduler). Walk the tree,
+    ' parse each XML's Actions/Exec/Command, and flag any whose command
+    ' resolves to a browser exe plus URL / hijack switch.
+
+    Private Sub CheckScheduledTasks(r As ScanResult, log As Action(Of String))
+        Dim exes = AllBrowserExeNames()
+        Dim taskRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                                    "System32", "Tasks")
+        If Not Directory.Exists(taskRoot) Then Return
+
+        Dim files As IEnumerable(Of String)
+        Try
+            files = Directory.EnumerateFiles(taskRoot, "*", SearchOption.AllDirectories)
+        Catch ex As Exception
+            r.Errors.Add($"schtasks enum: {ex.Message}")
+            Return
+        End Try
+
+        For Each taskFile In files
+            r.Bump("schTasks")
+            Try
+                ' Task XML files have no extension. Read the first bytes to
+                ' check they're actually XML before parsing.
+                Dim text As String
+                Try
+                    text = File.ReadAllText(taskFile)
+                Catch
+                    Continue For
+                End Try
+                If Not text.TrimStart().StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) Then Continue For
+
+                Dim doc As System.Xml.Linq.XDocument
+                Try
+                    doc = System.Xml.Linq.XDocument.Parse(text)
+                Catch
+                    Continue For
+                End Try
+
+                ' Task XML uses the "http://schemas.microsoft.com/windows/2004/02/mit/task" namespace.
+                Dim ns As System.Xml.Linq.XNamespace = doc.Root.GetDefaultNamespace()
+                For Each execEl In doc.Descendants(ns + "Exec")
+                    Dim cmd = If(execEl.Element(ns + "Command")?.Value, "").Trim(""""c, " "c)
+                    Dim args = If(execEl.Element(ns + "Arguments")?.Value, "").Trim()
+                    If String.IsNullOrEmpty(cmd) Then Continue For
+                    Dim exe = Path.GetFileName(cmd).Trim()
+                    If Not exes.Contains(exe) Then Continue For
+                    If String.IsNullOrWhiteSpace(args) Then Continue For
+
+                    Dim hasUrl = _urlLike.IsMatch(args)
+                    Dim flag = _suspiciousAutorunFlags.FirstOrDefault(
+                        Function(f) args.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0)
+                    If Not hasUrl AndAlso flag Is Nothing Then Continue For
+
+                    Dim taskName = taskFile.Substring(taskRoot.Length).TrimStart("\"c)
+                    r.Findings.Add(New Finding With {
+                        .Category = "SchTask",
+                        .Title = $"Scheduled task launches {exe} with {If(hasUrl, "a URL", flag)}",
+                        .Severity = Severity.High,
+                        .Location = taskFile,
+                        .Detail = $"Task: {taskName}" & vbCrLf &
+                                  $"Command: {cmd}" & vbCrLf &
+                                  $"Arguments: {args}",
+                        .Remediation = "Open Task Scheduler, find this task, and delete or disable it. " &
+                                       "A recurring browser launch with URL/hijack switches is classic adware persistence."
+                    })
+                Next
+            Catch ex As Exception
+                r.Errors.Add($"schtask {taskFile}: {ex.Message}")
+            End Try
+        Next
+    End Sub
+
+    ' =========================================================================
+    ' 12. URL protocol & file-association handlers
+    ' =========================================================================
+    ' HKCR\<proto>\shell\open\command → what program handles opening http://,
+    ' https://, .html, etc. Malware redirects these to intercept every "open
+    ' in browser" or double-clicked link. Also check the UserChoice per-user
+    ' association — Windows honours HKCU\Software\Microsoft\Windows\Shell\
+    ' Associations\UrlAssociations before HKCR.
+
+    Private ReadOnly _handlerKeys As String() = {
+        "http\shell\open\command", "https\shell\open\command",
+        "ChromeHTML\shell\open\command", "MSEdgeHTM\shell\open\command",
+        "MSEdgeMHT\shell\open\command", "FirefoxURL\shell\open\command",
+        "FirefoxHTML\shell\open\command", "BraveHTML\shell\open\command",
+        "OperaStable\shell\open\command", "VivaldiHTM\shell\open\command",
+        "htmlfile\shell\open\command"
+    }
+
+    Private Sub CheckUrlAndFileHandlers(r As ScanResult, log As Action(Of String))
+        Dim exes = AllBrowserExeNames()
+
+        For Each hkcrRel In _handlerKeys
+            r.Bump("urlHandlers")
+            Try
+                Using k = Registry.ClassesRoot.OpenSubKey(hkcrRel)
+                    If k Is Nothing Then Continue For
+                    Dim cmd = CStr(k.GetValue("", ""))
+                    If String.IsNullOrWhiteSpace(cmd) Then Continue For
+                    InspectHandlerCommand(r, exes, $"HKCR\{hkcrRel}", cmd)
+                End Using
+            Catch ex As Exception
+                r.Errors.Add($"handler {hkcrRel}: {ex.Message}")
+            End Try
+        Next
+
+        ' Per-user UserChoice — stores a ProgID that resolves back through
+        ' HKCR. Windows adds a hash to make hand-editing hard; malware just
+        ' overwrites it and lets Windows silently fall back.
+        Dim assoc As String() = {
+            "Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+            "Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.html\UserChoice",
+            "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.htm\UserChoice"
+        }
+        For Each rel In assoc
+            r.Bump("urlHandlers")
+            Try
+                Using k = Registry.CurrentUser.OpenSubKey(rel)
+                    If k Is Nothing Then Continue For
+                    Dim progId = CStr(k.GetValue("ProgId", ""))
+                    If String.IsNullOrWhiteSpace(progId) Then Continue For
+                    ' Resolve the ProgID to its command line via HKCR.
+                    Using k2 = Registry.ClassesRoot.OpenSubKey($"{progId}\shell\open\command")
+                        Dim cmd = If(k2 Is Nothing, "(no HKCR mapping)", CStr(k2.GetValue("", "")))
+                        InspectHandlerCommand(r, exes, $"HKCU\{rel} (ProgId={progId})", cmd)
+                    End Using
+                End Using
+            Catch ex As Exception
+                r.Errors.Add($"userchoice {rel}: {ex.Message}")
+            End Try
+        Next
+    End Sub
+
+    Private Sub InspectHandlerCommand(r As ScanResult, exes As HashSet(Of String),
+                                       source As String, cmd As String)
+        Dim exePart As String = cmd
+        If cmd.StartsWith("""") Then
+            Dim endQ = cmd.IndexOf(""""c, 1)
+            If endQ > 0 Then exePart = cmd.Substring(1, endQ - 1)
+        Else
+            Dim sp = cmd.IndexOf(" "c)
+            If sp > 0 Then exePart = cmd.Substring(0, sp)
+        End If
+
+        Dim exe = Path.GetFileName(exePart).Trim()
+        If exes.Contains(exe) Then Return    ' Genuine browser exe — expected.
+
+        ' Anything else handling http:// or .html is a hijack. Common OS-shipped
+        ' handlers that aren't browsers per se ("htmlfile" mapping to a browser
+        ' via a rundll etc.) are exceedingly rare in practice; err on the side
+        ' of surfacing.
+        r.Findings.Add(New Finding With {
+            .Category = "Handler",
+            .Title = $"URL / file handler doesn't point at a real browser",
+            .Severity = Severity.Critical,
+            .Location = source,
+            .Detail = $"Command: {cmd}",
+            .Remediation = "This registry key decides what runs when you click a web link or open an .html file. " &
+                           "If it isn't a real browser exe, everything you 'open in browser' is being intercepted. " &
+                           "Open Windows Settings → Default apps and reset your web-browser default."
+        })
+    End Sub
+
+    ' =========================================================================
+    ' 13. Native messaging hosts
+    ' =========================================================================
+    ' A Native Messaging Host is a local exe that browser extensions can
+    ' spawn and pipe messages to — the escape hatch out of the sandbox. If
+    ' malware registers one, ANY extension the user later installs whose
+    ' allowed_origins list matches can drive arbitrary code execution.
+
+    Private ReadOnly _nmhRoots As (browser As String, subKey As String)() = {
+        ("Chrome", "Software\Google\Chrome\NativeMessagingHosts"),
+        ("Edge", "Software\Microsoft\Edge\NativeMessagingHosts"),
+        ("Brave", "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts"),
+        ("Firefox", "Software\Mozilla\NativeMessagingHosts")
+    }
+
+    Private ReadOnly _knownNmhIds As String() = {
+        "com.google.chrome.", "com.microsoft.edge.", "com.microsoft.autoupdate2",
+        "com.google.native_messaging.updater",
+        "com.1password.1password", "com.dashlane.dashlaneApp",
+        "com.bitwarden.desktop", "com.lastpass.lasspass",
+        "com.enpass.native", "com.keepassxc.keepassxc_browser",
+        "com.roboform.rf-browser-connector", "com.roboform.rfnativemessaging",
+        "com.avast.avastbrowserextension", "com.malwarebytes.native.messaging.browser",
+        "org.jdownloader.myjdownloader.chromeextension",
+        "com.honey.honey-messaging-host", "org.videolan.vlc",
+        "org.tampermonkey.native_messaging",
+        "com.tresorit.tresorit_messaging_host"
+    }
+
+    Private Sub CheckNativeMessagingHosts(r As ScanResult, log As Action(Of String))
+        For Each hive In {RegistryHive.LocalMachine, RegistryHive.CurrentUser}
+            For Each view In {RegistryView.Registry64, RegistryView.Registry32}
+                Dim base = RegistryKey.OpenBaseKey(hive, view)
+                For Each nm In _nmhRoots
+                    Try
+                        Using k = base.OpenSubKey(nm.subKey)
+                            If k Is Nothing Then Continue For
+                            For Each hostName In k.GetSubKeyNames()
+                                r.Bump("nmHosts")
+                                Using sk = k.OpenSubKey(hostName)
+                                    Dim manifestPath = If(sk Is Nothing, "", CStr(sk.GetValue("", "")))
+                                    InspectNativeMessagingHost(r, nm.browser, hive, view,
+                                                                nm.subKey, hostName, manifestPath)
+                                End Using
+                            Next
+                        End Using
+                    Catch ex As Exception
+                        r.Errors.Add($"NMH {hive}\{nm.subKey}: {ex.Message}")
+                    End Try
+                Next
+            Next
+        Next
+    End Sub
+
+    Private Sub InspectNativeMessagingHost(r As ScanResult, browser As String,
+                                            hive As RegistryHive, view As RegistryView,
+                                            subKey As String, hostName As String,
+                                            manifestPath As String)
+        Dim isKnown = _knownNmhIds.Any(Function(k) hostName.StartsWith(k, StringComparison.OrdinalIgnoreCase))
+        Dim location = $"{HiveLabel(hive)}\{subKey}\{hostName} ({RegistryViewLabel(view)})"
+
+        ' Try to peek at the manifest — it names the actual exe path and the
+        ' extension IDs allowed to connect. If we can't read it, that alone
+        ' is suspicious.
+        Dim exePath As String = "(unreadable manifest)"
+        Dim allowed As String = ""
+        If Not String.IsNullOrWhiteSpace(manifestPath) AndAlso File.Exists(manifestPath) Then
+            Try
+                Using doc = JsonDocument.Parse(File.ReadAllText(manifestPath))
+                    exePath = If(TryGetString(doc.RootElement, "path"), "(no path)")
+                    Dim origins = TryGetStringArray(doc.RootElement, "allowed_origins")
+                    If origins Is Nothing Then origins = TryGetStringArray(doc.RootElement, "allowed_extensions")
+                    allowed = If(origins Is Nothing, "(none listed)", String.Join(", ", origins))
+                End Using
+            Catch
+            End Try
+        End If
+
+        Dim sev As Severity
+        Dim reason As String
+        If isKnown Then
+            ' Even known-good NMHs are worth noting at Info so an analyst can
+            ' see the whole picture.
+            sev = Severity.Info
+            reason = "Recognised (password manager / vendor tool / browser vendor)."
+        Else
+            sev = Severity.High
+            reason = "Unrecognised native messaging host — extensions can spawn this exe outside the sandbox."
+        End If
+
+        r.Findings.Add(New Finding With {
+            .Category = "NativeHost",
+            .Title = $"{browser} native messaging host: {hostName}",
+            .Severity = sev,
+            .Location = location,
+            .Detail = $"Manifest: {manifestPath}" & vbCrLf &
+                      $"Target exe: {exePath}" & vbCrLf &
+                      $"Allowed origins/extensions: {allowed}" & vbCrLf &
+                      $"Assessment: {reason}",
+            .Remediation = "Native messaging hosts let extensions run local programs outside the sandbox. " &
+                           "If you don't recognise the host id or the target exe, delete the registry key and the referenced manifest / exe."
+        })
+    End Sub
+
+    ' =========================================================================
+    ' 14. Chromium master_preferences / initial_preferences
+    ' =========================================================================
+    ' Sits next to the browser exe. Any settings here become the DEFAULT for
+    ' every new profile the browser creates. Hijack persistence for anyone
+    ' who ever adds a new Chrome profile.
+
+    Private ReadOnly _chromiumInstallGlobs As String() = {
+        "%ProgramFiles%\Google\Chrome\Application",
+        "%ProgramFiles(x86)%\Google\Chrome\Application",
+        "%ProgramFiles%\Microsoft\Edge\Application",
+        "%ProgramFiles(x86)%\Microsoft\Edge\Application",
+        "%ProgramFiles%\BraveSoftware\Brave-Browser\Application",
+        "%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application",
+        "%ProgramFiles%\Vivaldi\Application",
+        "%ProgramFiles(x86)%\Vivaldi\Application"
+    }
+
+    Private Sub CheckChromiumMasterPreferences(r As ScanResult, log As Action(Of String))
+        For Each glob In _chromiumInstallGlobs
+            Dim dir = Environment.ExpandEnvironmentVariables(glob)
+            If Not Directory.Exists(dir) Then Continue For
+            For Each name In {"master_preferences", "initial_preferences"}
+                Dim prefsPath = Path.Combine(dir, name)
+                If Not File.Exists(prefsPath) Then Continue For
+                r.Bump("masterPrefsFiles")
+                Try
+                    Using doc = JsonDocument.Parse(File.ReadAllText(prefsPath))
+                        InspectMasterPrefs(r, prefsPath, doc.RootElement)
+                    End Using
+                Catch ex As Exception
+                    r.Errors.Add($"master_prefs {prefsPath}: {ex.Message}")
+                End Try
+            Next
+        Next
+    End Sub
+
+    Private Sub InspectMasterPrefs(r As ScanResult, path As String, root As JsonElement)
+        Dim homepage = TryGetString(root, "homepage")
+        If Not String.IsNullOrEmpty(homepage) AndAlso Not IsCommonHomepage(homepage) Then
+            r.Findings.Add(New Finding With {
+                .Category = "MasterPrefs",
+                .Title = "Chromium master_preferences sets a non-standard homepage for all new profiles",
+                .Severity = Severity.High, .Location = path,
+                .Detail = $"homepage = {homepage}",
+                .Remediation = $"Edit or delete {path}. Every new profile created in this browser would otherwise inherit this homepage."
+            })
+        End If
+        Dim startupUrls = TryGetStringArray(root, "session", "startup_urls")
+        If startupUrls IsNot Nothing AndAlso startupUrls.Count > 0 Then
+            r.Findings.Add(New Finding With {
+                .Category = "MasterPrefs",
+                .Title = "Chromium master_preferences opens URLs on startup for all new profiles",
+                .Severity = Severity.High, .Location = path,
+                .Detail = "session.startup_urls: " & String.Join(vbCrLf, startupUrls),
+                .Remediation = $"Edit or delete {path}."
+            })
+        End If
+        Dim dspUrl = TryGetString(root, "default_search_provider", "search_url")
+        If Not String.IsNullOrEmpty(dspUrl) AndAlso Not IsKnownSearchEngineUrl(dspUrl) Then
+            r.Findings.Add(New Finding With {
+                .Category = "MasterPrefs",
+                .Title = "Chromium master_preferences sets an unknown default search engine",
+                .Severity = Severity.High, .Location = path,
+                .Detail = $"default_search_provider.search_url = {dspUrl}",
+                .Remediation = $"Edit or delete {path}."
+            })
+        End If
+    End Sub
+
+    ' =========================================================================
+    ' 15. File-based external extensions
+    ' =========================================================================
+    ' Parallel to the registry sideload surface. Chromium reads .json manifests
+    ' from External Extensions directories at startup and installs whatever
+    ' they reference — no user prompt.
+
+    Private Sub CheckExternalExtensionsFiles(r As ScanResult, log As Action(Of String))
+        Dim dirs As New List(Of String)
+        For Each br In EnumerateBrowsers().Where(Function(b) b.Family = "Chromium")
+            dirs.Add(Path.Combine(br.UserDataRoot, "External Extensions"))
+        Next
+        For Each glob In _chromiumInstallGlobs
+            Dim dir = Environment.ExpandEnvironmentVariables(glob)
+            If Not Directory.Exists(dir) Then Continue For
+            ' Version-named subfolders each carry an "External Extensions" dir
+            ' at their level.
+            Try
+                For Each verDir In Directory.EnumerateDirectories(dir)
+                    dirs.Add(Path.Combine(verDir, "External Extensions"))
+                Next
+                dirs.Add(Path.Combine(dir, "External Extensions"))
+            Catch
+            End Try
+        Next
+
+        For Each d In dirs.Distinct()
+            If Not Directory.Exists(d) Then Continue For
+            For Each f In Directory.EnumerateFiles(d, "*.json")
+                r.Bump("extExtFiles")
+                Dim extId = Path.GetFileNameWithoutExtension(f)
+                r.Findings.Add(New Finding With {
+                    .Category = "Extension",
+                    .Title = $"File-based external extension registered: {extId}",
+                    .Severity = Severity.High,
+                    .Location = f,
+                    .Detail = $"Extension ID: {extId}" & vbCrLf &
+                              SafeReadFirst(f, 4096),
+                    .Remediation = "Delete this JSON file. Chromium reads External Extensions folders " &
+                                   "on startup and installs whatever they reference without a user prompt."
+                })
+            Next
+        Next
+    End Sub
+
+    Private Function SafeReadFirst(filePath As String, maxBytes As Integer) As String
+        Try
+            Using fs As New FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read)
+                Dim want = Math.Min(CInt(fs.Length), maxBytes)
+                Dim buf(want - 1) As Byte
+                Dim read As Integer = 0
+                While read < want
+                    Dim n = fs.Read(buf, read, want - read)
+                    If n <= 0 Then Exit While
+                    read += n
+                End While
+                Return "Contents (truncated): " & System.Text.Encoding.UTF8.GetString(buf, 0, read)
+            End Using
+        Catch ex As Exception
+            Return $"(read failed: {ex.Message})"
+        End Try
+    End Function
+
+    ' =========================================================================
+    ' 16. Firefox distribution / autoconfig
+    ' =========================================================================
+
+    Private Sub CheckFirefoxDistribution(r As ScanResult, log As Action(Of String))
+        Dim installDirs As New List(Of String) From {
+            Environment.ExpandEnvironmentVariables("%ProgramFiles%\Mozilla Firefox"),
+            Environment.ExpandEnvironmentVariables("%ProgramFiles(x86)%\Mozilla Firefox")
+        }
+
+        For Each install In installDirs.Where(Function(p) Directory.Exists(p))
+            Dim policies = Path.Combine(install, "distribution", "policies.json")
+            If File.Exists(policies) Then
+                r.Bump("ffDistFiles")
+                Try
+                    Using doc = JsonDocument.Parse(File.ReadAllText(policies))
+                        InspectFirefoxPolicies(r, policies, doc.RootElement)
+                    End Using
+                Catch ex As Exception
+                    r.Errors.Add($"ff policies.json: {ex.Message}")
+                End Try
+            End If
+
+            ' Firefox autoconfig: mozilla.cfg + defaults\pref\autoconfig.js
+            Dim mcfg = Path.Combine(install, "mozilla.cfg")
+            If File.Exists(mcfg) Then
+                r.Bump("ffDistFiles")
+                r.Findings.Add(New Finding With {
+                    .Category = "FirefoxAutoConfig",
+                    .Title = "Firefox mozilla.cfg autoconfig present",
+                    .Severity = Severity.Medium, .Location = mcfg,
+                    .Detail = SafeReadFirst(mcfg, 8192),
+                    .Remediation = "mozilla.cfg is an enterprise-style config that runs at every browser start and " &
+                                   "can lockPref() any about:config value. If you're not in an enterprise, review or delete it."
+                })
+            End If
+        Next
+    End Sub
+
+    Private Sub InspectFirefoxPolicies(r As ScanResult, path As String, root As JsonElement)
+        Dim sev As Severity = If(r.IsManagedDevice, Severity.Info, Severity.High)
+        Dim policies As JsonElement
+        If Not TryDescend(root, policies, "policies") Then Return
+
+        For Each p In policies.EnumerateObject()
+            Dim flagged = {"Homepage", "OverrideFirstRunPage", "OverridePostUpdatePage",
+                           "SearchEngines", "ExtensionSettings", "InstallAddonsPermission",
+                           "Extensions", "NewTabPage", "Proxy"}
+            If Not flagged.Contains(p.Name, StringComparer.OrdinalIgnoreCase) Then Continue For
+            r.Findings.Add(New Finding With {
+                .Category = "Policy",
+                .Title = $"Firefox distribution policy overrides '{p.Name}'",
+                .Severity = sev, .Location = path,
+                .Detail = $"{p.Name}: {p.Value.ToString()}" &
+                          If(r.IsManagedDevice, "  (device is managed — may be legitimate)", ""),
+                .Remediation = "distribution\policies.json is applied every start with no UI. " &
+                               "If this machine isn't managed, delete the file."
+            })
+        Next
+    End Sub
+
+    ' =========================================================================
+    ' 17. IE / WinINET Zone Map
+    ' =========================================================================
+    ' HKCU\...\Internet Settings\ZoneMap\Domains\<domain>[\<subdomain>] with a
+    ' value like http = 2 (dword) puts the domain into the Trusted Sites zone,
+    ' which bypasses several security prompts. Very old but still a common
+    ' adware surface.
+
+    Private Sub CheckIeZoneMap(r As ScanResult, log As Action(Of String))
+        For Each hive In {RegistryHive.LocalMachine, RegistryHive.CurrentUser}
+            Try
+                Using base = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64),
+                      dm = base.OpenSubKey("Software\Microsoft\Windows\CurrentVersion\Internet Settings\ZoneMap\Domains")
+                    If dm Is Nothing Then Continue For
+                    For Each domain In dm.GetSubKeyNames()
+                        r.Bump("zoneMapDomains")
+                        Using dk = dm.OpenSubKey(domain)
+                            InspectZoneMapDomain(r, hive, domain, "", dk)
+                            For Each sub_ In dk.GetSubKeyNames()
+                                Using sk = dk.OpenSubKey(sub_)
+                                    InspectZoneMapDomain(r, hive, domain, sub_, sk)
+                                End Using
+                            Next
+                        End Using
+                    Next
+                End Using
+            Catch ex As Exception
+                r.Errors.Add($"zonemap {hive}: {ex.Message}")
+            End Try
+        Next
+    End Sub
+
+    Private Sub InspectZoneMapDomain(r As ScanResult, hive As RegistryHive,
+                                      domain As String, subdomain As String, k As RegistryKey)
+        If k Is Nothing Then Return
+        Dim zoneEntries As New List(Of String)
+        For Each vn In k.GetValueNames()
+            Dim v As Integer = Convert.ToInt32(k.GetValue(vn, 0))
+            zoneEntries.Add($"{vn}={ZoneLabel(v)}")
+        Next
+        If zoneEntries.Count = 0 Then Return
+        Dim host = If(subdomain = "", domain, $"{subdomain}.{domain}")
+        Dim maxZone = k.GetValueNames().Select(Function(vn) Convert.ToInt32(k.GetValue(vn, 4))).DefaultIfEmpty(4).Max()
+        ' Zone 2 = Trusted, Zone 4 = Restricted. Trusted for an unknown domain
+        ' is the hijack; Restricted is defensive and safe to ignore.
+        If maxZone <> 2 Then Return
+        r.Findings.Add(New Finding With {
+            .Category = "ZoneMap",
+            .Title = $"Domain in IE Trusted Sites zone: {host}",
+            .Severity = Severity.High,
+            .Location = $"{HiveLabel(hive)}\...\ZoneMap\Domains\{domain}" &
+                        If(String.IsNullOrEmpty(subdomain), "", $"\{subdomain}"),
+            .Detail = String.Join(", ", zoneEntries),
+            .Remediation = "Trusted-zone domains bypass IE / Edge (legacy mode) / Office security prompts. " &
+                           "Open Internet Options → Security → Trusted Sites → Sites, and remove this entry."
+        })
+    End Sub
+
+    Private Function ZoneLabel(v As Integer) As String
+        Select Case v
+            Case 0 : Return "MyComputer(0)"
+            Case 1 : Return "Intranet(1)"
+            Case 2 : Return "Trusted(2)"
+            Case 3 : Return "Internet(3)"
+            Case 4 : Return "Restricted(4)"
+            Case Else : Return $"Unknown({v})"
+        End Select
+    End Function
+
+    ' =========================================================================
+    ' 18. Bookmarks with javascript: URLs
+    ' =========================================================================
+
+    Private Sub CheckBookmarksJavaScript(r As ScanResult, log As Action(Of String))
+        For Each br In EnumerateBrowsers().Where(Function(b) b.Family = "Chromium")
+            Dim profiles As New List(Of String)
+            If File.Exists(Path.Combine(br.UserDataRoot, "Bookmarks")) Then
+                profiles.Add(br.UserDataRoot)
+            Else
+                For Each d In Directory.EnumerateDirectories(br.UserDataRoot)
+                    If File.Exists(Path.Combine(d, "Bookmarks")) Then profiles.Add(d)
+                Next
+            End If
+            For Each pdir In profiles
+                Dim bk = Path.Combine(pdir, "Bookmarks")
+                Try
+                    Using doc = JsonDocument.Parse(File.ReadAllText(bk))
+                        WalkBookmarks(r, br.DisplayName, bk, doc.RootElement)
+                    End Using
+                Catch ex As Exception
+                    r.Errors.Add($"bookmarks {bk}: {ex.Message}")
+                End Try
+            Next
+        Next
+    End Sub
+
+    Private Sub WalkBookmarks(r As ScanResult, browser As String, path As String, node As JsonElement)
+        r.Bump("bookmarksNodes")
+        If node.ValueKind = JsonValueKind.Object Then
+            Dim urlEl As JsonElement, url As String = ""
+            If node.TryGetProperty("url", urlEl) AndAlso urlEl.ValueKind = JsonValueKind.String Then
+                url = urlEl.GetString()
+            End If
+            If Not String.IsNullOrEmpty(url) AndAlso
+               url.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase) Then
+                Dim name = "(unnamed)"
+                Dim nameEl As JsonElement
+                If node.TryGetProperty("name", nameEl) AndAlso nameEl.ValueKind = JsonValueKind.String Then
+                    name = nameEl.GetString()
+                End If
+                r.Findings.Add(New Finding With {
+                    .Category = "Bookmark",
+                    .Title = $"{browser} bookmark contains a javascript: URL",
+                    .Severity = Severity.High, .Location = path,
+                    .Detail = $"Name: {name}" & vbCrLf & $"URL: {url}",
+                    .Remediation = "javascript: bookmarks run arbitrary code in the context of whichever site is open when you click them. " &
+                                   "Delete the bookmark unless you know exactly what it does."
+                })
+            End If
+            For Each prop In node.EnumerateObject()
+                WalkBookmarks(r, browser, path, prop.Value)
+            Next
+        ElseIf node.ValueKind = JsonValueKind.Array Then
+            For Each item In node.EnumerateArray()
+                WalkBookmarks(r, browser, path, item)
+            Next
+        End If
+    End Sub
+
+    ' =========================================================================
+    ' 19. Chromium PWAs / Web Applications
+    ' =========================================================================
+    ' A PWA installed by a hijack site gets its own Start-menu shortcut and a
+    ' chrome-less window that looks like a real desktop app. Enumerate the
+    ' Web Applications folder and note them.
+
+    Private Sub CheckChromiumPwas(r As ScanResult, log As Action(Of String))
+        For Each br In EnumerateBrowsers().Where(Function(b) b.Family = "Chromium")
+            Dim profiles As New List(Of String)
+            For Each d In Directory.EnumerateDirectories(br.UserDataRoot)
+                Dim wa = Path.Combine(d, "Web Applications")
+                If Directory.Exists(wa) Then profiles.Add(wa)
+            Next
+
+            For Each waRoot In profiles
+                Try
+                    For Each appDir In Directory.EnumerateDirectories(waRoot)
+                        r.Bump("pwaFolders")
+                        Dim appName = Path.GetFileName(appDir)
+                        ' PWA folder names are typically "_crx_<extension-id>" or an app id.
+                        Dim manifest = Path.Combine(appDir, "manifest.json")
+                        Dim detail = $"Folder: {appDir}" & vbCrLf
+                        If File.Exists(manifest) Then
+                            detail &= "Manifest: " & SafeReadFirst(manifest, 1024)
+                        End If
+                        r.Findings.Add(New Finding With {
+                            .Category = "PWA",
+                            .Title = $"{br.DisplayName} PWA installed: {appName}",
+                            .Severity = Severity.Info,
+                            .Location = appDir,
+                            .Detail = detail,
+                            .Remediation = "PWAs run in a chrome-less window that looks like a real desktop app. " &
+                                           $"If you don't recognise it, open {br.DisplayName} → chrome://apps → uninstall."
+                        })
+                    Next
+                Catch ex As Exception
+                    r.Errors.Add($"pwa {waRoot}: {ex.Message}")
+                End Try
+            Next
+        Next
+    End Sub
+
+    ' =========================================================================
+    ' 20. Firefox permissions.sqlite  (needs Microsoft.Data.Sqlite)
+    ' =========================================================================
+    ' The SQLite equivalent of the notification-permission check we already
+    ' do for Chromium. moz_perms table: origin, type, permission (1=allow).
+
+    Private Sub CheckFirefoxPermissionsDb(r As ScanResult, log As Action(Of String))
+        Dim ffRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                                  "Mozilla", "Firefox", "Profiles")
+        If Not Directory.Exists(ffRoot) Then Return
+
+        For Each pdir In Directory.EnumerateDirectories(ffRoot)
+            Dim db = Path.Combine(pdir, "permissions.sqlite")
+            If Not File.Exists(db) Then Continue For
+            r.Bump("ffPermDbs")
+
+            Try
+                Dim notifyAllow As New List(Of String)
+                Dim allPerms As Integer = 0
+                Using conn As New Microsoft.Data.Sqlite.SqliteConnection(
+                    $"Data Source={db};Mode=ReadOnly")
+                    conn.Open()
+                    Using cmd = conn.CreateCommand()
+                        cmd.CommandText = "SELECT origin, type, permission FROM moz_perms"
+                        Using rdr = cmd.ExecuteReader()
+                            While rdr.Read()
+                                allPerms += 1
+                                r.Bump("ffPermRows")
+                                Dim origin = rdr.GetString(0)
+                                Dim type = rdr.GetString(1)
+                                Dim perm = rdr.GetInt32(2)
+                                If String.Equals(type, "desktop-notification",
+                                                 StringComparison.OrdinalIgnoreCase) AndAlso
+                                   perm = 1 Then
+                                    notifyAllow.Add(origin)
+                                End If
+                            End While
+                        End Using
+                    End Using
+                End Using
+
+                If notifyAllow.Count > 0 Then
+                    Dim sev = If(notifyAllow.Count >= 15, Severity.High,
+                                 If(notifyAllow.Count >= 5, Severity.Medium, Severity.Low))
+                    r.Findings.Add(New Finding With {
+                        .Category = "Profile",
+                        .Title = $"Firefox: {notifyAllow.Count} site(s) may send push notifications",
+                        .Severity = sev, .Location = db,
+                        .Detail = String.Join(vbCrLf, notifyAllow),
+                        .Remediation = "Firefox → about:preferences#privacy → Notifications → Settings → " &
+                                       "Remove Website / Block any site you don't recognize."
+                    })
+                End If
+            Catch ex As Exception
+                r.Errors.Add($"permissions.sqlite {db}: {ex.Message}")
+            End Try
+        Next
+    End Sub
+
+    ' =========================================================================
+    ' 21. Chromium Web Data — search engines beyond the default
+    ' =========================================================================
+    ' The default search provider we already inspect via Preferences. But a
+    ' hijack can *add* extra keywords to the search-engine table that fire
+    ' on typo redirects. Web Data is SQLite; keywords table carries them all.
+
+    Private Sub CheckChromiumSearchEngines(r As ScanResult, log As Action(Of String))
+        For Each br In EnumerateBrowsers().Where(Function(b) b.Family = "Chromium")
+            Dim profiles As New List(Of String)
+            For Each d In Directory.EnumerateDirectories(br.UserDataRoot)
+                If File.Exists(Path.Combine(d, "Web Data")) Then profiles.Add(d)
+            Next
+            If File.Exists(Path.Combine(br.UserDataRoot, "Web Data")) Then
+                profiles.Add(br.UserDataRoot)
+            End If
+
+            For Each pdir In profiles
+                Dim db = Path.Combine(pdir, "Web Data")
+                r.Bump("webDataDbs")
+                Try
+                    Using conn As New Microsoft.Data.Sqlite.SqliteConnection(
+                        $"Data Source={db};Mode=ReadOnly")
+                        conn.Open()
+                        Using cmd = conn.CreateCommand()
+                            cmd.CommandText = "SELECT short_name, keyword, url FROM keywords"
+                            Using rdr = cmd.ExecuteReader()
+                                While rdr.Read()
+                                    r.Bump("searchEngines")
+                                    Dim shortName = If(rdr.IsDBNull(0), "", rdr.GetString(0))
+                                    Dim keyword = If(rdr.IsDBNull(1), "", rdr.GetString(1))
+                                    Dim url = If(rdr.IsDBNull(2), "", rdr.GetString(2))
+                                    If IsKnownSearchEngineUrl(url) Then Continue While
+                                    ' Prepopulated engines that are shipped
+                                    ' with the browser are usually harmless
+                                    ' even if unfamiliar; only flag ones added
+                                    ' by the user or an installer.
+                                    r.Findings.Add(New Finding With {
+                                        .Category = "SearchEngine",
+                                        .Title = $"{br.DisplayName}: unfamiliar search engine registered",
+                                        .Severity = Severity.Medium,
+                                        .Location = $"{db}  (keywords)",
+                                        .Detail = $"Name: {shortName}" & vbCrLf &
+                                                  $"Keyword: {keyword}" & vbCrLf &
+                                                  $"URL: {url}",
+                                        .Remediation = $"{br.DisplayName} → Settings → Search engine → Manage search engines and site search. " &
+                                                       "Delete unfamiliar entries."
+                                    })
+                                End While
+                            End Using
+                        End Using
+                    End Using
+                Catch ex As Exception
+                    r.Errors.Add($"Web Data {db}: {ex.Message}")
+                End Try
+            Next
+        Next
+    End Sub
 
 End Module

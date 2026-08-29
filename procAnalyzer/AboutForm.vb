@@ -41,6 +41,101 @@ Public Class AboutForm
 "OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR" & vbCrLf &
 "PERFORMANCE OF THIS SOFTWARE."
 
+    ' Apache-2.0 — reproduced in full for SQLitePCLRaw (Microsoft.Data.Sqlite's
+    ' native binding layer). The Apache license is long; kept verbatim to
+    ' satisfy the license's "include a copy" requirement without linking out.
+    Private Const Apache2LicenseText As String =
+"                                 Apache License" & vbCrLf &
+"                           Version 2.0, January 2004" & vbCrLf &
+"                        http://www.apache.org/licenses/" & vbCrLf & vbCrLf &
+"TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" & vbCrLf & vbCrLf &
+"1. Definitions." & vbCrLf & vbCrLf &
+"   ""License"" shall mean the terms and conditions for use, reproduction, and" & vbCrLf &
+"   distribution as defined by Sections 1 through 9 of this document." & vbCrLf & vbCrLf &
+"   ""Licensor"" shall mean the copyright owner or entity authorized by the" & vbCrLf &
+"   copyright owner that is granting the License." & vbCrLf & vbCrLf &
+"   ""Legal Entity"" shall mean the union of the acting entity and all other" & vbCrLf &
+"   entities that control, are controlled by, or are under common control" & vbCrLf &
+"   with that entity." & vbCrLf & vbCrLf &
+"   ""You"" (or ""Your"") shall mean an individual or Legal Entity exercising" & vbCrLf &
+"   permissions granted by this License." & vbCrLf & vbCrLf &
+"   ""Source"" form shall mean the preferred form for making modifications," & vbCrLf &
+"   including but not limited to software source code, documentation source," & vbCrLf &
+"   and configuration files." & vbCrLf & vbCrLf &
+"   ""Object"" form shall mean any form resulting from mechanical transformation" & vbCrLf &
+"   or translation of a Source form, including but not limited to compiled" & vbCrLf &
+"   object code, generated documentation, and conversions to other media types." & vbCrLf & vbCrLf &
+"   ""Work"" shall mean the work of authorship, whether in Source or Object" & vbCrLf &
+"   form, made available under the License, as indicated by a copyright notice" & vbCrLf &
+"   that is included in or attached to the work." & vbCrLf & vbCrLf &
+"   ""Derivative Works"" shall mean any work that is based on (or derived from)" & vbCrLf &
+"   the Work and for which the editorial revisions, annotations, elaborations," & vbCrLf &
+"   or other modifications represent, as a whole, an original work of authorship." & vbCrLf &
+"   For the purposes of this License, Derivative Works shall not include works" & vbCrLf &
+"   that remain separable from, or merely link (or bind by name) to the" & vbCrLf &
+"   interfaces of, the Work and Derivative Works thereof." & vbCrLf & vbCrLf &
+"   ""Contribution"" shall mean any work of authorship, including the original" & vbCrLf &
+"   version of the Work and any modifications or additions to that Work or" & vbCrLf &
+"   Derivative Works thereof, that is intentionally submitted to Licensor for" & vbCrLf &
+"   inclusion in the Work by the copyright owner or by an individual or Legal" & vbCrLf &
+"   Entity authorized to submit on behalf of the copyright owner." & vbCrLf & vbCrLf &
+"   ""Contributor"" shall mean Licensor and any individual or Legal Entity on" & vbCrLf &
+"   behalf of whom a Contribution has been received by Licensor and subsequently" & vbCrLf &
+"   incorporated within the Work." & vbCrLf & vbCrLf &
+"2. Grant of Copyright License. Subject to the terms and conditions of this" & vbCrLf &
+"   License, each Contributor hereby grants to You a perpetual, worldwide," & vbCrLf &
+"   non-exclusive, no-charge, royalty-free, irrevocable copyright license to" & vbCrLf &
+"   reproduce, prepare Derivative Works of, publicly display, publicly perform," & vbCrLf &
+"   sublicense, and distribute the Work and such Derivative Works in Source or" & vbCrLf &
+"   Object form." & vbCrLf & vbCrLf &
+"3. Grant of Patent License. Subject to the terms and conditions of this" & vbCrLf &
+"   License, each Contributor hereby grants to You a perpetual, worldwide," & vbCrLf &
+"   non-exclusive, no-charge, royalty-free, irrevocable (except as stated in" & vbCrLf &
+"   this section) patent license to make, have made, use, offer to sell, sell," & vbCrLf &
+"   import, and otherwise transfer the Work, where such license applies only" & vbCrLf &
+"   to those patent claims licensable by such Contributor that are necessarily" & vbCrLf &
+"   infringed by their Contribution(s) alone or by combination of their" & vbCrLf &
+"   Contribution(s) with the Work to which such Contribution(s) was submitted." & vbCrLf &
+"   If You institute patent litigation against any entity (including a" & vbCrLf &
+"   cross-claim or counterclaim in a lawsuit) alleging that the Work or a" & vbCrLf &
+"   Contribution incorporated within the Work constitutes direct or contributory" & vbCrLf &
+"   patent infringement, then any patent licenses granted to You under this" & vbCrLf &
+"   License for that Work shall terminate as of the date such litigation is filed." & vbCrLf & vbCrLf &
+"4. Redistribution. You may reproduce and distribute copies of the Work or" & vbCrLf &
+"   Derivative Works thereof in any medium, with or without modifications, and" & vbCrLf &
+"   in Source or Object form, provided that You meet the following conditions:" & vbCrLf & vbCrLf &
+"   (a) You must give any other recipients of the Work or Derivative Works a" & vbCrLf &
+"       copy of this License; and" & vbCrLf &
+"   (b) You must cause any modified files to carry prominent notices stating" & vbCrLf &
+"       that You changed the files; and" & vbCrLf &
+"   (c) You must retain, in the Source form of any Derivative Works that You" & vbCrLf &
+"       distribute, all copyright, patent, trademark, and attribution notices" & vbCrLf &
+"       from the Source form of the Work, excluding those notices that do not" & vbCrLf &
+"       pertain to any part of the Derivative Works; and" & vbCrLf &
+"   (d) If the Work includes a ""NOTICE"" text file as part of its distribution," & vbCrLf &
+"       then any Derivative Works that You distribute must include a readable" & vbCrLf &
+"       copy of the attribution notices contained within such NOTICE file." & vbCrLf & vbCrLf &
+"5. Submission of Contributions. Unless You explicitly state otherwise, any" & vbCrLf &
+"   Contribution intentionally submitted for inclusion in the Work by You to" & vbCrLf &
+"   the Licensor shall be under the terms and conditions of this License," & vbCrLf &
+"   without any additional terms or conditions." & vbCrLf & vbCrLf &
+"6. Trademarks. This License does not grant permission to use the trade names," & vbCrLf &
+"   trademarks, service marks, or product names of the Licensor." & vbCrLf & vbCrLf &
+"7. Disclaimer of Warranty. Unless required by applicable law or agreed to in" & vbCrLf &
+"   writing, Licensor provides the Work (and each Contributor provides its" & vbCrLf &
+"   Contributions) on an ""AS IS"" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF" & vbCrLf &
+"   ANY KIND, either express or implied, including, without limitation, any" & vbCrLf &
+"   warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or" & vbCrLf &
+"   FITNESS FOR A PARTICULAR PURPOSE." & vbCrLf & vbCrLf &
+"8. Limitation of Liability. In no event and under no legal theory shall any" & vbCrLf &
+"   Contributor be liable to You for damages, including any direct, indirect," & vbCrLf &
+"   special, incidental, or consequential damages of any character arising as" & vbCrLf &
+"   a result of this License or out of the use or inability to use the Work." & vbCrLf & vbCrLf &
+"9. Accepting Warranty or Additional Liability. While redistributing the Work" & vbCrLf &
+"   or Derivative Works thereof, You may choose to offer, and charge a fee" & vbCrLf &
+"   for, acceptance of support, warranty, indemnity, or other liability" & vbCrLf &
+"   obligations and/or rights consistent with this License."
+
     Private Const Bsd2LicenseText As String =
 "Redistribution and use in source and binary forms, with or without " &
 "modification, are permitted provided that the following conditions are met:" & vbCrLf & vbCrLf &
@@ -252,6 +347,39 @@ Public Class AboutForm
         sb.AppendLine("Version: 10.0.11")
         sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
         sb.AppendLine("License: MIT")
+        sb.AppendLine("Used by the Autoruns view to enumerate installed Windows services.")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine()
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("Microsoft.Data.Sqlite — https://github.com/dotnet/efcore")
+        sb.AppendLine("Version: 10.0.11")
+        sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
+        sb.AppendLine("License: MIT")
+        sb.AppendLine("Used by the Browser Hijack Scanner to read Firefox permissions.sqlite")
+        sb.AppendLine("(site notification / permission overrides) and Chromium 'Web Data'")
+        sb.AppendLine("(keywords table — all registered search engines).")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine()
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("SQLitePCLRaw — https://github.com/ericsink/SQLitePCL.raw")
+        sb.AppendLine("(Transitive dependency of Microsoft.Data.Sqlite — provides the")
+        sb.AppendLine(" native binding layer and bundles the e_sqlite3 native library)")
+        sb.AppendLine("Copyright (c) 2014-present Eric Sink")
+        sb.AppendLine("License: Apache License 2.0")
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine()
+        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine("SQLite — https://www.sqlite.org/")
+        sb.AppendLine("(Native library, bundled by SQLitePCLRaw as e_sqlite3.dll)")
+        sb.AppendLine("License: Public Domain")
+        sb.AppendLine()
+        sb.AppendLine("SQLite is in the public domain. The author disclaims copyright to")
+        sb.AppendLine("the source code. Anyone is free to copy, modify, publish, use," & Chr(10) &
+                      "compile, sell, or distribute the original SQLite code, either in")
+        sb.AppendLine("source code form or as a compiled binary, for any purpose,")
+        sb.AppendLine("commercial or non-commercial, and by any means.")
+        sb.AppendLine()
+        sb.AppendLine("See https://www.sqlite.org/copyright.html for the full statement.")
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
@@ -275,6 +403,11 @@ Public Class AboutForm
         sb.AppendLine("Historical Permission Notice and Disclaimer (HPND)")
         sb.AppendLine()
         sb.AppendLine(HpndLicenseText)
+        sb.AppendLine()
+        sb.AppendLine()
+        sb.AppendLine("Apache License, Version 2.0")
+        sb.AppendLine()
+        sb.AppendLine(Apache2LicenseText)
 
         Return sb.ToString()
     End Function
