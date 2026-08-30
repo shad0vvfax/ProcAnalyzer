@@ -8296,8 +8296,32 @@ Public Module XExeAndXDll
             })
         Next
 
+        ' Nt* / Zw* dedupe: both aliases point at the exact same stub in
+        ' user-mode ntdll (same RVA, same bytes, same SSN), so emitting two
+        ' rows per syscall doubles the table for no signal.  Fold pairs onto
+        ' one row keyed by RVA and merge the names — "NtOpenProcess" +
+        ' "ZwOpenProcess" → "NtOpenProcess / ZwOpenProcess".  Same trick as
+        ' the Hook Scan / Anti-Debug scanners.
+        Dim deduped As New List(Of SyscallEntry)(results.Count)
+        Dim byRva As New Dictionary(Of UInteger, SyscallEntry)()
+        For Each e In results
+            Dim existing As SyscallEntry = Nothing
+            If Not byRva.TryGetValue(e.Rva, existing) Then
+                byRva(e.Rva) = e
+                deduped.Add(e)
+            Else
+                If Not String.Equals(existing.Name, e.Name, StringComparison.Ordinal) Then
+                    Dim primary = If(existing.Name.StartsWith("Nt", StringComparison.Ordinal),
+                                     existing.Name, e.Name)
+                    Dim aliasName = If(existing.Name.StartsWith("Zw", StringComparison.Ordinal),
+                                       existing.Name, e.Name)
+                    If primary <> aliasName Then existing.Name = $"{primary} / {aliasName}"
+                End If
+            End If
+        Next
+
         ' SSN-ascending is the natural table order; -1s (unparseable) sink to the bottom.
-        Return results.OrderBy(Function(r) If(r.Ssn = -1, Integer.MaxValue, r.Ssn)) _
+        Return deduped.OrderBy(Function(r) If(r.Ssn = -1, Integer.MaxValue, r.Ssn)) _
                       .ThenBy(Function(r) r.Name, StringComparer.Ordinal) _
                       .ToList()
     End Function

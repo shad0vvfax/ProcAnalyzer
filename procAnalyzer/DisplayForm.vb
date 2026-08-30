@@ -4573,6 +4573,22 @@ Public Class DisplayForm
                 ' start isn't inside any module — a JIT-registered table
                 ' points at private RX pages, exactly what a manual mapper
                 ' produces.
+
+                ' Exception: RF_KERNEL_DYNAMIC entries whose MinAddress sits
+                ' immediately adjacent to a loaded module's image are the
+                ' Windows loader's own out-of-image RUNTIME_FUNCTION extension
+                ' pages — one per module, allocated at (or one page past) the
+                ' image end to hold unwind info for stubs the loader/module
+                ' JIT-generates outside its .pdata (CFG dispatchers, retpoline
+                ' trampolines, etc.).  Every single one would otherwise trip
+                ' the "non-image" flag on a healthy process.  Label them as
+                ' the loader extension they are and skip the red-flag styling.
+                If location.OutsideModules AndAlso t.TypeCode = 3UI Then
+                    Dim extName = ClassifyLoaderPdataExtension(t.MinimumAddress, t.MaximumAddress, mods)
+                    If Not String.IsNullOrEmpty(extName) Then
+                        location = ($"(loader dynamic .pdata ext of {extName})", False)
+                    End If
+                End If
                 ' The Callback field is only meaningful for RF_CALLBACK entries.
                 ' RF_SORTED / RF_UNSORTED tables don't have a callback at all,
                 ' and RF_KERNEL_DYNAMIC entries share the union slot with
@@ -4681,6 +4697,41 @@ Public Class DisplayForm
             End If
         Next
         Return ("(non-image — JIT / manual map / shellcode)", True)
+    End Function
+
+    ' Classify an out-of-image RUNTIME_FUNCTION range as a loader dynamic
+    ' .pdata extension for a specific module.  The loader allocates a small
+    ' page — typically a single 4 KiB block, sometimes butted right against
+    ' the image's memory end — to hold unwind info for stubs the module
+    ' produces outside its own .pdata (CFG dispatch, retpoline trampolines,
+    ' delay-import thunks, etc.).  These ALL show up as RF_KERNEL_DYNAMIC
+    ' entries adjacent to a loaded module and are what would otherwise
+    ' produce a flood of "non-image" false positives on any healthy
+    ' Windows process.  Returns the matched module or Nothing.
+    Private Function ClassifyLoaderPdataExtension(minAddr As ULong,
+                                                   maxAddr As ULong,
+                                                   mods As List(Of ModuleRange)) As String
+        ' 2 pages of tolerance either side — observed data has the extension
+        ' starting at the exact byte after the module's memory range, but
+        ' loader versions occasionally leave a small gap.
+        Const AdjacencyBytes As ULong = &H2000UL
+        Dim rangeSize As ULong = If(maxAddr > minAddr, maxAddr - minAddr, 0UL)
+        ' Guard against oddly-large ranges being mis-classified — real loader
+        ' extension pages are one page, occasionally two.  Anything bigger
+        ' probably isn't the loader.
+        If rangeSize = 0UL OrElse rangeSize > &H4000UL Then Return Nothing
+
+        For Each m In mods
+            ' Adjacent-after-end: min sits within a couple pages of the image end.
+            If minAddr >= m.End AndAlso minAddr - m.End < AdjacencyBytes Then
+                Return m.Name
+            End If
+            ' Adjacent-before-base: max sits within a couple pages of the image start.
+            If maxAddr <= m.Base AndAlso m.Base - maxAddr < AdjacencyBytes Then
+                Return m.Name
+            End If
+        Next
+        Return Nothing
     End Function
 
     ' Formats a BaseAddress / HMODULE for the SEH grid.  0 (the RF_CALLBACK

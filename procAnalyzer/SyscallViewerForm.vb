@@ -31,6 +31,7 @@ Public Class SyscallViewerForm
     Private WithEvents TxtFilter As TextBox
     Private WithEvents ChkHookedOnly As CheckBox
     Private WithEvents BtnRescan As Button
+    Private WithEvents BtnExport As Button
     Private LblStatus As Label
     Private WithEvents DgvSyscalls As DataGridView
     Private WithEvents DgvContextMenu As ContextMenuStrip
@@ -115,6 +116,13 @@ Public Class SyscallViewerForm
             .Text = "Rescan", .Left = 718, .Top = 7, .Width = 80, .Height = 28
         }
 
+        ' Export lives on the toolbar (previously on the grid context menu)
+        ' — the two-step "right-click, pick Export" was easy to miss and the
+        ' feature deserves top-level visibility next to Rescan.
+        BtnExport = New Button() With {
+            .Text = "Export JSON...", .Left = 804, .Top = 7, .Width = 110, .Height = 28
+        }
+
         ' Status label lives on a second row so long messages (e.g. hook counts
         ' + PID) aren't truncated when the window is narrow.
         LblStatus = New Label() With {
@@ -126,7 +134,7 @@ Public Class SyscallViewerForm
         }
 
         topPanel.Controls.AddRange({lblModule, CmbModule, lblSource, CmbSource, lblFilter,
-                                    TxtFilter, ChkHookedOnly, BtnRescan, LblStatus})
+                                    TxtFilter, ChkHookedOnly, BtnRescan, BtnExport, LblStatus})
 
         ' ── Grid ──────────────────────────────────────────────────────────────
         DgvSyscalls = New DataGridView() With {
@@ -409,12 +417,9 @@ Public Class SyscallViewerForm
         Dim mOpenIndirect = DgvContextMenu.Items.Add("Open in Call Form (indirect syscall)", Nothing, AddressOf CtxOpenInCallFormIndirect)
         mOpenIndirect.Enabled = _targetPid > 0 AndAlso entry IsNot Nothing AndAlso entry.Ssn >= 0 AndAlso gadgetOffset >= 0
 
-        DgvContextMenu.Items.Add(New ToolStripSeparator())
-
-        ' Grid-wide actions — enabled regardless of whether a row is selected,
-        ' since they operate on the DGV as a whole.
-        DgvContextMenu.Items.Add("Search Grid...", Nothing, AddressOf CtxSearchGrid)
-        DgvContextMenu.Items.Add("Export Grid to JSON...", Nothing, AddressOf CtxExportGrid)
+        ' Grid-wide "Search" was removed — the Filter box at the top of the
+        ' form does the same job in place, without a second modal dialog.
+        ' "Export to JSON" moved to the toolbar (BtnExport) for visibility.
     End Sub
 
     Private Function GetSelectedRow() As DataGridViewRow
@@ -687,12 +692,7 @@ Public Class SyscallViewerForm
         End Using
     End Sub
 
-    Private Sub CtxSearchGrid(sender As Object, e As EventArgs)
-        Dim sRet As String = AppUtils.FindInDgv(DgvSyscalls)
-        If Not String.IsNullOrEmpty(sRet) Then AppUtils.Log("Syscall", sRet)
-    End Sub
-
-    Private Sub CtxExportGrid(sender As Object, e As EventArgs)
+    Private Sub BtnExport_Click(sender As Object, e As EventArgs) Handles BtnExport.Click
         Dim filepicker As New SaveFileDialog() With {
             .Title = "Export Syscall Grid to JSON File",
             .Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*",
