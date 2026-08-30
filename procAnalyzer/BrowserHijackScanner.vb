@@ -207,18 +207,54 @@ Public Module BrowserHijackScanner
             New BrowserInfo With {.Family = "Chromium", .DisplayName = "Chrome",
                                   .ExeNames = {"chrome.exe"},
                                   .UserDataRoot = Path.Combine(local, "Google", "Chrome", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Chrome Beta",
+                                  .ExeNames = {"chrome.exe"},
+                                  .UserDataRoot = Path.Combine(local, "Google", "Chrome Beta", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Chrome Dev",
+                                  .ExeNames = {"chrome.exe"},
+                                  .UserDataRoot = Path.Combine(local, "Google", "Chrome Dev", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Chrome Canary",
+                                  .ExeNames = {"chrome.exe"},
+                                  .UserDataRoot = Path.Combine(local, "Google", "Chrome SxS", "User Data")},
             New BrowserInfo With {.Family = "Chromium", .DisplayName = "Edge",
                                   .ExeNames = {"msedge.exe"},
                                   .UserDataRoot = Path.Combine(local, "Microsoft", "Edge", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Edge Beta",
+                                  .ExeNames = {"msedge.exe"},
+                                  .UserDataRoot = Path.Combine(local, "Microsoft", "Edge Beta", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Edge Dev",
+                                  .ExeNames = {"msedge.exe"},
+                                  .UserDataRoot = Path.Combine(local, "Microsoft", "Edge Dev", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Edge Canary",
+                                  .ExeNames = {"msedge.exe"},
+                                  .UserDataRoot = Path.Combine(local, "Microsoft", "Edge SxS", "User Data")},
             New BrowserInfo With {.Family = "Chromium", .DisplayName = "Brave",
                                   .ExeNames = {"brave.exe"},
                                   .UserDataRoot = Path.Combine(local, "BraveSoftware", "Brave-Browser", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Brave Beta",
+                                  .ExeNames = {"brave.exe"},
+                                  .UserDataRoot = Path.Combine(local, "BraveSoftware", "Brave-Browser-Beta", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Brave Nightly",
+                                  .ExeNames = {"brave.exe"},
+                                  .UserDataRoot = Path.Combine(local, "BraveSoftware", "Brave-Browser-Nightly", "User Data")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Brave Dev",
+                                  .ExeNames = {"brave.exe"},
+                                  .UserDataRoot = Path.Combine(local, "BraveSoftware", "Brave-Browser-Dev", "User Data")},
             New BrowserInfo With {.Family = "Chromium", .DisplayName = "Vivaldi",
                                   .ExeNames = {"vivaldi.exe"},
                                   .UserDataRoot = Path.Combine(local, "Vivaldi", "User Data")},
             New BrowserInfo With {.Family = "Chromium", .DisplayName = "Opera",
                                   .ExeNames = {"opera.exe", "launcher.exe"},
                                   .UserDataRoot = Path.Combine(roam, "Opera Software", "Opera Stable")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Opera GX",
+                                  .ExeNames = {"opera.exe", "launcher.exe"},
+                                  .UserDataRoot = Path.Combine(roam, "Opera Software", "Opera GX Stable")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Opera Beta",
+                                  .ExeNames = {"opera.exe", "launcher.exe"},
+                                  .UserDataRoot = Path.Combine(roam, "Opera Software", "Opera Beta")},
+            New BrowserInfo With {.Family = "Chromium", .DisplayName = "Opera Developer",
+                                  .ExeNames = {"opera.exe", "launcher.exe"},
+                                  .UserDataRoot = Path.Combine(roam, "Opera Software", "Opera Developer")},
             New BrowserInfo With {.Family = "Firefox", .DisplayName = "Firefox",
                                   .ExeNames = {"firefox.exe"},
                                   .UserDataRoot = Path.Combine(roam, "Mozilla", "Firefox", "Profiles")}
@@ -391,7 +427,8 @@ Public Module BrowserHijackScanner
         New PolicyProfile With {.Browser = "Edge", .SubPath = "Software\Policies\Microsoft\Edge"},
         New PolicyProfile With {.Browser = "Brave", .SubPath = "Software\Policies\BraveSoftware\Brave"},
         New PolicyProfile With {.Browser = "Firefox", .SubPath = "Software\Policies\Mozilla\Firefox"},
-        New PolicyProfile With {.Browser = "Opera", .SubPath = "Software\Policies\Opera Software\Opera"}
+        New PolicyProfile With {.Browser = "Opera", .SubPath = "Software\Policies\Opera Software\Opera"},
+        New PolicyProfile With {.Browser = "Opera GX", .SubPath = "Software\Policies\Opera Software\Opera GX"}
     }
 
     ' Values that indicate a hijack when present on an unmanaged machine.
@@ -893,8 +930,20 @@ Public Module BrowserHijackScanner
 
     Private ReadOnly _sideloadPaths As SideloadPath() = {
         New SideloadPath With {.Browser = "Chrome", .SubKey = "Software\Google\Chrome\Extensions"},
+        New SideloadPath With {.Browser = "Chrome Beta", .SubKey = "Software\Google\Chrome Beta\Extensions"},
+        New SideloadPath With {.Browser = "Chrome Dev", .SubKey = "Software\Google\Chrome Dev\Extensions"},
+        New SideloadPath With {.Browser = "Chrome Canary", .SubKey = "Software\Google\Chrome SxS\Extensions"},
         New SideloadPath With {.Browser = "Edge", .SubKey = "Software\Microsoft\Edge\Extensions"},
+        New SideloadPath With {.Browser = "Edge Beta", .SubKey = "Software\Microsoft\Edge Beta\Extensions"},
+        New SideloadPath With {.Browser = "Edge Dev", .SubKey = "Software\Microsoft\Edge Dev\Extensions"},
+        New SideloadPath With {.Browser = "Edge Canary", .SubKey = "Software\Microsoft\Edge SxS\Extensions"},
         New SideloadPath With {.Browser = "Brave", .SubKey = "Software\BraveSoftware\Brave-Browser\Extensions"},
+        New SideloadPath With {.Browser = "Brave Beta", .SubKey = "Software\BraveSoftware\Brave-Browser-Beta\Extensions"},
+        New SideloadPath With {.Browser = "Brave Nightly", .SubKey = "Software\BraveSoftware\Brave-Browser-Nightly\Extensions"},
+        New SideloadPath With {.Browser = "Brave Dev", .SubKey = "Software\BraveSoftware\Brave-Browser-Dev\Extensions"},
+        New SideloadPath With {.Browser = "Vivaldi", .SubKey = "Software\Vivaldi\Extensions"},
+        New SideloadPath With {.Browser = "Opera", .SubKey = "Software\Opera Software\Opera Stable\Extensions"},
+        New SideloadPath With {.Browser = "Opera GX", .SubKey = "Software\Opera Software\Opera GX Stable\Extensions"},
         New SideloadPath With {.Browser = "Firefox", .SubKey = "Software\Mozilla\Firefox\Extensions"}
     }
 
@@ -1655,7 +1704,8 @@ Public Module BrowserHijackScanner
         "ChromeHTML\shell\open\command", "MSEdgeHTM\shell\open\command",
         "MSEdgeMHT\shell\open\command", "FirefoxURL\shell\open\command",
         "FirefoxHTML\shell\open\command", "BraveHTML\shell\open\command",
-        "OperaStable\shell\open\command", "VivaldiHTM\shell\open\command",
+        "OperaStable\shell\open\command", "OperaGXStable\shell\open\command",
+        "VivaldiHTM\shell\open\command",
         "htmlfile\shell\open\command"
     }
 
@@ -1744,8 +1794,20 @@ Public Module BrowserHijackScanner
 
     Private ReadOnly _nmhRoots As (browser As String, subKey As String)() = {
         ("Chrome", "Software\Google\Chrome\NativeMessagingHosts"),
+        ("Chrome Beta", "Software\Google\Chrome Beta\NativeMessagingHosts"),
+        ("Chrome Dev", "Software\Google\Chrome Dev\NativeMessagingHosts"),
+        ("Chrome Canary", "Software\Google\Chrome SxS\NativeMessagingHosts"),
         ("Edge", "Software\Microsoft\Edge\NativeMessagingHosts"),
+        ("Edge Beta", "Software\Microsoft\Edge Beta\NativeMessagingHosts"),
+        ("Edge Dev", "Software\Microsoft\Edge Dev\NativeMessagingHosts"),
+        ("Edge Canary", "Software\Microsoft\Edge SxS\NativeMessagingHosts"),
         ("Brave", "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts"),
+        ("Brave Beta", "Software\BraveSoftware\Brave-Browser-Beta\NativeMessagingHosts"),
+        ("Brave Nightly", "Software\BraveSoftware\Brave-Browser-Nightly\NativeMessagingHosts"),
+        ("Brave Dev", "Software\BraveSoftware\Brave-Browser-Dev\NativeMessagingHosts"),
+        ("Vivaldi", "Software\Vivaldi\NativeMessagingHosts"),
+        ("Opera", "Software\Opera Software\Opera Stable\NativeMessagingHosts"),
+        ("Opera GX", "Software\Opera Software\Opera GX Stable\NativeMessagingHosts"),
         ("Firefox", "Software\Mozilla\NativeMessagingHosts")
     }
 
@@ -1872,12 +1934,36 @@ Public Module BrowserHijackScanner
     Private ReadOnly _chromiumInstallGlobs As String() = {
         "%ProgramFiles%\Google\Chrome\Application",
         "%ProgramFiles(x86)%\Google\Chrome\Application",
+        "%ProgramFiles%\Google\Chrome Beta\Application",
+        "%ProgramFiles(x86)%\Google\Chrome Beta\Application",
+        "%ProgramFiles%\Google\Chrome Dev\Application",
+        "%ProgramFiles(x86)%\Google\Chrome Dev\Application",
+        "%LOCALAPPDATA%\Google\Chrome SxS\Application",
         "%ProgramFiles%\Microsoft\Edge\Application",
         "%ProgramFiles(x86)%\Microsoft\Edge\Application",
+        "%ProgramFiles%\Microsoft\Edge Beta\Application",
+        "%ProgramFiles(x86)%\Microsoft\Edge Beta\Application",
+        "%ProgramFiles%\Microsoft\Edge Dev\Application",
+        "%ProgramFiles(x86)%\Microsoft\Edge Dev\Application",
+        "%LOCALAPPDATA%\Microsoft\Edge SxS\Application",
         "%ProgramFiles%\BraveSoftware\Brave-Browser\Application",
         "%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application",
+        "%ProgramFiles%\BraveSoftware\Brave-Browser-Beta\Application",
+        "%ProgramFiles(x86)%\BraveSoftware\Brave-Browser-Beta\Application",
+        "%ProgramFiles%\BraveSoftware\Brave-Browser-Nightly\Application",
+        "%ProgramFiles(x86)%\BraveSoftware\Brave-Browser-Nightly\Application",
+        "%ProgramFiles%\BraveSoftware\Brave-Browser-Dev\Application",
+        "%ProgramFiles(x86)%\BraveSoftware\Brave-Browser-Dev\Application",
         "%ProgramFiles%\Vivaldi\Application",
-        "%ProgramFiles(x86)%\Vivaldi\Application"
+        "%ProgramFiles(x86)%\Vivaldi\Application",
+        "%ProgramFiles%\Opera",
+        "%ProgramFiles(x86)%\Opera",
+        "%ProgramFiles%\Opera GX",
+        "%ProgramFiles(x86)%\Opera GX",
+        "%LOCALAPPDATA%\Programs\Opera",
+        "%LOCALAPPDATA%\Programs\Opera GX",
+        "%LOCALAPPDATA%\Programs\Opera Beta",
+        "%LOCALAPPDATA%\Programs\Opera Developer"
     }
 
     Private Sub CheckChromiumMasterPreferences(r As ScanResult, log As Action(Of String))
