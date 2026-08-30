@@ -313,6 +313,12 @@ Public Module XExeAndXDll
         Public Property FirstBytes As String = ""
         Public Property HookType As String = "Clean"
         Public Property IsHooked As Boolean
+        ' Resolved jump target for MOVABS-style / JMP32 hooks — the module the
+        ' trampoline lands in ("Docker Desktop.exe", "wintun.dll", etc.).
+        ' Empty when the target is anonymous (allocated memory outside every
+        ' loaded image) or the hook is not a jump-shaped hook.
+        Public Property TargetVa As ULong
+        Public Property TargetModule As String = ""
     End Class
 
     Public Function IsRemoteProcess32Bit(processId As Integer) As Boolean
@@ -7598,6 +7604,25 @@ Public Module XExeAndXDll
         Catch
         End Try
 
+        ' Build the module range table once — hook-target resolution ("this
+        ' MOVABS-JMP lands inside Docker Desktop.exe") needs it for every
+        ' hooked export, and Toolhelp is the same primitive we're already
+        ' iterating below.
+        Dim moduleRanges As New List(Of (Base As Long, [End] As Long, Name As String))()
+        Try
+            Dim rangeEntry As New MODULEENTRY32()
+            rangeEntry.dwSize = CUInt(Marshal.SizeOf(rangeEntry))
+            If Module32First(snap, rangeEntry) Then
+                Do
+                    Dim b As Long = rangeEntry.modBaseAddr.ToInt64()
+                    moduleRanges.Add((b, b + CLng(rangeEntry.modBaseSize),
+                                      IO.Path.GetFileName(rangeEntry.szModule)))
+                Loop While Module32Next(snap, rangeEntry)
+            End If
+        Catch
+        End Try
+        moduleRanges.Sort(Function(a, b) a.Base.CompareTo(b.Base))
+
         Try
             Dim modEntry As New MODULEENTRY32()
             modEntry.dwSize = CUInt(Marshal.SizeOf(modEntry))
@@ -7744,13 +7769,26 @@ Public Module XExeAndXDll
                         Dim hooked As Boolean = hookType <> "Clean"
                         If Not hooked AndAlso Not includeClean Then Continue For
 
+                        Dim tgtVa As Long = 0
+                        Dim tgtModName As String = ""
+                        If hooked Then
+                            tgtVa = ResolveJumpTarget(hookType, liveBytes, liveLen, funcVa,
+                                                       hProcess, is64)
+                            If tgtVa <> 0 Then
+                                tgtModName = LookupModuleForAddress(moduleRanges, tgtVa)
+                                If String.IsNullOrEmpty(tgtModName) Then tgtModName = "<unmapped>"
+                            End If
+                        End If
+
                         results.Add(New HookResult With {
                             .ModuleName = modName,
                             .FunctionName = funcName,
                             .ExpectedVa = CULng(funcVa),
                             .FirstBytes = AppUtils.BytesToHex(liveBytes),
                             .HookType = hookType,
-                            .IsHooked = hooked
+                            .IsHooked = hooked,
+                            .TargetVa = CULng(tgtVa),
+                            .TargetModule = tgtModName
                         })
                     Next
                 Loop While Module32Next(snap, modEntry)
@@ -7760,12 +7798,108 @@ Public Module XExeAndXDll
             CloseHandle(hProcess)
         End Try
 
+        ' Dedupe Nt*/Zw* pairs — they alias to the same VA in user-mode ntdll,
+        ' so the scan produces two identical rows per syscall. Group by
+        ' (module, VA) and pick the row whose function name is the shortest —
+        ' that keeps "NtOpenProcess" over "ZwOpenProcess" (both 13 chars ->
+        ' first-seen wins), but more importantly a name over a "#Ord123"
+        ' fallback. When both names differ, join them ("NtOpenProcess /
+        ' ZwOpenProcess") so the report still tells the operator what got
+        ' hooked without doubling the row count.
+        Dim deduped As New List(Of HookResult)(results.Count)
+        Dim byVa As New Dictionary(Of String, HookResult)(StringComparer.Ordinal)
+        For Each h In results
+            Dim key As String = $"{h.ModuleName}|0x{h.ExpectedVa:X}"
+            Dim existing As HookResult = Nothing
+            If Not byVa.TryGetValue(key, existing) Then
+                byVa(key) = h
+                deduped.Add(h)
+            Else
+                ' Merge names — Nt/Zw pair for the same address.
+                If Not String.Equals(existing.FunctionName, h.FunctionName, StringComparison.Ordinal) Then
+                    Dim primary = If(existing.FunctionName.StartsWith("Nt", StringComparison.Ordinal),
+                                     existing.FunctionName, h.FunctionName)
+                    Dim alias_ = If(existing.FunctionName.StartsWith("Zw", StringComparison.Ordinal),
+                                    existing.FunctionName, h.FunctionName)
+                    If primary <> alias_ Then
+                        existing.FunctionName = $"{primary} / {alias_}"
+                    End If
+                End If
+            End If
+        Next
+
+        Dim dedupedHooked = deduped.Where(Function(r) r.IsHooked).Count()
         AppUtils.DebugLog("HookScan", $"complete [{procName} PID {processId}]: " &
-                          $"{results.Count} rows, " &
-                          $"{results.Where(Function(r) r.IsHooked).Count()} hooked; " &
+                          $"{deduped.Count} rows ({results.Count - deduped.Count} Nt/Zw pairs merged), " &
+                          $"{dedupedHooked} hooked; " &
                           $"{totalExports} exports enumerated, " &
                           $"{forwarderSkipped} forwarders / {dataExportSkipped} data-exports skipped", debugAction)
-        Return results
+        Return deduped
+    End Function
+
+    ' Given a hook prologue, returns the absolute target address the hook
+    ' jumps to (0 if the shape isn't a jump we can decode). Used so the
+    ' Hook Scan grid can show "→ Docker Desktop.exe" next to a MOVABS-JMP
+    ' row instead of leaving the operator to decode 12 bytes by hand.
+    Private Function ResolveJumpTarget(hookType As String,
+                                        bytes() As Byte, count As Integer,
+                                        funcVa As Long, hProcess As IntPtr,
+                                        is64 As Boolean) As Long
+        Select Case hookType
+            Case "Inline-JMP32"
+                If count < 5 Then Return 0
+                Return funcVa + 5 + CLng(BitConverter.ToInt32(bytes, 1))
+
+            Case "Inline-JMP8"
+                If count < 2 Then Return 0
+                Return funcVa + 2 + CLng(CInt(CSByte(bytes(1))))
+
+            Case "Inline-JMP-Indirect"
+                If count < 6 Then Return 0
+                Dim disp As Integer = BitConverter.ToInt32(bytes, 2)
+                Dim ptrLoc As Long = If(is64, funcVa + 6 + CLng(disp), CLng(CUInt(disp)))
+                Dim ptrSize As Integer = If(is64, 8, 4)
+                Dim ptrBytes(ptrSize - 1) As Byte
+                Dim rd As Integer = 0
+                If Not ReadProcessMemory(hProcess, New IntPtr(ptrLoc), ptrBytes, ptrSize, rd) OrElse rd < ptrSize Then
+                    Return 0
+                End If
+                Return If(is64, BitConverter.ToInt64(ptrBytes, 0), CLng(BitConverter.ToUInt32(ptrBytes, 0)))
+
+            Case "Inline-MOVABS-JMP"
+                ' 48 B8 <imm64> FF E0 — imm64 is at offset 2.
+                If count < 12 Then Return 0
+                Return BitConverter.ToInt64(bytes, 2)
+
+            Case "Inline-MOVABS-R11-JMP"
+                ' 49 BB <imm64> 41 FF E3 — imm64 is at offset 2.
+                If count < 13 Then Return 0
+                Return BitConverter.ToInt64(bytes, 2)
+
+            Case "Inline-MOV-JMP32"
+                ' B8 <imm32> FF E0 (x86)
+                If count < 7 Then Return 0
+                Return CLng(BitConverter.ToUInt32(bytes, 1))
+
+            Case "Inline-PUSH-RET"
+                If count < 6 Then Return 0
+                Return CLng(BitConverter.ToUInt32(bytes, 1))
+
+            Case Else
+                Return 0
+        End Select
+    End Function
+
+    ' Locates the module whose image range covers `va`. `ranges` is a list of
+    ' (base, end, name) sorted by base ascending — a linear scan is fine for
+    ' typical process module counts (~50–200) and avoids the state a binary
+    ' search would need for such a small N.
+    Private Function LookupModuleForAddress(ranges As List(Of (Base As Long, [End] As Long, Name As String)),
+                                             va As Long) As String
+        For Each r In ranges
+            If va >= r.Base AndAlso va < r.End Then Return r.Name
+        Next
+        Return ""
     End Function
 
     ' Classifies the first bytes of a function as a hook prologue type.

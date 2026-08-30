@@ -4723,6 +4723,88 @@ Public Module HandleEnumerator
                                            ByRef lpNumberOfBytesRead As Integer) As Boolean
     End Function
 
+    ' psapi's GetMappedFileNameW / kernel32's QueryDosDeviceW — used to
+    ' recover the real backing file for a module whose szExePath was
+    ' handed to us in a form that File.Exists can't see (NVIDIA driver
+    ' modules loaded from DriverStore\FileRepository\..., WOW64-redirected
+    ' System32 paths, side-loaded copies under an alias).  Toolhelp32
+    ' hands back whatever string LDR_DATA_TABLE_ENTRY.FullDllName carries,
+    ' which for driver-store modules is the DEVICE path, not a DOS one.
+    <DllImport("psapi.dll", EntryPoint:="GetMappedFileNameW", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function GetMappedFileNameW_HE(hProcess As IntPtr,
+                                            lpv As IntPtr,
+                                            lpFilename As Text.StringBuilder,
+                                            nSize As UInteger) As UInteger
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="QueryDosDeviceW", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function QueryDosDeviceW_HE(lpDeviceName As String,
+                                         lpTargetPath As Text.StringBuilder,
+                                         ucchMax As UInteger) As UInteger
+    End Function
+
+    ' Cache of "\Device\HarddiskVolumeN" → "C:" — built lazily and reused
+    ' across every CheckOneModule() call for a scan.  Rebuilding it per
+    ' module would fire QueryDosDeviceW ~26x per module, on every scan.
+    Private _dosDeviceMap As Dictionary(Of String, String) = Nothing
+    Private ReadOnly _dosDeviceMapLock As New Object()
+
+    Private Function BuildDosDeviceMap() As Dictionary(Of String, String)
+        Dim map As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        Dim sb As New Text.StringBuilder(1024)
+        For i As Integer = Asc("A"c) To Asc("Z"c)
+            Dim drive As String = ChrW(i) & ":"
+            sb.Length = 0
+            sb.EnsureCapacity(1024)
+            Dim n = QueryDosDeviceW_HE(drive, sb, CUInt(sb.Capacity))
+            If n = 0UI Then Continue For
+            Dim target = sb.ToString()
+            ' Multi-string result: first NUL-terminated string is the target we want.
+            Dim nul = target.IndexOf(ChrW(0))
+            If nul >= 0 Then target = target.Substring(0, nul)
+            If target.Length > 0 Then map(target) = drive
+        Next
+        Return map
+    End Function
+
+    Private Function GetDosDeviceMap() As Dictionary(Of String, String)
+        If _dosDeviceMap IsNot Nothing Then Return _dosDeviceMap
+        SyncLock _dosDeviceMapLock
+            If _dosDeviceMap Is Nothing Then _dosDeviceMap = BuildDosDeviceMap()
+        End SyncLock
+        Return _dosDeviceMap
+    End Function
+
+    ' Translate a `\Device\HarddiskVolumeN\Windows\...` path back to
+    ' `C:\Windows\...` using QueryDosDeviceW's inverse mapping.  Returns
+    ' Nothing when the device prefix isn't in our cache (a rare edge:
+    ' network redirector devices we don't have letters for).
+    Private Function DevicePathToDosPath(devicePath As String) As String
+        If String.IsNullOrEmpty(devicePath) Then Return Nothing
+        Dim map = GetDosDeviceMap()
+        For Each kv In map
+            Dim prefix = kv.Key
+            If devicePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) AndAlso
+               (devicePath.Length = prefix.Length OrElse devicePath(prefix.Length) = "\"c) Then
+                Return kv.Value & devicePath.Substring(prefix.Length)
+            End If
+        Next
+        Return Nothing
+    End Function
+
+    ' Ask psapi what file is actually mapped at `remoteBase` in `hProcess`.
+    ' Returns the DOS-form path (C:\...) when we can resolve it, else
+    ' Nothing.  Used as a fallback when Toolhelp's szExePath doesn't
+    ' resolve on disk — the typical culprit is NVIDIA DriverStore modules
+    ' whose szExePath is a `\Device\...` form.
+    Private Function ResolveMappedFilePath(hProcess As IntPtr, remoteBase As IntPtr) As String
+        Dim sb As New Text.StringBuilder(1024)
+        Dim n = GetMappedFileNameW_HE(hProcess, remoteBase, sb, CUInt(sb.Capacity))
+        If n = 0UI Then Return Nothing
+        Dim devicePath = sb.ToString()
+        Return DevicePathToDosPath(devicePath)
+    End Function
+
     Private Const IMAGE_SCN_CNT_CODE As UInteger = &H20UI
     Private Const IMAGE_SCN_MEM_EXECUTE As UInteger = &H20000000UI
 
@@ -4813,14 +4895,27 @@ Public Module HandleEnumerator
             .BaseAddress = $"0x{modEnt.modBaseAddr.ToInt64():X}"
         }
 
-        If Not IO.File.Exists(modEnt.szExePath) Then
-            modResult.Note = "File not found on disk (manual-mapped?)"
-            modResult.IsTampered = True
-            Return modResult
+        Dim diskPath As String = modEnt.szExePath
+        If Not IO.File.Exists(diskPath) Then
+            ' Toolhelp's szExePath doesn't resolve — could be a legitimately
+            ' mapped file whose LDR entry carries the device-form path
+            ' (typical for NVIDIA modules loaded out of DriverStore\
+            ' FileRepository\...), or a genuine manual-mapped image with no
+            ' backing file.  Ask the kernel via psapi which file is actually
+            ' mapped at this VA before giving up.
+            Dim resolved = ResolveMappedFilePath(hProcess, modEnt.modBaseAddr)
+            If Not String.IsNullOrEmpty(resolved) AndAlso IO.File.Exists(resolved) Then
+                diskPath = resolved
+                modResult.ModulePath = resolved
+            Else
+                modResult.Note = "File not found on disk (manual-mapped?)"
+                modResult.IsTampered = True
+                Return modResult
+            End If
         End If
 
         Try
-            Dim pe = PeInspector.ParsePe(modEnt.szExePath)
+            Dim pe = PeInspector.ParsePe(diskPath)
             If Not pe.IsValidPe Then
                 modResult.Note = "PE parse failed"
                 Return modResult
@@ -4886,10 +4981,22 @@ Public Module HandleEnumerator
                 loaderSuffix = $" [+{loaderPatched} loader-patched: {String.Join(", ", loaderNotes)}]"
             End If
 
+            ' High-mismatch-ratio hint: when the "differ" byte count is a
+            ' large fraction of the section, this is almost always a
+            ' self-decrypting / packed module (Nvidia ShadowPlay's nvspcap64
+            ' is the poster child) or a JIT-heavy image — not tampering that
+            ' a hook scan would explain.  Surfacing the ratio here saves the
+            ' operator from opening a diff view for every such row.
+            Dim ratioHint As String = ""
+            If totalChecked > 0 AndAlso realMismatch * 2 > totalChecked Then
+                Dim pct As Integer = CInt(realMismatch * 100L \ CLng(totalChecked))
+                ratioHint = $" [high-mismatch ratio {pct}% — likely packed/self-modifying]"
+            End If
+
             If totalChecked = 0 AndAlso anyLiveReadFailed Then
                 modResult.Note = $"Live memory unreadable{noteSuffix}"
             ElseIf realMismatch > 0 Then
-                modResult.Note = $"{realMismatch} byte(s) differ ({String.Join(", ", dirtyNotes)}){loaderSuffix}{noteSuffix}"
+                modResult.Note = $"{realMismatch} byte(s) differ ({String.Join(", ", dirtyNotes)}){loaderSuffix}{ratioHint}{noteSuffix}"
             ElseIf loaderPatched > 0 Then
                 modResult.Note = $"Clean (loader-patched){loaderSuffix}{noteSuffix}"
             Else
@@ -5010,9 +5117,21 @@ Public Module HandleEnumerator
             End Get
         End Property
 
+        ' Auxiliary state so NoteSuffix can distinguish "delta==0, no relocs
+        ' needed" from "delta!=0 but the PE has no .reloc" (relocs stripped).
+        Public Property HasRelocTable As Boolean
+
         Public ReadOnly Property NoteSuffix As String
             Get
-                If RelocsApplied = 0 AndAlso RelocsSkipped = 0 Then Return ""
+                If RelocsApplied = 0 AndAlso RelocsSkipped = 0 Then
+                    If Delta = 0L Then
+                        ' Loaded at preferred base — no fixups needed.
+                        Return ""
+                    ElseIf Not HasRelocTable Then
+                        Return $" [no reloc table, delta=0x{Delta:X} — relocs stripped]"
+                    End If
+                    Return ""
+                End If
                 If UseReloc Then
                     Return $" [reloc: {RelocsApplied} applied, {RelocsSkipped} skipped, delta=0x{Delta:X}]"
                 End If
@@ -5112,6 +5231,7 @@ Public Module HandleEnumerator
         result.RelocsSkipped = relocsSkipped
         result.RawMismatches = rawMismatches
         result.RelocMismatches = relocMismatches
+        result.HasRelocTable = pe.BaseRelocations IsNot Nothing AndAlso pe.BaseRelocations.Count > 0
         ' Prefer the reloc'd comparison only when it strictly beats raw; on a
         ' tie we pick raw because that's the case where the loader clearly
         ' did not apply relocs (all reloc'd bytes already matched raw disk).

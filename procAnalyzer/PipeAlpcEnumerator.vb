@@ -45,6 +45,45 @@ Public Module PipeAlpcEnumerator
                                  hTemplateFile As IntPtr) As IntPtr
     End Function
 
+    ' NtQueryDirectoryFile — used to enumerate \Device\NamedPipe\ without
+    ' opening each pipe.  NPFS reuses two of the FILE_DIRECTORY_INFORMATION
+    ' fields to carry pipe-specific state (Process Hacker uses the same
+    ' trick):
+    '   EndOfFile.LowPart      = current instance count
+    '   AllocationSize.LowPart = maximum instance count (255 = unlimited)
+    ' So a single call gets us instance counts even for pipes whose every
+    ' instance is already claimed by a listening client — the case where a
+    ' plain CreateFile can't attach a query handle.
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure IO_STATUS_BLOCK
+        Public Status As IntPtr
+        Public Information As IntPtr
+    End Structure
+
+    ' Directory information class used by NtQueryDirectoryFile.
+    Private Const FileDirectoryInformation As Integer = 1
+
+    ' Directory-open dispositions / options for CreateFileW.
+    Private Const FILE_LIST_DIRECTORY As UInteger = &H1UI
+    Private Const FILE_FLAG_BACKUP_SEMANTICS As UInteger = &H2000000UI
+
+    <DllImport("ntdll.dll", CharSet:=CharSet.Unicode)>
+    Private Function NtQueryDirectoryFile(FileHandle As IntPtr,
+                                          Event_ As IntPtr,
+                                          ApcRoutine As IntPtr,
+                                          ApcContext As IntPtr,
+                                          ByRef IoStatusBlock As IO_STATUS_BLOCK,
+                                          FileInformation As IntPtr,
+                                          Length As UInteger,
+                                          FileInformationClass As Integer,
+                                          ReturnSingleEntry As Boolean,
+                                          FileName As IntPtr,
+                                          RestartScan As Boolean) As Integer
+    End Function
+
+    Private Const STATUS_NO_MORE_FILES As Integer = &H80000006
+    Private Const STATUS_SUCCESS As Integer = 0
+
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function GetNamedPipeServerProcessId(hPipe As IntPtr, ByRef pid As UInteger) As Boolean
     End Function
@@ -128,27 +167,45 @@ Public Module PipeAlpcEnumerator
         Public Property RawInfoFlags As Integer = -1         ' GetNamedPipeInfo lpFlags; -1 = not queried
     End Class
 
-    ' Directory.EnumerateFileSystemEntries("\\.\pipe\") is Microsoft's
-    ' documented Win32 alias for the NamedPipe device directory — the same
-    ' listing Process Hacker's "Named Pipes" tab shows.  For each pipe we
-    ' open a query-only handle (FILE_READ_ATTRIBUTES) to read owner PID
-    ' and buffer info; that access mode does not perform a client
-    ' connect, so an idle server is not disturbed.
+    ' Two-pass enumeration:
+    '   1. Walk \Device\NamedPipe\ via NtQueryDirectoryFile — this returns
+    '      the full pipe list including current + max instances even for
+    '      pipes whose every instance is busy (Chromium mojo, Crashpad,
+    '      dotnet-diagnostic, etc.).  Nothing here opens a pipe, so idle
+    '      servers stay undisturbed.
+    '   2. For each pipe try a query-only CreateFile handle
+    '      (FILE_READ_ATTRIBUTES) to fill in owner PID, buffer sizes, and
+    '      type flags.  When that fails (usually ERROR_PIPE_BUSY) the row
+    '      still carries name + instance counts from step 1, and we
+    '      infer the owner PID from well-known naming conventions.
     Public Function EnumerateSystemNamedPipes(Optional debugAction As Action(Of String) = Nothing) As List(Of NamedPipeServerInfo)
         Dim result As New List(Of NamedPipeServerInfo)
         Const PipeRoot As String = "\\.\pipe\"
 
+        ' Cache PID→process name so we don't call Process.GetProcessById for
+        ' every pipe (thousands of them on a busy machine).
+        Dim pidNameCache As New Dictionary(Of Integer, String)
+
+        ' Step 1: NtQueryDirectoryFile walk.  Populates a Name → (current,
+        ' max) map that step 2 uses to fill in what CreateFile couldn't.
+        Dim dirInfo = WalkPipeDirectory(debugAction)
+
         Dim names As IEnumerable(Of String) = Nothing
         Try
-            names = Directory.EnumerateFileSystemEntries(PipeRoot)
+            ' Prefer the NtQueryDirectoryFile-derived list when it succeeded
+            ' — it matches what step 2 uses as its lookup key.  Fall back to
+            ' the framework enumerator for parity with the old behaviour if
+            ' step 1 returned nothing (very rare — the NamedPipe device is
+            ' always readable).
+            If dirInfo IsNot Nothing AndAlso dirInfo.Count > 0 Then
+                names = dirInfo.Keys.Select(Function(n) PipeRoot & n)
+            Else
+                names = Directory.EnumerateFileSystemEntries(PipeRoot)
+            End If
         Catch ex As Exception
             AppUtils.DebugLog("PipeAlpc", $"EnumerateSystemNamedPipes: could not list pipe directory: {ex.Message}", debugAction)
             Return result
         End Try
-
-        ' Cache PID→process name so we don't call Process.GetProcessById for
-        ' every pipe (thousands of them on a busy machine).
-        Dim pidNameCache As New Dictionary(Of Integer, String)
 
         For Each fullName In names
             Dim shortName As String = fullName
@@ -159,6 +216,17 @@ Public Module PipeAlpcEnumerator
 
             Dim info As New NamedPipeServerInfo With {.Name = shortName}
 
+            ' Seed instance counts from the directory walk before we open
+            ' anything.  For a healthy pipe the CreateFile path below
+            ' overwrites these with the same values via GetNamedPipeInfo /
+            ' GetNamedPipeHandleState; for a busy pipe they're the only
+            ' numbers we get.
+            Dim dirEntry As (Current As Integer, Max As Integer) = (-1, -1)
+            If dirInfo IsNot Nothing AndAlso dirInfo.TryGetValue(shortName, dirEntry) Then
+                info.CurrentInstances = dirEntry.Current
+                info.MaxInstances = dirEntry.Max
+            End If
+
             Dim hPipe As IntPtr = CreateFileW(fullName,
                                               FILE_READ_ATTRIBUTES,
                                               0UI, IntPtr.Zero,
@@ -166,7 +234,27 @@ Public Module PipeAlpcEnumerator
                                               FILE_ATTRIBUTE_NORMAL,
                                               IntPtr.Zero)
             If hPipe = INVALID_HANDLE_VALUE Then
-                info.Note = $"open failed (err {Marshal.GetLastWin32Error()})"
+                Dim gle = Marshal.GetLastWin32Error()
+                ' ERROR_PIPE_BUSY (231) = all instances of the pipe are in
+                ' use by their listening clients, so CreateFile can't attach
+                ' a query handle. This is the normal state for every
+                ' Chromium mojo IPC pipe, Crashpad handler pipe, and dotnet
+                ' diagnostic pipe — precisely the interesting stuff.  We
+                ' still have the instance counts from the directory walk;
+                ' recover the owner PID from well-known naming conventions
+                ' so the row is still actionable.
+                If gle = 231 Then
+                    Dim inferredPid = InferOwnerPidFromName(shortName)
+                    If inferredPid > 0 Then
+                        info.OwnerPid = inferredPid
+                        info.OwnerProcess = ResolvePidName(inferredPid, pidNameCache)
+                        info.Note = $"busy pipe (all instances in use) — PID inferred from name"
+                    Else
+                        info.Note = $"busy pipe (all instances in use)"
+                    End If
+                Else
+                    info.Note = $"open failed (err {gle})"
+                End If
                 result.Add(info)
                 Continue For
             End If
@@ -175,18 +263,7 @@ Public Module PipeAlpcEnumerator
                 Dim pid As UInteger = 0
                 If GetNamedPipeServerProcessId(hPipe, pid) Then
                     info.OwnerPid = CInt(pid)
-                    Dim procName As String = Nothing
-                    If Not pidNameCache.TryGetValue(info.OwnerPid, procName) Then
-                        Try
-                            Using p = Process.GetProcessById(info.OwnerPid)
-                                procName = p.ProcessName
-                            End Using
-                        Catch
-                            procName = "(unknown)"
-                        End Try
-                        pidNameCache(info.OwnerPid) = procName
-                    End If
-                    info.OwnerProcess = procName
+                    info.OwnerProcess = ResolvePidName(info.OwnerPid, pidNameCache)
                 End If
 
                 Dim flags As UInteger, outBufSz As UInteger, inBufSz As UInteger, maxInst As UInteger
@@ -212,6 +289,127 @@ Public Module PipeAlpcEnumerator
         Next
 
         Return result
+    End Function
+
+    ' Enumerate every entry in \Device\NamedPipe\ via NtQueryDirectoryFile
+    ' and return a map of pipe short-name → (current instances, max
+    ' instances).  NPFS repurposes two FILE_DIRECTORY_INFORMATION fields
+    ' to carry pipe-specific numbers:
+    '   EndOfFile.LowPart      → CurrentInstances
+    '   AllocationSize.LowPart → MaximumInstances (255 = unlimited)
+    ' Returns Nothing on failure (unusual — the caller falls back to the
+    ' framework enumerator).
+    Private Function WalkPipeDirectory(debugAction As Action(Of String)) _
+            As Dictionary(Of String, (Current As Integer, Max As Integer))
+
+        Const PipeRoot As String = "\\.\pipe\"
+        Dim hDir As IntPtr = CreateFileW(PipeRoot,
+                                          FILE_LIST_DIRECTORY,
+                                          FILE_SHARE_READ Or FILE_SHARE_WRITE,
+                                          IntPtr.Zero,
+                                          OPEN_EXISTING,
+                                          FILE_FLAG_BACKUP_SEMANTICS,
+                                          IntPtr.Zero)
+        If hDir = INVALID_HANDLE_VALUE Then
+            AppUtils.DebugLog("PipeAlpc",
+                $"WalkPipeDirectory: could not open \\.\pipe\ (err {Marshal.GetLastWin32Error()})",
+                debugAction)
+            Return Nothing
+        End If
+
+        Dim map As New Dictionary(Of String, (Current As Integer, Max As Integer))(StringComparer.Ordinal)
+
+        ' 64 KiB is comfortably above the largest NPFS directory response
+        ' (a typical machine has a few hundred pipes; per-entry cost is
+        ' ~90 bytes plus the name).  If a batch fills the buffer we loop
+        ' with RestartScan=False to fetch the next one.
+        Const bufSize As Integer = 65536
+        Dim buf As IntPtr = Marshal.AllocHGlobal(bufSize)
+        Try
+            Dim iosb As IO_STATUS_BLOCK = Nothing
+            Dim restart As Boolean = True
+            Do
+                Dim status = NtQueryDirectoryFile(hDir, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                                                  iosb, buf, CUInt(bufSize),
+                                                  FileDirectoryInformation, False, IntPtr.Zero,
+                                                  restart)
+                restart = False
+                If status = STATUS_NO_MORE_FILES Then Exit Do
+                If status <> STATUS_SUCCESS Then
+                    AppUtils.DebugLog("PipeAlpc",
+                        $"WalkPipeDirectory: NtQueryDirectoryFile status 0x{status:X8}", debugAction)
+                    Exit Do
+                End If
+
+                Dim offset As Integer = 0
+                Do
+                    Dim entryPtr As IntPtr = IntPtr.Add(buf, offset)
+                    Dim nextOff As Integer = Marshal.ReadInt32(entryPtr, 0)      ' NextEntryOffset
+                    ' Skip FileIndex (4) + 4 LARGE_INTEGERs (32) = offset 40 to EndOfFile.
+                    Dim endOfFileLo As Integer = Marshal.ReadInt32(entryPtr, 40)   ' EndOfFile.LowPart
+                    Dim allocSizeLo As Integer = Marshal.ReadInt32(entryPtr, 48)   ' AllocationSize.LowPart
+                    Dim nameLen As Integer = Marshal.ReadInt32(entryPtr, 60)       ' FileNameLength (bytes)
+                    Dim nameChars As Integer = nameLen \ 2
+                    Dim name As String = If(nameChars > 0,
+                                            Marshal.PtrToStringUni(IntPtr.Add(entryPtr, 64), nameChars),
+                                            String.Empty)
+                    If name.Length > 0 Then
+                        map(name) = (endOfFileLo, allocSizeLo)
+                    End If
+
+                    If nextOff = 0 Then Exit Do
+                    offset += nextOff
+                    If offset >= bufSize Then Exit Do
+                Loop
+            Loop
+        Finally
+            Marshal.FreeHGlobal(buf)
+            CloseHandle(hDir)
+        End Try
+
+        Return map
+    End Function
+
+    ' Cached PID → process-name lookup, shared between the successful-open
+    ' path and the busy-pipe name-inference fallback.
+    Private Function ResolvePidName(pid As Integer,
+                                     cache As Dictionary(Of Integer, String)) As String
+        Dim procName As String = Nothing
+        If cache.TryGetValue(pid, procName) Then Return procName
+        Try
+            Using p = Process.GetProcessById(pid)
+                procName = p.ProcessName
+            End Using
+        Catch
+            procName = "(unknown)"
+        End Try
+        cache(pid) = procName
+        Return procName
+    End Function
+
+    ' Owner-PID inference from well-known named-pipe conventions.  Every
+    ' regex here anchors on the pipe basename, so a pipe called "mojo.…" at
+    ' the top level always parses the same way and no substring accidents
+    ' fire.  Returns 0 when no pattern matches — the caller stays honest
+    ' about "unknown" for those.
+    Private ReadOnly _mojoRx As New Regex("^mojo\.(?<pid>\d+)\.\d+\.\d+$", RegexOptions.Compiled)
+    Private ReadOnly _crashpadRx As New Regex("^crashpad_(?<pid>\d+)_[A-Z0-9]+$", RegexOptions.Compiled)
+    Private ReadOnly _dotnetDiagRx As New Regex("^dotnet-diagnostic-(?<pid>\d+)$", RegexOptions.Compiled)
+    Private ReadOnly _pgSignalRx As New Regex("^pgsignal_(?<pid>\d+)$", RegexOptions.Compiled)
+    Private ReadOnly _wolfgangRx As New Regex("^WOLFGANG_HELPER_PROC_EXP_(?<pid>\d+)$", RegexOptions.IgnoreCase Or RegexOptions.Compiled)
+    Private ReadOnly _shortcutNotifierRx As New Regex("^(?:ShortcutNotifier|FTA|ShellEx)_(?<pid>\d+)$", RegexOptions.Compiled)
+
+    Private Function InferOwnerPidFromName(name As String) As Integer
+        If String.IsNullOrEmpty(name) Then Return 0
+        For Each rx In {_mojoRx, _crashpadRx, _dotnetDiagRx, _pgSignalRx,
+                        _wolfgangRx, _shortcutNotifierRx}
+            Dim m As System.Text.RegularExpressions.Match = rx.Match(name)
+            If m.Success Then
+                Dim pid As Integer
+                If Integer.TryParse(m.Groups("pid").Value, pid) AndAlso pid > 0 Then Return pid
+            End If
+        Next
+        Return 0
     End Function
 
     ' Convenience: "unlimited" as a nicer display than 255.

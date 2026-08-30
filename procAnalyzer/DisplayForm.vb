@@ -3695,6 +3695,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFunction", .HeaderText = "Function", .Width = 220})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVA", .HeaderText = "VA", .Width = 140})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colType", .HeaderText = "Hook Type", .Width = 140})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTarget", .HeaderText = "Target", .Width = 200})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBytes", .HeaderText = "First Bytes", .Width = 310})
 
         Me.Cursor = Cursors.WaitCursor
@@ -3708,7 +3709,14 @@ Public Class DisplayForm
             Dim rowList As New List(Of DataGridViewRow)
             For Each h In sorted
                 Dim r As New DataGridViewRow()
-                r.CreateCells(Dgv2, h.ModuleName, h.FunctionName, $"0x{h.ExpectedVa:X}", h.HookType, h.FirstBytes)
+                Dim tgtLabel As String = ""
+                If h.IsHooked AndAlso h.TargetVa <> 0UL Then
+                    tgtLabel = $"0x{h.TargetVa:X}"
+                    If Not String.IsNullOrEmpty(h.TargetModule) Then
+                        tgtLabel &= $"  ({h.TargetModule})"
+                    End If
+                End If
+                r.CreateCells(Dgv2, h.ModuleName, h.FunctionName, $"0x{h.ExpectedVa:X}", h.HookType, tgtLabel, h.FirstBytes)
                 If h.IsHooked Then
                     r.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
                     r.DefaultCellStyle.Font = FlaggedRowBoldFont

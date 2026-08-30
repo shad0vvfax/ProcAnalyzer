@@ -141,7 +141,15 @@ Public Module AntiDebugScanner
     Private ReadOnly WatchByName As Dictionary(Of String, (Severity As String, Note As String)) =
         Watchlist.ToDictionary(Function(w) w.Name, Function(w) (w.Severity, w.Note), StringComparer.Ordinal)
 
-    Public Function Scan(pid As Integer) As Result
+    ' includeSystemImports=False (default) drops findings that come from
+    ' Microsoft-signed system DLLs before they ever land in the result set.
+    ' Those imports are always present in every Windows process (kernelbase
+    ' calling NtQueryInformationProcess, dxgi importing GetTickCount, …) and
+    ' contribute no signal — they used to flood the grid with hundreds of
+    ' Low-severity rows and drown the actually-informative PEB / main-image
+    ' hits.  Callers that want the raw view can flip the toggle on.
+    Public Function Scan(pid As Integer,
+                          Optional includeSystemImports As Boolean = False) As Result
         Dim r As New Result()
         If pid <= 0 Then
             r.ErrorMessage = "Invalid PID."
@@ -158,10 +166,25 @@ Public Module AntiDebugScanner
             ReadLiveDebugState(hProc, r)
 
             Dim modules = ProcessModuleSnapshot.Enumerate(pid, hProc)
+
+            ' The FIRST module returned by both Toolhelp32 and psapi is the
+            ' process's main image — that's the only module that can carry
+            ' High-severity findings.  A third-party DLL importing
+            ' IsDebuggerPresent is almost always a shader compiler / crypto
+            ' library using it for its own DBG_ASSERT paths, not evidence of
+            ' the process trying to detect an analyst.
+            Dim mainImageName As String = ""
+            If modules IsNot Nothing AndAlso modules.Count > 0 Then
+                mainImageName = modules(0).Name
+            End If
+
             For Each m In modules
                 Dim path = m.FullPath
                 If String.IsNullOrEmpty(path) OrElse Not File.Exists(path) Then Continue For
                 Dim isSystem = IsSystemPath(path)
+
+                ' Skip system-DLL imports outright unless the caller asked for them.
+                If isSystem AndAlso Not includeSystemImports Then Continue For
 
                 Dim pe As PeInspector.PeFileInfo = Nothing
                 Try
@@ -170,7 +193,8 @@ Public Module AntiDebugScanner
                 End Try
                 If pe Is Nothing OrElse Not pe.IsValidPe Then Continue For
 
-                ScanImportsInto(r.Findings, pe, m.Name, isSystem)
+                Dim isMainImage = String.Equals(m.Name, mainImageName, StringComparison.OrdinalIgnoreCase)
+                ScanImportsInto(r.Findings, pe, m.Name, isSystem, isMainImage)
             Next
 
             Return r
@@ -264,22 +288,42 @@ Public Module AntiDebugScanner
         Return ProcessModuleSnapshot.IsSystemPath(path)
     End Function
 
-    ' Cap system-module hits at "Low" regardless of what the watchlist
-    ' says.  A system DLL importing IsDebuggerPresent is not evidence of
-    ' anti-debug — it's just how those DLLs are put together.  The
-    ' original watchlist severity still applies to non-system modules
-    ' (user-brought-in code), which is where a real anti-debug loop
-    ' would actually live.
-    Private Function EffectiveSeverity(watchSeverity As String, isSystem As Boolean) As String
-        If Not isSystem Then Return watchSeverity
-        Return "Low"
+    ' Grades a finding.  System-module hits always cap at Low (they always
+    ' import these APIs — no signal).  Non-system, non-main-image hits cap
+    ' at Medium — third-party DLLs like D3DCompiler_47 or dxcompiler import
+    ' IsDebuggerPresent for their own assertion paths, not anti-analysis,
+    ' so calling that a "High" finding was crying wolf on every process
+    ' that ships with a shader compiler.  Only the process's main EXE gets
+    ' the raw watchlist severity — that's where a real anti-debug loop
+    ' actually lives.
+    Private Function EffectiveSeverity(watchSeverity As String, isSystem As Boolean, isMainImage As Boolean) As String
+        If isSystem Then Return "Low"
+        If Not isMainImage Then
+            ' Downgrade High → Medium; Medium and Low pass through.
+            Return If(watchSeverity = "High", "Medium", watchSeverity)
+        End If
+        Return watchSeverity
     End Function
 
-    Private Sub ScanImportsInto(sink As List(Of Finding), pe As PeInspector.PeFileInfo, modName As String, isSystem As Boolean)
+    ' Nt* and Zw* are the same user-mode symbol in ntdll.  Fold them onto a
+    ' single canonical key so "NtClose" and "ZwClose" from the same import
+    ' descriptor don't produce two rows.
+    Private Function CanonicalWatchName(name As String) As String
+        If String.IsNullOrEmpty(name) Then Return name
+        If name.Length > 2 AndAlso (name.StartsWith("Nt", StringComparison.Ordinal) OrElse
+                                     name.StartsWith("Zw", StringComparison.Ordinal)) Then
+            Return "Nt" & name.Substring(2)
+        End If
+        Return name
+    End Function
+
+    Private Sub ScanImportsInto(sink As List(Of Finding), pe As PeInspector.PeFileInfo, modName As String, isSystem As Boolean, isMainImage As Boolean)
         ' Dedupe (Detail-DllName-collapsed, Function) per module: many
         ' modules import the same function via both KERNEL32 and the
         ' api-ms-win-* stub — same syscall in the end, one row per pair
-        ' is enough.  We keep the first occurrence's descriptor.
+        ' is enough.  We keep the first occurrence's descriptor.  The dedupe
+        ' key uses the CANONICAL name (Nt/Zw folded) so Nt/Zw aliases don't
+        ' both land in the report.
         Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
 
         If pe.ImportDescriptors IsNot Nothing Then
@@ -289,9 +333,9 @@ Public Module AntiDebugScanner
                     If String.IsNullOrEmpty(fn.Name) Then Continue For
                     Dim hit As (Severity As String, Note As String) = Nothing
                     If Not WatchByName.TryGetValue(fn.Name, hit) Then Continue For
-                    If Not seen.Add(fn.Name) Then Continue For
+                    If Not seen.Add(CanonicalWatchName(fn.Name)) Then Continue For
                     sink.Add(New Finding With {
-                        .Severity = EffectiveSeverity(hit.Severity, isSystem),
+                        .Severity = EffectiveSeverity(hit.Severity, isSystem, isMainImage),
                         .Category = "Import",
                         .ModuleName = modName,
                         .IsSystemModule = isSystem,
@@ -309,9 +353,9 @@ Public Module AntiDebugScanner
                     If String.IsNullOrEmpty(fn.Name) Then Continue For
                     Dim hit As (Severity As String, Note As String) = Nothing
                     If Not WatchByName.TryGetValue(fn.Name, hit) Then Continue For
-                    If Not seen.Add(fn.Name) Then Continue For
+                    If Not seen.Add(CanonicalWatchName(fn.Name)) Then Continue For
                     sink.Add(New Finding With {
-                        .Severity = EffectiveSeverity(hit.Severity, isSystem),
+                        .Severity = EffectiveSeverity(hit.Severity, isSystem, isMainImage),
                         .Category = "Delay Import",
                         .ModuleName = modName,
                         .IsSystemModule = isSystem,
