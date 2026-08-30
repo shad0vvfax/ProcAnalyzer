@@ -314,6 +314,18 @@ Public Class ObjectNamespaceForm
         PopulateGridFor(path)
     End Sub
 
+    ' Trims the detailed FormatNtStatus message down to the leading clause
+    ' — everything up to the first " — " separator, or the whole string
+    ' when there isn't one.  Used for compact tree-node labels; the full
+    ' string lives on the tooltip and in the status bar so the "run as
+    ' SYSTEM" hint isn't lost, just moved off the tree.
+    Private Shared Function ShortErrorLabel(fullErr As String) As String
+        If String.IsNullOrEmpty(fullErr) Then Return "access denied"
+        Dim dashIdx = fullErr.IndexOf(" — ", StringComparison.Ordinal)
+        If dashIdx > 0 Then Return fullErr.Substring(0, dashIdx)
+        Return fullErr
+    End Function
+
     Private Shared Function NormalizePath(p As String) As String
         Dim s = p.Trim()
         If s.Length = 0 Then Return "\"
@@ -354,7 +366,16 @@ Public Class ObjectNamespaceForm
             If entries Is Nothing Then
                 ' Preserve a placeholder so the user can still click Refresh
                 ' after e.g. UAC-elevating, without losing the row entirely.
-                node.Nodes.Add(New TreeNode($"({If(err, "access denied")})") With {.Tag = LazyPlaceholderTag})
+                ' Keep the tree label short — the detailed reason (which
+                ' includes the "run as SYSTEM" hint for DACL-denials) goes
+                ' on a tooltip and drives the status bar as well.
+                Dim fullErr = If(err, "access denied")
+                Dim shortErr = ShortErrorLabel(fullErr)
+                Dim placeholder As New TreeNode($"({shortErr})") With {
+                    .Tag = LazyPlaceholderTag,
+                    .ToolTipText = fullErr
+                }
+                node.Nodes.Add(placeholder)
                 Return
             End If
 
@@ -408,6 +429,14 @@ Public Class ObjectNamespaceForm
     Private Const DIRECTORY_QUERY As UInteger = &H1UI
     Private Const SYMBOLIC_LINK_QUERY As UInteger = &H1UI
     Private Const OBJ_CASE_INSENSITIVE As UInteger = &H40UI
+    ' MAXIMUM_ALLOWED asks the Object Manager to grant every access right the
+    ' caller's token evaluates to on this object's DACL. Some directories deny
+    ' a specific right (DIRECTORY_QUERY) while still allowing a broader access
+    ' class the caller happens to hold — this fallback catches those without
+    ' widening the "normal" request. Won't rescue directories where the ACL
+    ' grants NO access to the caller (e.g. \UMDFCommunicationPorts on Win11,
+    ' which is SYSTEM-only) — that's a genuine deny.
+    Private Const MAXIMUM_ALLOWED As UInteger = &H2000000UI
 
     Private Const STATUS_SUCCESS As Integer = 0
     Private Const STATUS_NO_MORE_ENTRIES As Integer = &H8000001A
@@ -504,6 +533,13 @@ Public Class ObjectNamespaceForm
             Dim oa = BuildObjectAttributes(us, pOa)
 
             Dim status = NtOpenDirectoryObject(hDir, DIRECTORY_QUERY, oa)
+            If status = STATUS_ACCESS_DENIED Then
+                ' Retry with MAXIMUM_ALLOWED — see the constant's comment for
+                ' why this catches a real class of denials (specific right
+                ' refused but a broader access class allowed) without opening
+                ' up the tool's normal request path.
+                status = NtOpenDirectoryObject(hDir, MAXIMUM_ALLOWED, oa)
+            End If
             If status <> STATUS_SUCCESS Then
                 err = FormatNtStatus("NtOpenDirectoryObject", status)
                 Return Nothing
@@ -597,8 +633,17 @@ Public Class ObjectNamespaceForm
 
     Private Shared Function FormatNtStatus(fn As String, status As Integer) As String
         Select Case status
-            Case STATUS_ACCESS_DENIED : Return "access denied"
-            Case Else : Return $"{fn} → 0x{status:X8}"
+            Case STATUS_ACCESS_DENIED
+                ' Include the specific right we asked for and a hint about
+                ' the fix — several OM subtrees (\UMDFCommunicationPorts,
+                ' select \Sessions\<n>\… branches, \Silo\… on server SKUs)
+                ' have DACLs that grant DIRECTORY_QUERY only to SYSTEM, so
+                ' even an elevated Administrator with SeDebugPrivilege gets
+                ' this response.  Saying so up front stops the "am I
+                ' supposed to elevate?" question.
+                Return "access denied — DIRECTORY_QUERY refused (run as SYSTEM to view)"
+            Case Else
+                Return $"{fn} → 0x{status:X8}"
         End Select
     End Function
 
