@@ -79,12 +79,23 @@ Public Class ObjectNamespaceForm
         tbl.Controls.Add(addrRow, 0, 0)
 
         ' ── Split: tree | grid ─────────────────────────────────────────
+        ' FixedPanel=Panel1 keeps the tree at a fixed width when the form
+        ' resizes — the grid needs the horizontal room to show its Name /
+        ' Type / Target columns without truncation.  SplitterDistance is
+        ' applied AFTER add-to-parent and again on Load, because setting
+        ' it in the initializer (before the container has a parent, so its
+        ' Width is undefined) makes the layout pass clamp it back to a
+        ' value like the container's default width — that's what was
+        ' letting the tree eat almost the whole form.
         Dim split As New SplitContainer() With {
             .Dock = DockStyle.Fill,
             .Orientation = Orientation.Vertical,
-            .SplitterDistance = 320
+            .FixedPanel = FixedPanel.Panel1,
+            .Panel1MinSize = 180
         }
         tbl.Controls.Add(split, 0, 1)
+        split.SplitterDistance = 300
+        AddHandler Me.Load, Sub(s, e) split.SplitterDistance = 300
 
         _tree = New TreeView() With {
             .Dock = DockStyle.Fill,
@@ -134,8 +145,20 @@ Public Class ObjectNamespaceForm
         AddHandler _dgv.CellDoubleClick, AddressOf OnGridDoubleClick
         AddHandler _btnGo.Click, Sub(s, e) NavigateTo(_txtPath.Text)
         AddHandler _btnRefresh.Click, Sub(s, e)
-                                          Dim cur = If(_tree.SelectedNode?.Tag?.ToString(), "\")
-                                          RepopulateNode(_tree.SelectedNode, cur, force:=True)
+                                          ' If a lazy placeholder is selected
+                                          ' ("(access denied)", "(loading…)"),
+                                          ' Refresh the placeholder's PARENT —
+                                          ' that's the directory the user
+                                          ' actually wants to retry (e.g.
+                                          ' after elevating).
+                                          Dim node = _tree.SelectedNode
+                                          If node IsNot Nothing AndAlso
+                                             TypeOf node.Tag Is String AndAlso
+                                             DirectCast(node.Tag, String) = LazyPlaceholderTag Then
+                                              node = node.Parent
+                                          End If
+                                          Dim cur = If(node?.Tag?.ToString(), "\")
+                                          RepopulateNode(node, cur, force:=True)
                                           PopulateGridFor(cur)
                                       End Sub
         AddHandler _btnExport.Click, AddressOf OnExport
@@ -178,6 +201,13 @@ Public Class ObjectNamespaceForm
         If e.Node Is Nothing Then Return
         Dim path = e.Node.Tag?.ToString()
         If String.IsNullOrEmpty(path) Then Return
+        ' Placeholder rows ("(loading…)", "(access denied)") carry the
+        ' lazy-load sentinel as their Tag — they're not real namespace
+        ' paths.  Clicking one used to push "__lazy__" into the address
+        ' bar and fire NtOpenDirectoryObject("__lazy__"), which returns
+        ' STATUS_OBJECT_PATH_SYNTAX_BAD.  Keep the row visible for
+        ' Refresh, but do NOT touch the address bar or the grid.
+        If path = LazyPlaceholderTag Then Return
         _txtPath.Text = path
         PopulateGridFor(path)
     End Sub
