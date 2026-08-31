@@ -3991,6 +3991,153 @@ Public Module HandleEnumerator
         End Property
     End Class
 
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Diagnostic helpers — turn cryptic NTSTATUS / Win32 codes returned by
+    ' the two heap APIs into short cause labels so the log and the title
+    ' bar tell the operator *why* it failed instead of just "0 blocks".
+    ' Only the codes we actually see in the wild against real targets are
+    ' listed; unknown codes fall through to the raw hex form.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Public Function DescribeNtStatus(status As Integer) As String
+        Select Case status
+            Case &HC0000022 : Return "STATUS_ACCESS_DENIED — insufficient rights"
+            Case &HC000000B : Return "STATUS_INVALID_CID — process died or bad PID"
+            Case &HC000000D : Return "STATUS_INVALID_PARAMETER"
+            Case &HC0000017 : Return "STATUS_NO_MEMORY — DEBUG_BUFFER too small"
+            Case &HC00000BB : Return "STATUS_NOT_SUPPORTED — target refuses heap snapshot"
+            Case &HC000010A : Return "STATUS_PROCESS_IS_TERMINATING — target exiting"
+            Case &HC0000141 : Return "STATUS_INVALID_ADDRESS — target address invalid"
+            Case &HC0000353 : Return "STATUS_DEBUGGER_INACTIVE"
+            Case &HC0000354 : Return "STATUS_DELAY_LOAD_FAILED"
+            Case &HC0000715 : Return "STATUS_DYNAMIC_CODE_BLOCKED — target mitigation (ACG) blocks the walker thread"
+            Case &HC000071C
+                ' Observed against Windows 11 targets with strong process
+                ' mitigations (ProhibitDynamicCode / RestrictSetThreadContext
+                ' / CIG) that block RtlpCreateUserThread from injecting the
+                ' helper walker.  ntdll surfaces this instead of one of the
+                ' friendlier codes above.
+                Return "0xC000071C — target rejected the heap walker (mitigations block cross-process thread injection)"
+            Case Else : Return $"NTSTATUS 0x{status:X8}"
+        End Select
+    End Function
+
+    Public Function DescribeWin32Error(err As Integer) As String
+        Select Case err
+            Case 5 : Return "ERROR_ACCESS_DENIED — insufficient rights"
+            Case 6 : Return "ERROR_INVALID_HANDLE — process handle stale"
+            Case 8 : Return "ERROR_NOT_ENOUGH_MEMORY"
+            Case 87 : Return "ERROR_INVALID_PARAMETER — target may be protected / PPL or the PID is stale"
+            Case Else : Return $"Win32 error {err}"
+        End Select
+    End Function
+
+    ' Result of the top-level EnumerateHeap orchestrator.  Blocks is empty
+    ' (never Nothing) on failure so callers can bind directly; Method
+    ' identifies which path produced the data ("fast", "slow", or "" on
+    ' failure); ErrorMessage is set to a human-readable reason when the
+    ' scan failed or was skipped altogether.
+    Public Class HeapEnumResult
+        Public Property Blocks As List(Of HeapBlockInfo)
+        Public Property Method As String = ""
+        Public Property ErrorMessage As String = ""
+        Public Property WasTruncated As Boolean
+    End Class
+
+    ' Cheap pre-flight: is this PID a protected or PPL process?  Both heap
+    ' paths (RtlQueryProcessDebugInformation and Toolhelp32) fail against
+    ' protected targets — the fast one needs to inject a helper thread and
+    ' the slow one needs to inspect the target's heap metadata; neither
+    ' works when the OS blocks cross-process access.  Detecting this up
+    ' front lets us return a clean "target is protected" instead of two
+    ' cryptic failures.  Returns the friendly protection label ("PPL",
+    ' "Protected") when protected, empty string otherwise.
+    Private Function GetHeapBlockerReason(pid As Integer) As String
+        Try
+            Dim sec = ProcessSecurityInfo.Query(pid)
+            If sec IsNot Nothing AndAlso sec.Succeeded Then
+                If Not String.IsNullOrEmpty(sec.ProtectionTypeName) AndAlso
+                   Not sec.ProtectionTypeName.Equals("None", StringComparison.OrdinalIgnoreCase) Then
+                    Return sec.ProtectionTypeName
+                End If
+            End If
+        Catch
+            ' Non-fatal — worst case we let the heap paths try and report their own failure.
+        End Try
+        Return ""
+    End Function
+
+    ' NTSTATUS codes that will defeat both heap enum paths — there is no
+    ' point retrying with Toolhelp32 after the fast path returns one of
+    ' these; the slow path talks to the same kernel and gets the same
+    ' answer, just wrapped in a different error code.  Layout-drift
+    ' failures (garbage NumberOfHeaps, bad HeapInformation pointer) are
+    ' NOT in this set — those can still succeed on the slow path.
+    Private ReadOnly HopelessNtStatuses As HashSet(Of Integer) = New HashSet(Of Integer)() From {
+        &HC0000022,   ' ACCESS_DENIED
+        &HC000000B,   ' INVALID_CID
+        &HC000010A,   ' PROCESS_IS_TERMINATING
+        &HC00000BB,   ' NOT_SUPPORTED
+        &HC0000715,   ' DYNAMIC_CODE_BLOCKED
+        &HC000071C    ' target rejected walker (mitigations)
+    }
+
+    ' Top-level heap enumeration.  Does the protection pre-flight, calls
+    ' the fast path first, and only falls back to the slow path when the
+    ' fast failure is one that leaves room for the slow one to succeed
+    ' (layout drift, kernel buffer issues, etc.).  Callers should prefer
+    ' this over the two lower-level functions — it produces a single
+    ' HeapEnumResult with the reason attached so the UI can surface it.
+    Public Function EnumerateHeap(processId As Integer,
+                                   Optional maxBlocks As Integer = 500000,
+                                   Optional debugAction As Action(Of String) = Nothing,
+                                   Optional onProgress As Action(Of Integer) = Nothing) As HeapEnumResult
+        Dim result As New HeapEnumResult With {.Blocks = New List(Of HeapBlockInfo)()}
+
+        Dim protection = GetHeapBlockerReason(processId)
+        If Not String.IsNullOrEmpty(protection) Then
+            result.ErrorMessage = $"target is {protection} — heap enumeration blocked by the OS"
+            AppUtils.DebugLog("Heap", $"EnumerateHeap: skipped ({result.ErrorMessage})", debugAction)
+            Return result
+        End If
+
+        ' Fast path.  Returns Nothing on any failure and logs the NTSTATUS
+        ' internally; we re-check LastFastNtStatus to decide whether to try
+        ' the slow path.
+        Dim fastStatus As Integer = 0
+        Dim fast = EnumerateHeapBlocksFast(processId, maxBlocks, debugAction, onProgress, fastStatus)
+        If fast IsNot Nothing Then
+            result.Blocks = fast
+            result.Method = "fast"
+            Return result
+        End If
+
+        If fastStatus <> 0 AndAlso HopelessNtStatuses.Contains(fastStatus) Then
+            result.ErrorMessage = DescribeNtStatus(fastStatus)
+            AppUtils.DebugLog("Heap",
+                $"EnumerateHeap: fast path returned {result.ErrorMessage} — skipping slow path (would fail the same way)",
+                debugAction)
+            Return result
+        End If
+
+        AppUtils.DebugLog("Heap", "EnumerateHeap: falling back to Heap32Next.", debugAction)
+        Dim slowErr As Integer = 0
+        Dim slow = EnumerateHeapBlocks(processId, Math.Min(maxBlocks, 50000), debugAction, onProgress, slowErr)
+        If slow IsNot Nothing AndAlso slow.Count > 0 Then
+            result.Blocks = slow
+            result.Method = "slow"
+            Return result
+        End If
+
+        If slowErr <> 0 Then
+            result.ErrorMessage = DescribeWin32Error(slowErr)
+        ElseIf fastStatus <> 0 Then
+            result.ErrorMessage = DescribeNtStatus(fastStatus)
+        Else
+            result.ErrorMessage = "no blocks returned"
+        End If
+        Return result
+    End Function
+
     ' Heap32First/Heap32Next (Toolhelp32) is the only supported way to walk another
     ' process's heap from outside it, and it's well known to be slow — each call does
     ' its own internal heap validation, so a process with tens of thousands of live
@@ -4001,14 +4148,18 @@ Public Module HandleEnumerator
     Public Function EnumerateHeapBlocks(processId As Integer,
                                          Optional maxBlocks As Integer = 500000,
                                          Optional debugAction As Action(Of String) = Nothing,
-                                         Optional onProgress As Action(Of Integer) = Nothing) As List(Of HeapBlockInfo)
+                                         Optional onProgress As Action(Of Integer) = Nothing,
+                                         Optional ByRef lastWin32Error As Integer = 0) As List(Of HeapBlockInfo)
         Dim results As New List(Of HeapBlockInfo)()
         Dim truncated As Boolean = False
         Const progressInterval As Integer = 2000
 
         Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, CUInt(processId))
         If snap = New IntPtr(-1) Then
-            AppUtils.DebugLog("Heap", $"EnumerateHeapBlocks: snapshot failed (err {Marshal.GetLastWin32Error()})", debugAction)
+            lastWin32Error = Marshal.GetLastWin32Error()
+            AppUtils.DebugLog("Heap",
+                $"EnumerateHeapBlocks: snapshot failed — {DescribeWin32Error(lastWin32Error)}",
+                debugAction)
             Return results
         End If
 
@@ -4112,7 +4263,8 @@ Public Module HandleEnumerator
     Public Function EnumerateHeapBlocksFast(processId As Integer,
                                              Optional maxBlocks As Integer = 500000,
                                              Optional debugAction As Action(Of String) = Nothing,
-                                             Optional onProgress As Action(Of Integer) = Nothing) As List(Of HeapBlockInfo)
+                                             Optional onProgress As Action(Of Integer) = Nothing,
+                                             Optional ByRef lastNtStatus As Integer = 0) As List(Of HeapBlockInfo)
         Const progressInterval As Integer = 5000
 
         Dim bufferPtr As IntPtr = RtlCreateQueryDebugBuffer(DebugBufferSize, False)
@@ -4125,7 +4277,10 @@ Public Module HandleEnumerator
             Dim status As Integer = RtlQueryProcessDebugInformation(
                 CUInt(processId), PDI_HEAPS Or PDI_HEAP_BLOCKS, bufferPtr)
             If status < 0 Then
-                AppUtils.DebugLog("Heap", $"EnumerateHeapBlocksFast: RtlQueryProcessDebugInformation status 0x{status:X8}", debugAction)
+                lastNtStatus = status
+                AppUtils.DebugLog("Heap",
+                    $"EnumerateHeapBlocksFast: RtlQueryProcessDebugInformation → {DescribeNtStatus(status)}",
+                    debugAction)
                 Return Nothing
             End If
 

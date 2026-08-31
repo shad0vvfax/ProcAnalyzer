@@ -5317,19 +5317,18 @@ Public Class DisplayForm
                     End Try
                 End Sub
 
-            Dim blocks = Await Task.Run(
+            ' EnumerateHeap handles the pre-flight (skips if target is
+            ' PPL/Protected — the OS blocks both heap APIs there) and the
+            ' fast → slow fallback, and returns a reason string when it
+            ' can't produce data.  We surface that reason in the title
+            ' bar so the operator doesn't see "0 blocks" with no context.
+            Dim heapResult = Await Task.Run(
                 Function()
-                    ' Fast path uses RtlQueryProcessDebugInformation — one snapshot,
-                    ' one target-freeze. Falls back to Heap32First/Next (much slower,
-                    ' but works on some sandboxed targets that refuse the debug
-                    ' snapshot with STATUS_ACCESS_DENIED).
-                    Dim fast = HandleEnumerator.EnumerateHeapBlocksFast(
+                    Return HandleEnumerator.EnumerateHeap(
                         pid, maxBlocks:=500000, debugAction:=_log, onProgress:=onProgress)
-                    If fast IsNot Nothing Then Return fast
-                    AppUtils.Log("Heap", "Fast heap enumeration failed — falling back to Heap32Next.")
-                    Return HandleEnumerator.EnumerateHeapBlocks(
-                        pid, maxBlocks:=50000, debugAction:=_log, onProgress:=onProgress)
                 End Function)
+
+            Dim blocks = heapResult.Blocks
 
             ' VirtualMode: no per-row CreateCells, no 50k DataGridViewRow allocations.
             ' The grid asks us for values only for cells it actually paints — a few
@@ -5340,7 +5339,12 @@ Public Class DisplayForm
             Me.Dgv2.VirtualMode = True
             Me.Dgv2.RowCount = blocks.Count
 
-            Me.Text = $"Heap Blocks — PID {pid}  |  {blocks.Count:N0} blocks{If(blocks.Count >= 500000, " (capped at 500k)", "")}"
+            If Not String.IsNullOrEmpty(heapResult.ErrorMessage) AndAlso blocks.Count = 0 Then
+                Me.Text = $"Heap Blocks — PID {pid}  |  {heapResult.ErrorMessage}"
+            Else
+                Dim methodTag = If(String.IsNullOrEmpty(heapResult.Method), "", $" [{heapResult.Method}]")
+                Me.Text = $"Heap Blocks — PID {pid}  |  {blocks.Count:N0} blocks{If(blocks.Count >= 500000, " (capped at 500k)", "")}{methodTag}"
+            End If
         Catch ex As Exception
             AppUtils.Log("Heap", $"ViewHeap error: {ex.Message}")
         Finally
