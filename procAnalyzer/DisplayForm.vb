@@ -199,6 +199,14 @@ Public Class DisplayForm
             Return _peInfoPath
         End If
         If CurrentProcessId > 0 Then
+            ' Try QueryFullProcessImageName first (PROCESS_QUERY_LIMITED_
+            ' INFORMATION — works for Session 0 SYSTEM processes when
+            ' we're elevated + SeDebug).  Process.MainModule internally
+            ' needs PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, which
+            ' fails on wininit / csrss / lsass / services even for admin.
+            Dim quick As String = HandleEnumerator.TryGetImagePath(CurrentProcessId)
+            If Not String.IsNullOrEmpty(quick) Then Return quick
+
             Try
                 Using proc = Process.GetProcessById(CurrentProcessId)
                     Return If(proc.MainModule?.FileName, "")
@@ -3341,17 +3349,38 @@ Public Class DisplayForm
 
     Public Sub OpenOrViewPEInfo(procId As Integer)
         If procId > 0 Then
+            ' Prefer QueryFullProcessImageName (needs only PROCESS_QUERY_
+            ' LIMITED_INFORMATION) so Session 0 SYSTEM processes like
+            ' wininit / csrss / lsass / services still resolve when we're
+            ' elevated + SeDebug.  Falling back to Process.MainModule —
+            ' which needs PROCESS_VM_READ | PROCESS_QUERY_INFORMATION —
+            ' would fail with "Access is denied" on those targets even
+            ' though the on-disk EXE is world-readable.
+            Dim exePath As String = HandleEnumerator.TryGetImagePath(procId)
+            If Not String.IsNullOrWhiteSpace(exePath) Then
+                Me.CurrentProcessId = procId
+                ViewPeInfo(exePath, procId).FireAndForget()
+                Return
+            End If
+
+            ' Fallback for the pathological case where even
+            ' PROCESS_QUERY_LIMITED_INFORMATION was denied (PPL, System,
+            ' fully-mitigated target).  Try MainModule so we surface a
+            ' real error if the process is genuinely unreachable.
             Try
                 Using proc As Process = Process.GetProcessById(procId)
-                    Dim exePath As String = proc.MainModule?.FileName
-                    If Not String.IsNullOrWhiteSpace(exePath) Then
+                    Dim mainModPath As String = proc.MainModule?.FileName
+                    If Not String.IsNullOrWhiteSpace(mainModPath) Then
                         Me.CurrentProcessId = procId
-                        ViewPeInfo(exePath, procId).FireAndForget()
+                        ViewPeInfo(mainModPath, procId).FireAndForget()
                         Return
                     End If
                 End Using
             Catch ex As Exception
-                AppUtils.Log("Display", $"Could not get path for PID {procId}: {ex.Message}")
+                AppUtils.Log("Display",
+                    $"Could not get path for PID {procId} ({ex.Message}). " &
+                    "Target is likely protected (PPL) or in a session we can't reach; " &
+                    "use the file picker to open the on-disk copy directly.")
                 Return
             End Try
         End If

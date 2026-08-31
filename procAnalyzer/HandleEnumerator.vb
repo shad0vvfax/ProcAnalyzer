@@ -500,6 +500,32 @@ Public Module HandleEnumerator
                                 ) As Boolean
     End Function
 
+    ' Resolves a PID to its full image path using PROCESS_QUERY_LIMITED_INFORMATION
+    ' — the minimum access right that works against Session 0 SYSTEM
+    ' processes (wininit, csrss, smss, lsass, services) and most PPL
+    ' targets when the caller is elevated with SeDebugPrivilege.
+    '
+    ' Managed Process.MainModule internally uses EnumProcessModules +
+    ' GetModuleFileNameEx, which need PROCESS_VM_READ | PROCESS_QUERY_
+    ' INFORMATION and get denied on those same targets — hence this
+    ' escape hatch.  Returns Nothing on failure so callers can decide
+    ' whether to fall back or prompt for a file path.
+    Public Function TryGetImagePath(pid As Integer) As String
+        If pid <= 0 Then Return Nothing
+        Dim hProc As IntPtr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then Return Nothing
+        Try
+            Dim cap As UInteger = 1024UI
+            Dim sb As New StringBuilder(CInt(cap))
+            If QueryFullProcessImageName(hProc, 0UI, sb, cap) Then
+                Return sb.ToString()
+            End If
+            Return Nothing
+        Finally
+            CloseHandle(hProc)
+        End Try
+    End Function
+
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function GetPriorityClass(hProcess As IntPtr) As UInteger
     End Function
