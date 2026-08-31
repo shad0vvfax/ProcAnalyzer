@@ -504,7 +504,6 @@ Public Class DisplayForm
                         menu.Items.Add(New ToolStripSeparator())
                     End If
                 End If
-                menu.Items.Add("Resolve Remote Host", Nothing, AddressOf ResolveRemoteHostFromDgv)
                 menu.Items.Add("Reverse DNS Lookup", Nothing, AddressOf NetworkMenu_ReverseDns)
                 menu.Items.Add("Lookup ISP / Location (ip-api.com)", Nothing, AddressOf LookupIpInfoFromDgv)
                 menu.Items.Add("Trace Route (tracert)", Nothing, AddressOf NetworkMenu_TraceRoute)
@@ -2259,38 +2258,6 @@ Public Class DisplayForm
 
         Catch ex As Exception
             AppUtils.Log("Network", $"Unexpected error in CloseAConnection: {ex.Message}")
-        End Try
-    End Sub
-
-    Private Async Sub ResolveRemoteHostFromDgv(sender As Object, e As EventArgs)
-        If Dgv2.CurrentRow Is Nothing Then Return
-
-        Try
-            ' Columns: 0=Protocol, 1=Local Address, 2=Local Port, 3=Remote Address, 4=Remote Port, 5=State, 6=PID
-            Dim remoteAddr As String = If(Dgv2.CurrentRow?.Cells(3)?.Value?.ToString(), "").Trim()
-
-            If String.IsNullOrEmpty(remoteAddr) OrElse remoteAddr = "*" OrElse
-               remoteAddr = "0.0.0.0" OrElse remoteAddr = "::" Then
-                AppUtils.Log("DNS", "No remote address to resolve for this row.")
-                Return
-            End If
-
-            AppUtils.Log("DNS", $"Resolving {remoteAddr}...")
-
-            Dim hostName As String = Await Task.Run(Function()
-                                                        Return HandleEnumerator.ResolveRemoteHost(remoteAddr, _log)
-                                                    End Function)
-
-            If String.IsNullOrEmpty(hostName) Then
-                MessageBox.Show(Me, $"Could not resolve a hostname for {remoteAddr}.", "Resolve Remote Host",
-                                MessageBoxButtons.OK, MessageBoxIcon.Information)
-            Else
-                MessageBox.Show(Me, $"{remoteAddr}  ->  {hostName}", "Resolve Remote Host",
-                                MessageBoxButtons.OK, MessageBoxIcon.Information)
-            End If
-
-        Catch ex As Exception
-            AppUtils.Log("DNS", $"Unexpected error in ResolveRemoteHostFromDgv: {ex.Message}")
         End Try
     End Sub
 

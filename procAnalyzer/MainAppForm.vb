@@ -405,118 +405,40 @@ Public Class MainAppForm
         bKoc.UseVisualStyleBackColor = False
         bKoc.BackColor = _kocOffColor
 
-        ' Build the four dynamically-added items (system-wide analysis
-        ' views) here as locals, then hand them plus the Designer-bound
-        ' items to BuildMoreMenuStructure below.  Keeping the click
-        ' handlers inline preserves the "one place to edit per item"
-        ' property; the Designer-bound items still route through their
-        ' Handles-clause click handlers further down this file.
-        Dim miDrivers = New ToolStripMenuItem("Loaded Drivers")
-        AddHandler miDrivers.Click, Sub()
-                                        Dim f As New LoadedDriversForm() With {
-                                            .StartPosition = FormStartPosition.Manual,
-                                            .Location = New Point(Me.Left + 60, Me.Top - 100)
-                                        }
-                                        f.Show()
-                                    End Sub
-        Dim miAutoruns = New ToolStripMenuItem("Autoruns")
-        AddHandler miAutoruns.Click, Sub()
-                                         Dim f As New AutorunsForm() With {
-                                             .StartPosition = FormStartPosition.Manual,
-                                             .Location = New Point(Me.Left + 60, Me.Top - 100)
-                                         }
-                                         f.Show()
-                                     End Sub
-        Dim miHijack = New ToolStripMenuItem("DLL Hijack Scanner")
-        AddHandler miHijack.Click, Sub()
-                                       Dim f As New DllHijackScannerForm() With {
-                                           .StartPosition = FormStartPosition.Manual,
-                                           .Location = New Point(Me.Left + 60, Me.Top - 100)
-                                       }
-                                       f.Show()
-                                   End Sub
-        Dim miEtw = New ToolStripMenuItem("ETW Provider Explorer")
-        AddHandler miEtw.Click, Sub()
-                                    Dim f As New EtwProviderExplorerForm() With {
-                                        .StartPosition = FormStartPosition.Manual,
-                                        .Location = New Point(Me.Left + 60, Me.Top - 100)
-                                    }
-                                    f.Show()
-                                End Sub
-        Dim miBrowserHijack = New ToolStripMenuItem("Browser Hijack Scanner")
-        AddHandler miBrowserHijack.Click, Sub()
-                                              Dim f As New BrowserHijackScanForm() With {
-                                                  .StartPosition = FormStartPosition.Manual,
-                                                  .Location = New Point(Me.Left + 60, Me.Top - 100)
-                                              }
-                                              f.Show()
-                                          End Sub
-
-        BuildMoreMenuStructure(miDrivers, miAutoruns, miHijack, miEtw, miBrowserHijack)
-
         LogToolchainStatus()
 
     End Sub
 
-    ' Categorise the More dropdown into submenus.  The flat menu was
-    ' getting too long to scan.  We reuse the same ToolStripMenuItem
-    ' instances the Designer already declares (so Handles-clause click
-    ' handlers keep working — an item's parent changes, but its click
-    ' event source is the item itself) and the four dynamically-added
-    ' system-view items from Form_Load.  About stays at the top level
-    ' since it's the one item every user hunts for by muscle memory.
-    Private Sub BuildMoreMenuStructure(miDrivers As ToolStripMenuItem,
-                                        miAutoruns As ToolStripMenuItem,
-                                        miHijack As ToolStripMenuItem,
-                                        miEtw As ToolStripMenuItem,
-                                        miBrowserHijack As ToolStripMenuItem)
-        Dim more = ToolStripDropDownButtonMore.DropDownItems
-        more.Clear()
-
-        Dim fileTools As New ToolStripMenuItem("File Tools")
-        fileTools.DropDownItems.AddRange(New ToolStripItem() {
-            ToolStripButtonHexView,
-            ToolStripButtonDis,
-            ToolStripMenuItemDecompiler,
-            ToolStripMenuItemDiffFiles
-        })
-
-        Dim utilities As New ToolStripMenuItem("Utilities")
-        utilities.DropDownItems.AddRange(New ToolStripItem() {
-            ToolStripMenuItemApiHash,
-            ToolStripMenuItemObjectNamespace
-        })
-
-        Dim bulk As New ToolStripMenuItem("Bulk && Reports")
-        bulk.DropDownItems.AddRange(New ToolStripItem() {
-            ToolStripMenuItemBatchScan,
-            ToolStripMenuItemPktMonCapture,
-            ToolStripMenuItemJsonToHtml
-        })
-
-        Dim systemViews As New ToolStripMenuItem("System-Wide Views")
-        systemViews.DropDownItems.AddRange(New ToolStripItem() {
-            miDrivers, miAutoruns, miHijack, miBrowserHijack, miEtw
-        })
-
-        Dim settings As New ToolStripMenuItem("App Settings")
-        settings.DropDownItems.AddRange(New ToolStripItem() {
-            ToolStripMenuItemReloadYaraRules,
-            ToolStripMenuItemYaraDebug,
-            ToolStripMenuItemClrSymbols,
-            ToolStripButtonAsAdmin
-        })
-
-        more.AddRange(New ToolStripItem() {
-            fileTools,
-            utilities,
-            bulk,
-            systemViews,
-            settings,
-            New ToolStripSeparator(),
-            ToolStripMenuItemAbout
-        })
+    ' System-Wide Views submenu.  Each menu item is Designer-bound
+    ' (declared in MainAppForm.Designer.vb) and its click handler routes
+    ' through ShowChildForm — the same launcher every other top-level
+    ' window in this form uses to open offset from Form1 without stacking
+    ' title bars.
+    Private Sub ToolStripMenuItemLoadedDrivers_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemLoadedDrivers.Click
+        ShowChildForm(New LoadedDriversForm())
     End Sub
+
+    Private Sub ToolStripMenuItemAutoruns_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemAutoruns.Click
+        ShowChildForm(New AutorunsForm())
+    End Sub
+
+    Private Sub ToolStripMenuItemDllHijack_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemDllHijack.Click
+        ShowChildForm(New DllHijackScannerForm())
+    End Sub
+
+    Private Sub ToolStripMenuItemBrowserHijack_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemBrowserHijack.Click
+        ShowChildForm(New BrowserHijackScanForm())
+    End Sub
+
+    Private Sub ToolStripMenuItemEtwProviders_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemEtwProviders.Click
+        ShowChildForm(New EtwProviderExplorerForm())
+    End Sub
+
 
     ' Windows SDK is required for phnt-based struct decoding and for the
     ' snippet compiler's header/import-lib search path; Visual Studio Build

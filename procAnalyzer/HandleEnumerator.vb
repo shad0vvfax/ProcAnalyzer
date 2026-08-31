@@ -2280,39 +2280,6 @@ Public Module HandleEnumerator
         End Try
     End Function
 
-    ' Reverse-DNS lookup for a remote endpoint (e.g. resolving "142.250.72.46"
-    ' to "lhr25s33-in-f14.1e100.net."). Pure managed call via System.Net.Dns —
-    ' no P/Invoke needed. Works for both IPv4 and IPv6. Returns "" (with a log
-    ' message) if there's no PTR record, or the lookup otherwise fails/times out.
-    Public Function ResolveRemoteHost(ipText As String,
-                                  Optional debugAction As Action(Of String) = Nothing) As String
-
-        Dim ip As IPAddress = Nothing
-        If Not IPAddress.TryParse(ipText, ip) Then
-            AppUtils.DebugLog("DNS", $"ResolveRemoteHost: not a valid IP address: {ipText}", debugAction)
-            Return ""
-        End If
-
-        Try
-            Dim entry As IPHostEntry = Dns.GetHostEntry(ip)
-
-            If String.IsNullOrWhiteSpace(entry.HostName) Then
-                AppUtils.DebugLog("DNS", $"ResolveRemoteHost: no hostname returned for {ipText}.", debugAction)
-                Return ""
-            End If
-
-            AppUtils.DebugLog("DNS", $"Resolved {ipText} -> {entry.HostName}", debugAction)
-            Return entry.HostName
-
-        Catch ex As SocketException
-            AppUtils.DebugLog("DNS", $"ResolveRemoteHost: no PTR record for {ipText} ({ex.Message}).", debugAction)
-            Return ""
-        Catch ex As Exception
-            AppUtils.DebugLog("DNS", $"ResolveRemoteHost failed for {ipText}: {ex.GetType().Name}: {ex.Message}", debugAction)
-            Return ""
-        End Try
-    End Function
-
     Public Class IpGeoInfo
         Public Property Success As Boolean
         Public Property ErrorMessage As String = ""
