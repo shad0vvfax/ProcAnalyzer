@@ -360,7 +360,7 @@ Public Class MainAppForm
 
     End Sub
 
-    Private Sub ToolStripButtonAsAdmin_Click(sender As Object, e As EventArgs) Handles ToolStripButtonAsAdmin.Click
+    Private Sub ToolStripMenuItemAsAdmin_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemAsAdmin.Click
         If Not XExeAndXDll.IsRunningAsAdmin() Then
             RestartAsAdmin()
         End If
@@ -368,10 +368,10 @@ Public Class MainAppForm
 
     Private Sub Form1_Load(sender As Object, e As EventArgs) Handles Me.Load
         If XExeAndXDll.IsRunningAsAdmin() Then
-            ToolStripButtonAsAdmin.Enabled = False
+            ToolStripMenuItemAsAdmin.Enabled = False
             HandleEnumerator.EnableSeDebugPrivilege()
         Else
-            ToolStripButtonAsAdmin.Enabled = True
+            ToolStripMenuItemAsAdmin.Enabled = True
         End If
 
         AppUtils.EnableDoubleBuffering(Dgv1)

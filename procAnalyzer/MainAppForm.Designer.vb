@@ -40,30 +40,30 @@ Partial Class MainAppForm
         ToolStripButtonExportGrid = New ToolStripButton()
         ToolStripSeparator3 = New ToolStripSeparator()
         ToolStripDropDownButtonMore = New ToolStripDropDownButton()
-        ToolStripMenuItemApiHash = New ToolStripMenuItem()
+        ToolStripMenuItemFileTools = New ToolStripMenuItem()
         ToolStripButtonHexView = New ToolStripMenuItem()
-        ToolStripMenuItemDiffFiles = New ToolStripMenuItem()
         ToolStripButtonDis = New ToolStripMenuItem()
         ToolStripMenuItemDecompiler = New ToolStripMenuItem()
-        ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
-        ToolStripMenuItemBatchScan = New ToolStripMenuItem()
-        ToolStripMenuItemJsonToHtml = New ToolStripMenuItem()
+        ToolStripMenuItemDiffFiles = New ToolStripMenuItem()
+        ToolStripMenuItemUtilities = New ToolStripMenuItem()
+        ToolStripMenuItemApiHash = New ToolStripMenuItem()
         ToolStripMenuItemObjectNamespace = New ToolStripMenuItem()
+        ToolStripMenuItemBulkReports = New ToolStripMenuItem()
+        ToolStripMenuItemBatchScan = New ToolStripMenuItem()
+        ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
+        ToolStripMenuItemJsonToHtml = New ToolStripMenuItem()
+        ToolStripMenuItemSystemViews = New ToolStripMenuItem()
         ToolStripMenuItemLoadedDrivers = New ToolStripMenuItem()
         ToolStripMenuItemAutoruns = New ToolStripMenuItem()
         ToolStripMenuItemDllHijack = New ToolStripMenuItem()
         ToolStripMenuItemBrowserHijack = New ToolStripMenuItem()
         ToolStripMenuItemEtwProviders = New ToolStripMenuItem()
-        ToolStripMenuItemFileTools = New ToolStripMenuItem()
-        ToolStripMenuItemUtilities = New ToolStripMenuItem()
-        ToolStripMenuItemBulkReports = New ToolStripMenuItem()
-        ToolStripMenuItemSystemViews = New ToolStripMenuItem()
         ToolStripMenuItemAppSettings = New ToolStripMenuItem()
-        ToolStripSeparator4 = New ToolStripSeparator()
-        ToolStripButtonAsAdmin = New ToolStripMenuItem()
         ToolStripMenuItemReloadYaraRules = New ToolStripMenuItem()
         ToolStripMenuItemYaraDebug = New ToolStripMenuItem()
         ToolStripMenuItemClrSymbols = New ToolStripMenuItem()
+        ToolStripMenuItemAsAdmin = New ToolStripMenuItem()
+        ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripMenuItemAbout = New ToolStripMenuItem()
         TextBox1 = New TextBox()
         Dgv1 = New DataGridView()
@@ -72,6 +72,7 @@ Partial Class MainAppForm
         cbSandbox = New ComboBox()
         cbCaps = New ComboBox()
         bKoc = New Button()
+        ToolStripMenuItemOpenSettings = New ToolStripMenuItem()
         ToolStrip1.SuspendLayout()
         CType(Dgv1, ComponentModel.ISupportInitialize).BeginInit()
         SuspendLayout()
@@ -212,41 +213,62 @@ Partial Class MainAppForm
         ToolStripDropDownButtonMore.Size = New Size(84, 29)
         ToolStripDropDownButtonMore.Text = "More..."
         ' 
-        ' ToolStripMenuItemApiHash
+        ' ToolStripMenuItemFileTools
         ' 
-        ToolStripMenuItemApiHash.Name = "ToolStripMenuItemApiHash"
-        ToolStripMenuItemApiHash.Size = New Size(349, 34)
-        ToolStripMenuItemApiHash.Text = "Reverse API Hash"
+        ToolStripMenuItemFileTools.DropDownItems.AddRange(New ToolStripItem() {ToolStripButtonHexView, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemDiffFiles})
+        ToolStripMenuItemFileTools.Name = "ToolStripMenuItemFileTools"
+        ToolStripMenuItemFileTools.Size = New Size(270, 34)
+        ToolStripMenuItemFileTools.Text = "File Tools"
         ' 
         ' ToolStripButtonHexView
         ' 
         ToolStripButtonHexView.Name = "ToolStripButtonHexView"
-        ToolStripButtonHexView.Size = New Size(349, 34)
+        ToolStripButtonHexView.Size = New Size(270, 34)
         ToolStripButtonHexView.Text = "Hex Editor"
-        ' 
-        ' ToolStripMenuItemDiffFiles
-        ' 
-        ToolStripMenuItemDiffFiles.Name = "ToolStripMenuItemDiffFiles"
-        ToolStripMenuItemDiffFiles.Size = New Size(349, 34)
-        ToolStripMenuItemDiffFiles.Text = "Diff Files"
         ' 
         ' ToolStripButtonDis
         ' 
         ToolStripButtonDis.Name = "ToolStripButtonDis"
-        ToolStripButtonDis.Size = New Size(349, 34)
+        ToolStripButtonDis.Size = New Size(270, 34)
         ToolStripButtonDis.Text = "Disassembler"
-        '
-        ' ToolStripMenuItemDecompiler
-        '
-        ToolStripMenuItemDecompiler.Name = "ToolStripMenuItemDecompiler"
-        ToolStripMenuItemDecompiler.Size = New Size(349, 34)
-        ToolStripMenuItemDecompiler.Text = "Decompiler (.NET)"
-        '
-        ' ToolStripMenuItemPktMonCapture
         ' 
-        ToolStripMenuItemPktMonCapture.Name = "ToolStripMenuItemPktMonCapture"
-        ToolStripMenuItemPktMonCapture.Size = New Size(349, 34)
-        ToolStripMenuItemPktMonCapture.Text = "Full Packet Capture (pktmon)"
+        ' ToolStripMenuItemDecompiler
+        ' 
+        ToolStripMenuItemDecompiler.Name = "ToolStripMenuItemDecompiler"
+        ToolStripMenuItemDecompiler.Size = New Size(270, 34)
+        ToolStripMenuItemDecompiler.Text = "Decompiler (.NET)"
+        ' 
+        ' ToolStripMenuItemDiffFiles
+        ' 
+        ToolStripMenuItemDiffFiles.Name = "ToolStripMenuItemDiffFiles"
+        ToolStripMenuItemDiffFiles.Size = New Size(270, 34)
+        ToolStripMenuItemDiffFiles.Text = "Diff Files"
+        ' 
+        ' ToolStripMenuItemUtilities
+        ' 
+        ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace})
+        ToolStripMenuItemUtilities.Name = "ToolStripMenuItemUtilities"
+        ToolStripMenuItemUtilities.Size = New Size(270, 34)
+        ToolStripMenuItemUtilities.Text = "Utilities"
+        ' 
+        ' ToolStripMenuItemApiHash
+        ' 
+        ToolStripMenuItemApiHash.Name = "ToolStripMenuItemApiHash"
+        ToolStripMenuItemApiHash.Size = New Size(331, 34)
+        ToolStripMenuItemApiHash.Text = "Reverse API Hash"
+        ' 
+        ' ToolStripMenuItemObjectNamespace
+        ' 
+        ToolStripMenuItemObjectNamespace.Name = "ToolStripMenuItemObjectNamespace"
+        ToolStripMenuItemObjectNamespace.Size = New Size(331, 34)
+        ToolStripMenuItemObjectNamespace.Text = "Object Namespace Browser"
+        ' 
+        ' ToolStripMenuItemBulkReports
+        ' 
+        ToolStripMenuItemBulkReports.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemBatchScan, ToolStripMenuItemPktMonCapture, ToolStripMenuItemJsonToHtml})
+        ToolStripMenuItemBulkReports.Name = "ToolStripMenuItemBulkReports"
+        ToolStripMenuItemBulkReports.Size = New Size(270, 34)
+        ToolStripMenuItemBulkReports.Text = "Bulk && Reports"
         ' 
         ' ToolStripMenuItemBatchScan
         ' 
@@ -254,117 +276,96 @@ Partial Class MainAppForm
         ToolStripMenuItemBatchScan.Size = New Size(349, 34)
         ToolStripMenuItemBatchScan.Text = "Batch Malware Scan"
         ' 
+        ' ToolStripMenuItemPktMonCapture
+        ' 
+        ToolStripMenuItemPktMonCapture.Name = "ToolStripMenuItemPktMonCapture"
+        ToolStripMenuItemPktMonCapture.Size = New Size(349, 34)
+        ToolStripMenuItemPktMonCapture.Text = "Full Packet Capture (pktmon)"
+        ' 
         ' ToolStripMenuItemJsonToHtml
         ' 
         ToolStripMenuItemJsonToHtml.Name = "ToolStripMenuItemJsonToHtml"
         ToolStripMenuItemJsonToHtml.Size = New Size(349, 34)
         ToolStripMenuItemJsonToHtml.Text = "HTML Report from JSON Files"
-        '
-        ' ToolStripMenuItemObjectNamespace
-        '
-        ToolStripMenuItemObjectNamespace.Name = "ToolStripMenuItemObjectNamespace"
-        ToolStripMenuItemObjectNamespace.Size = New Size(349, 34)
-        ToolStripMenuItemObjectNamespace.Text = "Object Namespace Browser"
-        '
-        ' ToolStripMenuItemLoadedDrivers
-        '
-        ToolStripMenuItemLoadedDrivers.Name = "ToolStripMenuItemLoadedDrivers"
-        ToolStripMenuItemLoadedDrivers.Size = New Size(349, 34)
-        ToolStripMenuItemLoadedDrivers.Text = "Loaded Drivers"
-        '
-        ' ToolStripMenuItemAutoruns
-        '
-        ToolStripMenuItemAutoruns.Name = "ToolStripMenuItemAutoruns"
-        ToolStripMenuItemAutoruns.Size = New Size(349, 34)
-        ToolStripMenuItemAutoruns.Text = "Autoruns"
-        '
-        ' ToolStripMenuItemDllHijack
-        '
-        ToolStripMenuItemDllHijack.Name = "ToolStripMenuItemDllHijack"
-        ToolStripMenuItemDllHijack.Size = New Size(349, 34)
-        ToolStripMenuItemDllHijack.Text = "DLL Hijack Scanner"
-        '
-        ' ToolStripMenuItemBrowserHijack
-        '
-        ToolStripMenuItemBrowserHijack.Name = "ToolStripMenuItemBrowserHijack"
-        ToolStripMenuItemBrowserHijack.Size = New Size(349, 34)
-        ToolStripMenuItemBrowserHijack.Text = "Browser Hijack Scanner"
-        '
-        ' ToolStripMenuItemEtwProviders
-        '
-        ToolStripMenuItemEtwProviders.Name = "ToolStripMenuItemEtwProviders"
-        ToolStripMenuItemEtwProviders.Size = New Size(349, 34)
-        ToolStripMenuItemEtwProviders.Text = "ETW Provider Explorer"
-        '
-        ' ToolStripMenuItemFileTools
-        '
-        ToolStripMenuItemFileTools.DropDownItems.AddRange(New ToolStripItem() {ToolStripButtonHexView, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemDiffFiles})
-        ToolStripMenuItemFileTools.Name = "ToolStripMenuItemFileTools"
-        ToolStripMenuItemFileTools.Size = New Size(349, 34)
-        ToolStripMenuItemFileTools.Text = "File Tools"
-        '
-        ' ToolStripMenuItemUtilities
-        '
-        ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace})
-        ToolStripMenuItemUtilities.Name = "ToolStripMenuItemUtilities"
-        ToolStripMenuItemUtilities.Size = New Size(349, 34)
-        ToolStripMenuItemUtilities.Text = "Utilities"
-        '
-        ' ToolStripMenuItemBulkReports
-        '
-        ToolStripMenuItemBulkReports.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemBatchScan, ToolStripMenuItemPktMonCapture, ToolStripMenuItemJsonToHtml})
-        ToolStripMenuItemBulkReports.Name = "ToolStripMenuItemBulkReports"
-        ToolStripMenuItemBulkReports.Size = New Size(349, 34)
-        ToolStripMenuItemBulkReports.Text = "Bulk && Reports"
-        '
+        ' 
         ' ToolStripMenuItemSystemViews
-        '
+        ' 
         ToolStripMenuItemSystemViews.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemLoadedDrivers, ToolStripMenuItemAutoruns, ToolStripMenuItemDllHijack, ToolStripMenuItemBrowserHijack, ToolStripMenuItemEtwProviders})
         ToolStripMenuItemSystemViews.Name = "ToolStripMenuItemSystemViews"
-        ToolStripMenuItemSystemViews.Size = New Size(349, 34)
+        ToolStripMenuItemSystemViews.Size = New Size(270, 34)
         ToolStripMenuItemSystemViews.Text = "System-Wide Views"
-        '
+        ' 
+        ' ToolStripMenuItemLoadedDrivers
+        ' 
+        ToolStripMenuItemLoadedDrivers.Name = "ToolStripMenuItemLoadedDrivers"
+        ToolStripMenuItemLoadedDrivers.Size = New Size(296, 34)
+        ToolStripMenuItemLoadedDrivers.Text = "Loaded Drivers"
+        ' 
+        ' ToolStripMenuItemAutoruns
+        ' 
+        ToolStripMenuItemAutoruns.Name = "ToolStripMenuItemAutoruns"
+        ToolStripMenuItemAutoruns.Size = New Size(296, 34)
+        ToolStripMenuItemAutoruns.Text = "Autoruns"
+        ' 
+        ' ToolStripMenuItemDllHijack
+        ' 
+        ToolStripMenuItemDllHijack.Name = "ToolStripMenuItemDllHijack"
+        ToolStripMenuItemDllHijack.Size = New Size(296, 34)
+        ToolStripMenuItemDllHijack.Text = "DLL Hijack Scanner"
+        ' 
+        ' ToolStripMenuItemBrowserHijack
+        ' 
+        ToolStripMenuItemBrowserHijack.Name = "ToolStripMenuItemBrowserHijack"
+        ToolStripMenuItemBrowserHijack.Size = New Size(296, 34)
+        ToolStripMenuItemBrowserHijack.Text = "Browser Hijack Scanner"
+        ' 
+        ' ToolStripMenuItemEtwProviders
+        ' 
+        ToolStripMenuItemEtwProviders.Name = "ToolStripMenuItemEtwProviders"
+        ToolStripMenuItemEtwProviders.Size = New Size(296, 34)
+        ToolStripMenuItemEtwProviders.Text = "ETW Provider Explorer"
+        ' 
         ' ToolStripMenuItemAppSettings
-        '
-        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripButtonAsAdmin})
+        ' 
+        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemAsAdmin})
         ToolStripMenuItemAppSettings.Name = "ToolStripMenuItemAppSettings"
-        ToolStripMenuItemAppSettings.Size = New Size(349, 34)
+        ToolStripMenuItemAppSettings.Size = New Size(270, 34)
         ToolStripMenuItemAppSettings.Text = "App Settings"
-        '
-        ' ToolStripSeparator4
-        '
-        ToolStripSeparator4.Name = "ToolStripSeparator4"
-        ToolStripSeparator4.Size = New Size(346, 6)
-        ' 
-        ' ToolStripButtonAsAdmin
-        ' 
-        ToolStripButtonAsAdmin.Name = "ToolStripButtonAsAdmin"
-        ToolStripButtonAsAdmin.Size = New Size(349, 34)
-        ToolStripButtonAsAdmin.Text = "Restart (Admin)"
         ' 
         ' ToolStripMenuItemReloadYaraRules
         ' 
         ToolStripMenuItemReloadYaraRules.Name = "ToolStripMenuItemReloadYaraRules"
-        ToolStripMenuItemReloadYaraRules.Size = New Size(349, 34)
+        ToolStripMenuItemReloadYaraRules.Size = New Size(278, 34)
         ToolStripMenuItemReloadYaraRules.Text = "Reload YARA Rules"
         ' 
         ' ToolStripMenuItemYaraDebug
         ' 
         ToolStripMenuItemYaraDebug.CheckOnClick = True
         ToolStripMenuItemYaraDebug.Name = "ToolStripMenuItemYaraDebug"
-        ToolStripMenuItemYaraDebug.Size = New Size(349, 34)
+        ToolStripMenuItemYaraDebug.Size = New Size(278, 34)
         ToolStripMenuItemYaraDebug.Text = "Debug .yar Loading"
         ' 
         ' ToolStripMenuItemClrSymbols
         ' 
         ToolStripMenuItemClrSymbols.Name = "ToolStripMenuItemClrSymbols"
-        ToolStripMenuItemClrSymbols.Size = New Size(349, 34)
+        ToolStripMenuItemClrSymbols.Size = New Size(278, 34)
         ToolStripMenuItemClrSymbols.Text = "Clear Symbols Cache"
+        ' 
+        ' ToolStripMenuItemAsAdmin
+        ' 
+        ToolStripMenuItemAsAdmin.Name = "ToolStripMenuItemAsAdmin"
+        ToolStripMenuItemAsAdmin.Size = New Size(278, 34)
+        ToolStripMenuItemAsAdmin.Text = "Restart (Admin)"
+        ' 
+        ' ToolStripSeparator4
+        ' 
+        ToolStripSeparator4.Name = "ToolStripSeparator4"
+        ToolStripSeparator4.Size = New Size(267, 6)
         ' 
         ' ToolStripMenuItemAbout
         ' 
         ToolStripMenuItemAbout.Name = "ToolStripMenuItemAbout"
-        ToolStripMenuItemAbout.Size = New Size(349, 34)
+        ToolStripMenuItemAbout.Size = New Size(270, 34)
         ToolStripMenuItemAbout.Text = "About"
         ' 
         ' TextBox1
@@ -448,6 +449,13 @@ Partial Class MainAppForm
         bKoc.Text = "KOC"
         bKoc.UseVisualStyleBackColor = True
         ' 
+        ' ToolStripMenuItemOpenSettings
+        ' 
+        ToolStripMenuItemOpenSettings.DisplayStyle = ToolStripItemDisplayStyle.Text
+        ToolStripMenuItemOpenSettings.Name = "ToolStripMenuItemOpenSettings"
+        ToolStripMenuItemOpenSettings.Size = New Size(278, 34)
+        ToolStripMenuItemOpenSettings.Text = "Open Settings File"
+        ' 
         ' MainAppForm
         ' 
         AutoScaleDimensions = New SizeF(144F, 144F)
@@ -492,7 +500,7 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripButtonNetwork As ToolStripButton
     Friend WithEvents ButtonSelectExec As Button
     Friend WithEvents ToolStripDropDownButtonMore As ToolStripDropDownButton
-    Friend WithEvents ToolStripButtonAsAdmin As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemAsAdmin As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemClrSymbols As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemApiHash As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemDiffFiles As ToolStripMenuItem
@@ -523,4 +531,5 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemBulkReports As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemSystemViews As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemAppSettings As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemOpenSettings As ToolStripMenuItem
 End Class
