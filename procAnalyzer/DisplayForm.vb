@@ -4795,6 +4795,17 @@ Public Class DisplayForm
         Dim entries = If(row.Cells("colCount").Value?.ToString(), "")
         If tType <> "RF_KERNEL_DYNAMIC" OrElse entries <> "1" Then Return False
 
+        ' Loader dynamic .pdata extension pages share this exact
+        ' fingerprint with CoreCLR per-method precode stubs:
+        ' RF_KERNEL_DYNAMIC, Entries=1, RUNTIME_FUNCTION embedded at
+        ' +0x2A4 inside the same 4 KiB page (so table is between Min
+        ' and Max).  The SEH view already labels those in the Backing
+        ' column via ClassifyLoaderPdataExtension — reuse that label so
+        ' the "Hide CoreCLR JIT stubs" filter doesn't sweep up 50-odd
+        ' rows that belong to ntdll / KERNEL32 / ADVAPI32 / etc.
+        Dim backing = If(row.Cells("colWhere").Value?.ToString(), "")
+        If backing.StartsWith("(loader dynamic .pdata ext", StringComparison.Ordinal) Then Return False
+
         Dim minStr = If(row.Cells("colMin").Value?.ToString(), "")
         Dim maxStr = If(row.Cells("colMax").Value?.ToString(), "")
         Dim tblStr = If(row.Cells("colTable").Value?.ToString(), "")
@@ -4802,6 +4813,17 @@ Public Class DisplayForm
         If Not TryParseHexUL(minStr, minV) Then Return False
         If Not TryParseHexUL(maxStr, maxV) Then Return False
         If Not TryParseHexUL(tblStr, tblV) Then Return False
+
+        ' Per-method precodes cover exactly one 4 KiB page.  Larger
+        ' ranges (64 KB HeapList blocks, 512 MB code-heap reservations)
+        ' are CoreCLR *code heaps*, not per-method stubs — those get
+        ' picked up by IsCoreClrJitHeapRow below.  Splitting them here
+        ' keeps the two filters mutually exclusive and correctly
+        ' scoped: hiding "stubs" hides only the fine-grained precode
+        ' rows, and hiding "code heaps" hides the big allocation blocks.
+        Dim rangeSize As ULong = If(maxV > minV, maxV - minV, 0UL)
+        If rangeSize <> &H1000UL Then Return False
+
         Return tblV >= minV AndAlso tblV < maxV
     End Function
 
@@ -5032,17 +5054,58 @@ Public Class DisplayForm
         If row Is Nothing Then Return False
 
         Dim tType = If(row.Cells("colType").Value?.ToString(), "")
-        If tType <> "RF_CALLBACK" Then Return False
 
-        ' Read the resolved Callback Backing string that SehTablesToDgv3 has
-        ' already produced.  Reusing it (instead of re-parsing colCallback and
-        ' walking the module snapshot) keeps the classifier consistent with
-        ' what the user sees in the grid and drops the runtime dependency on
-        ' _sehModulesSnapshot at toggle-time.
-        Dim backing = If(row.Cells("colCallbackBacking").Value?.ToString(), "")
-        If String.IsNullOrEmpty(backing) Then Return False
-        Return backing.StartsWith("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
-               backing.StartsWith("clr.dll", StringComparison.OrdinalIgnoreCase)
+        ' Arm 1 — RF_CALLBACK code heap.  Classic .NET Framework clr.dll
+        ' and older CoreCLR paths: the OS asks the runtime "what's the
+        ' unwind info for this RIP?" via a static callback.  Reuse the
+        ' resolved Callback Backing string already in the grid so we
+        ' stay consistent with what the user sees and don't need the
+        ' module snapshot at toggle-time.
+        If tType = "RF_CALLBACK" Then
+            Dim cbBacking = If(row.Cells("colCallbackBacking").Value?.ToString(), "")
+            If String.IsNullOrEmpty(cbBacking) Then Return False
+            Return cbBacking.StartsWith("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
+                   cbBacking.StartsWith("clr.dll", StringComparison.OrdinalIgnoreCase)
+        End If
+
+        ' Arm 2 — RF_KERNEL_DYNAMIC code heap.  Modern CoreCLR's
+        ' EEJitManager registers each code-heap segment (not each
+        ' method) via a pre-materialized single-entry RUNTIME_FUNCTION
+        ' table.  Two shapes we see in the wild:
+        '   * Table inside [Min, Max) at a low offset (~+0x24) with a
+        '     large range (> 4 KiB) — reserved code-heap segment (up
+        '     to hundreds of MB) with the function table pinned at
+        '     the head of the region.
+        '   * Table sits just past MaxAddress (within one page) — the
+        '     "HeapList" layout, where the RUNTIME_FUNCTION array
+        '     lives immediately after the code region.
+        ' The loader-.pdata-extension guard blocks the 4 KiB adjacent-
+        ' to-a-module pages that share the general RF_KERNEL_DYNAMIC
+        ' shape but aren't CoreCLR at all.
+        If tType <> "RF_KERNEL_DYNAMIC" Then Return False
+        Dim entries = If(row.Cells("colCount").Value?.ToString(), "")
+        If entries <> "1" Then Return False
+
+        Dim backing = If(row.Cells("colWhere").Value?.ToString(), "")
+        If backing.StartsWith("(loader dynamic .pdata ext", StringComparison.Ordinal) Then Return False
+
+        Dim minStr = If(row.Cells("colMin").Value?.ToString(), "")
+        Dim maxStr = If(row.Cells("colMax").Value?.ToString(), "")
+        Dim tblStr = If(row.Cells("colTable").Value?.ToString(), "")
+        Dim minV As ULong = 0UL, maxV As ULong = 0UL, tblV As ULong = 0UL
+        If Not TryParseHexUL(minStr, minV) Then Return False
+        If Not TryParseHexUL(maxStr, maxV) Then Return False
+        If Not TryParseHexUL(tblStr, tblV) Then Return False
+        Dim rangeSize As ULong = If(maxV > minV, maxV - minV, 0UL)
+
+        ' Table inside a > 4 KiB range → reserved code-heap segment.
+        If rangeSize > &H1000UL AndAlso tblV >= minV AndAlso tblV < maxV Then Return True
+
+        ' Table within one page past Max → HeapList block layout.
+        ' Sized: reasonable JIT code-heap block, at least one page.
+        If rangeSize >= &H1000UL AndAlso tblV >= maxV AndAlso tblV - maxV < &H1000UL Then Return True
+
+        Return False
     End Function
 
     ' Toggles visibility of every CoreCLR-JIT-stub-looking row and refreshes
@@ -5078,12 +5141,13 @@ Public Class DisplayForm
     End Sub
 
     Private Sub SehMenu_ToggleJitCodeHeaps(sender As Object, e As EventArgs)
-        If _sehModulesSnapshot Is Nothing OrElse _sehModulesSnapshot.Count = 0 Then
-            AppUtils.Log("SEH", "view: no module snapshot available (target inaccessible), " &
-                         "cannot classify JIT code heaps.")
-            Return
-        End If
-
+        ' Note: no snapshot guard here.  Arm 1 of IsCoreClrJitHeapRow
+        ' (RF_CALLBACK backing == coreclr/clr) reads the pre-resolved
+        ' Callback Backing cell, and Arm 2 (RF_KERNEL_DYNAMIC layout)
+        ' doesn't need the snapshot at all.  When the snapshot was
+        ' empty at scan time the callback-backing cell will just be
+        ' empty and Arm 1 falls through — the KERNEL_DYNAMIC arm still
+        ' works, so the toggle stays useful on protected targets.
         Dim currentlyHidden As Boolean = False
         For Each rr As DataGridViewRow In Dgv2.Rows
             If Not rr.Visible AndAlso IsCoreClrJitHeapRow(rr) Then

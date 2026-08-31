@@ -151,6 +151,13 @@ Public Module AppUtils
                 Dim firstRow As Boolean = True
                 For Each row As DataGridViewRow In dgv.Rows
                     If row.IsNewRow Then Continue For
+                    ' Match what the operator can actually see: filters
+                    ' toggled from a context menu (SEH's "hide CoreCLR
+                    ' JIT stubs", System Pipes' "show only PID N", etc.)
+                    ' mark rows Visible=False; exporting them anyway
+                    ' surprises the user because the file no longer
+                    ' matches the on-screen state or the title-bar count.
+                    If Not row.Visible Then Continue For
 
                     If Not firstRow Then writer.WriteLine(",")
                     firstRow = False
