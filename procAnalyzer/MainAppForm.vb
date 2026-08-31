@@ -439,6 +439,37 @@ Public Class MainAppForm
         ShowChildForm(New EtwProviderExplorerForm())
     End Sub
 
+    ' Opens Includes\settings.json in the built-in Scintilla editor.
+    ' When the file is missing (deleted or never shipped for whatever
+    ' reason) the editor pre-loads the embedded default template so the
+    ' first Save recreates the file.  The Restore Defaults button in
+    ' the editor lets the operator roll back to the shipped template
+    ' at any time.  Post-save, AppSettings.Reload() invalidates the
+    ' load-once cache so accessors pick up the new values without an
+    ' app restart.
+    Private Sub ToolStripMenuItemOpenSettings_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemOpenSettings.Click
+        Dim path = AppSettings.PrimarySettingsFilePath
+        If String.IsNullOrEmpty(path) Then
+            AppUtils.Log("Settings", "Could not derive settings.json path (Includes dir unresolved).")
+            MessageBox.Show(Me,
+                "Could not derive the settings.json path — the Includes folder wasn't found next to the exe.",
+                "Open Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Dim template = AppSettings.LoadDefaultTemplate()
+        Dim editor As New TextFileEditorForm(
+            path,
+            title:="Settings — " & path,
+            onSaved:=Sub(savedPath)
+                         AppSettings.Reload()
+                         AppUtils.Log("Settings", $"Reloaded from {savedPath} — accessors will pick up new values on next call.")
+                     End Sub,
+            defaultTemplate:=template)
+        ShowChildForm(editor)
+    End Sub
+
 
     ' Windows SDK is required for phnt-based struct decoding and for the
     ' snippet compiler's header/import-lib search path; Visual Studio Build

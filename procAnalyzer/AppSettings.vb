@@ -109,6 +109,38 @@ Public Module AppSettings
         End SyncLock
     End Sub
 
+    ' Invalidate the load-once cache so the next accessor re-reads
+    ' Includes\settings.json + the user overlay from disk.  Called by
+    ' the settings editor after Save so an edit takes effect without an
+    ' app restart.  Cheap — the actual work happens lazily on the next
+    ' Get* call, not here.
+    Public Sub Reload()
+        SyncLock _lock
+            _loaded = False
+            _merged = New SettingsData()
+        End SyncLock
+    End Sub
+
+    ' Returns the shipped default settings.json content (with all keys
+    ' commented out) — useful for a "Restore Defaults" flow when the
+    ' user has deleted or mangled the on-disk file.  The template is
+    ' embedded in the assembly at build time so it's available even
+    ' when nothing exists beside the exe.  Returns "" if the resource
+    ' is somehow missing.
+    Public Function LoadDefaultTemplate() As String
+        Try
+            Using stream = System.Reflection.Assembly.GetExecutingAssembly() _
+                    .GetManifestResourceStream("ProcAnalyzer.DefaultSettings.json")
+                If stream Is Nothing Then Return String.Empty
+                Using reader As New StreamReader(stream, System.Text.Encoding.UTF8)
+                    Return reader.ReadToEnd()
+                End Using
+            End Using
+        Catch
+            Return String.Empty
+        End Try
+    End Function
+
     Private Function TryLoadFile(path As String) As SettingsData
         Try
             If String.IsNullOrEmpty(path) OrElse Not File.Exists(path) Then Return Nothing

@@ -62,6 +62,7 @@ Partial Class MainAppForm
         ToolStripMenuItemReloadYaraRules = New ToolStripMenuItem()
         ToolStripMenuItemYaraDebug = New ToolStripMenuItem()
         ToolStripMenuItemClrSymbols = New ToolStripMenuItem()
+        ToolStripMenuItemOpenSettings = New ToolStripMenuItem()
         ToolStripMenuItemAsAdmin = New ToolStripMenuItem()
         ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripMenuItemAbout = New ToolStripMenuItem()
@@ -72,7 +73,6 @@ Partial Class MainAppForm
         cbSandbox = New ComboBox()
         cbCaps = New ComboBox()
         bKoc = New Button()
-        ToolStripMenuItemOpenSettings = New ToolStripMenuItem()
         ToolStrip1.SuspendLayout()
         CType(Dgv1, ComponentModel.ISupportInitialize).BeginInit()
         SuspendLayout()
@@ -223,25 +223,25 @@ Partial Class MainAppForm
         ' ToolStripButtonHexView
         ' 
         ToolStripButtonHexView.Name = "ToolStripButtonHexView"
-        ToolStripButtonHexView.Size = New Size(270, 34)
+        ToolStripButtonHexView.Size = New Size(255, 34)
         ToolStripButtonHexView.Text = "Hex Editor"
         ' 
         ' ToolStripButtonDis
         ' 
         ToolStripButtonDis.Name = "ToolStripButtonDis"
-        ToolStripButtonDis.Size = New Size(270, 34)
+        ToolStripButtonDis.Size = New Size(255, 34)
         ToolStripButtonDis.Text = "Disassembler"
         ' 
         ' ToolStripMenuItemDecompiler
         ' 
         ToolStripMenuItemDecompiler.Name = "ToolStripMenuItemDecompiler"
-        ToolStripMenuItemDecompiler.Size = New Size(270, 34)
+        ToolStripMenuItemDecompiler.Size = New Size(255, 34)
         ToolStripMenuItemDecompiler.Text = "Decompiler (.NET)"
         ' 
         ' ToolStripMenuItemDiffFiles
         ' 
         ToolStripMenuItemDiffFiles.Name = "ToolStripMenuItemDiffFiles"
-        ToolStripMenuItemDiffFiles.Size = New Size(270, 34)
+        ToolStripMenuItemDiffFiles.Size = New Size(255, 34)
         ToolStripMenuItemDiffFiles.Text = "Diff Files"
         ' 
         ' ToolStripMenuItemUtilities
@@ -351,6 +351,13 @@ Partial Class MainAppForm
         ToolStripMenuItemClrSymbols.Size = New Size(278, 34)
         ToolStripMenuItemClrSymbols.Text = "Clear Symbols Cache"
         ' 
+        ' ToolStripMenuItemOpenSettings
+        ' 
+        ToolStripMenuItemOpenSettings.DisplayStyle = ToolStripItemDisplayStyle.Text
+        ToolStripMenuItemOpenSettings.Name = "ToolStripMenuItemOpenSettings"
+        ToolStripMenuItemOpenSettings.Size = New Size(278, 34)
+        ToolStripMenuItemOpenSettings.Text = "Open Settings File"
+        ' 
         ' ToolStripMenuItemAsAdmin
         ' 
         ToolStripMenuItemAsAdmin.Name = "ToolStripMenuItemAsAdmin"
@@ -448,13 +455,6 @@ Partial Class MainAppForm
         bKoc.TabIndex = 8
         bKoc.Text = "KOC"
         bKoc.UseVisualStyleBackColor = True
-        ' 
-        ' ToolStripMenuItemOpenSettings
-        ' 
-        ToolStripMenuItemOpenSettings.DisplayStyle = ToolStripItemDisplayStyle.Text
-        ToolStripMenuItemOpenSettings.Name = "ToolStripMenuItemOpenSettings"
-        ToolStripMenuItemOpenSettings.Size = New Size(278, 34)
-        ToolStripMenuItemOpenSettings.Text = "Open Settings File"
         ' 
         ' MainAppForm
         ' 

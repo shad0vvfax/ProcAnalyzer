@@ -57,6 +57,7 @@
     <Compile Include="SehChainViewer.vb" />
     <Compile Include="AboutForm.vb" />
     <Compile Include="AppSettings.vb" />
+    <Compile Include="TextFileEditorForm.vb" />
     <Compile Include="AppUtils.vb" />
     <Compile Include="JsonReportBuilder.vb" />
     <Compile Include="CompileAndRun.vb" />
@@ -187,6 +188,12 @@
     <EmbeddedResource Include="MalwareScanReportForm.resx" />
     <EmbeddedResource Include="ShellcodeInputForm.resx" />
     <EmbeddedResource Include="SyscallViewerForm.resx" />
+    <!-- Ship the default settings.json inside the assembly so the
+         "Restore Defaults" flow can rebuild the on-disk template even
+         when the file next to the exe has been deleted or corrupted. -->
+    <EmbeddedResource Include="Includes\settings.json">
+      <LogicalName>ProcAnalyzer.DefaultSettings.json</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>
     <None Include="app.config" />
