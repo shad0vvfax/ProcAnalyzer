@@ -4519,6 +4519,14 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colType", .HeaderText = "Type", .Width = 130})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMin", .HeaderText = "MinAddress", .Width = 130})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMax", .HeaderText = "MaxAddress", .Width = 130})
+        ' Size column — surfaces the pattern distinguisher (4 KB
+        ' precode vs. 63 KB HeapList block vs. 512 MB code-heap
+        ' reservation) that would otherwise require the operator to
+        ' subtract hex addresses by eye.  Formatted in bytes, KB, MB
+        ' or GB (nearest binary unit; kept short so the column stays
+        ' narrow).  The raw byte count is not shown — that's already
+        ' derivable from MinAddress/MaxAddress if anyone wants it.
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSize", .HeaderText = "Size", .Width = 80})
         ' HMODULE for image-registered tables (RF_SORTED / RF_UNSORTED loaded
         ' from a DLL's .pdata section); 0 for dynamic ones (RF_CALLBACK /
         ' RF_KERNEL_DYNAMIC).  Making it explicit turns "is this legit image
@@ -4606,12 +4614,35 @@ Public Class DisplayForm
                     End If
                 End If
 
+                ' Second row-build classification pass: after the loader-
+                ' extension check has run, promote any remaining non-image
+                ' entry that matches the CoreCLR JIT code-heap shape to a
+                ' specific "(CoreCLR JIT code heap: <size>)" label and
+                ' clear OutsideModules so it doesn't render as an
+                ' unknown-non-image red flag.  Same reasoning as the
+                ' loader-extension downgrade: red is more useful when it
+                ' means "code we cannot account for" — a .NET or CEF
+                ' process shouldn't paint the whole grid red just because
+                ' its JIT is doing what it's supposed to.
+                If location.OutsideModules Then
+                    Dim jitLabel = ClassifyCoreClrJitCodeHeap(
+                        t.TypeCode, t.EntryCount,
+                        t.MinimumAddress, t.MaximumAddress, t.FunctionTable,
+                        callbackBacking)
+                    If Not String.IsNullOrEmpty(jitLabel) Then
+                        location = (jitLabel, False)
+                    End If
+                End If
+
+                Dim sizeStr As String = FormatSehRangeSize(t.MinimumAddress, t.MaximumAddress)
+
                 Dim row As New DataGridViewRow()
                 row.CreateCells(Dgv2,
                                 t.Index.ToString(),
                                 SehViewer.TypeCodeName(t.TypeCode),
                                 $"0x{t.MinimumAddress:X}",
                                 $"0x{t.MaximumAddress:X}",
+                                sizeStr,
                                 FormatBaseAddress(t.BaseAddress, mods),
                                 t.EntryCount.ToString(),
                                 $"0x{t.FunctionTable:X}",
@@ -4704,6 +4735,66 @@ Public Class DisplayForm
     ' entries adjacent to a loaded module and are what would otherwise
     ' produce a flood of "non-image" false positives on any healthy
     ' Windows process.  Returns the matched module or Nothing.
+    ' Human-readable size for a [Min, Max) range.  Nearest binary unit
+    ' (KB / MB / GB), integer for units ≥ 1 KB, whole bytes for the
+    ' rare sub-1KB range.  Kept short so the Size column stays narrow.
+    Private Shared Function FormatSehRangeSize(minAddr As ULong, maxAddr As ULong) As String
+        If maxAddr <= minAddr Then Return "0 B"
+        Dim n As ULong = maxAddr - minAddr
+        If n < 1024UL Then Return $"{n} B"
+        If n < 1024UL * 1024UL Then Return $"{n \ 1024UL} KB"
+        If n < 1024UL * 1024UL * 1024UL Then Return $"{n \ (1024UL * 1024UL)} MB"
+        Return $"{n \ (1024UL * 1024UL * 1024UL)} GB"
+    End Function
+
+    ' Classify an out-of-image RUNTIME_FUNCTION entry as a CoreCLR JIT
+    ' code heap.  Returns a specific "(CoreCLR JIT code heap ...)"
+    ' label when the shape matches, empty string otherwise.  Called at
+    ' row-build time (paired with ClassifyLoaderPdataExtension above)
+    ' so the Backing column reflects what we know and the red-flag
+    ' logic can drop OutsideModules on positively-classified rows.
+    Private Shared Function ClassifyCoreClrJitCodeHeap(typeCode As UInteger,
+                                                        entryCount As UInteger,
+                                                        minAddr As ULong,
+                                                        maxAddr As ULong,
+                                                        tableAddr As ULong,
+                                                        callbackBacking As String) As String
+        ' Arm 1 — RF_CALLBACK code heap, callback backing resolves into
+        ' coreclr.dll / clr.dll.  Classic .NET Framework and older
+        ' CoreCLR path.  Range size can vary; the callback is the
+        ' authoritative signal.
+        If typeCode = 2UI Then    ' 2 = RF_CALLBACK
+            If Not String.IsNullOrEmpty(callbackBacking) AndAlso
+               (callbackBacking.StartsWith("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
+                callbackBacking.StartsWith("clr.dll", StringComparison.OrdinalIgnoreCase)) Then
+                Return "(CoreCLR JIT code heap via callback)"
+            End If
+            Return ""
+        End If
+
+        ' Arm 2 — RF_KERNEL_DYNAMIC code heap with a pre-materialized
+        ' single-entry RUNTIME_FUNCTION table.  Two shapes seen in the
+        ' wild:
+        '   (a) table inside [Min, Max) at a small offset, range > 4 KiB
+        '       — reserved code-heap segment (64 KB to 512+ MB).
+        '   (b) table sits within one page past Max — the classic
+        '       "HeapList" layout where the function-table array is
+        '       pinned immediately after the code region.
+        If typeCode <> 3UI OrElse entryCount <> 1UI Then Return ""  ' 3 = RF_KERNEL_DYNAMIC
+
+        Dim rangeSize As ULong = If(maxAddr > minAddr, maxAddr - minAddr, 0UL)
+
+        If rangeSize > &H1000UL AndAlso tableAddr >= minAddr AndAlso tableAddr < maxAddr Then
+            Return $"(CoreCLR JIT code heap: {FormatSehRangeSize(minAddr, maxAddr)})"
+        End If
+
+        If rangeSize >= &H1000UL AndAlso tableAddr >= maxAddr AndAlso tableAddr - maxAddr < &H1000UL Then
+            Return $"(CoreCLR JIT code heap block: {FormatSehRangeSize(minAddr, maxAddr)})"
+        End If
+
+        Return ""
+    End Function
+
     Private Function ClassifyLoaderPdataExtension(minAddr As ULong,
                                                    maxAddr As ULong,
                                                    mods As List(Of ModuleRange)) As String
@@ -5052,60 +5143,15 @@ Public Class DisplayForm
     ' returns False and no rows get hidden.
     Private Function IsCoreClrJitHeapRow(row As DataGridViewRow) As Boolean
         If row Is Nothing Then Return False
-
-        Dim tType = If(row.Cells("colType").Value?.ToString(), "")
-
-        ' Arm 1 — RF_CALLBACK code heap.  Classic .NET Framework clr.dll
-        ' and older CoreCLR paths: the OS asks the runtime "what's the
-        ' unwind info for this RIP?" via a static callback.  Reuse the
-        ' resolved Callback Backing string already in the grid so we
-        ' stay consistent with what the user sees and don't need the
-        ' module snapshot at toggle-time.
-        If tType = "RF_CALLBACK" Then
-            Dim cbBacking = If(row.Cells("colCallbackBacking").Value?.ToString(), "")
-            If String.IsNullOrEmpty(cbBacking) Then Return False
-            Return cbBacking.StartsWith("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
-                   cbBacking.StartsWith("clr.dll", StringComparison.OrdinalIgnoreCase)
-        End If
-
-        ' Arm 2 — RF_KERNEL_DYNAMIC code heap.  Modern CoreCLR's
-        ' EEJitManager registers each code-heap segment (not each
-        ' method) via a pre-materialized single-entry RUNTIME_FUNCTION
-        ' table.  Two shapes we see in the wild:
-        '   * Table inside [Min, Max) at a low offset (~+0x24) with a
-        '     large range (> 4 KiB) — reserved code-heap segment (up
-        '     to hundreds of MB) with the function table pinned at
-        '     the head of the region.
-        '   * Table sits just past MaxAddress (within one page) — the
-        '     "HeapList" layout, where the RUNTIME_FUNCTION array
-        '     lives immediately after the code region.
-        ' The loader-.pdata-extension guard blocks the 4 KiB adjacent-
-        ' to-a-module pages that share the general RF_KERNEL_DYNAMIC
-        ' shape but aren't CoreCLR at all.
-        If tType <> "RF_KERNEL_DYNAMIC" Then Return False
-        Dim entries = If(row.Cells("colCount").Value?.ToString(), "")
-        If entries <> "1" Then Return False
-
+        ' Row-build time (SehTablesToDgv3) has already run the full
+        ' classifier — RF_CALLBACK-into-coreclr, RF_KERNEL_DYNAMIC
+        ' segment, RF_KERNEL_DYNAMIC HeapList block — and stamped
+        ' the Backing column with a "(CoreCLR JIT code heap ...)"
+        ' label.  Reuse it here so the classifier lives in exactly
+        ' one place and the filter always agrees with what the
+        ' operator sees on screen.
         Dim backing = If(row.Cells("colWhere").Value?.ToString(), "")
-        If backing.StartsWith("(loader dynamic .pdata ext", StringComparison.Ordinal) Then Return False
-
-        Dim minStr = If(row.Cells("colMin").Value?.ToString(), "")
-        Dim maxStr = If(row.Cells("colMax").Value?.ToString(), "")
-        Dim tblStr = If(row.Cells("colTable").Value?.ToString(), "")
-        Dim minV As ULong = 0UL, maxV As ULong = 0UL, tblV As ULong = 0UL
-        If Not TryParseHexUL(minStr, minV) Then Return False
-        If Not TryParseHexUL(maxStr, maxV) Then Return False
-        If Not TryParseHexUL(tblStr, tblV) Then Return False
-        Dim rangeSize As ULong = If(maxV > minV, maxV - minV, 0UL)
-
-        ' Table inside a > 4 KiB range → reserved code-heap segment.
-        If rangeSize > &H1000UL AndAlso tblV >= minV AndAlso tblV < maxV Then Return True
-
-        ' Table within one page past Max → HeapList block layout.
-        ' Sized: reasonable JIT code-heap block, at least one page.
-        If rangeSize >= &H1000UL AndAlso tblV >= maxV AndAlso tblV - maxV < &H1000UL Then Return True
-
-        Return False
+        Return backing.StartsWith("(CoreCLR JIT code heap", StringComparison.Ordinal)
     End Function
 
     ' Toggles visibility of every CoreCLR-JIT-stub-looking row and refreshes
