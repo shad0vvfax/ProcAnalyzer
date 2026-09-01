@@ -29,6 +29,10 @@ Public Module ProcessEnvironmentReader
 
     ' PROCESSINFOCLASS.ProcessBasicInformation from phnt.
     Private Const ProcessBasicInformation As Integer = 0
+    ' PROCESSINFOCLASS.ProcessWow64Information — returns the 32-bit
+    ' PEB VA (as a native pointer, but the value itself is a 32-bit
+    ' address that lives in the low 4 GB of the target).
+    Private Const ProcessWow64Information As Integer = 26
 
     ' RTL_USER_PROCESS_PARAMETERS.Environment offset on x64.  Stable
     ' across every version of Windows since Vista — the struct only
@@ -37,6 +41,11 @@ Public Module ProcessEnvironmentReader
 
     ' PEB.ProcessParameters offset on x64.
     Private Const PEB_ProcessParameters_x64 As Integer = &H20
+
+    ' 32-bit PEB / RTL_USER_PROCESS_PARAMETERS layout used by WoW64
+    ' targets.  Same fields, half-sized pointers, different offsets.
+    Private Const PEB_ProcessParameters_x86 As Integer = &H10
+    Private Const RUPP_Environment_x86 As Integer = &H48
 
     ' Hard cap so a corrupt / malicious block doesn't cause us to read
     ' megabytes.  Real environment blocks are single-digit KB even for
@@ -79,6 +88,17 @@ Public Module ProcessEnvironmentReader
                                                ByRef returnLen As Integer) As Integer
     End Function
 
+    ' ProcessWow64Information returns the 32-bit PEB VA as a native
+    ' pointer.  Separate overload because the shape isn't the
+    ' PROCESS_BASIC_INFO struct — it's a single ULONG_PTR.
+    <DllImport("ntdll.dll", EntryPoint:="NtQueryInformationProcess")>
+    Private Function NtQueryInformationProcess_Ptr(hProc As IntPtr,
+                                                    infoClass As Integer,
+                                                    ByRef info As IntPtr,
+                                                    infoLen As Integer,
+                                                    ByRef returnLen As Integer) As Integer
+    End Function
+
     Public Class EnvironmentEntry
         Public Property Name As String = ""
         Public Property Value As String = ""
@@ -111,30 +131,48 @@ Public Module ProcessEnvironmentReader
             IsWow64Process(h, isWow)
             r.IsWow64 = isWow
 
+            Dim envPtr As IntPtr
             If isWow Then
-                r.Message = "WOW64 (32-bit) targets are not supported in this build."
-                Return r
-            End If
+                ' 32-bit target: real ProcessParameters live in the
+                ' PEB32 anchored via ProcessWow64Information.  All
+                ' pointer reads inside PEB32 / RUPP32 are 4 bytes.
+                Dim peb32 As IntPtr = IntPtr.Zero
+                Dim retLen As Integer = 0
+                Dim st = NtQueryInformationProcess_Ptr(h, ProcessWow64Information,
+                                                        peb32, IntPtr.Size, retLen)
+                If st < 0 OrElse peb32 = IntPtr.Zero Then
+                    r.Message = If(st < 0,
+                                   $"NtQueryInformationProcess(ProcessWow64Information) NTSTATUS 0x{st:X8}",
+                                   "PEB32 base is zero (protected process?)")
+                    Return r
+                End If
 
-            Dim pbi As New PROCESS_BASIC_INFO()
-            Dim retLen As Integer = 0
-            Dim status = NtQueryInformationProcess(h, ProcessBasicInformation, pbi,
-                                                   Marshal.SizeOf(Of PROCESS_BASIC_INFO)(), retLen)
-            If status < 0 Then
-                r.Message = $"NtQueryInformationProcess NTSTATUS 0x{status:X8}"
-                Return r
-            End If
-            If pbi.PebBaseAddress = IntPtr.Zero Then
-                r.Message = "Zero PEB base address (protected process?)"
-                Return r
-            End If
+                Dim rupp32 As IntPtr = ReadPtr32(h, IntPtr.Add(peb32, PEB_ProcessParameters_x86), r)
+                If rupp32 = IntPtr.Zero Then Return r
 
-            ' Walk PEB → ProcessParameters → Environment
-            Dim rupp As IntPtr = ReadPtr(h, IntPtr.Add(pbi.PebBaseAddress, PEB_ProcessParameters_x64), r)
-            If rupp = IntPtr.Zero Then Return r
+                envPtr = ReadPtr32(h, IntPtr.Add(rupp32, RUPP_Environment_x86), r)
+                If envPtr = IntPtr.Zero Then Return r
+            Else
+                Dim pbi As New PROCESS_BASIC_INFO()
+                Dim retLen As Integer = 0
+                Dim status = NtQueryInformationProcess(h, ProcessBasicInformation, pbi,
+                                                       Marshal.SizeOf(Of PROCESS_BASIC_INFO)(), retLen)
+                If status < 0 Then
+                    r.Message = $"NtQueryInformationProcess NTSTATUS 0x{status:X8}"
+                    Return r
+                End If
+                If pbi.PebBaseAddress = IntPtr.Zero Then
+                    r.Message = "Zero PEB base address (protected process?)"
+                    Return r
+                End If
 
-            Dim envPtr As IntPtr = ReadPtr(h, IntPtr.Add(rupp, RUPP_Environment_x64), r)
-            If envPtr = IntPtr.Zero Then Return r
+                ' Walk PEB → ProcessParameters → Environment (all 8-byte pointers).
+                Dim rupp As IntPtr = ReadPtr(h, IntPtr.Add(pbi.PebBaseAddress, PEB_ProcessParameters_x64), r)
+                If rupp = IntPtr.Zero Then Return r
+
+                envPtr = ReadPtr(h, IntPtr.Add(rupp, RUPP_Environment_x64), r)
+                If envPtr = IntPtr.Zero Then Return r
+            End If
 
             ' Read up to MaxEnvBytes and scan for double-NUL terminator.
             Dim buf(MaxEnvBytes - 1) As Byte
@@ -199,6 +237,19 @@ Public Module ProcessEnvironmentReader
             Return IntPtr.Zero
         End If
         Return New IntPtr(BitConverter.ToInt64(buf, 0))
+    End Function
+
+    ' 32-bit pointer read, for walking a WoW64 target's PEB32 / RUPP32.
+    ' The returned value is zero-extended into a native IntPtr, so
+    ' downstream ReadProcessMemory calls treat it as a normal VA.
+    Private Function ReadPtr32(h As IntPtr, addr As IntPtr, result As Result) As IntPtr
+        Dim buf(3) As Byte
+        Dim gotBytes As IntPtr
+        If Not ReadProcessMemory(h, addr, buf, New IntPtr(4), gotBytes) OrElse gotBytes.ToInt32() < 4 Then
+            result.Message = $"ReadProcessMemory(pointer32 at 0x{addr.ToInt64():X}) err {Marshal.GetLastWin32Error()}"
+            Return IntPtr.Zero
+        End If
+        Return New IntPtr(CLng(BitConverter.ToUInt32(buf, 0)))
     End Function
 
 End Module

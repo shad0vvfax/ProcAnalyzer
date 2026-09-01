@@ -577,20 +577,6 @@ Public Class DisplayForm
                 menu.Items.Add("Disassemble at Decoded Handler", Nothing, AddressOf VehMenu_Disassemble)
                 menu.Items.Add("Open Region In Hex Editor", Nothing, AddressOf VehMenu_HexEditor)
 
-            Case "SehChain"
-                ' Only offer disassemble/hex when the row actually has a
-                ' resolved handler address — placeholder rows for frames
-                ' with no SEH handler have colHandler="—" and there is
-                ' nothing to inspect.
-                Dim chainRow = Dgv2.CurrentRow
-                If chainRow IsNot Nothing Then
-                    Dim handlerCell = If(chainRow.Cells("colHandler").Value?.ToString(), "")
-                    If handlerCell <> "" AndAlso handlerCell <> "—" Then
-                        menu.Items.Add("Disassemble at Handler", Nothing, AddressOf SehChainMenu_DisassembleHandler)
-                        menu.Items.Add("Open Handler In Hex Editor", Nothing, AddressOf SehChainMenu_HexHandler)
-                    End If
-                End If
-
             Case "SehTable"
                 menu.Items.Add("Disassemble at MinAddress", Nothing, AddressOf SehMenu_Disassemble)
                 ' Only RF_CALLBACK rows have a real Callback pointer.  For
@@ -3416,136 +3402,24 @@ Public Class DisplayForm
         Return If(UInteger.TryParse(tidStr, tid), tid, 0UI)
     End Function
 
-    ' Walks the target thread's SEH chain and pushes the result into Dgv2
-    ' as a new "SehChain" view.  Bitness-aware: x86 targets get FS:[0]
-    ' walking, x64 targets get StackWalk64 + UNWIND_INFO decoding.  The
-    ' whole thing runs off the UI thread because both paths suspend the
-    ' target thread and read process memory, and the x64 path parses PE
-    ' headers on top of that.
-    Private Async Sub ThreadMenu_ShowSehChain(sender As Object, e As EventArgs)
+    ' Opens the target thread's SEH chain in its own SehChainForm window
+    ' — same pattern ThreadMenu_ShowWaitChain uses for WaitChainForm.
+    ' Runs the walk inside the child form so the Threads grid the user
+    ' right-clicked from stays intact.  The per-row context-menu actions
+    ' (Disassemble at Handler, Open Handler In Hex Editor) live on the
+    ' new form's grid, not on this DisplayForm's Dgv2.
+    Private Sub ThreadMenu_ShowSehChain(sender As Object, e As EventArgs)
         Dim tid = GetSelectedTid()
         If tid = 0UI Then
             AppUtils.Log("Threads", "No thread selected.")
             Return
         End If
-        Await ShowSehChain(CurrentProcessId, tid)
+        Dim f As New SehChainForm(CurrentProcessId, tid) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 60)
+        }
+        f.Show()
     End Sub
-
-    Public Async Function ShowSehChain(pid As Integer, tid As UInteger) As Task
-        Me.Text = $"SEH Chain — PID {pid} TID {tid}  [walking...]"
-        Me.CurrentProcessId = pid
-        Me.CurrentViewMode = "SehChain"
-
-        Me.Dgv2.Columns.Clear()
-        Me.Dgv2.Rows.Clear()
-
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colIdx", .HeaderText = "#", .Width = 40})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colKind", .HeaderText = "Kind", .Width = 60})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFrame", .HeaderText = "Frame VA", .Width = 160})
-        ' Every frame gets a module-attribution string, whether or not it
-        ' has an SEH handler.  Same firebrick rule as handler backing: if
-        ' the frame's PC lands in private RX pages (JIT / manual map /
-        ' shellcode), the row lights up.
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
-            .Name = "colFrameBacking", .HeaderText = "Frame Backing", .Width = 240})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFunc", .HeaderText = "Function VA", .Width = 160})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHandlerKind", .HeaderText = "Handler Kind", .Width = 130})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colHandler", .HeaderText = "Handler VA", .Width = 160})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
-            .Name = "colHandlerBacking", .HeaderText = "Handler Backing", .Width = 260})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {
-            .Name = "colNote", .HeaderText = "Note",
-            .MinimumWidth = 200,
-            .Width = 500})
-
-        Me.Cursor = Cursors.WaitCursor
-        Try
-            Dim debugAction As Action(Of String) = _log
-            Dim r As SehChainViewer.SehChainResult = Nothing
-            Await Task.Run(Sub() r = SehChainViewer.WalkSehChain(pid, tid, 64, debugAction))
-
-            If r Is Nothing Then
-                Me.Text = $"SEH Chain — PID {pid} TID {tid}  |  (no result)"
-                Return
-            End If
-            If Not String.IsNullOrEmpty(r.ErrorMessage) Then
-                AppUtils.Log("SEH", $"chain walk: {r.ErrorMessage}")
-                Me.Text = $"SEH Chain — PID {pid} TID {tid}  |  {r.ErrorMessage}"
-                Return
-            End If
-
-            Dim mods = SnapshotTargetModules(pid)
-            Dim boldFont As Drawing.Font = FlaggedRowBoldFont
-            Dim rows As New List(Of DataGridViewRow)
-            Dim handlerCount As Integer = 0
-
-            For Each ent In r.Entries
-                Dim handlerStr As String = If(ent.HandlerAddress = 0UL, "—", $"0x{ent.HandlerAddress:X}")
-                Dim handlerBacking As String = ""
-                Dim handlerOutside As Boolean = False
-                If ent.HandlerAddress <> 0UL Then
-                    Dim loc = LocateAddressInModules(ent.HandlerAddress, mods)
-                    handlerBacking = loc.Text
-                    handlerOutside = loc.OutsideModules
-                End If
-
-                Dim frameBacking As String = ""
-                Dim frameOutside As Boolean = False
-                If ent.FrameAddress <> 0UL Then
-                    Dim frLoc = LocateAddressInModules(ent.FrameAddress, mods)
-                    frameBacking = frLoc.Text
-                    frameOutside = frLoc.OutsideModules
-                End If
-
-                Dim funcStr As String = If(ent.FunctionBeginAddress = 0UL, "", $"0x{ent.FunctionBeginAddress:X}")
-
-                Dim row As New DataGridViewRow()
-                row.CreateCells(Dgv2,
-                                ent.Index.ToString(),
-                                ent.Kind,
-                                $"0x{ent.FrameAddress:X}",
-                                frameBacking,
-                                funcStr,
-                                If(String.IsNullOrEmpty(ent.HandlerKind), "—", ent.HandlerKind),
-                                handlerStr,
-                                handlerBacking,
-                                ent.Note)
-                ' Two red-flag conditions:
-                '   * Handler VA in non-image memory — someone installed an
-                '     SEH handler pointing at private RX pages (classic
-                '     shellcode hooking pattern).
-                '   * Frame VA in non-image memory — the executing code
-                '     itself is JIT / manual-mapped / shellcode.  Same
-                '     level of "worth looking at" for a defender.
-                If handlerOutside OrElse frameOutside Then
-                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    row.DefaultCellStyle.Font = boldFont
-                End If
-                If ent.HasSehHandler Then handlerCount += 1
-                rows.Add(row)
-            Next
-
-            Me.Dgv2.SuspendLayout()
-            Try
-                If rows.Count > 0 Then Me.Dgv2.Rows.AddRange(rows.ToArray())
-            Finally
-                Me.Dgv2.ResumeLayout()
-            End Try
-
-            Dim tibSuffix As String = ""
-            If r.Bitness = "x86" AndAlso r.TibExceptionListHead <> 0UL Then
-                tibSuffix = $"  |  FS:[0]=0x{r.TibExceptionListHead:X}"
-            End If
-            Me.Text = $"SEH Chain — PID {pid} TID {tid} ({r.Bitness})  |  " &
-                      $"{rows.Count} frame(s)  |  {handlerCount} with handler{tibSuffix}"
-            AppUtils.Log("SEH", $"chain for PID {pid} TID {tid}: {rows.Count} frame(s), {handlerCount} with handler.")
-        Catch ex As Exception
-            AppUtils.Log("SEH", $"ShowSehChain error: {ex.Message}")
-            Me.Text = $"SEH Chain — PID {pid} TID {tid}  |  {ex.Message}"
-        Finally
-            Me.Cursor = Cursors.Default
-        End Try
-    End Function
 
     Private Sub ThreadMenu_ShowWaitChain(sender As Object, e As EventArgs)
         Dim tid = GetSelectedTid()
@@ -4847,14 +4721,6 @@ Public Class DisplayForm
         Await OpenTargetAddressInHex(GetCellHex("colDec"), "VEH decoded handler")
     End Sub
 
-    Private Async Sub SehChainMenu_DisassembleHandler(sender As Object, e As EventArgs)
-        Await DisassembleTargetAddress(GetCellHex("colHandler"), "SEH chain handler")
-    End Sub
-
-    Private Async Sub SehChainMenu_HexHandler(sender As Object, e As EventArgs)
-        Await OpenTargetAddressInHex(GetCellHex("colHandler"), "SEH chain handler")
-    End Sub
-
     Private Async Sub SehMenu_Disassemble(sender As Object, e As EventArgs)
         Await DisassembleTargetAddress(GetCellHex("colMin"), "SEH dynamic table")
     End Sub
@@ -4976,6 +4842,19 @@ Public Class DisplayForm
             If(currentlyFiltered,
                $"System pipes view: filter cleared, showing all {shown} pipe(s).",
                $"System pipes view: filtered to PID {pidStr} — {shown} shown, {hidden} hidden."))
+        ' A zero-match filter is almost always misread as "we couldn't
+        ' find the pipes for this PID".  Explain the ownership semantic
+        ' explicitly: the filter matches on named-pipe SERVERS (the
+        ' process that called CreateNamedPipe), not clients.  A process
+        ' that only reads/writes pipes owned by another service will
+        ' legitimately have zero server rows here.
+        If Not currentlyFiltered AndAlso shown = 0 Then
+            AppUtils.Log("PipeAlpc",
+                $"System pipes view: PID {pidStr} owns no named-pipe servers. " &
+                "This filter matches processes that CALLED CreateNamedPipe; " &
+                "processes that are only pipe clients (e.g. talking to lsass, " &
+                "docker, or the CEF crashpad handler) won't appear.")
+        End If
     End Sub
 
     Private Function CurrentPipeInfo() As PipeAlpcEnumerator.NamedPipeServerInfo

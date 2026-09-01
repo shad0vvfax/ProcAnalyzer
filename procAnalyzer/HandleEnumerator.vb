@@ -4056,7 +4056,34 @@ Public Module HandleEnumerator
         Catch
             ' Non-fatal — worst case we let the heap paths try and report their own failure.
         End Try
+
+        ' Cross-bitness heap enumeration doesn't work from a 64-bit host
+        ' against a 32-bit (WOW64) target: RtlQueryProcessDebugInformation
+        ' marshals a DEBUG_BUFFER in the caller's bitness and returns
+        ' STATUS_INVALID_PARAMETER on mismatch, while Toolhelp32's
+        ' Heap32First/Next fails the same way with ERROR_INVALID_PARAMETER.
+        ' A real fix needs a 32-bit helper process; pending that, detect
+        ' the mismatch up front so the operator gets one clean line
+        ' instead of two cryptic INVALID_PARAMETER errors.
+        If IntPtr.Size = 8 Then
+            Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+            If hProc <> IntPtr.Zero Then
+                Try
+                    Dim isWow As Boolean = False
+                    If IsWow64Process_HE(hProc, isWow) AndAlso isWow Then
+                        Return "WOW64 (32-bit)"
+                    End If
+                Finally
+                    CloseHandle(hProc)
+                End Try
+            End If
+        End If
+
         Return ""
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="IsWow64Process", SetLastError:=True)>
+    Private Function IsWow64Process_HE(hProc As IntPtr, ByRef wow64Process As Boolean) As Boolean
     End Function
 
     ' NTSTATUS codes that will defeat both heap enum paths — there is no
@@ -4088,7 +4115,14 @@ Public Module HandleEnumerator
 
         Dim protection = GetHeapBlockerReason(processId)
         If Not String.IsNullOrEmpty(protection) Then
-            result.ErrorMessage = $"target is {protection} — heap enumeration blocked by the OS"
+            ' WOW64 vs. PPL / Protected produce different reasons — the
+            ' WOW64 case is a host-bitness limitation on our side, not
+            ' an OS block on the target, so word it differently.
+            If protection = "WOW64 (32-bit)" Then
+                result.ErrorMessage = "target is WOW64 (32-bit) — heap enumeration requires a 32-bit host build"
+            Else
+                result.ErrorMessage = $"target is {protection} — heap enumeration blocked by the OS"
+            End If
             AppUtils.DebugLog("Heap", $"EnumerateHeap: skipped ({result.ErrorMessage})", debugAction)
             Return result
         End If

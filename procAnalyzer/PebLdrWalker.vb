@@ -49,6 +49,28 @@ Public Module PebLdrWalker
     Private Const LDR_FullDllName As Integer = &H48
     Private Const LDR_BaseDllName As Integer = &H58
 
+    ' 32-bit (WoW64) layouts.  All pointer fields halve to 4 bytes, so
+    ' every offset past the first pointer differs from the x64 struct.
+    Private Const PEB_ImageBaseAddress_x86 As Integer = &H8
+    Private Const PEB_Ldr_x86 As Integer = &HC
+    Private Const PEB_LDR_InLoadOrderModuleList_x86 As Integer = &HC
+    Private Const PEB_LDR_InMemoryOrderModuleList_x86 As Integer = &H14
+    Private Const PEB_LDR_InInitializationOrderModuleList_x86 As Integer = &H1C
+
+    ' LDR_DATA_TABLE_ENTRY32 offsets
+    Private Const LDR_InLoadOrderLinks_x86 As Integer = &H0        ' LIST_ENTRY32 = 8 bytes
+    Private Const LDR_InMemoryOrderLinks_x86 As Integer = &H8
+    Private Const LDR_InInitOrderLinks_x86 As Integer = &H10
+    Private Const LDR_DllBase_x86 As Integer = &H18
+    Private Const LDR_EntryPoint_x86 As Integer = &H1C
+    Private Const LDR_SizeOfImage_x86 As Integer = &H20
+    Private Const LDR_FullDllName_x86 As Integer = &H24            ' UNICODE_STRING32 = 8 bytes
+    Private Const LDR_BaseDllName_x86 As Integer = &H2C
+
+    ' PROCESSINFOCLASS.ProcessWow64Information — returns the 32-bit
+    ' PEB VA as a native pointer.
+    Private Const ProcessWow64Information As Integer = 26
+
     ' Safety cap — real processes rarely exceed 300 loaded modules; if
     ' the walk goes past this we're chasing a corrupted or hostile list.
     Private Const MaxListWalk As Integer = 4096
@@ -135,6 +157,11 @@ Public Module PebLdrWalker
     Private Function NtQueryInformationProcess(hProc As IntPtr, infoClass As Integer, ByRef info As PROCESS_BASIC_INFO, infoLen As Integer, ByRef returnLen As Integer) As Integer
     End Function
 
+    ' Ptr-shaped overload for ProcessWow64Information (returns the 32-bit PEB VA).
+    <DllImport("ntdll.dll", EntryPoint:="NtQueryInformationProcess")>
+    Private Function NtQueryInformationProcess_Ptr(hProc As IntPtr, infoClass As Integer, ByRef info As IntPtr, infoLen As Integer, ByRef returnLen As Integer) As Integer
+    End Function
+
     Private Const INVALID_HANDLE_VALUE As Long = -1
     Private Const TH32CS_SNAPMODULE As UInteger = &H8UI
     Private Const TH32CS_SNAPMODULE32 As UInteger = &H10UI
@@ -205,29 +232,43 @@ Public Module PebLdrWalker
             Dim isWow As Boolean = False
             IsWow64Process(h, isWow)
             r.IsWow64 = isWow
-            If isWow Then
-                r.ErrorMessage = "WOW64 targets not supported in this build."
-                Return r
-            End If
+
+            ' Resolve the LDR base for the correct bitness up front.
+            ' On WoW64 targets, PEB32 (via ProcessWow64Information) is
+            ' the only place the real loader state lives — the 64-bit
+            ' PEB carries stubs whose lists never grow past the first
+            ' entry.  Everything downstream (LDR list walks, image
+            ' base resolution, string reads) has to switch on isWow.
+            Dim pebLdr As IntPtr = ResolvePebLdrHead(h, isWow, r)
+            If pebLdr = IntPtr.Zero Then Return r
+
+            Dim listOffs As (Load As Integer, Mem As Integer, Init As Integer) =
+                If(isWow,
+                   (PEB_LDR_InLoadOrderModuleList_x86, PEB_LDR_InMemoryOrderModuleList_x86, PEB_LDR_InInitializationOrderModuleList_x86),
+                   (PEB_LDR_InLoadOrderModuleList_x64, PEB_LDR_InMemoryOrderModuleList_x64, PEB_LDR_InInitializationOrderModuleList_x64))
+            Dim linkOffs As (Load As Integer, Mem As Integer, Init As Integer) =
+                If(isWow,
+                   (LDR_InLoadOrderLinks_x86, LDR_InMemoryOrderLinks_x86, LDR_InInitOrderLinks_x86),
+                   (LDR_InLoadOrderLinks, LDR_InMemoryOrderLinks, LDR_InInitOrderLinks))
 
             ' Merge everything into a single dictionary keyed by base
             ' address — that's the only field guaranteed identical across
             ' Toolhelp and all three LDR list walks.
             Dim byBase As New Dictionary(Of ULong, LdrEntry)()
 
-            r.LoadOrderAvailable = WalkOneLdrList(h, pid, byBase,
-                           listOffsetInPebLdr:=PEB_LDR_InLoadOrderModuleList_x64,
-                           linkOffsetInEntry:=LDR_InLoadOrderLinks,
+            r.LoadOrderAvailable = WalkOneLdrList(h, pebLdr, isWow, byBase,
+                           listOffsetInPebLdr:=listOffs.Load,
+                           linkOffsetInEntry:=linkOffs.Load,
                            mark:=Sub(ent) ent.InLoadOrder = True,
                            err:=r)
-            r.MemoryOrderAvailable = WalkOneLdrList(h, pid, byBase,
-                           listOffsetInPebLdr:=PEB_LDR_InMemoryOrderModuleList_x64,
-                           linkOffsetInEntry:=LDR_InMemoryOrderLinks,
+            r.MemoryOrderAvailable = WalkOneLdrList(h, pebLdr, isWow, byBase,
+                           listOffsetInPebLdr:=listOffs.Mem,
+                           linkOffsetInEntry:=linkOffs.Mem,
                            mark:=Sub(ent) ent.InMemoryOrder = True,
                            err:=r)
-            r.InitOrderAvailable = WalkOneLdrList(h, pid, byBase,
-                           listOffsetInPebLdr:=PEB_LDR_InInitializationOrderModuleList_x64,
-                           linkOffsetInEntry:=LDR_InInitOrderLinks,
+            r.InitOrderAvailable = WalkOneLdrList(h, pebLdr, isWow, byBase,
+                           listOffsetInPebLdr:=listOffs.Init,
+                           linkOffsetInEntry:=linkOffs.Init,
                            mark:=Sub(ent) ent.InInitOrder = True,
                            err:=r)
 
@@ -237,7 +278,7 @@ Public Module PebLdrWalker
             ' its expected InInitOrder absence.  PEB.ImageBaseAddress is
             ' authoritative and doesn't depend on the InLoadOrder walk
             ' having reached the first entry.
-            Dim imageBase = ResolveImageBase(h)
+            Dim imageBase = ResolveImageBase(h, isWow)
             If imageBase <> 0UL Then
                 Dim mainEnt As LdrEntry = Nothing
                 If byBase.TryGetValue(imageBase, mainEnt) Then mainEnt.IsMainExecutable = True
@@ -253,6 +294,40 @@ Public Module PebLdrWalker
         End Try
     End Function
 
+    ' Resolves the PEB_LDR_DATA VA in the target.  On x64 this reads
+    ' PEB.Ldr from the 64-bit PEB (Ldr offset 0x18, 8-byte pointer).
+    ' On WoW64 targets, PEB32 is queried via ProcessWow64Information
+    ' and Ldr sits at offset 0xC as a 4-byte pointer.
+    Private Function ResolvePebLdrHead(h As IntPtr, isWow As Boolean, err As Result) As IntPtr
+        If isWow Then
+            Dim peb32 As IntPtr = IntPtr.Zero
+            Dim retLen As Integer = 0
+            Dim st = NtQueryInformationProcess_Ptr(h, ProcessWow64Information,
+                                                    peb32, IntPtr.Size, retLen)
+            If st < 0 OrElse peb32 = IntPtr.Zero Then
+                If String.IsNullOrEmpty(err.ErrorMessage) Then
+                    err.ErrorMessage = If(st < 0,
+                        $"NtQueryInformationProcess(ProcessWow64Information) NTSTATUS 0x{st:X8}",
+                        "PEB32 base is zero (protected process?)")
+                End If
+                Return IntPtr.Zero
+            End If
+            Return ReadPtr32(h, IntPtr.Add(peb32, PEB_Ldr_x86))
+        Else
+            Dim pbi As New PROCESS_BASIC_INFO()
+            Dim retLen As Integer = 0
+            Dim status = NtQueryInformationProcess(h, ProcessBasicInformation, pbi,
+                                                   Marshal.SizeOf(Of PROCESS_BASIC_INFO)(), retLen)
+            If status < 0 OrElse pbi.PebBaseAddress = IntPtr.Zero Then
+                If String.IsNullOrEmpty(err.ErrorMessage) Then
+                    err.ErrorMessage = $"NtQueryInformationProcess status 0x{status:X8}"
+                End If
+                Return IntPtr.Zero
+            End If
+            Return ReadPtr(h, IntPtr.Add(pbi.PebBaseAddress, PEB_Ldr_x64))
+        End If
+    End Function
+
     ' Walks a single LDR list (the caller picks which of the three by
     ' passing the right offset into PEB_LDR_DATA and the corresponding
     ' LIST_ENTRY offset inside LDR_DATA_TABLE_ENTRY).  Each entry gets
@@ -262,31 +337,30 @@ Public Module PebLdrWalker
     ' return means the source is unavailable for this target and callers
     ' should NOT treat "no entries came from this walker" as evidence
     ' that any given module was unlinked.
-    Private Function WalkOneLdrList(h As IntPtr, pid As Integer,
+    Private Function WalkOneLdrList(h As IntPtr, pebLdr As IntPtr, isWow As Boolean,
                                 byBase As Dictionary(Of ULong, LdrEntry),
                                 listOffsetInPebLdr As Integer,
                                 linkOffsetInEntry As Integer,
                                 mark As Action(Of LdrEntry),
                                 err As Result) As Boolean
-        Dim pbi As New PROCESS_BASIC_INFO()
-        Dim retLen As Integer = 0
-        Dim status = NtQueryInformationProcess(h, ProcessBasicInformation, pbi,
-                                               Marshal.SizeOf(Of PROCESS_BASIC_INFO)(), retLen)
-        If status < 0 OrElse pbi.PebBaseAddress = IntPtr.Zero Then
-            If String.IsNullOrEmpty(err.ErrorMessage) Then
-                err.ErrorMessage = $"NtQueryInformationProcess status 0x{status:X8}"
-            End If
-            Return False
-        End If
-
-        Dim pebLdr = ReadPtr(h, IntPtr.Add(pbi.PebBaseAddress, PEB_Ldr_x64))
         If pebLdr = IntPtr.Zero Then Return False
+
+        ' Bitness-specific LDR_DATA_TABLE_ENTRY offsets and pointer
+        ' widths.  The two size fields (SizeOfImage, list Flink) sit
+        ' at the same width in both layouts (ULONG and PVOID
+        ' respectively), so the only per-bit knob we need beyond the
+        ' offsets is the pointer read.
+        Dim dllBaseOff As Integer = If(isWow, LDR_DllBase_x86, LDR_DllBase)
+        Dim entryPointOff As Integer = If(isWow, LDR_EntryPoint_x86, LDR_EntryPoint)
+        Dim sizeOff As Integer = If(isWow, LDR_SizeOfImage_x86, LDR_SizeOfImage)
+        Dim fullNameOff As Integer = If(isWow, LDR_FullDllName_x86, LDR_FullDllName)
+        Dim baseNameOff As Integer = If(isWow, LDR_BaseDllName_x86, LDR_BaseDllName)
 
         ' The head LIST_ENTRY sits inside PEB_LDR_DATA.  Flink initially
         ' points to the first module entry; the entry list is a circular
         ' doubly-linked list, so we stop when we come back to head.
         Dim listHead As IntPtr = IntPtr.Add(pebLdr, listOffsetInPebLdr)
-        Dim first = ReadPtr(h, listHead)
+        Dim first = ReadPtrN(h, listHead, isWow)
         Dim cursor = first
         Dim safety = 0
 
@@ -302,11 +376,11 @@ Public Module PebLdrWalker
             ' cursor points at the LIST_ENTRY field embedded inside the
             ' LDR_DATA_TABLE_ENTRY struct; back up to the struct base.
             Dim ldrEntryAddr As IntPtr = IntPtr.Subtract(cursor, linkOffsetInEntry)
-            Dim dllBase = ReadPtr(h, IntPtr.Add(ldrEntryAddr, LDR_DllBase))
-            Dim entryPoint = ReadPtr(h, IntPtr.Add(ldrEntryAddr, LDR_EntryPoint))
-            Dim size = ReadUInt32(h, IntPtr.Add(ldrEntryAddr, LDR_SizeOfImage))
-            Dim fullName = ReadUnicodeString(h, IntPtr.Add(ldrEntryAddr, LDR_FullDllName))
-            Dim baseName = ReadUnicodeString(h, IntPtr.Add(ldrEntryAddr, LDR_BaseDllName))
+            Dim dllBase = ReadPtrN(h, IntPtr.Add(ldrEntryAddr, dllBaseOff), isWow)
+            Dim entryPoint = ReadPtrN(h, IntPtr.Add(ldrEntryAddr, entryPointOff), isWow)
+            Dim size = ReadUInt32(h, IntPtr.Add(ldrEntryAddr, sizeOff))
+            Dim fullName = ReadUnicodeString(h, IntPtr.Add(ldrEntryAddr, fullNameOff), isWow)
+            Dim baseName = ReadUnicodeString(h, IntPtr.Add(ldrEntryAddr, baseNameOff), isWow)
 
             Dim baseAddr = CULng(dllBase.ToInt64())
             If baseAddr <> 0UL Then
@@ -331,7 +405,7 @@ Public Module PebLdrWalker
                 mark(ent)
             End If
 
-            cursor = ReadPtr(h, cursor)   ' Flink of the current LIST_ENTRY
+            cursor = ReadPtrN(h, cursor, isWow)   ' Flink of the current LIST_ENTRY
         Loop
         Return True
     End Function
@@ -421,16 +495,27 @@ Public Module PebLdrWalker
         ent.InToolhelp = True
     End Sub
 
-    Private Function ResolveImageBase(hProc As IntPtr) As ULong
-        Dim pbi As New PROCESS_BASIC_INFO()
-        Dim retLen As Integer = 0
-        Dim status = NtQueryInformationProcess(hProc, ProcessBasicInformation, pbi,
-                                               Marshal.SizeOf(Of PROCESS_BASIC_INFO)(), retLen)
-        If status < 0 OrElse pbi.PebBaseAddress = IntPtr.Zero Then Return 0UL
-        Dim p = ReadPtr(hProc, IntPtr.Add(pbi.PebBaseAddress, PEB_ImageBaseAddress_x64))
-        Return CULng(p.ToInt64())
+    Private Function ResolveImageBase(hProc As IntPtr, isWow As Boolean) As ULong
+        If isWow Then
+            Dim peb32 As IntPtr = IntPtr.Zero
+            Dim retLen As Integer = 0
+            Dim st = NtQueryInformationProcess_Ptr(hProc, ProcessWow64Information,
+                                                    peb32, IntPtr.Size, retLen)
+            If st < 0 OrElse peb32 = IntPtr.Zero Then Return 0UL
+            Dim p = ReadPtr32(hProc, IntPtr.Add(peb32, PEB_ImageBaseAddress_x86))
+            Return CULng(p.ToInt64())
+        Else
+            Dim pbi As New PROCESS_BASIC_INFO()
+            Dim retLen As Integer = 0
+            Dim status = NtQueryInformationProcess(hProc, ProcessBasicInformation, pbi,
+                                                   Marshal.SizeOf(Of PROCESS_BASIC_INFO)(), retLen)
+            If status < 0 OrElse pbi.PebBaseAddress = IntPtr.Zero Then Return 0UL
+            Dim p = ReadPtr(hProc, IntPtr.Add(pbi.PebBaseAddress, PEB_ImageBaseAddress_x64))
+            Return CULng(p.ToInt64())
+        End If
     End Function
 
+    ' Native 8-byte pointer read (x64 PEB / LDR).
     Private Function ReadPtr(h As IntPtr, addr As IntPtr) As IntPtr
         Dim buf(7) As Byte
         Dim got As IntPtr = IntPtr.Zero
@@ -440,6 +525,23 @@ Public Module PebLdrWalker
         Return New IntPtr(BitConverter.ToInt64(buf, 0))
     End Function
 
+    ' 32-bit pointer read (WoW64 PEB32 / LDR32).  Zero-extended into a
+    ' native IntPtr so downstream ReadProcessMemory calls treat it as a
+    ' normal VA.
+    Private Function ReadPtr32(h As IntPtr, addr As IntPtr) As IntPtr
+        Dim buf(3) As Byte
+        Dim got As IntPtr = IntPtr.Zero
+        If Not ReadProcessMemory(h, addr, buf, New IntPtr(4), got) OrElse got.ToInt32() < 4 Then
+            Return IntPtr.Zero
+        End If
+        Return New IntPtr(CLng(BitConverter.ToUInt32(buf, 0)))
+    End Function
+
+    ' Bitness-selecting pointer read used by the shared LDR walker.
+    Private Function ReadPtrN(h As IntPtr, addr As IntPtr, isWow As Boolean) As IntPtr
+        Return If(isWow, ReadPtr32(h, addr), ReadPtr(h, addr))
+    End Function
+
     Private Function ReadUInt32(h As IntPtr, addr As IntPtr) As UInteger
         Dim buf(3) As Byte
         Dim got As IntPtr = IntPtr.Zero
@@ -447,14 +549,20 @@ Public Module PebLdrWalker
         Return BitConverter.ToUInt32(buf, 0)
     End Function
 
-    ' Reads a UNICODE_STRING at `addr` (Length:2, MaximumLength:2, pad:4,
-    ' Buffer:8), then dereferences Buffer for Length bytes.
-    Private Function ReadUnicodeString(h As IntPtr, addr As IntPtr) As String
-        Dim hdr(15) As Byte
+    ' Reads a UNICODE_STRING at `addr`.
+    '   x64: Length:2, MaximumLength:2, pad:4, Buffer:8   (16 bytes total)
+    '   x86: Length:2, MaximumLength:2, Buffer:4          ( 8 bytes total)
+    ' Then dereferences Buffer for Length bytes and decodes as UTF-16.
+    Private Function ReadUnicodeString(h As IntPtr, addr As IntPtr, isWow As Boolean) As String
+        Dim hdrLen As Integer = If(isWow, 8, 16)
+        Dim hdr(hdrLen - 1) As Byte
         Dim got As IntPtr = IntPtr.Zero
-        If Not ReadProcessMemory(h, addr, hdr, New IntPtr(16), got) OrElse got.ToInt32() < 16 Then Return ""
+        If Not ReadProcessMemory(h, addr, hdr, New IntPtr(hdrLen), got) OrElse got.ToInt32() < hdrLen Then Return ""
         Dim length As UShort = BitConverter.ToUInt16(hdr, 0)
-        Dim buffer As IntPtr = New IntPtr(BitConverter.ToInt64(hdr, 8))
+        Dim buffer As IntPtr =
+            If(isWow,
+               New IntPtr(CLng(BitConverter.ToUInt32(hdr, 4))),
+               New IntPtr(BitConverter.ToInt64(hdr, 8)))
         If length = 0 OrElse buffer = IntPtr.Zero Then Return ""
         If length > 32768US Then length = 32768US    ' sanity cap
         Dim strBuf(length - 1) As Byte
