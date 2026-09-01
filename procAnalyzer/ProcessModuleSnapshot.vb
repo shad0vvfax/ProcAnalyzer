@@ -214,4 +214,34 @@ Public Module ProcessModuleSnapshot
         Return False
     End Function
 
+    ' Same shape as IsManagedProcess but for the OTHER family of JIT
+    ' runtimes we see in the wild: V8 (Chromium / Electron / Node.js /
+    ' Node-based desktop apps like VS Code, Discord, Slack, etc.).
+    ' These emit huge amounts of anonymous RX/RWX memory the same way
+    ' the CLR does — every "unbacked private RWX" row on a V8 target
+    ' is JIT noise unless positively classified otherwise.
+    '
+    ' Detection markers:
+    '   * Any `.node` file (Node.js native addon — pulls V8/libuv in).
+    '   * Any libv8*.dll / v8*.dll (V8 standalone or as an embed).
+    '   * Chromium content shell / CEF / Electron main.
+    '   * Node.js standalone (`node.exe` main image or libnode.dll).
+    Public Function IsJitRuntimeProcess(modules As IEnumerable(Of ModuleRecord)) As Boolean
+        If modules Is Nothing Then Return False
+        For Each m In modules
+            Dim n = If(m.Name, "").ToLowerInvariant()
+            Select Case n
+                Case "node.exe", "libnode.dll",
+                     "v8.dll", "v8_libbase.dll", "v8_libplatform.dll", "libv8.dll",
+                     "libcef.dll", "electron.dll", "chrome_elf.dll", "chrome.dll"
+                    Return True
+            End Select
+            ' Any Node.js native addon.  These bring V8's JIT along
+            ' whether or not node.exe / libnode.dll is the main image
+            ' (Discord voice bundles them inside a plain Electron host).
+            If n.EndsWith(".node", StringComparison.Ordinal) Then Return True
+        Next
+        Return False
+    End Function
+
 End Module

@@ -14,11 +14,13 @@ Imports System.Runtime.InteropServices
 '   jmp near / short (trampoline)      → E9 xx xx xx xx  |  EB xx
 '   anything else                      → generic "Modified"
 '
-' No relocation fixup is applied because every function on the watch
-' list starts with instructions that don't carry HIGHLOW/DIR64 fixups
-' at offsets < 16 (verified on 10.0.19041 → 26100).  If a future
-' Windows introduces an early fixup we'll get a false positive — cheap
-' to filter later.
+' Base relocations ARE applied to the disk window before diffing.
+' 32-bit amsi.dll's AmsiScanBuffer, for instance, starts with a
+' `mov eax, [global]` whose imm32 slot gets an IMAGE_REL_BASED_HIGHLOW
+' fixup — without reloc replay every WoW64 target would false-positive
+' the moment ASLR moved amsi.dll off its 0x10000000 preferred base.
+' The reloc walker also covers DIR64 fixups for x64 modules, which
+' were rare in the watched-function prologues but not impossible.
 '
 ' The scanner *doesn't* require amsi.dll to be loaded — if the process
 ' hasn't touched AMSI (e.g. a native EXE that never loaded clr/pwsh),
@@ -87,18 +89,28 @@ Public Module AmsiEtwPatchScanner
 
         Try
             Dim loaded = ProcessModuleSnapshot.Enumerate(pid, hProc)
-            ' Group by module so we only re-parse each PE once.
+
+            ' A WoW64 target has BOTH bitnesses of certain KnownDLLs
+            ' loaded — the 32-bit ntdll (SysWOW64) that its own code
+            ' calls plus the 64-bit ntdll (System32) that the WoW64
+            ' subsystem thunks into.  Toolhelp32 reports both, but its
+            ' szExePath for the 32-bit copy often reflects the WoW64
+            ' process's own file-system-redirected view — "System32"
+            ' when the real file lives in SysWOW64.  Our 64-bit host
+            ' has no such redirection, so reading that path lands us
+            ' on the 64-bit PE.  Detect WoW64 and scan every instance
+            ' of a matching module name, fixing the path when a low VA
+            ' (< 4 GB) says the module is 32-bit.
+            Dim targetIsWow As Boolean = False
+            IsWow64Process(hProc, targetIsWow)
+
+            ' Group by module so we only re-parse each PE once (per
+            ' bitness instance we actually visit).
             Dim byModule = Targets.GroupBy(Function(t) t.Module_, StringComparer.OrdinalIgnoreCase)
             For Each grp In byModule
-                Dim modInfo As ProcessModuleSnapshot.ModuleRecord = Nothing
-                For Each m In loaded
-                    If String.Equals(m.Name, grp.Key, StringComparison.OrdinalIgnoreCase) Then
-                        modInfo = m
-                        Exit For
-                    End If
-                Next
+                Dim matches = loaded.Where(Function(m) String.Equals(m.Name, grp.Key, StringComparison.OrdinalIgnoreCase)).ToList()
 
-                If modInfo Is Nothing Then
+                If matches.Count = 0 Then
                     For Each t In grp
                         r.Findings.Add(New PatchFinding With {
                             .ModuleName = t.Module_,
@@ -110,29 +122,44 @@ Public Module AmsiEtwPatchScanner
                     Continue For
                 End If
 
-                Dim pe As PeInspector.PeFileInfo = Nothing
-                Try
-                    If File.Exists(modInfo.FullPath) Then
-                        pe = PeInspector.ParsePe(modInfo.FullPath)
+                ' Whether to disambiguate the ModuleName in the row
+                ' with an (x86)/(x64) suffix.  Only when there really
+                ' are two instances loaded — a native x64 target has
+                ' one ntdll and the plain "ntdll.dll" label is clearer.
+                Dim tagBitness As Boolean = targetIsWow AndAlso matches.Count > 1
+
+                For Each modInfo In matches
+                    Dim is32Bit As Boolean = modInfo.BaseAddress.ToInt64() < &H100000000L
+                    Dim diskPath As String = FixWow64RedirectedPath(modInfo.FullPath, is32Bit)
+
+                    Dim pe As PeInspector.PeFileInfo = Nothing
+                    Try
+                        If File.Exists(diskPath) Then
+                            pe = PeInspector.ParsePe(diskPath)
+                        End If
+                    Catch
+                        pe = Nothing
+                    End Try
+
+                    Dim labelSuffix = If(tagBitness, If(is32Bit, " (x86)", " (x64)"), "")
+
+                    If pe Is Nothing OrElse Not pe.IsValidPe OrElse pe.ExportDirectory Is Nothing Then
+                        For Each t In grp
+                            r.Findings.Add(New PatchFinding With {
+                                .ModuleName = t.Module_ & labelSuffix,
+                                .FunctionName = t.Func,
+                                .Status = "(cannot parse on-disk PE)",
+                                .PatchType = "-"
+                            })
+                        Next
+                        Continue For
                     End If
-                Catch
-                    pe = Nothing
-                End Try
 
-                If pe Is Nothing OrElse Not pe.IsValidPe OrElse pe.ExportDirectory Is Nothing Then
                     For Each t In grp
-                        r.Findings.Add(New PatchFinding With {
-                            .ModuleName = t.Module_,
-                            .FunctionName = t.Func,
-                            .Status = "(cannot parse on-disk PE)",
-                            .PatchType = "-"
-                        })
+                        Dim finding = CheckOne(hProc, modInfo, pe, t.Func)
+                        finding.ModuleName = t.Module_ & labelSuffix
+                        r.Findings.Add(finding)
                     Next
-                    Continue For
-                End If
-
-                For Each t In grp
-                    r.Findings.Add(CheckOne(hProc, modInfo, pe, t.Func))
                 Next
             Next
 
@@ -140,6 +167,30 @@ Public Module AmsiEtwPatchScanner
         Finally
             CloseHandle(hProc)
         End Try
+    End Function
+
+    ' On WoW64, Toolhelp32 sometimes hands back the 32-bit KnownDLL's
+    ' path as `C:\Windows\System32\ntdll.dll` (the target process's own
+    ' file-system-redirected view).  A 64-bit reader following that
+    ' path lands on the 64-bit PE.  When we know the module is 32-bit
+    ' (low VA), rewrite the path to point at the actual SysWOW64 file.
+    ' Symmetric fix for a 64-bit module whose path was reported as
+    ' Sysnative on some tools — not observed in practice, but cheap.
+    Private Function FixWow64RedirectedPath(path As String, is32Bit As Boolean) As String
+        If String.IsNullOrEmpty(path) Then Return path
+        Dim winDir As String = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
+        Dim system32 As String = IO.Path.Combine(winDir, "System32") & IO.Path.DirectorySeparatorChar
+        Dim sysWow64 As String = IO.Path.Combine(winDir, "SysWOW64") & IO.Path.DirectorySeparatorChar
+
+        If is32Bit AndAlso path.StartsWith(system32, StringComparison.OrdinalIgnoreCase) Then
+            Dim candidate = sysWow64 & path.Substring(system32.Length)
+            If File.Exists(candidate) Then Return candidate
+        End If
+        Return path
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function IsWow64Process(hProc As IntPtr, ByRef wow64Process As Boolean) As Boolean
     End Function
 
     Private Function CheckOne(hProc As IntPtr, modInfo As ProcessModuleSnapshot.ModuleRecord, pe As PeInspector.PeFileInfo, funcName As String) As PatchFinding
@@ -170,6 +221,17 @@ Public Module AmsiEtwPatchScanner
         Dim diskBytes(CheckBytes - 1) As Byte
         Buffer.BlockCopy(pe.FileBytes, diskOff, diskBytes, 0, CheckBytes)
 
+        ' Replay ASLR base-relocation fixups on the disk copy so the
+        ' comparison actually reflects what the loader put in memory.
+        ' Only HIGHLOW (32-bit) and DIR64 (64-bit) matter here — every
+        ' other reloc type in the .reloc directory (ABSOLUTE padding,
+        ' HIGH/LOW/HIGHADJ for 16-bit hosts, ARM variants) doesn't
+        ' rewrite bytes at load time in x86/x64 user-mode code.
+        Dim baseDelta As Long = CLng(modInfo.BaseAddress.ToInt64()) - CLng(pe.OptionalHeader.ImageBase)
+        If baseDelta <> 0L AndAlso pe.BaseRelocations IsNot Nothing Then
+            ApplyRelocsToWindow(diskBytes, exp.FunctionRva, pe.BaseRelocations, baseDelta)
+        End If
+
         Dim liveBytes(CheckBytes - 1) As Byte
         Dim got As IntPtr = IntPtr.Zero
         If Not ReadProcessMemory(hProc, New IntPtr(CLng(va)), liveBytes, New IntPtr(CheckBytes), got) OrElse got.ToInt32() < CheckBytes Then
@@ -194,10 +256,43 @@ Public Module AmsiEtwPatchScanner
             Return f
         End If
 
+        ' Loader fixup of the WoW64 syscall stub — every 32-bit ntdll
+        ' Nt* stub is shipped with a placeholder Wow64Transition target
+        ' baked into the second immediate; the WoW64 loader replaces
+        ' those 4 bytes at process init with the runtime dispatcher VA.
+        ' Bytes outside that slot must match disk exactly for this to
+        ' count as loader-only.
+        If IsWow64SyscallStubLoaderFixup(liveBytes, diskBytes) Then
+            f.Status = "Clean (loader-patched)"
+            f.PatchType = "WoW64 syscall dispatcher fixup"
+            Return f
+        End If
+
         f.IsPatched = True
         f.Status = "Modified"
         f.PatchType = Classify(liveBytes)
         Return f
+    End Function
+
+    ' Detect the specific "32-bit ntdll syscall stub" shape and confirm
+    ' the ONLY drift from disk is the 4 Wow64Transition-address bytes.
+    ' Template:
+    '   B8 <ssn:4>  BA <wow64trans:4>  FF D2  C2 <imm16:2>  90
+    ' Rejecting on any mismatch outside bytes 6..9 keeps this from
+    ' silently swallowing a genuine hook that happens to sit on top of
+    ' a syscall stub.
+    Private Function IsWow64SyscallStubLoaderFixup(live As Byte(), disk As Byte()) As Boolean
+        If live Is Nothing OrElse disk Is Nothing OrElse disk.Length < 16 Then Return False
+        If disk(0) <> &HB8 Then Return False              ' mov eax, imm32
+        If disk(5) <> &HBA Then Return False              ' mov edx, imm32
+        If disk(10) <> &HFF OrElse disk(11) <> &HD2 Then Return False   ' call edx
+        If disk(12) <> &HC2 Then Return False             ' ret imm16
+        ' Every byte other than the 4-byte dispatcher immediate must match disk.
+        For i = 0 To disk.Length - 1
+            If i >= 6 AndAlso i <= 9 Then Continue For
+            If live(i) <> disk(i) Then Return False
+        Next
+        Return True
     End Function
 
     Private Function Classify(b As Byte()) As String
@@ -227,6 +322,50 @@ Public Module AmsiEtwPatchScanner
             Return "mov rax,imm64 ; jmp rax"
         Return "Modified (unknown pattern)"
     End Function
+
+    ' Rewrites the disk-side byte window in place, applying every base
+    ' relocation whose fixup site sits inside [rva, rva+windowLen).  A
+    ' HIGHLOW fixup rewrites 4 bytes; a DIR64 rewrites 8.  A fixup
+    ' whose start is inside the window but whose bytes extend past
+    ' `windowLen` is skipped — patching only the visible portion of a
+    ' straddled immediate would produce garbage.  For the 16-byte
+    ' watch window that only bites on a HIGHLOW starting at offset ≥
+    ' 13, which the export prologues we care about never do.
+    Private Sub ApplyRelocsToWindow(diskBytes As Byte(), rva As UInteger,
+                                     blocks As IEnumerable(Of PeInspector.BaseRelocationBlock),
+                                     baseDelta As Long)
+        Dim windowLen As Integer = diskBytes.Length
+        Dim windowEnd As UInteger = rva + CUInt(windowLen)
+
+        For Each blk In blocks
+            ' Blocks are 4 KiB pages; skip blocks that can't possibly touch our window.
+            If blk.PageRva + 4096UI <= rva Then Continue For
+            If blk.PageRva >= windowEnd Then Continue For
+
+            For Each ent As UShort In blk.Entries
+                Dim kind As Integer = (CInt(ent) >> 12) And &HF
+                If kind <> 3 AndAlso kind <> 10 Then Continue For   ' 3 = HIGHLOW, 10 = DIR64
+
+                Dim fixupRva As UInteger = blk.PageRva + (CUInt(ent) And &HFFFUI)
+                If fixupRva < rva OrElse fixupRva >= windowEnd Then Continue For
+
+                Dim off As Integer = CInt(fixupRva - rva)
+                If kind = 3 Then
+                    If off + 4 > windowLen Then Continue For
+                    Dim orig As UInteger = BitConverter.ToUInt32(diskBytes, off)
+                    Dim patched As UInteger = CUInt((CLng(orig) + baseDelta) And &HFFFFFFFFL)
+                    Dim pb() As Byte = BitConverter.GetBytes(patched)
+                    Buffer.BlockCopy(pb, 0, diskBytes, off, 4)
+                Else
+                    If off + 8 > windowLen Then Continue For
+                    Dim orig64 As Long = BitConverter.ToInt64(diskBytes, off)
+                    Dim patched64 As Long = orig64 + baseDelta
+                    Dim pb() As Byte = BitConverter.GetBytes(patched64)
+                    Buffer.BlockCopy(pb, 0, diskBytes, off, 8)
+                End If
+            Next
+        Next
+    End Sub
 
     Private Function ToHex(b As Byte()) As String
         Dim sb As New Text.StringBuilder(b.Length * 3)

@@ -233,51 +233,72 @@ Public Module PebLdrWalker
             IsWow64Process(h, isWow)
             r.IsWow64 = isWow
 
-            ' Resolve the LDR base for the correct bitness up front.
-            ' On WoW64 targets, PEB32 (via ProcessWow64Information) is
-            ' the only place the real loader state lives — the 64-bit
-            ' PEB carries stubs whose lists never grow past the first
-            ' entry.  Everything downstream (LDR list walks, image
-            ' base resolution, string reads) has to switch on isWow.
-            Dim pebLdr As IntPtr = ResolvePebLdrHead(h, isWow, r)
-            If pebLdr = IntPtr.Zero Then Return r
-
-            Dim listOffs As (Load As Integer, Mem As Integer, Init As Integer) =
-                If(isWow,
-                   (PEB_LDR_InLoadOrderModuleList_x86, PEB_LDR_InMemoryOrderModuleList_x86, PEB_LDR_InInitializationOrderModuleList_x86),
-                   (PEB_LDR_InLoadOrderModuleList_x64, PEB_LDR_InMemoryOrderModuleList_x64, PEB_LDR_InInitializationOrderModuleList_x64))
-            Dim linkOffs As (Load As Integer, Mem As Integer, Init As Integer) =
-                If(isWow,
-                   (LDR_InLoadOrderLinks_x86, LDR_InMemoryOrderLinks_x86, LDR_InInitOrderLinks_x86),
-                   (LDR_InLoadOrderLinks, LDR_InMemoryOrderLinks, LDR_InInitOrderLinks))
-
-            ' Merge everything into a single dictionary keyed by base
-            ' address — that's the only field guaranteed identical across
-            ' Toolhelp and all three LDR list walks.
+            ' On a WoW64 target we have TWO loader states, both real:
+            '   * PEB32 lists the 32-bit modules the target actually runs.
+            '   * PEB (64-bit) lists the WoW64 subsystem thunks — wow64.dll,
+            '     wow64cpu.dll, wow64win.dll, wow64base.dll, wow64con.dll,
+            '     and the 64-bit ntdll — none of which are ever in PEB32.
+            ' Toolhelp32 sees both bitnesses at once (SNAPMODULE +
+            ' SNAPMODULE32), so if we only walked PEB32 the 64-bit
+            ' WoW64 modules would look like "list-inconsistency" rows.
+            ' Walk both and merge; a module present in either loader
+            ' state's LoadOrder counts as InLoadOrder ✓, same for the
+            ' other two lists.
             Dim byBase As New Dictionary(Of ULong, LdrEntry)()
 
-            r.LoadOrderAvailable = WalkOneLdrList(h, pebLdr, isWow, byBase,
-                           listOffsetInPebLdr:=listOffs.Load,
-                           linkOffsetInEntry:=linkOffs.Load,
-                           mark:=Sub(ent) ent.InLoadOrder = True,
-                           err:=r)
-            r.MemoryOrderAvailable = WalkOneLdrList(h, pebLdr, isWow, byBase,
-                           listOffsetInPebLdr:=listOffs.Mem,
-                           linkOffsetInEntry:=linkOffs.Mem,
-                           mark:=Sub(ent) ent.InMemoryOrder = True,
-                           err:=r)
-            r.InitOrderAvailable = WalkOneLdrList(h, pebLdr, isWow, byBase,
-                           listOffsetInPebLdr:=listOffs.Init,
-                           linkOffsetInEntry:=linkOffs.Init,
-                           mark:=Sub(ent) ent.InInitOrder = True,
-                           err:=r)
+            Dim loadOk As Boolean = False, memOk As Boolean = False, initOk As Boolean = False
+
+            ' Native (64-bit) LDR walk always runs.
+            Dim pebLdr64 = ResolvePebLdrHead(h, isWow:=False, err:=r)
+            If pebLdr64 <> IntPtr.Zero Then
+                loadOk = WalkOneLdrList(h, pebLdr64, isWow:=False, byBase:=byBase,
+                    listOffsetInPebLdr:=PEB_LDR_InLoadOrderModuleList_x64,
+                    linkOffsetInEntry:=LDR_InLoadOrderLinks,
+                    mark:=Sub(ent) ent.InLoadOrder = True, err:=r) OrElse loadOk
+                memOk = WalkOneLdrList(h, pebLdr64, isWow:=False, byBase:=byBase,
+                    listOffsetInPebLdr:=PEB_LDR_InMemoryOrderModuleList_x64,
+                    linkOffsetInEntry:=LDR_InMemoryOrderLinks,
+                    mark:=Sub(ent) ent.InMemoryOrder = True, err:=r) OrElse memOk
+                initOk = WalkOneLdrList(h, pebLdr64, isWow:=False, byBase:=byBase,
+                    listOffsetInPebLdr:=PEB_LDR_InInitializationOrderModuleList_x64,
+                    linkOffsetInEntry:=LDR_InInitOrderLinks,
+                    mark:=Sub(ent) ent.InInitOrder = True, err:=r) OrElse initOk
+            End If
+
+            ' 32-bit LDR walk runs additionally on WoW64 targets.  The
+            ' `err` result is shared across walks — clear it before the
+            ' second pass so a benign "PEB32 not present on native
+            ' targets" doesn't stomp an earlier real error, and don't
+            ' short-circuit availability on the second failure either.
+            If isWow Then
+                Dim pebLdr32 = ResolvePebLdrHead(h, isWow:=True, err:=r)
+                If pebLdr32 <> IntPtr.Zero Then
+                    loadOk = WalkOneLdrList(h, pebLdr32, isWow:=True, byBase:=byBase,
+                        listOffsetInPebLdr:=PEB_LDR_InLoadOrderModuleList_x86,
+                        linkOffsetInEntry:=LDR_InLoadOrderLinks_x86,
+                        mark:=Sub(ent) ent.InLoadOrder = True, err:=r) OrElse loadOk
+                    memOk = WalkOneLdrList(h, pebLdr32, isWow:=True, byBase:=byBase,
+                        listOffsetInPebLdr:=PEB_LDR_InMemoryOrderModuleList_x86,
+                        linkOffsetInEntry:=LDR_InMemoryOrderLinks_x86,
+                        mark:=Sub(ent) ent.InMemoryOrder = True, err:=r) OrElse memOk
+                    initOk = WalkOneLdrList(h, pebLdr32, isWow:=True, byBase:=byBase,
+                        listOffsetInPebLdr:=PEB_LDR_InInitializationOrderModuleList_x86,
+                        linkOffsetInEntry:=LDR_InInitOrderLinks_x86,
+                        mark:=Sub(ent) ent.InInitOrder = True, err:=r) OrElse initOk
+                End If
+            End If
+
+            r.LoadOrderAvailable = loadOk
+            r.MemoryOrderAvailable = memOk
+            r.InitOrderAvailable = initOk
 
             r.ToolhelpAvailable = MergeExternalModules(h, pid, byBase)
 
             ' Tag the main executable so the suspicious-check can exempt
             ' its expected InInitOrder absence.  PEB.ImageBaseAddress is
             ' authoritative and doesn't depend on the InLoadOrder walk
-            ' having reached the first entry.
+            ' having reached the first entry.  On WoW64 the 32-bit PEB's
+            ' ImageBaseAddress is what points at the 32-bit main EXE.
             Dim imageBase = ResolveImageBase(h, isWow)
             If imageBase <> 0UL Then
                 Dim mainEnt As LdrEntry = Nothing
