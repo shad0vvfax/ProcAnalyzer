@@ -88,6 +88,10 @@ Public Class DebuggerForm
     ' Rows.Clear/Add is running fires SelectionChanged repeatedly with
     ' garbage TIDs before the "focus row" is even added.
     Private _threadsFilling As Boolean = False
+    ' Same story for DgvCallStack — clicking a frame jumps the disasm pane to
+    ' that frame's PC, and rebuilding the rows on every stop would otherwise
+    ' fire SelectionChanged mid-fill and re-decode against a half-built list.
+    Private _stackFilling As Boolean = False
     ' Cancels the background thread-RIP backfill when a new stop arrives so
     ' we never race an old fetch task against a new set of DGV rows.  Nothing
     ' until the first stop; replaced (and previous cancelled) on each subsequent.
@@ -210,8 +214,8 @@ Public Class DebuggerForm
         Dim tabBps As New TabPage("Breakpoints")
         Dim tabStack As New TabPage("Call Stack")
         tabsInfo.TabPages.Add(tabThreads)
-        tabsInfo.TabPages.Add(tabBps)
         tabsInfo.TabPages.Add(tabStack)
+        tabsInfo.TabPages.Add(tabBps)
         rightTop.Panel1.Controls.Add(tabsInfo)
 
         DgvThreads = New DataGridView() With {
@@ -259,6 +263,7 @@ Public Class DebuggerForm
         DgvCallStack.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSym", .HeaderText = "Symbol", .Width = 320})
         DgvCallStack.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSrc", .HeaderText = "Source", .Width = 260})
         AppUtils.EnableDoubleBuffering(DgvCallStack)
+        AddHandler DgvCallStack.SelectionChanged, AddressOf DgvCallStack_SelectionChanged
         tabStack.Controls.Add(DgvCallStack)
 
         Dim regStack As New SplitContainer() With {
@@ -864,37 +869,65 @@ Public Class DebuggerForm
     ' PEB and drives StackWalk64 with the matching machine type + context.
     Private Sub RefreshCallStack()
         If DgvCallStack Is Nothing Then Return
-        DgvCallStack.Rows.Clear()
+        _stackFilling = True
+        Try
+            DgvCallStack.Rows.Clear()
 
-        If _focusTid = 0UI Then Return
+            If _focusTid = 0UI Then Return
 
-        Dim frames = _session.WalkThreadStack(_focusTid)
-        If frames Is Nothing OrElse frames.Count = 0 Then
-            DgvCallStack.Rows.Add("", "", "(no frames — thread may have exited or symbols unavailable)", "")
-            Return
-        End If
-
-        For Each f In frames
-            Dim pcText = $"0x{f.AddrPc:X16}"
-            Dim symText As String
-            If Not String.IsNullOrEmpty(f.SymbolName) Then
-                Dim modPart = If(String.IsNullOrEmpty(f.ModuleShortName), "", f.ModuleShortName & "!")
-                symText = If(f.SymbolDisplacement = 0UL,
-                             $"{modPart}{f.SymbolName}",
-                             $"{modPart}{f.SymbolName}+0x{f.SymbolDisplacement:X}")
-            ElseIf Not String.IsNullOrEmpty(f.ModuleShortName) AndAlso f.ModuleBase <> 0UL Then
-                ' No public symbol but we know which module — show module+offset
-                ' so unknown frames still tell the reader what code is running.
-                symText = $"{f.ModuleShortName}+0x{(f.AddrPc - f.ModuleBase):X}"
-            Else
-                symText = "?"
+            Dim frames = _session.WalkThreadStack(_focusTid)
+            If frames Is Nothing OrElse frames.Count = 0 Then
+                DgvCallStack.Rows.Add("", "", "(no frames — thread may have exited or symbols unavailable)", "")
+                Return
             End If
-            Dim srcText As String = ""
-            If Not String.IsNullOrEmpty(f.FileName) Then
-                srcText = $"{IO.Path.GetFileName(f.FileName)}:{f.LineNumber}"
-            End If
-            DgvCallStack.Rows.Add(f.FrameIndex.ToString(), pcText, symText, srcText)
-        Next
+
+            For Each f In frames
+                Dim pcText = $"0x{f.AddrPc:X16}"
+                Dim symText As String
+                If Not String.IsNullOrEmpty(f.SymbolName) Then
+                    Dim modPart = If(String.IsNullOrEmpty(f.ModuleShortName), "", f.ModuleShortName & "!")
+                    symText = If(f.SymbolDisplacement = 0UL,
+                                 $"{modPart}{f.SymbolName}",
+                                 $"{modPart}{f.SymbolName}+0x{f.SymbolDisplacement:X}")
+                ElseIf Not String.IsNullOrEmpty(f.ModuleShortName) AndAlso f.ModuleBase <> 0UL Then
+                    ' No public symbol but we know which module — show module+offset
+                    ' so unknown frames still tell the reader what code is running.
+                    symText = $"{f.ModuleShortName}+0x{(f.AddrPc - f.ModuleBase):X}"
+                Else
+                    symText = "?"
+                End If
+                Dim srcText As String = ""
+                If Not String.IsNullOrEmpty(f.FileName) Then
+                    srcText = $"{IO.Path.GetFileName(f.FileName)}:{f.LineNumber}"
+                End If
+                Dim rowIdx = DgvCallStack.Rows.Add(f.FrameIndex.ToString(), pcText, symText, srcText)
+                ' Stash the frame so the SelectionChanged handler can jump the
+                ' disasm pane to AddrPc without re-parsing the PC cell text.
+                DgvCallStack.Rows(rowIdx).Tag = f
+            Next
+        Finally
+            _stackFilling = False
+        End Try
+    End Sub
+
+    ' Clicking a call-stack row jumps the Disassembly pane to that frame's
+    ' PC so the user can inspect the code at each caller in the chain.
+    ' Registers and stack-dump panes stay pointed at the focus thread's live
+    ' context — we don't attempt per-frame register unwind, only PC-driven
+    ' disassembly, which is the useful bit and the standard debugger UX.
+    Private Sub DgvCallStack_SelectionChanged(sender As Object, e As EventArgs)
+        If _stackFilling Then Return
+        If DgvCallStack Is Nothing OrElse DgvCallStack.CurrentRow Is Nothing Then Return
+        ' Only act while stopped — same rationale as DgvThreads_SelectionChanged:
+        ' the frame list is from the previous stop, so a target that's running
+        ' again could have moved on and the disasm would be lying.
+        If Not BtnContinue.Enabled Then Return
+        Dim f = TryCast(DgvCallStack.CurrentRow.Tag, SymbolResolver.StackFrameInfo)
+        If f Is Nothing OrElse f.AddrPc = 0UL Then Return
+
+        Dim r = XExeAndXDll.GetThreadRegisters(_focusTid, CInt(_pid), Nothing)
+        If r Is Nothing OrElse Not r.Success Then Return
+        RefreshDisasm(New DebugSession.StopSnapshot() With {.Registers = r}, f.AddrPc)
     End Sub
 
     ' Toggles the register/stack/disasm panes into a dimmed "stale — target
@@ -966,26 +999,32 @@ Public Class DebuggerForm
         Next
     End Sub
 
-    Private Sub RefreshDisasm(snap As DebugSession.StopSnapshot)
+    ' pcOverride = 0 means "disassemble from the focus thread's live RIP"
+    ' (the usual on-stop refresh path).  A non-zero value comes from
+    ' DgvCallStack_SelectionChanged and disassembles from that frame's PC
+    ' instead — the "click a caller to see its code" UX.
+    Private Sub RefreshDisasm(snap As DebugSession.StopSnapshot, Optional pcOverride As ULong = 0UL)
         ClearDisasmPane()
         Dim r = snap.Registers
         If r Is Nothing OrElse Not r.Success Then Return
         Dim hProc = _session.ProcessHandle
         If hProc = IntPtr.Zero Then Return
 
+        Dim pc As ULong = If(pcOverride <> 0UL, pcOverride, r.Rip)
+
         ' 128 bytes covers ~20-32 instructions on x64 and ~30-40 on x86 — the
         ' pane defaults to about that many visible rows on a normal window
         ' size, and we don't need to hold much more just to browse forward.
-        Dim ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(r.Rip)), 128, Nothing)
+        Dim ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(pc)), 128, Nothing)
         If ripBytes Is Nothing OrElse ripBytes.Length = 0 Then
             CodeEditor.SetText(DgvDisasm, "(RIP unreadable)" & Environment.NewLine)
             _disasmLineVA.Add(0)
             ApplyDisasmStaleIndicator()
             Return
         End If
-        ApplyBreakpointShadow(ripBytes, CLng(r.Rip))
+        ApplyBreakpointShadow(ripBytes, CLng(pc))
 
-        ' Look up which module RIP is in, so DisassembleBytes can resolve
+        ' Look up which module PC is in, so DisassembleBytes can resolve
         ' intra-module branches and IAT calls to their symbolic names
         ' (module!export style) instead of just showing raw addresses.  The
         ' PE's addresses are RVAs relative to its image base, so we feed
@@ -995,7 +1034,7 @@ Public Class DebuggerForm
         Dim modPath As String = Nothing
         Dim modPe As PeInspector.PeFileInfo = Nothing
         Dim baseOffset As Long = 0
-        If _session.TryResolveModuleForAddress(New IntPtr(CLng(r.Rip)), modBase, modPath) Then
+        If _session.TryResolveModuleForAddress(New IntPtr(CLng(pc)), modBase, modPath) Then
             If Not _peCache.TryGetValue(modPath, modPe) Then
                 Try
                     modPe = PeInspector.ParsePe(modPath)
@@ -1011,7 +1050,7 @@ Public Class DebuggerForm
             End If
         End If
 
-        Dim decodeStartRva As ULong = If(modPe IsNot Nothing, CULng(CLng(r.Rip) - baseOffset), r.Rip)
+        Dim decodeStartRva As ULong = If(modPe IsNot Nothing, CULng(CLng(pc) - baseOffset), pc)
         Dim instrs = PeInspector.DisassembleBytes(
             code:=ripBytes,
             startRva:=decodeStartRva,
@@ -1065,7 +1104,7 @@ Public Class DebuggerForm
 
         ApplyDisasmStaleIndicator()
 
-        _disasmNextVA = ComputeNextVA(instrs, r.Rip)
+        _disasmNextVA = ComputeNextVA(instrs, pc)
     End Sub
 
     ' Column-aligned disasm line — matches the pixel-width feel of the
