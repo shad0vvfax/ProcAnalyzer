@@ -2010,29 +2010,10 @@ Public Class DebuggerForm
             readStart = anchor
         End If
 
-        Dim readSize As Integer = DisasmReadSize
-        Dim ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(readStart)), readSize, Nothing)
-        ' Retry from pc if the anchor read failed (module partly paged out at
-        ' the anchor address, for instance).  Anchor is a nice-to-have; pc
-        ' must succeed for the pane to be useful at all.
-        If (ripBytes Is Nothing OrElse ripBytes.Length = 0) AndAlso readStart <> pc Then
-            readStart = pc
-            ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(pc)), readSize, Nothing)
-        End If
-        If ripBytes Is Nothing OrElse ripBytes.Length = 0 Then
-            CodeEditor.SetText(DgvDisasm, "(RIP unreadable)" & Environment.NewLine)
-            _disasmLineVA.Add(0)
-            ApplyDisasmStaleIndicator()
-            Return
-        End If
-        ApplyBreakpointShadow(ripBytes, CLng(readStart))
-
-        ' Look up which module PC is in, so DisassembleBytes can resolve
-        ' intra-module branches and IAT calls to their symbolic names
-        ' (module!export style) instead of just showing raw addresses.  The
-        ' PE's addresses are RVAs relative to its image base, so we feed
-        ' the decoder a startRva relative to the module base and add the
-        ' base back for the Address column in the display loop.
+        ' Resolve the containing module + parsed PE once — the values are
+        ' independent of readStart (they're driven by pc's module), so we
+        ' don't need to redo them if the anchored decode misses pc and we
+        ' fall back to decoding from pc itself.
         Dim modBase As IntPtr = IntPtr.Zero
         Dim modPath As String = Nothing
         Dim modPe As PeInspector.PeFileInfo = Nothing
@@ -2053,41 +2034,84 @@ Public Class DebuggerForm
             End If
         End If
 
-        Dim decodeStartRva As ULong = If(modPe IsNot Nothing, CULng(CLng(readStart) - baseOffset), readStart)
-        Dim instrs = PeInspector.DisassembleBytes(
-            code:=ripBytes,
-            startRva:=decodeStartRva,
-            bitness:=_bitness,
-            fileOffset:=0,
-            maxInstructions:=DisasmMaxInstructions,
-            pe:=modPe)
+        ' Anchored-first, then pc-fallback.  When pc lands on a byte that
+        ' isn't an instruction boundary in the anchor's decode stream —
+        ' common on jump-table entries, immediate operand bytes, string
+        ' pool bytes that happen to match a pattern search, etc. — the
+        ' focus scan below returns focusLine = -1 and the marker/scroll
+        ' would fall back to line 0 (the anchor VA), which looks like the
+        ' pane jumped to the wrong place.  In that case, redo the decode
+        ' starting at pc: line 0 is then pc by construction.
+        Dim ripBytes() As Byte = Nothing
+        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
+        Dim bpMgr = _session.Breakpoints
+        Dim bpLines As New List(Of Integer)()
+        Dim focusLine As Integer = -1
+        Dim sb As New StringBuilder()
+
+        Dim didFallback As Boolean = False
+        Do
+            ' Fresh accumulators each pass (retry throws away anchored state).
+            _disasmLineVA.Clear()
+            bpLines.Clear()
+            sb.Clear()
+            focusLine = -1
+
+            Dim readSize As Integer = DisasmReadSize
+            ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(readStart)), readSize, Nothing)
+            ' Anchor byte-read failed (module page not present at anchor,
+            ' e.g. paged-out prologue) — fall through and retry from pc.
+            If (ripBytes Is Nothing OrElse ripBytes.Length = 0) AndAlso readStart <> pc Then
+                readStart = pc
+                didFallback = True
+                Continue Do
+            End If
+            If ripBytes Is Nothing OrElse ripBytes.Length = 0 Then
+                CodeEditor.SetText(DgvDisasm, "(RIP unreadable)" & Environment.NewLine)
+                _disasmLineVA.Add(0)
+                ApplyDisasmStaleIndicator()
+                Return
+            End If
+            ApplyBreakpointShadow(ripBytes, CLng(readStart))
+
+            Dim decodeStartRva As ULong =
+                If(modPe IsNot Nothing, CULng(CLng(readStart) - baseOffset), readStart)
+            instrs = PeInspector.DisassembleBytes(
+                code:=ripBytes,
+                startRva:=decodeStartRva,
+                bitness:=_bitness,
+                fileOffset:=0,
+                maxInstructions:=DisasmMaxInstructions,
+                pe:=modPe)
+
+            For Each ins In instrs
+                Dim absVA As Long = CLng(ins.RVA) + baseOffset
+                Dim addrText As String = If(_bitness = 64,
+                    $"0x{absVA:X16}",
+                    $"0x{absVA:X8}")
+                Dim operandText As String = SymbolizeBranchOperand(ins, baseOffset)
+                Dim lineIdx As Integer = _disasmLineVA.Count
+                _disasmLineVA.Add(absVA)
+                sb.AppendLine(FormatDisasmRow(addrText, ins.Bytes, ins.Mnemonic, operandText))
+                If bpMgr IsNot Nothing AndAlso bpMgr.IsBreakpointAt(New IntPtr(absVA)) Then
+                    bpLines.Add(lineIdx)
+                End If
+                If focusLine < 0 AndAlso CULng(absVA) = pc Then focusLine = lineIdx
+            Next
+
+            ' If pc was found (anchored decode aligned with it) or we
+            ' already tried the pc-fallback, we're done.  Otherwise retry
+            ' from pc so at least the target address is the top line.
+            If focusLine >= 0 OrElse readStart = pc Then Exit Do
+            readStart = pc
+            didFallback = True
+        Loop
 
         ' Remember what module/PE we decoded against and where the next
         ' unread byte is, so ExtendDisasm can continue from here on PageDown.
         _disasmPe = modPe
         _disasmBaseOffset = baseOffset
 
-        Dim bpMgr = _session.Breakpoints
-        Dim bpLines As New List(Of Integer)()
-        Dim focusLine As Integer = -1
-        Dim sb As New StringBuilder()
-        For Each ins In instrs
-            ' ins.RVA is relative to the module base when we passed a PE; add
-            ' the base back for display and for BP hit-testing.  When no PE
-            ' is available, decode was in absolute VA space and baseOffset=0.
-            Dim absVA As Long = CLng(ins.RVA) + baseOffset
-            Dim addrText As String = If(_bitness = 64,
-                $"0x{absVA:X16}",
-                $"0x{absVA:X8}")
-            Dim operandText As String = SymbolizeBranchOperand(ins, baseOffset)
-            Dim lineIdx As Integer = _disasmLineVA.Count
-            _disasmLineVA.Add(absVA)
-            sb.AppendLine(FormatDisasmRow(addrText, ins.Bytes, ins.Mnemonic, operandText))
-            If bpMgr IsNot Nothing AndAlso bpMgr.IsBreakpointAt(New IntPtr(absVA)) Then
-                bpLines.Add(lineIdx)
-            End If
-            If focusLine < 0 AndAlso CULng(absVA) = pc Then focusLine = lineIdx
-        Next
         CodeEditor.SetText(DgvDisasm, sb.ToString())
 
         ' Symbol margin markers: red BP dot on any line whose VA has an
