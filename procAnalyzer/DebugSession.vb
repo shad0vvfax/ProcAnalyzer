@@ -1368,6 +1368,34 @@ Public Class DebugSession
         Return FormatAddr(addr)
     End Function
 
+    Public Class LoadedModuleInfo
+        Public Property BaseAddress As IntPtr
+        Public Property FullPath As String = ""
+        Public ReadOnly Property ShortName As String
+            Get
+                If String.IsNullOrEmpty(FullPath) Then Return ""
+                Return IO.Path.GetFileName(FullPath)
+            End Get
+        End Property
+    End Class
+
+    ' Snapshot of every currently-loaded module, sorted by base address.
+    ' Populated from LOAD_DLL_DEBUG_EVENT / UNLOAD_DLL_DEBUG_EVENT — the same
+    ' _modules dictionary the address-resolvers walk.  Copies out under the
+    ' lock so callers can iterate without racing the debug loop.
+    Public Function GetLoadedModules() As List(Of LoadedModuleInfo)
+        Dim result As New List(Of LoadedModuleInfo)()
+        SyncLock _modules
+            For Each kvp In _modules
+                result.Add(New LoadedModuleInfo With {
+                    .BaseAddress = New IntPtr(kvp.Key),
+                    .FullPath = If(kvp.Value, "")
+                })
+            Next
+        End SyncLock
+        Return result
+    End Function
+
     ' Finds which loaded module contains addr and returns its base + on-disk
     ' path so callers (DebuggerForm's disassembly resolver) can load the
     ' matching PE and get exports/imports for symbolic display.  Uses the

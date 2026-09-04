@@ -69,6 +69,8 @@
     <Compile Include="AntiAntiDebug.vb" />
     <Compile Include="DebugSession.vb" />
     <Compile Include="DebuggerForm.vb" />
+    <Compile Include="BreakpointPersistence.vb" />
+    <Compile Include="MemorySearchForm.vb" />
     <Compile Include="HexEditorForm.Designer.vb">
       <DependentUpon>HexEditorForm.vb</DependentUpon>
     </Compile>

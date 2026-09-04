@@ -117,6 +117,26 @@ Public Module ThreadContextFeatures
         End Try
     End Function
 
+    ' Wraps kernel32!GetThreadDescription (Win10 1607+).  Returns "" for any
+    ' failure (missing OS API, opaque OpenThread failure, or an unnamed
+    ' thread whose description is a zero-length string) — callers use this
+    ' purely for UI enrichment, so a silent fallback is preferable to
+    ' spamming logs for every worker thread on every stop.  Owning the
+    ' returned pointer with LocalFree matches the docs' contract.
+    Public Function GetDescription(tid As UInteger) As String
+        Dim h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, False, tid)
+        If h = IntPtr.Zero Then Return ""
+        Dim strPtr As IntPtr = IntPtr.Zero
+        Try
+            Dim hr As Integer = GetThreadDescription(h, strPtr)
+            If hr < 0 OrElse strPtr = IntPtr.Zero Then Return ""
+            Return If(Marshal.PtrToStringUni(strPtr), "")
+        Finally
+            If strPtr <> IntPtr.Zero Then LocalFree(strPtr)
+            CloseHandle(h)
+        End Try
+    End Function
+
     Public Class TlsSlot
         Public Property Index As Integer
         Public Property Value As ULong
@@ -258,6 +278,14 @@ Public Module ThreadContextFeatures
 
     <DllImport("kernel32.dll", CharSet:=CharSet.Unicode)>
     Private Function SetThreadDescription(hThread As IntPtr, lpThreadDescription As String) As Integer
+    End Function
+
+    <DllImport("kernel32.dll")>
+    Private Function GetThreadDescription(hThread As IntPtr, ByRef ppszThreadDescription As IntPtr) As Integer
+    End Function
+
+    <DllImport("kernel32.dll")>
+    Private Function LocalFree(hMem As IntPtr) As IntPtr
     End Function
 
     <DllImport("kernel32.dll", SetLastError:=True)>

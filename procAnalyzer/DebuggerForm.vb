@@ -23,9 +23,11 @@ Public Class DebuggerForm
     Private WithEvents BtnContinue As Button
     Private WithEvents BtnStep As Button
     Private WithEvents BtnStepOver As Button
+    Private WithEvents BtnStepOut As Button
     Private WithEvents BtnDetach As Button
     Private WithEvents BtnSetBp As Button
     Private WithEvents BtnUnpacker As Button
+    Private WithEvents BtnMemSearch As Button
     ' Anti-anti-debug mode selector.  Combo instead of a checkbox because we
     ' have four modes now — Off, Basic (PEB + NtQIP), Full-BP (adds NtSIT
     ' via INT3 — slow), Full-Patch (adds NtSIT via inline stub — fast).
@@ -39,6 +41,26 @@ Public Class DebuggerForm
     Private DgvThreads As DataGridView
     Private DgvBreakpoints As DataGridView
     Private DgvCallStack As DataGridView ' symbolised stack of _focusTid
+    Private DgvModules As DataGridView   ' loaded modules from _session.GetLoadedModules
+    Private _modulesContextMenu As ContextMenuStrip
+
+    ' BP-to-BP execution trace.  When active, every Stopped event is
+    ' consumed silently: RIP + symbol are appended to the trace log, a
+    ' Step-Into is re-issued, and the normal Refresh*Pane cascade is
+    ' short-circuited so the loop can keep pace.  The trace ends when RIP
+    ' hits _traceStopAddr, the instruction cap is reached, or the user
+    ' hits Cancel — at which point normal refresh resumes and the results
+    ' are rendered into the DGV.
+    Private _traceActive As Boolean = False
+    Private _traceStopAddr As Long = 0
+    Private _traceMax As Integer = 10000
+    Private _traceHits As List(Of (Va As ULong, Sym As String))
+    Private DgvTrace As DataGridView
+    Private _lblTraceStatus As Label
+    Private WithEvents _btnTraceStart As Button
+    Private WithEvents _btnTraceCancel As Button
+    Private _txtTraceStop As TextBox
+    Private _txtTraceMax As TextBox
     Private DgvDisasm As Scintilla    ' bottom-of-form disassembly around RIP
     '   Parallel to DgvDisasm.Lines: the absolute VA for each disasm
     '   line.  ToggleBreakpointOnCurrentRow and BP-marker refresh both
@@ -139,23 +161,25 @@ Public Class DebuggerForm
         BtnContinue = New Button() With {.Text = "Continue (F5)", .Left = 82, .Top = 6, .Width = 110, .Height = 28, .Enabled = False}
         BtnStep = New Button() With {.Text = "Step Into (F11)", .Left = 198, .Top = 6, .Width = 110, .Height = 28, .Enabled = False}
         BtnStepOver = New Button() With {.Text = "Step Over (F10)", .Left = 314, .Top = 6, .Width = 110, .Height = 28, .Enabled = False}
-        BtnDetach = New Button() With {.Text = "Detach", .Left = 430, .Top = 6, .Width = 70, .Height = 28, .Enabled = False}
-        BtnSetBp = New Button() With {.Text = "Set BP…", .Left = 506, .Top = 6, .Width = 80, .Height = 28, .Enabled = False}
+        BtnStepOut = New Button() With {.Text = "Step Out (⇧F11)", .Left = 430, .Top = 6, .Width = 116, .Height = 28, .Enabled = False}
+        BtnDetach = New Button() With {.Text = "Detach", .Left = 552, .Top = 6, .Width = 70, .Height = 28, .Enabled = False}
+        BtnSetBp = New Button() With {.Text = "Set BP…", .Left = 628, .Top = 6, .Width = 80, .Height = 28, .Enabled = False}
         ' Unpacker lives in the debugger toolbar because every useful
         ' Unpacker action (arm/re-arm/filter/dump-while-suspended) needs
         ' this session's DebugSession to be attached to make sense.
         ' Enabled only after the initial attach breakpoint fires.
-        BtnUnpacker = New Button() With {.Text = "Unpacker…", .Left = 596, .Top = 6, .Width = 100, .Height = 28, .Enabled = False}
+        BtnUnpacker = New Button() With {.Text = "Unpacker…", .Left = 718, .Top = 6, .Width = 100, .Height = 28, .Enabled = False}
+        BtnMemSearch = New Button() With {.Text = "Mem Search…", .Left = 998, .Top = 6, .Width = 110, .Height = 28, .Enabled = False}
         ' AAD dropdown.  Small "AAD:" label + a compact combo — same footprint
         ' as the old checkbox but exposes four modes.  DropDownStyle=DropDownList
         ' so the user can't type garbage in.  Items map 1:1 to the enum;
         ' SelectedIndex IS the enum ordinal.
         Dim lblAad As New Label() With {
-            .Text = "AAD:", .Left = 706, .Top = 12, .Width = 34, .Height = 20,
+            .Text = "AAD:", .Left = 828, .Top = 12, .Width = 34, .Height = 20,
             .TextAlign = Drawing.ContentAlignment.MiddleLeft
         }
         CmbAad = New ComboBox() With {
-            .Left = 740, .Top = 8, .Width = 130, .Height = 24,
+            .Left = 862, .Top = 8, .Width = 130, .Height = 24,
             .DropDownStyle = ComboBoxStyle.DropDownList
         }
         CmbAad.Items.AddRange(New Object() {
@@ -179,7 +203,8 @@ Public Class DebuggerForm
         ' Push initial state so an early tick sees the (Off) default.
         _session.AadMode = CType(CmbAad.SelectedIndex, DebugSession.AntiAntiDebugMode)
 
-        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnDetach, BtnSetBp, BtnUnpacker, lblAad, CmbAad})
+        toolbar.Controls.AddRange({BtnBreak, BtnContinue, BtnStep, BtnStepOver, BtnStepOut,
+                                    BtnDetach, BtnSetBp, BtnUnpacker, lblAad, CmbAad, BtnMemSearch})
 
         ' ── Outer top/bottom split ───────────────────────────────────────────
         ' Orientation.Horizontal = a horizontal splitter bar = panels stacked
@@ -213,9 +238,13 @@ Public Class DebuggerForm
         Dim tabThreads As New TabPage("Threads")
         Dim tabBps As New TabPage("Breakpoints")
         Dim tabStack As New TabPage("Call Stack")
+        Dim tabModules As New TabPage("Modules")
+        Dim tabTrace As New TabPage("Trace")
         tabsInfo.TabPages.Add(tabThreads)
         tabsInfo.TabPages.Add(tabStack)
         tabsInfo.TabPages.Add(tabBps)
+        tabsInfo.TabPages.Add(tabModules)
+        tabsInfo.TabPages.Add(tabTrace)
         rightTop.Panel1.Controls.Add(tabsInfo)
 
         DgvThreads = New DataGridView() With {
@@ -226,6 +255,7 @@ Public Class DebuggerForm
             .BackgroundColor = Drawing.SystemColors.Window
         }
         DgvThreads.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTid", .HeaderText = "TID", .Width = 80})
+        DgvThreads.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .Width = 160})
         DgvThreads.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colRip", .HeaderText = "Current RIP", .Width = 240})
         DgvThreads.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colWhy", .HeaderText = "Reason", .Width = 220})
         AppUtils.EnableDoubleBuffering(DgvThreads)
@@ -242,9 +272,15 @@ Public Class DebuggerForm
         DgvBreakpoints.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBpAddr", .HeaderText = "Address", .Width = 160})
         DgvBreakpoints.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBpLabel", .HeaderText = "Label", .Width = 200})
         DgvBreakpoints.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBpFlags", .HeaderText = "Flags", .Width = 80})
-        ' Right-click → remove
+        ' Right-click → remove, plus persistence entry points.  Load/Save
+        ' are on the SAME menu (rather than a separate button bar) because
+        ' the BP list is where users already reach for BP operations —
+        ' keeping every action one right-click away.
         Dim bpMenu As New ContextMenuStrip()
         bpMenu.Items.Add("Remove Breakpoint", Nothing, AddressOf RemoveSelectedBreakpoint)
+        bpMenu.Items.Add(New ToolStripSeparator())
+        bpMenu.Items.Add("Save BPs (this file's SHA256)", Nothing, AddressOf SaveBreakpointsForTarget)
+        bpMenu.Items.Add("Load BPs (this file's SHA256)", Nothing, AddressOf LoadBreakpointsForTarget)
         DgvBreakpoints.ContextMenuStrip = bpMenu
         AppUtils.EnableDoubleBuffering(DgvBreakpoints)
         AddHandler DgvBreakpoints.MouseDown, AddressOf DgvBreakpoints_MouseDown
@@ -265,6 +301,66 @@ Public Class DebuggerForm
         AppUtils.EnableDoubleBuffering(DgvCallStack)
         AddHandler DgvCallStack.SelectionChanged, AddressOf DgvCallStack_SelectionChanged
         tabStack.Controls.Add(DgvCallStack)
+
+        DgvModules = New DataGridView() With {
+            .Dock = DockStyle.Fill,
+            .AllowUserToAddRows = False, .AllowUserToDeleteRows = False, .AllowUserToResizeRows = False,
+            .ReadOnly = True, .RowHeadersVisible = False,
+            .SelectionMode = DataGridViewSelectionMode.FullRowSelect, .MultiSelect = False,
+            .BackgroundColor = Drawing.SystemColors.Window,
+            .AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None
+        }
+        DgvModules.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colModBase", .HeaderText = "Base", .Width = 140})
+        DgvModules.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colModName", .HeaderText = "Name", .Width = 180})
+        DgvModules.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colModPath", .HeaderText = "Path", .Width = 480})
+        AppUtils.EnableDoubleBuffering(DgvModules)
+        _modulesContextMenu = New ContextMenuStrip()
+        AddHandler _modulesContextMenu.Opening, AddressOf ModulesContextMenu_Opening
+        DgvModules.ContextMenuStrip = _modulesContextMenu
+        AddHandler DgvModules.MouseDown, AddressOf DgvModules_MouseDown
+        tabModules.Controls.Add(DgvModules)
+
+        ' Trace tab: a header input row (Stop addr + Max + Start/Cancel) and
+        ' a DGV of RIPs collected between Start and Stop.  Dock order matters
+        ' the same way it does on every other tab: DGV first so it Fills,
+        ' header and status get their carved-out edges.
+        DgvTrace = New DataGridView() With {
+            .Dock = DockStyle.Fill,
+            .AllowUserToAddRows = False, .AllowUserToDeleteRows = False, .AllowUserToResizeRows = False,
+            .ReadOnly = True, .RowHeadersVisible = False,
+            .SelectionMode = DataGridViewSelectionMode.FullRowSelect, .MultiSelect = False,
+            .BackgroundColor = Drawing.SystemColors.Window,
+            .AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None
+        }
+        DgvTrace.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTrIdx", .HeaderText = "#", .Width = 60})
+        DgvTrace.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTrAddr", .HeaderText = "RIP", .Width = 160})
+        DgvTrace.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTrSym", .HeaderText = "Symbol", .Width = 480})
+        AppUtils.EnableDoubleBuffering(DgvTrace)
+
+        Dim traceHeader As New Panel() With {.Dock = DockStyle.Top, .Height = 36}
+        Dim lblStop As New Label() With {.Text = "Stop addr:", .Location = New Point(6, 10), .Width = 70}
+        _txtTraceStop = New TextBox() With {
+            .Location = New Point(78, 6), .Width = 220,
+            .Font = New Font("Consolas", 9.0!)
+        }
+        Dim lblMax As New Label() With {.Text = "Max:", .Location = New Point(306, 10), .Width = 34}
+        _txtTraceMax = New TextBox() With {.Location = New Point(342, 6), .Width = 70, .Text = "10000"}
+        _btnTraceStart = New Button() With {.Text = "Start", .Location = New Point(420, 4), .Width = 70, .Height = 26}
+        _btnTraceCancel = New Button() With {.Text = "Cancel", .Location = New Point(494, 4), .Width = 70, .Height = 26, .Enabled = False}
+        traceHeader.Controls.AddRange({lblStop, _txtTraceStop, lblMax, _txtTraceMax, _btnTraceStart, _btnTraceCancel})
+
+        Dim traceStatus As New Panel() With {.Dock = DockStyle.Bottom, .Height = 22}
+        _lblTraceStatus = New Label() With {
+            .Text = "Idle. Enter a Stop address, break the target, then Start.",
+            .Dock = DockStyle.Fill, .ForeColor = Color.DimGray
+        }
+        traceStatus.Controls.Add(_lblTraceStatus)
+
+        tabTrace.Controls.Add(DgvTrace)
+        tabTrace.Controls.Add(traceStatus)
+        tabTrace.Controls.Add(traceHeader)
+
+        AddHandler DgvTrace.CellDoubleClick, AddressOf DgvTrace_CellDoubleClick
 
         Dim regStack As New SplitContainer() With {
             .Dock = DockStyle.Fill, .Orientation = Orientation.Horizontal
@@ -363,7 +459,13 @@ Public Class DebuggerForm
                 If BtnContinue.Enabled Then _session.SendContinue()
                 e.Handled = True
             Case Keys.F11
-                If BtnStep.Enabled Then _session.SendStepInto()
+                ' Shift+F11 = Step Out.  Plain F11 = Step Into.  Same key
+                ' pattern Visual Studio uses.
+                If e.Shift Then
+                    If BtnStepOut.Enabled Then StepOut()
+                Else
+                    If BtnStep.Enabled Then _session.SendStepInto()
+                End If
                 e.Handled = True
             Case Keys.F9
                 If BtnSetBp.Enabled Then ToggleBreakpointOnCurrentRow(Nothing, Nothing)
@@ -371,7 +473,243 @@ Public Class DebuggerForm
             Case Keys.F10
                 If BtnStepOver.Enabled Then StepOver()
                 e.Handled = True
+            Case Keys.G
+                ' Ctrl+G — jump the disassembly pane to a user-typed VA (or
+                ' module!export / module+offset).  Only meaningful while
+                ' stopped, same rationale as the call-stack click path.
+                If e.Control AndAlso BtnContinue.Enabled Then
+                    GotoDisasmAddress()
+                    e.Handled = True
+                End If
+            Case Keys.F
+                ' Ctrl+F — open the memory search dialog on the target
+                ' process.  Doesn't require the target to be stopped, only
+                ' attached, so gated on _pid rather than BtnContinue.
+                If e.Control AndAlso BtnMemSearch.Enabled Then
+                    OpenMemorySearch()
+                    e.Handled = True
+                End If
         End Select
+    End Sub
+
+    Private Sub BtnMemSearch_Click(sender As Object, e As EventArgs) Handles BtnMemSearch.Click
+        OpenMemorySearch()
+    End Sub
+
+    ' ── BP-to-BP execution trace ───────────────────────────────────────────
+
+    Private Sub _btnTraceStart_Click(sender As Object, e As EventArgs) Handles _btnTraceStart.Click
+        If _traceActive Then Return
+        If _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing OrElse
+           Not _lastSnap.Registers.Success Then
+            _lblTraceStatus.Text = "Break the target first, then Start."
+            Return
+        End If
+
+        ' Stop address is optional — a blank field means "trace until the
+        ' Max cap or the user cancels", useful when you don't know where a
+        ' function ends but want to see what it touches.
+        _traceStopAddr = 0
+        If Not String.IsNullOrWhiteSpace(_txtTraceStop.Text) Then
+            Dim addr As IntPtr = IntPtr.Zero, label As String = ""
+            Dim err = _session.ResolveBreakpointTarget(_txtTraceStop.Text.Trim(), addr, label)
+            If err <> "" OrElse addr = IntPtr.Zero Then
+                _lblTraceStatus.Text = $"Can't resolve stop addr: {err}"
+                Return
+            End If
+            _traceStopAddr = addr.ToInt64()
+        End If
+
+        Dim maxN As Integer
+        If Not Integer.TryParse(_txtTraceMax.Text, maxN) OrElse maxN <= 0 Then
+            _lblTraceStatus.Text = "Max must be a positive integer."
+            Return
+        End If
+        _traceMax = Math.Min(maxN, 200000)   ' hard cap protects UI/log
+
+        _traceHits = New List(Of (Va As ULong, Sym As String))(_traceMax)
+        _traceActive = True
+        _btnTraceStart.Enabled = False
+        _btnTraceCancel.Enabled = True
+        DgvTrace.Rows.Clear()
+        _lblTraceStatus.Text = "Tracing..."
+        AppendLog($"[Trace] start — stop=0x{_traceStopAddr:X} max={_traceMax}")
+
+        ' Kick the loop: single-step out of the current instruction.
+        _session.SendStepInto()
+    End Sub
+
+    Private Sub _btnTraceCancel_Click(sender As Object, e As EventArgs) Handles _btnTraceCancel.Click
+        If Not _traceActive Then Return
+        EndTrace("cancelled by user")
+    End Sub
+
+    ' Called from the Stopped case in OnStateChanged when _traceActive.
+    ' Returns True to indicate the stop was consumed (skip the normal
+    ' refresh cascade); False when the trace has ended and the caller
+    ' should proceed with normal refresh so the user sees the final state.
+    Private Function HandleTraceStop(snap As DebugSession.StopSnapshot) As Boolean
+        If snap Is Nothing OrElse snap.Registers Is Nothing OrElse
+           Not snap.Registers.Success Then
+            EndTrace("register read failed")
+            Return False
+        End If
+        Dim rip As ULong = snap.Registers.Rip
+        _traceHits.Add((rip, ""))   ' symbol resolved lazily on render
+
+        ' Stop conditions.  Reaching stop-addr counts the final RIP as an
+        ' entry so users see WHERE they landed, not just the step before.
+        If _traceStopAddr <> 0 AndAlso CLng(rip) = _traceStopAddr Then
+            EndTrace($"reached stop 0x{_traceStopAddr:X}")
+            Return False
+        End If
+        If _traceHits.Count >= _traceMax Then
+            EndTrace($"max {_traceMax} instructions reached")
+            Return False
+        End If
+
+        ' Keep going.  SendStepInto queues the command and returns —
+        ' the debug loop picks it up and single-steps the current thread.
+        _session.SendStepInto()
+        Return True
+    End Function
+
+    Private Sub EndTrace(reason As String)
+        _traceActive = False
+        _btnTraceStart.Enabled = True
+        _btnTraceCancel.Enabled = False
+        _lblTraceStatus.Text = $"Done ({_traceHits.Count} instructions) — {reason}"
+        AppendLog($"[Trace] end — {reason}, {_traceHits.Count} instructions")
+
+        ' Render hits into the DGV.  Symbol resolution runs here (not per
+        ' step) so the trace loop stays fast.  Cap the visible rows at
+        ' 20,000 — the underlying _traceHits list keeps the full record.
+        Dim show As Integer = Math.Min(_traceHits.Count, 20000)
+        For i As Integer = 0 To show - 1
+            Dim h = _traceHits(i)
+            Dim sym = _session.FormatAddress(New IntPtr(CLng(h.Va)))
+            DgvTrace.Rows.Add((i + 1).ToString(), $"0x{h.Va:X}", sym)
+        Next
+        If _traceHits.Count > show Then
+            _lblTraceStatus.Text &= $" (showing first {show:N0} rows)"
+        End If
+    End Sub
+
+    Private Sub DgvTrace_CellDoubleClick(sender As Object, e As DataGridViewCellEventArgs)
+        If e.RowIndex < 0 Then Return
+        Dim s = DgvTrace.Rows(e.RowIndex).Cells(1).Value?.ToString()
+        If String.IsNullOrEmpty(s) Then Return
+        Dim raw = s.Trim().TrimStart("0"c).TrimStart("x"c, "X"c)
+        Dim v As ULong = 0UL
+        If Not ULong.TryParse(raw, Globalization.NumberStyles.HexNumber,
+                              Globalization.CultureInfo.InvariantCulture, v) Then Return
+        If _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing Then Return
+        RefreshDisasm(_lastSnap, v)
+    End Sub
+
+    Private _memSearch As MemorySearchForm
+    Private Sub OpenMemorySearch()
+        If _pid = 0UI Then
+            AppendLog("[Mem Search] not attached yet")
+            Return
+        End If
+        If _memSearch IsNot Nothing AndAlso Not _memSearch.IsDisposed Then
+            _memSearch.BringToFront()
+            _memSearch.Focus()
+            Return
+        End If
+        _memSearch = New MemorySearchForm(CInt(_pid)) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Drawing.Point(Me.Left + 80, Me.Top + 80)
+        }
+        ' A double-click on a hit fires JumpRequested — route it into the
+        ' existing disasm-goto plumbing so the found address is decoded in
+        ' the main pane exactly like Ctrl-G.
+        AddHandler _memSearch.JumpRequested,
+            Sub(s, va)
+                If _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing Then
+                    AppendLog("[Mem Search] no snapshot — stop the target first to browse code")
+                    Return
+                End If
+                AppendLog($"[Mem Search] jump → 0x{va:X}")
+                RefreshDisasm(_lastSnap, va)
+            End Sub
+        _memSearch.Show(Me)
+    End Sub
+
+    Private Sub GotoDisasmAddress()
+        If _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing OrElse
+           Not _lastSnap.Registers.Success Then
+            AppendLog("[Goto] no register snapshot available")
+            Return
+        End If
+        Dim input As String = InputBox(
+            "Address, module!export, or module+0xOffset:",
+            "Go to address in disassembly", "")
+        If String.IsNullOrWhiteSpace(input) Then Return
+
+        Dim addr As IntPtr = IntPtr.Zero
+        Dim label As String = ""
+        Dim err = _session.ResolveBreakpointTarget(input.Trim(), addr, label)
+        If err <> "" OrElse addr = IntPtr.Zero Then
+            AppendLog($"[Goto] can't resolve '{input}': {err}")
+            Return
+        End If
+
+        AppendLog($"[Goto] 0x{addr.ToInt64():X} ({label})")
+        RefreshDisasm(_lastSnap, CULng(addr.ToInt64()))
+    End Sub
+
+    Private Sub BtnStepOut_Click(sender As Object, e As EventArgs) Handles BtnStepOut.Click
+        StepOut()
+    End Sub
+
+    ' Reads the return address at [RSP] / [ESP], drops a one-shot BP there,
+    ' and Continues — the target runs until the current function returns to
+    ' its caller.  Fails cleanly if the stack pointer is unreadable or the
+    ' return slot is null (top-of-thread), which is what happens on threads
+    ' like ntdll!RtlUserThreadStart that have no caller above them.
+    Private Sub StepOut()
+        Dim bpMgr = _session.Breakpoints
+        If bpMgr Is Nothing OrElse _lastSnap Is Nothing OrElse
+           _lastSnap.Registers Is Nothing OrElse Not _lastSnap.Registers.Success Then
+            AppendLog("[Step Out] no register snapshot available")
+            Return
+        End If
+        Dim hProc = _session.ProcessHandle
+        If hProc = IntPtr.Zero Then Return
+
+        Dim r = _lastSnap.Registers
+        Dim ptrSize As Integer = If(_bitness = 64, 8, 4)
+        ' On a WoW64 target r.Rsp still carries the full 64-bit thread SP;
+        ' the actual 32-bit ESP is the low half.
+        Dim sp As Long = If(_bitness = 64, CLng(r.Rsp), CLng(r.Rsp And &HFFFFFFFFUL))
+
+        Dim buf = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(sp), ptrSize, Nothing)
+        If buf Is Nothing OrElse buf.Length < ptrSize Then
+            AppendLog($"[Step Out] failed to read return address at SP 0x{sp:X}")
+            Return
+        End If
+
+        Dim retAddr As Long
+        If _bitness = 64 Then
+            retAddr = BitConverter.ToInt64(buf, 0)
+        Else
+            retAddr = CLng(BitConverter.ToUInt32(buf, 0))
+        End If
+        If retAddr = 0 Then
+            AppendLog("[Step Out] return slot is 0 — thread has no caller above this frame")
+            Return
+        End If
+
+        Dim setErr = bpMgr.Set(New IntPtr(retAddr), "step-out", oneShot:=True)
+        If setErr <> "" Then
+            AppendLog($"[Step Out] one-shot BP failed: {setErr}")
+            Return
+        End If
+        AppendLog($"[Step Out] one-shot BP at 0x{retAddr:X}")
+        RefreshBreakpointsPane()
+        _session.SendContinue()
     End Sub
 
     Private Sub DgvBreakpoints_MouseDown(sender As Object, e As MouseEventArgs)
@@ -446,6 +784,311 @@ Public Class DebuggerForm
                 DgvBreakpoints.Rows.Add(addrText, bp.Label, flags)
             Next
         End If
+    End Sub
+
+    ' ── Breakpoint persistence ─────────────────────────────────────────────
+    ' Saves the current BP set (both software and hardware) to a JSON file
+    ' keyed by the target executable's SHA256.  Storage lives under
+    ' %AppData%\ProcAnalyzer\bp_persist so a re-attach to the same binary
+    ' can restore its BPs.  Addresses are recorded as (moduleShortName,
+    ' offset) whenever possible so ASLR doesn't invalidate them.
+    Private Sub SaveBreakpointsForTarget(sender As Object, e As EventArgs)
+        Dim exePath = HandleEnumerator.TryGetImagePath(CInt(_pid))
+        If String.IsNullOrEmpty(exePath) Then
+            AppendLog("[BP-Persist] can't identify target executable path")
+            Return
+        End If
+        Dim sha As String = ""
+        Try
+            sha = BreakpointPersistence.ComputeFileSha256(exePath)
+        Catch ex As Exception
+            AppendLog($"[BP-Persist] SHA256 failed: {ex.Message}")
+            Return
+        End Try
+        If String.IsNullOrEmpty(sha) Then
+            AppendLog("[BP-Persist] SHA256 empty — target file unreadable?")
+            Return
+        End If
+
+        Dim snap As New BreakpointPersistence.SavedBpFile() With {
+            .File = exePath,
+            .Sha256 = sha,
+            .SavedUtc = DateTime.UtcNow.ToString("u")
+        }
+
+        Dim swMgr = _session.Breakpoints
+        If swMgr IsNot Nothing Then
+            For Each bp In swMgr.Breakpoints
+                ' Skip one-shot BPs — step-over/step-out breakpoints are
+                ' ephemeral by definition; persisting them is pointless.
+                If bp.OneShot Then Continue For
+                snap.Breakpoints.Add(BuildSavedBp(bp.Address, bp.Label, "sw", "", 0))
+            Next
+        End If
+        Dim hwMgr = _session.HwBreakpoints
+        If hwMgr IsNot Nothing Then
+            For Each bp In hwMgr.Breakpoints
+                Dim bpType As String
+                Select Case bp.BpType
+                    Case HardwareBreakpointManager.HwBpType.Execute : bpType = "exec"
+                    Case HardwareBreakpointManager.HwBpType.Write : bpType = "write"
+                    Case HardwareBreakpointManager.HwBpType.ReadWrite : bpType = "rw"
+                    Case Else : bpType = "exec"
+                End Select
+                Dim widthBytes As Integer
+                Select Case bp.BpLen
+                    Case HardwareBreakpointManager.HwBpLen.Byte1 : widthBytes = 1
+                    Case HardwareBreakpointManager.HwBpLen.Byte2 : widthBytes = 2
+                    Case HardwareBreakpointManager.HwBpLen.Byte4 : widthBytes = 4
+                    Case HardwareBreakpointManager.HwBpLen.Byte8 : widthBytes = 8
+                    Case Else : widthBytes = 1
+                End Select
+                snap.Breakpoints.Add(BuildSavedBp(bp.Address, bp.Label, "hw", bpType, widthBytes))
+            Next
+        End If
+
+        Dim outPath = BreakpointPersistence.StoragePathForSha256(sha)
+        Try
+            BreakpointPersistence.Save(outPath, snap)
+            AppendLog($"[BP-Persist] saved {snap.Breakpoints.Count} BP(s) → {outPath}")
+        Catch ex As Exception
+            AppendLog($"[BP-Persist] save failed: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Function BuildSavedBp(addr As IntPtr, label As String, kind As String,
+                                    bpType As String, bpLen As Integer) As BreakpointPersistence.SavedBp
+        Dim sb As New BreakpointPersistence.SavedBp() With {
+            .Label = If(label, ""), .Kind = kind, .BpType = bpType, .BpLen = bpLen
+        }
+        Dim modBase As IntPtr = IntPtr.Zero, modPath As String = Nothing
+        If _session.TryResolveModuleForAddress(addr, modBase, modPath) Then
+            sb.Module = IO.Path.GetFileName(If(modPath, ""))
+            sb.Offset = CULng(addr.ToInt64() - modBase.ToInt64())
+        Else
+            sb.Abs = CULng(addr.ToInt64())
+        End If
+        Return sb
+    End Function
+
+    Private Sub LoadBreakpointsForTarget(sender As Object, e As EventArgs)
+        Dim exePath = HandleEnumerator.TryGetImagePath(CInt(_pid))
+        If String.IsNullOrEmpty(exePath) Then
+            AppendLog("[BP-Persist] can't identify target executable path")
+            Return
+        End If
+        Dim sha As String = ""
+        Try
+            sha = BreakpointPersistence.ComputeFileSha256(exePath)
+        Catch ex As Exception
+            AppendLog($"[BP-Persist] SHA256 failed: {ex.Message}")
+            Return
+        End Try
+        Dim inPath = BreakpointPersistence.StoragePathForSha256(sha)
+        Dim snap As BreakpointPersistence.SavedBpFile = Nothing
+        Try
+            snap = BreakpointPersistence.Load(inPath)
+        Catch ex As Exception
+            AppendLog($"[BP-Persist] load failed ({inPath}): {ex.Message}")
+            Return
+        End Try
+        If snap Is Nothing Then
+            AppendLog($"[BP-Persist] no saved BPs for this file (looked in {inPath})")
+            Return
+        End If
+
+        Dim added As Integer = 0, skipped As Integer = 0
+        For Each sb In snap.Breakpoints
+            Dim addr As IntPtr = IntPtr.Zero
+            If Not String.IsNullOrEmpty(sb.Module) Then
+                ' Prefer the loaded-module map so ASLR is transparent.
+                Dim modBase As IntPtr = IntPtr.Zero, modPath As String = Nothing
+                If Not _session.TryResolveModuleByPathSuffix("\" & sb.Module.ToLowerInvariant(), modBase, modPath) Then
+                    ' Fall back: match by short filename against every module
+                    ' by path — TryResolveModuleByPathSuffix wants a slash
+                    ' prefix, which a bare "kernel32.dll" won't satisfy.
+                    For Each m In _session.GetLoadedModules()
+                        If String.Equals(m.ShortName, sb.Module, StringComparison.OrdinalIgnoreCase) Then
+                            modBase = m.BaseAddress
+                            modPath = m.FullPath
+                            Exit For
+                        End If
+                    Next
+                End If
+                If modBase = IntPtr.Zero Then
+                    AppendLog($"[BP-Persist] skip: module '{sb.Module}' not loaded ({sb.Label})")
+                    skipped += 1
+                    Continue For
+                End If
+                addr = New IntPtr(modBase.ToInt64() + CLng(sb.Offset))
+            Else
+                addr = New IntPtr(CLng(sb.Abs))
+            End If
+
+            Dim err As String = ""
+            If sb.Kind = "hw" Then
+                Dim hwMgr = _session.HwBreakpoints
+                If hwMgr Is Nothing Then
+                    err = "HW BP manager not available"
+                Else
+                    Dim bpType As HardwareBreakpointManager.HwBpType
+                    Select Case sb.BpType
+                        Case "write" : bpType = HardwareBreakpointManager.HwBpType.Write
+                        Case "rw" : bpType = HardwareBreakpointManager.HwBpType.ReadWrite
+                        Case Else : bpType = HardwareBreakpointManager.HwBpType.Execute
+                    End Select
+                    Dim bpLen As HardwareBreakpointManager.HwBpLen
+                    Select Case sb.BpLen
+                        Case 2 : bpLen = HardwareBreakpointManager.HwBpLen.Byte2
+                        Case 4 : bpLen = HardwareBreakpointManager.HwBpLen.Byte4
+                        Case 8 : bpLen = HardwareBreakpointManager.HwBpLen.Byte8
+                        Case Else : bpLen = HardwareBreakpointManager.HwBpLen.Byte1
+                    End Select
+                    err = hwMgr.Set(addr, bpType, bpLen, sb.Label)
+                End If
+            Else
+                Dim swMgr = _session.Breakpoints
+                If swMgr Is Nothing Then
+                    err = "SW BP manager not available"
+                Else
+                    err = swMgr.Set(addr, sb.Label)
+                End If
+            End If
+            If err <> "" Then
+                AppendLog($"[BP-Persist] skip 0x{addr.ToInt64():X} ({sb.Label}): {err}")
+                skipped += 1
+            Else
+                added += 1
+            End If
+        Next
+
+        AppendLog($"[BP-Persist] loaded {added} BP(s), skipped {skipped}, from {inPath}")
+        RefreshBreakpointsPane()
+    End Sub
+
+    ' Populates the Modules tab from the DebugSession's loader-event cache.
+    ' Called on every stop — LOAD_DLL / UNLOAD_DLL fire mid-run, so a fresh
+    ' snapshot each stop is the simplest way to keep the pane honest.
+    Private Sub RefreshModulesPane()
+        If DgvModules Is Nothing Then Return
+        Try
+            DgvModules.Rows.Clear()
+            Dim mods = _session.GetLoadedModules()
+            For Each m In mods.OrderBy(Function(x) x.BaseAddress.ToInt64())
+                Dim baseText = $"0x{m.BaseAddress.ToInt64():X}"
+                Dim row = DgvModules.Rows.Add(baseText, m.ShortName, m.FullPath)
+                DgvModules.Rows(row).Tag = m
+            Next
+        Catch ex As Exception
+            AppendLog($"[Modules] refresh failed: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub DgvModules_MouseDown(sender As Object, e As MouseEventArgs)
+        If e.Button <> MouseButtons.Right Then Return
+        Dim hit = DgvModules.HitTest(e.X, e.Y)
+        If hit.RowIndex >= 0 Then
+            Try
+                DgvModules.CurrentCell = DgvModules.Rows(hit.RowIndex).Cells(0)
+            Catch
+            End Try
+        End If
+    End Sub
+
+    Private Sub ModulesContextMenu_Opening(sender As Object, e As System.ComponentModel.CancelEventArgs)
+        _modulesContextMenu.Items.Clear()
+        Dim row = DgvModules.CurrentRow
+        Dim m = If(row Is Nothing, Nothing, TryCast(row.Tag, DebugSession.LoadedModuleInfo))
+        If m Is Nothing Then
+            e.Cancel = True
+            Return
+        End If
+
+        _modulesContextMenu.Items.Add("Copy full path", Nothing,
+            Sub(s, ev) TryClipboardSetText(m.FullPath))
+        _modulesContextMenu.Items.Add("Copy base address", Nothing,
+            Sub(s, ev) TryClipboardSetText($"0x{m.BaseAddress.ToInt64():X}"))
+        _modulesContextMenu.Items.Add(New ToolStripSeparator())
+        _modulesContextMenu.Items.Add("Jump disasm to base", Nothing,
+            Sub(s, ev)
+                If _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing Then Return
+                RefreshDisasm(_lastSnap, CULng(m.BaseAddress.ToInt64()))
+            End Sub)
+        _modulesContextMenu.Items.Add("Jump disasm to entry point", Nothing,
+            Sub(s, ev) JumpDisasmToModuleEntry(m))
+        _modulesContextMenu.Items.Add("BP on entry point", Nothing,
+            Sub(s, ev) BreakpointOnModuleEntry(m))
+        _modulesContextMenu.Items.Add(New ToolStripSeparator())
+        _modulesContextMenu.Items.Add("Open containing folder", Nothing,
+            Sub(s, ev) OpenModuleContainingFolder(m))
+    End Sub
+
+    ' Parses the module's PE on demand to find AddressOfEntryPoint (RVA),
+    ' adds it to the loaded base, and jumps the disasm pane there.  Lazy
+    ' rather than done up-front so RefreshModulesPane stays cheap on process
+    ' with 200+ DLLs — most rows never get clicked.
+    Private Sub JumpDisasmToModuleEntry(m As DebugSession.LoadedModuleInfo)
+        Dim ep = ResolveModuleEntryPointVa(m)
+        If ep = 0UL Then
+            AppendLog($"[Modules] no entry point for {m.ShortName}")
+            Return
+        End If
+        If _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing Then
+            AppendLog("[Modules] no register snapshot — attach and stop first")
+            Return
+        End If
+        AppendLog($"[Modules] jump to {m.ShortName} entry @ 0x{ep:X}")
+        RefreshDisasm(_lastSnap, ep)
+    End Sub
+
+    Private Sub BreakpointOnModuleEntry(m As DebugSession.LoadedModuleInfo)
+        Dim ep = ResolveModuleEntryPointVa(m)
+        If ep = 0UL Then
+            AppendLog($"[Modules] no entry point for {m.ShortName}")
+            Return
+        End If
+        Dim bpMgr = _session.Breakpoints
+        If bpMgr Is Nothing Then Return
+        Dim setErr = bpMgr.Set(New IntPtr(CLng(ep)), $"{m.ShortName}!entry")
+        If setErr <> "" Then
+            AppendLog($"[Modules] BP set failed: {setErr}")
+            Return
+        End If
+        AppendLog($"[Modules] BP at {m.ShortName}!entry (0x{ep:X})")
+        RefreshBreakpointsPane()
+    End Sub
+
+    Private Function ResolveModuleEntryPointVa(m As DebugSession.LoadedModuleInfo) As ULong
+        Try
+            If String.IsNullOrEmpty(m.FullPath) OrElse Not IO.File.Exists(m.FullPath) Then Return 0UL
+            Dim pe = PeInspector.ParsePe(m.FullPath)
+            If pe Is Nothing OrElse Not pe.IsValidPe Then Return 0UL
+            Dim epRva As UInteger = pe.OptionalHeader.AddressOfEntryPoint
+            If epRva = 0UI Then Return 0UL
+            Return CULng(m.BaseAddress.ToInt64() + CLng(epRva))
+        Catch ex As Exception
+            AppendLog($"[Modules] entry-point parse failed for {m.ShortName}: {ex.Message}")
+            Return 0UL
+        End Try
+    End Function
+
+    Private Sub OpenModuleContainingFolder(m As DebugSession.LoadedModuleInfo)
+        Try
+            If String.IsNullOrEmpty(m.FullPath) Then Return
+            Diagnostics.Process.Start(New Diagnostics.ProcessStartInfo() With {
+                .FileName = "explorer.exe",
+                .Arguments = $"/select,""{m.FullPath}"""
+            })
+        Catch ex As Exception
+            AppendLog($"[Modules] open-folder failed: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub TryClipboardSetText(s As String)
+        Try
+            If Not String.IsNullOrEmpty(s) Then Clipboard.SetText(s)
+        Catch
+        End Try
     End Sub
 
     Private Sub DgvDisasm_MouseDown(sender As Object, e As MouseEventArgs)
@@ -551,9 +1194,11 @@ Public Class DebuggerForm
                 BtnContinue.Enabled = False
                 BtnStep.Enabled = False
                 BtnStepOver.Enabled = False
+                BtnStepOut.Enabled = False
                 BtnDetach.Enabled = True
                 BtnSetBp.Enabled = True
                 BtnUnpacker.Enabled = True
+                BtnMemSearch.Enabled = True
                 SetPanesStale(True)
 
             Case DebugSession.SessionState.Stopped
@@ -561,15 +1206,26 @@ Public Class DebuggerForm
                 BtnContinue.Enabled = True
                 BtnStep.Enabled = True
                 BtnStepOver.Enabled = True
+                BtnStepOut.Enabled = True
                 BtnDetach.Enabled = True
                 BtnSetBp.Enabled = True
                 BtnUnpacker.Enabled = True
+                BtnMemSearch.Enabled = True
                 SetPanesStale(False)
                 _lastSnap = snap
+
+                ' Trace mode short-circuits the full refresh cascade so the
+                ' single-step loop doesn't repaint threads/modules/etc. on
+                ' every instruction.  When the trace ends (stop-addr hit,
+                ' cap reached, or user cancel), HandleTraceStop renders
+                ' results and returns False, letting normal refresh resume.
+                If _traceActive AndAlso HandleTraceStop(snap) Then Return
+
                 RefreshSnapshotPanes(snap)
                 ' One-shot BPs (step-over) self-clear on hit; make sure the
                 ' pane reflects that without waiting for the next user action.
                 RefreshBreakpointsPane()
+                RefreshModulesPane()
 
             Case DebugSession.SessionState.Detached,
                  DebugSession.SessionState.ExitedByTarget,
@@ -578,9 +1234,11 @@ Public Class DebuggerForm
                 BtnContinue.Enabled = False
                 BtnStep.Enabled = False
                 BtnStepOver.Enabled = False
+                BtnStepOut.Enabled = False
                 BtnDetach.Enabled = False
                 BtnSetBp.Enabled = False
                 BtnUnpacker.Enabled = False
+                BtnMemSearch.Enabled = False
                 ' Wipe the last-stop content so it isn't presented as
                 ' current state.  The DGV row highlight can still move on
                 ' click (it's just row selection), but the register /
@@ -644,7 +1302,15 @@ Public Class DebuggerForm
                     End If
                     reason = $"[EXC] 0x{exceptionCode:X8} @ {_session.FormatAddress(exceptionAddr)}"
                 End If
-                Dim rowIdx = DgvThreads.Rows.Add(tid.ToString(), ripStr, reason)
+                ' kernel32!GetThreadDescription (Win10 1607+).  Silently returns
+                ' "" for unnamed threads or older OSes so the column just sits
+                ' empty rather than logging noise for every worker thread.
+                Dim name As String = ""
+                Try
+                    name = ThreadContextFeatures.GetDescription(tid)
+                Catch
+                End Try
+                Dim rowIdx = DgvThreads.Rows.Add(tid.ToString(), name, ripStr, reason)
                 If tid = exceptionTid Then
                     focusRow = rowIdx
                     ' Tint the exception thread's row so the eye lands on it
@@ -728,8 +1394,9 @@ Public Class DebuggerForm
             Dim rowTid As UInteger
             If UInteger.TryParse(row.Cells(0).Value?.ToString(), rowTid) AndAlso rowTid = tid Then
                 ' Don't clobber the exception-row highlight already set.
-                If Object.Equals(row.Cells(1).Value, "(click to inspect)") Then
-                    row.Cells(1).Value = ripDisplay
+                ' Column 2 is the RIP column (0=TID, 1=Name, 2=RIP).
+                If Object.Equals(row.Cells(2).Value, "(click to inspect)") Then
+                    row.Cells(2).Value = ripDisplay
                 End If
                 Exit For
             End If
@@ -815,16 +1482,17 @@ Public Class DebuggerForm
         For Each row As DataGridViewRow In DgvThreads.Rows
             Dim rowTid As UInteger
             If UInteger.TryParse(row.Cells(0).Value?.ToString(), rowTid) AndAlso rowTid = _focusTid Then
+                ' Column 2 is the RIP column (0=TID, 1=Name, 2=RIP).
                 If r IsNot Nothing AndAlso r.Success Then
                     If r.Rip = 0UL Then
-                        row.Cells(1).Value = "(no context)"
+                        row.Cells(2).Value = "(no context)"
                     Else
-                        row.Cells(1).Value = _session.FormatAddress(New IntPtr(CLng(r.Rip)))
+                        row.Cells(2).Value = _session.FormatAddress(New IntPtr(CLng(r.Rip)))
                     End If
                 ElseIf threadIsDead Then
-                    row.Cells(1).Value = "(exited)"
+                    row.Cells(2).Value = "(exited)"
                 Else
-                    row.Cells(1).Value = "(unreadable)"
+                    row.Cells(2).Value = "(unreadable)"
                 End If
                 Exit For
             End If
