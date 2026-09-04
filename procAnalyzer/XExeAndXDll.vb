@@ -292,6 +292,17 @@ Public Module XExeAndXDll
         Public Property R15 As ULong
         Public Property EFlags As UInteger
         Public Property SegCs As UShort
+        Public Property SegDs As UShort
+        Public Property SegEs As UShort
+        Public Property SegFs As UShort
+        Public Property SegGs As UShort
+        Public Property SegSs As UShort
+        Public Property Dr0 As ULong
+        Public Property Dr1 As ULong
+        Public Property Dr2 As ULong
+        Public Property Dr3 As ULong
+        Public Property Dr6 As ULong
+        Public Property Dr7 As ULong
         Public Property ErrorMessage As String = ""
         Public ReadOnly Property Success As Boolean
             Get
@@ -565,9 +576,24 @@ Public Module XExeAndXDll
     ' Field byte offsets are from winnt.h — do NOT change these.
     Private Const CONTEXT64_SIZE As Integer = 1232
     Private Const CONTEXT_FULL As UInteger = &H10000BUI   ' CONTROL|INTEGER|SEGMENTS
+    ' CONTROL|INTEGER|SEGMENTS|DEBUG_REGISTERS — CONTEXT_FULL doesn't include
+    ' the DR* set, so a plain GetThreadRegisters() would leave them zero.
+    ' OR in DEBUG (0x10) so callers see the hardware-BP slots.
+    Private Const CONTEXT_FULL_WITH_DEBUG As UInteger = &H10001BUI
     Private Const CTX_FLAGS_OFF As Integer = &H30
     Private Const CTX_EFLAGS_OFF As Integer = &H44
     Private Const CTX_SEGCS_OFF As Integer = &H38
+    Private Const CTX_SEGDS_OFF As Integer = &H3A
+    Private Const CTX_SEGES_OFF As Integer = &H3C
+    Private Const CTX_SEGFS_OFF As Integer = &H3E
+    Private Const CTX_SEGGS_OFF As Integer = &H40
+    Private Const CTX_SEGSS_OFF As Integer = &H42
+    Private Const CTX_DR0_OFF As Integer = &H48
+    Private Const CTX_DR1_OFF As Integer = &H50
+    Private Const CTX_DR2_OFF As Integer = &H58
+    Private Const CTX_DR3_OFF As Integer = &H60
+    Private Const CTX_DR6_OFF As Integer = &H68
+    Private Const CTX_DR7_OFF As Integer = &H70
     Private Const CTX_RAX_OFF As Integer = &H78
     Private Const CTX_RCX_OFF As Integer = &H80
     Private Const CTX_RDX_OFF As Integer = &H88
@@ -598,12 +624,24 @@ Public Module XExeAndXDll
     ' Total structure size = 0x2CC = 716 bytes.  Offsets from winnt.h.
     Private Const WOW64_CONTEXT_SIZE As Integer = &H2CC
     Private Const WOW64_CTX_FLAGS_OFF As Integer = &H0
+    Private Const WOW64_CTX_DR0_OFF As Integer = &H4
+    Private Const WOW64_CTX_DR1_OFF As Integer = &H8
+    Private Const WOW64_CTX_DR2_OFF As Integer = &HC
+    Private Const WOW64_CTX_DR3_OFF As Integer = &H10
+    Private Const WOW64_CTX_DR6_OFF As Integer = &H14
+    Private Const WOW64_CTX_DR7_OFF As Integer = &H18
+    Private Const WOW64_CTX_SEGGS_OFF As Integer = &H8C
+    Private Const WOW64_CTX_SEGFS_OFF As Integer = &H90
+    Private Const WOW64_CTX_SEGES_OFF As Integer = &H94
+    Private Const WOW64_CTX_SEGDS_OFF As Integer = &H98
     Private Const WOW64_CTX_ECX_OFF As Integer = &HAC
     Private Const WOW64_CTX_EAX_OFF As Integer = &HB0
     Private Const WOW64_CTX_EIP_OFF As Integer = &HB8
     Private Const WOW64_CTX_ESP_OFF As Integer = &HC4
+    Private Const WOW64_CTX_SEGSS_OFF As Integer = &HC8
     Private Const WOW64_CONTEXT_CONTROL As UInteger = &H10001UI   ' CONTEXT_i386 | CONTEXT_CONTROL
     Private Const WOW64_CONTEXT_FULL As UInteger = &H10007UI      ' i386 | CONTROL | INTEGER | SEGMENTS
+    Private Const WOW64_CONTEXT_FULL_WITH_DEBUG As UInteger = &H10017UI  ' + DEBUG_REGISTERS
 
     ' ── Architecture helpers ──────────────────────────────────────────────────
     Private Function IsCurrentProcess64Bit() As Boolean
@@ -5500,7 +5538,11 @@ Public Module XExeAndXDll
                         For i As Integer = 0 To WOW64_CONTEXT_SIZE - 1
                             Marshal.WriteByte(aligned, i, 0)
                         Next
-                        Marshal.WriteInt32(aligned, WOW64_CTX_FLAGS_OFF, CInt(WOW64_CONTEXT_FULL))
+                        ' WOW64_CONTEXT_FULL (i386|CONTROL|INTEGER|SEGMENTS) plus
+                        ' the DEBUG_REGISTERS bit so DR0-DR7 are populated —
+                        ' without it every DR* would read back zero.
+                        Marshal.WriteInt32(aligned, WOW64_CTX_FLAGS_OFF,
+                                            CInt(WOW64_CONTEXT_FULL_WITH_DEBUG))
                         If Wow64GetThreadContext(hThread, aligned) Then
                             ' WOW64_CONTEXT offsets from winnt.h: Edi 0x9C,
                             ' Esi 0xA0, Ebx 0xA4, Edx 0xA8, Ecx 0xAC, Eax 0xB0,
@@ -5521,6 +5563,22 @@ Public Module XExeAndXDll
                             result.Rdi = CULng(Marshal.ReadInt32(aligned, &H9C) And &HFFFFFFFFL)
                             result.EFlags = CUInt(Marshal.ReadInt32(aligned, &HC0) And &HFFFFFFFFL)
                             result.SegCs = CUShort(Marshal.ReadInt16(aligned, &HBC) And &HFFFF)
+                            ' WOW64 segment regs are stored as 32-bit DWORDs
+                            ' (unlike x64 which uses WORDs), but only the low
+                            ' 16 bits are meaningful; truncate for a uniform
+                            ' UShort-typed field.
+                            result.SegDs = CUShort(Marshal.ReadInt32(aligned, WOW64_CTX_SEGDS_OFF) And &HFFFF)
+                            result.SegEs = CUShort(Marshal.ReadInt32(aligned, WOW64_CTX_SEGES_OFF) And &HFFFF)
+                            result.SegFs = CUShort(Marshal.ReadInt32(aligned, WOW64_CTX_SEGFS_OFF) And &HFFFF)
+                            result.SegGs = CUShort(Marshal.ReadInt32(aligned, WOW64_CTX_SEGGS_OFF) And &HFFFF)
+                            result.SegSs = CUShort(Marshal.ReadInt32(aligned, WOW64_CTX_SEGSS_OFF) And &HFFFF)
+                            ' DR* on i386 are 32-bit; widen into ULong for uniform display.
+                            result.Dr0 = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_DR0_OFF) And &HFFFFFFFFL)
+                            result.Dr1 = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_DR1_OFF) And &HFFFFFFFFL)
+                            result.Dr2 = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_DR2_OFF) And &HFFFFFFFFL)
+                            result.Dr3 = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_DR3_OFF) And &HFFFFFFFFL)
+                            result.Dr6 = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_DR6_OFF) And &HFFFFFFFFL)
+                            result.Dr7 = CULng(Marshal.ReadInt32(aligned, WOW64_CTX_DR7_OFF) And &HFFFFFFFFL)
                         Else
                             result.ErrorMessage = $"Wow64GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
                         End If
@@ -5534,7 +5592,7 @@ Public Module XExeAndXDll
                         For i As Integer = 0 To CONTEXT64_SIZE - 1
                             Marshal.WriteByte(aligned, i, 0)
                         Next
-                        Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_FULL))
+                        Marshal.WriteInt32(aligned, CTX_FLAGS_OFF, CInt(CONTEXT_FULL_WITH_DEBUG))
                         If GetThreadContext(hThread, aligned) Then
                             result.Rip = ReadU64Bits(aligned, CTX_RIP_OFF)
                             result.Rsp = ReadU64Bits(aligned, CTX_RSP_OFF)
@@ -5555,6 +5613,17 @@ Public Module XExeAndXDll
                             result.R15 = ReadU64Bits(aligned, CTX_R15_OFF)
                             result.EFlags = ReadU32Bits(aligned, CTX_EFLAGS_OFF)
                             result.SegCs = ReadU16Bits(aligned, CTX_SEGCS_OFF)
+                            result.SegDs = ReadU16Bits(aligned, CTX_SEGDS_OFF)
+                            result.SegEs = ReadU16Bits(aligned, CTX_SEGES_OFF)
+                            result.SegFs = ReadU16Bits(aligned, CTX_SEGFS_OFF)
+                            result.SegGs = ReadU16Bits(aligned, CTX_SEGGS_OFF)
+                            result.SegSs = ReadU16Bits(aligned, CTX_SEGSS_OFF)
+                            result.Dr0 = ReadU64Bits(aligned, CTX_DR0_OFF)
+                            result.Dr1 = ReadU64Bits(aligned, CTX_DR1_OFF)
+                            result.Dr2 = ReadU64Bits(aligned, CTX_DR2_OFF)
+                            result.Dr3 = ReadU64Bits(aligned, CTX_DR3_OFF)
+                            result.Dr6 = ReadU64Bits(aligned, CTX_DR6_OFF)
+                            result.Dr7 = ReadU64Bits(aligned, CTX_DR7_OFF)
                         Else
                             result.ErrorMessage = $"GetThreadContext failed (err {Marshal.GetLastWin32Error()})"
                         End If

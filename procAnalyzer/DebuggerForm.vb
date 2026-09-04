@@ -160,7 +160,12 @@ Public Class DebuggerForm
     Private Sub InitForm()
         Me.Text = $"Debugger — PID {_pid}"
         Me.Size = New Drawing.Size(1100, 720)
-        Me.MinimumSize = New Drawing.Size(920, 400)
+        ' Toolbar spans through BtnMemSearch (ends around x=1108) plus a
+        ' bit of frame + the title-bar buttons on the right.  1160 keeps
+        ' every toolbar control visible at minimum size; the previous
+        ' 920 was set before Step Out / Mem Search were added and clipped
+        ' the tail of the toolbar.
+        Me.MinimumSize = New Drawing.Size(1160, 500)
         Me.StartPosition = FormStartPosition.CenterScreen
         Me.AutoScaleMode = AutoScaleMode.Dpi
         Me.AutoScaleDimensions = New Drawing.SizeF(96.0!, 96.0!)
@@ -377,8 +382,13 @@ Public Class DebuggerForm
 
         AddHandler DgvTrace.CellDoubleClick, AddressOf DgvTrace_CellDoubleClick
 
+        ' Vertical splitter bar = side-by-side panels (WinForms names the
+        ' bar orientation, not the layout).  With registers now spanning
+        ' 15 lines (GPRs + segments + DR* triplets), giving each pane the
+        ' full pane height shows every register + a healthy stack window
+        ' without either pane needing to scroll.
         Dim regStack As New SplitContainer() With {
-            .Dock = DockStyle.Fill, .Orientation = Orientation.Horizontal
+            .Dock = DockStyle.Fill, .Orientation = Orientation.Vertical
         }
         rightTop.Panel2.Controls.Add(regStack)
 
@@ -1753,7 +1763,24 @@ Public Class DebuggerForm
         sb.AppendLine($"  R10 = 0x{r.R10:X16}    R11 = 0x{r.R11:X16}")
         sb.AppendLine($"  R12 = 0x{r.R12:X16}    R13 = 0x{r.R13:X16}")
         sb.AppendLine($"  R14 = 0x{r.R14:X16}    R15 = 0x{r.R15:X16}")
-        sb.AppendLine($"  CS  = 0x{r.SegCs:X4}")
+        sb.AppendLine()
+        ' Segment selectors.  On x64 FS/GS are the interesting ones — GS
+        ' points to the TEB in x64 processes, FS points to the TEB in
+        ' WoW64/x86 threads.  DS/ES/SS are almost always the same flat
+        ' selector but shown for completeness (and stand out immediately
+        ' when they aren't — a red flag for exotic segment tricks).
+        sb.AppendLine($"  CS = 0x{r.SegCs:X4}   DS = 0x{r.SegDs:X4}   ES = 0x{r.SegEs:X4}")
+        sb.AppendLine($"  FS = 0x{r.SegFs:X4}   GS = 0x{r.SegGs:X4}   SS = 0x{r.SegSs:X4}")
+        sb.AppendLine()
+        ' Debug registers.  DR0-DR3 = hardware BP addresses (matches the
+        ' HW Breakpoint manager's slot table); DR6 = last-hit status (bits
+        ' 0..3 = which DR fired); DR7 = enable/type/length bitfield.
+        ' Non-zero DR0-DR3 confirms a HW BP is actually armed in the CPU
+        ' for the focus thread — useful when a HW BP isn't firing and you
+        ' need to check whether the slot was ever installed.
+        sb.AppendLine($"  DR0 = 0x{r.Dr0:X16}    DR1 = 0x{r.Dr1:X16}")
+        sb.AppendLine($"  DR2 = 0x{r.Dr2:X16}    DR3 = 0x{r.Dr3:X16}")
+        sb.AppendLine($"  DR6 = 0x{r.Dr6:X16}    DR7 = 0x{r.Dr7:X16}")
         TxtRegs.Text = sb.ToString()
 
         TxtStack.Text = BuildStackDump(New DebugSession.StopSnapshot() With {.Registers = r})

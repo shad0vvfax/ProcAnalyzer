@@ -3391,7 +3391,13 @@ Public Class DisplayForm
         txt.AppendLine($"  R10 = 0x{regs.R10:X16}    R11 = 0x{regs.R11:X16}")
         txt.AppendLine($"  R12 = 0x{regs.R12:X16}    R13 = 0x{regs.R13:X16}")
         txt.AppendLine($"  R14 = 0x{regs.R14:X16}    R15 = 0x{regs.R15:X16}")
-        txt.AppendLine($"  CS  = 0x{regs.SegCs:X4}")
+        txt.AppendLine()
+        txt.AppendLine($"  CS = 0x{regs.SegCs:X4}   DS = 0x{regs.SegDs:X4}   ES = 0x{regs.SegEs:X4}")
+        txt.AppendLine($"  FS = 0x{regs.SegFs:X4}   GS = 0x{regs.SegGs:X4}   SS = 0x{regs.SegSs:X4}")
+        txt.AppendLine()
+        txt.AppendLine($"  DR0 = 0x{regs.Dr0:X16}    DR1 = 0x{regs.Dr1:X16}")
+        txt.AppendLine($"  DR2 = 0x{regs.Dr2:X16}    DR3 = 0x{regs.Dr3:X16}")
+        txt.AppendLine($"  DR6 = 0x{regs.Dr6:X16}    DR7 = 0x{regs.Dr7:X16}")
         ShowValuePreviewPopup($"Registers — TID {tid}", txt.ToString())
     End Sub
 
