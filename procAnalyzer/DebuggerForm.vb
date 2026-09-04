@@ -61,6 +61,8 @@ Public Class DebuggerForm
     Private WithEvents _btnTraceCancel As Button
     Private _txtTraceStop As TextBox
     Private _txtTraceMax As TextBox
+    Private _chkTraceStepOver As CheckBox
+    Private _traceStepOverEnabled As Boolean = False
     Private DgvDisasm As Scintilla    ' bottom-of-form disassembly around RIP
     '   Parallel to DgvDisasm.Lines: the absolute VA for each disasm
     '   line.  ToggleBreakpointOnCurrentRow and BP-marker refresh both
@@ -101,6 +103,15 @@ Public Class DebuggerForm
     ' resolution rather than falling back to raw addresses.
     Private _disasmPe As PeInspector.PeFileInfo = Nothing
     Private _disasmBaseOffset As Long = 0
+
+    ' Nav history for the disasm pane.  Every Goto-style RefreshDisasm
+    ' (call-stack click, Ctrl+G, module entry-point jump, mem-search hit,
+    ' Alt+Left/Right) pushes its previous position so Alt+Left returns to
+    ' it.  A live-RIP refresh (pcOverride=0, e.g. on the next stop) resets
+    ' both stacks because history relative to the previous stop is stale.
+    Private ReadOnly _navBack As New Stack(Of ULong)()
+    Private ReadOnly _navForward As New Stack(Of ULong)()
+    Private _currentDisasmVa As ULong = 0UL
     ' Focus thread's TID.  On each stop we default to the thread the
     ' exception fired on; clicking a different row in DgvThreads updates
     ' this and re-renders the register/disasm/stack panes.
@@ -345,9 +356,13 @@ Public Class DebuggerForm
         }
         Dim lblMax As New Label() With {.Text = "Max:", .Location = New Point(306, 10), .Width = 34}
         _txtTraceMax = New TextBox() With {.Location = New Point(342, 6), .Width = 70, .Text = "10000"}
-        _btnTraceStart = New Button() With {.Text = "Start", .Location = New Point(420, 4), .Width = 70, .Height = 26}
-        _btnTraceCancel = New Button() With {.Text = "Cancel", .Location = New Point(494, 4), .Width = 70, .Height = 26, .Enabled = False}
-        traceHeader.Controls.AddRange({lblStop, _txtTraceStop, lblMax, _txtTraceMax, _btnTraceStart, _btnTraceCancel})
+        _chkTraceStepOver = New CheckBox() With {
+            .Text = "Step over calls", .Location = New Point(420, 8), .Width = 130
+        }
+        _btnTraceStart = New Button() With {.Text = "Start", .Location = New Point(556, 4), .Width = 70, .Height = 26}
+        _btnTraceCancel = New Button() With {.Text = "Cancel", .Location = New Point(630, 4), .Width = 70, .Height = 26, .Enabled = False}
+        traceHeader.Controls.AddRange({lblStop, _txtTraceStop, lblMax, _txtTraceMax,
+                                        _chkTraceStepOver, _btnTraceStart, _btnTraceCancel})
 
         Dim traceStatus As New Panel() With {.Dock = DockStyle.Bottom, .Height = 22}
         _lblTraceStatus = New Label() With {
@@ -489,7 +504,41 @@ Public Class DebuggerForm
                     OpenMemorySearch()
                     e.Handled = True
                 End If
+            Case Keys.Left
+                ' Alt+Left — disasm nav back (browser-style).  Only meaningful
+                ' while stopped; live-RIP refresh clears history on Continue.
+                If e.Alt AndAlso BtnContinue.Enabled Then
+                    NavDisasmBack()
+                    e.Handled = True
+                End If
+            Case Keys.Right
+                ' Alt+Right — disasm nav forward.
+                If e.Alt AndAlso BtnContinue.Enabled Then
+                    NavDisasmForward()
+                    e.Handled = True
+                End If
         End Select
+    End Sub
+
+    Private Sub NavDisasmBack()
+        If _navBack.Count = 0 Then Return
+        If _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing Then Return
+        Dim target As ULong = _navBack.Pop()
+        ' Push the CURRENT position onto forward-stack so Alt+Right undoes
+        ' this Alt+Left.  If we're at the live RIP (_currentDisasmVa = 0),
+        ' use the real RIP as the forward-target so nav round-trips work.
+        Dim leaving As ULong = If(_currentDisasmVa <> 0UL, _currentDisasmVa, _lastSnap.Registers.Rip)
+        _navForward.Push(leaving)
+        RefreshDisasm(_lastSnap, target, pushHistory:=False)
+    End Sub
+
+    Private Sub NavDisasmForward()
+        If _navForward.Count = 0 Then Return
+        If _lastSnap Is Nothing OrElse _lastSnap.Registers Is Nothing Then Return
+        Dim target As ULong = _navForward.Pop()
+        Dim leaving As ULong = If(_currentDisasmVa <> 0UL, _currentDisasmVa, _lastSnap.Registers.Rip)
+        _navBack.Push(leaving)
+        RefreshDisasm(_lastSnap, target, pushHistory:=False)
     End Sub
 
     Private Sub BtnMemSearch_Click(sender As Object, e As EventArgs) Handles BtnMemSearch.Click
@@ -529,14 +578,20 @@ Public Class DebuggerForm
 
         _traceHits = New List(Of (Va As ULong, Sym As String))(_traceMax)
         _traceActive = True
+        _traceStepOverEnabled = _chkTraceStepOver.Checked
         _btnTraceStart.Enabled = False
         _btnTraceCancel.Enabled = True
+        _chkTraceStepOver.Enabled = False
         DgvTrace.Rows.Clear()
         _lblTraceStatus.Text = "Tracing..."
-        AppendLog($"[Trace] start — stop=0x{_traceStopAddr:X} max={_traceMax}")
+        AppendLog($"[Trace] start — stop=0x{_traceStopAddr:X} max={_traceMax} " &
+                  $"mode={If(_traceStepOverEnabled, "step-over", "step-into")}")
 
-        ' Kick the loop: single-step out of the current instruction.
-        _session.SendStepInto()
+        ' Kick the loop: advance from the current instruction.  In step-into
+        ' mode this is just SendStepInto; in step-over mode HandleTraceStop
+        ' does the branch on the initial "hit" — but we don't have a hit yet
+        ' here, so drop into AdvanceTraceOne to decide from the live RIP.
+        AdvanceTraceOne(_lastSnap.Registers.Rip)
     End Sub
 
     Private Sub _btnTraceCancel_Click(sender As Object, e As EventArgs) Handles _btnTraceCancel.Click
@@ -548,6 +603,14 @@ Public Class DebuggerForm
     ' Returns True to indicate the stop was consumed (skip the normal
     ' refresh cascade); False when the trace has ended and the caller
     ' should proceed with normal refresh so the user sees the final state.
+    ' Loop-detector knobs.  A trace is "in a tight loop" when the last
+    ' TraceLoopWindow RIPs are all inside a small distinct set.  32 samples
+    ' with ≤ 4 distinct PCs catches every spin-wait and short delay loop
+    ' without false-triggering on ordinary short functions (which typically
+    ' show 20+ distinct PCs even when repeated).
+    Private Const TraceLoopWindow As Integer = 32
+    Private Const TraceLoopMaxDistinct As Integer = 4
+
     Private Function HandleTraceStop(snap As DebugSession.StopSnapshot) As Boolean
         If snap Is Nothing OrElse snap.Registers Is Nothing OrElse
            Not snap.Registers.Success Then
@@ -568,16 +631,91 @@ Public Class DebuggerForm
             Return False
         End If
 
-        ' Keep going.  SendStepInto queues the command and returns —
-        ' the debug loop picks it up and single-steps the current thread.
-        _session.SendStepInto()
+        ' Tight-loop detection.  Once we have enough samples, look at the
+        ' tail window: if it's dominated by a handful of PCs, the target
+        ' is spinning and burning the trace budget on the same instructions
+        ' over and over — stop and tell the user which PCs are involved.
+        If _traceHits.Count >= TraceLoopWindow Then
+            Dim distinct As New HashSet(Of ULong)()
+            For i As Integer = _traceHits.Count - TraceLoopWindow To _traceHits.Count - 1
+                distinct.Add(_traceHits(i).Va)
+                If distinct.Count > TraceLoopMaxDistinct Then Exit For
+            Next
+            If distinct.Count <= TraceLoopMaxDistinct Then
+                Dim lo As ULong = ULong.MaxValue, hi As ULong = 0UL
+                For Each v In distinct
+                    If v < lo Then lo = v
+                    If v > hi Then hi = v
+                Next
+                EndTrace($"tight loop detected: {distinct.Count} distinct PC(s) in 0x{lo:X}..0x{hi:X} over last {TraceLoopWindow} steps")
+                Return False
+            End If
+        End If
+
+        ' Keep going.  In step-into mode this is a plain single-step; in
+        ' step-over mode AdvanceTraceOne decodes the current instruction
+        ' and, if it's a CALL, drops a one-shot BP at the return address
+        ' and Continues instead — so a call to a huge library function
+        ' counts as one trace entry, not thousands.
+        AdvanceTraceOne(rip)
         Return True
     End Function
+
+    ' Shared advance step used both from Start (initial kick) and from
+    ' HandleTraceStop (per-hit continuation).  Decides between Step-Into
+    ' and a one-shot BP + Continue based on the trace's step-over toggle
+    ' and whether the current instruction is a CALL.
+    Private Sub AdvanceTraceOne(rip As ULong)
+        If Not _traceStepOverEnabled Then
+            _session.SendStepInto()
+            Return
+        End If
+        Dim bpMgr = _session.Breakpoints
+        Dim hProc = _session.ProcessHandle
+        If bpMgr Is Nothing OrElse hProc = IntPtr.Zero Then
+            _session.SendStepInto()
+            Return
+        End If
+
+        Dim bytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(rip)), 16, Nothing)
+        If bytes Is Nothing OrElse bytes.Length = 0 Then
+            _session.SendStepInto()
+            Return
+        End If
+        Dim instrs = PeInspector.DisassembleBytes(
+            code:=bytes, startRva:=rip, bitness:=_bitness,
+            fileOffset:=0, maxInstructions:=1)
+        If instrs Is Nothing OrElse instrs.Count = 0 Then
+            _session.SendStepInto()
+            Return
+        End If
+        Dim ins = instrs(0)
+        Dim isCall As Boolean = ins.Mnemonic IsNot Nothing AndAlso
+                                ins.Mnemonic.StartsWith("call", StringComparison.OrdinalIgnoreCase)
+        If Not isCall Then
+            _session.SendStepInto()
+            Return
+        End If
+        Dim insLen As Integer =
+            ins.Bytes.Split({" "c}, StringSplitOptions.RemoveEmptyEntries).Length
+        If insLen <= 0 OrElse insLen > 16 Then
+            _session.SendStepInto()
+            Return
+        End If
+        Dim retAddr As New IntPtr(CLng(rip) + insLen)
+        Dim err = bpMgr.Set(retAddr, "trace-stepover", oneShot:=True)
+        If err <> "" Then
+            _session.SendStepInto()
+            Return
+        End If
+        _session.SendContinue()
+    End Sub
 
     Private Sub EndTrace(reason As String)
         _traceActive = False
         _btnTraceStart.Enabled = True
         _btnTraceCancel.Enabled = False
+        _chkTraceStepOver.Enabled = True
         _lblTraceStatus.Text = $"Done ({_traceHits.Count} instructions) — {reason}"
         AppendLog($"[Trace] end — {reason}, {_traceHits.Count} instructions")
 
@@ -1159,8 +1297,24 @@ Public Class DebuggerForm
             Try : BeginInvoke(Sub() OnSessionEventLogged(msg)) : Catch : End Try
             Return
         End If
+        ' During a trace we suppress the per-step "[EXCEPTION] 0x4000001E …
+        ' first-chance" spam.  Every trap-flag single-step raises one, and
+        ' at ~2 log lines per instruction the log becomes 6000+ rows for a
+        ' 2000-instruction trace.  The trace's own summary and any real
+        ' second-chance exception still gets through because the filter is
+        ' scoped to the specific first-chance single-step signature.
+        If _traceActive AndAlso IsTraceStepNoise(msg) Then Return
         AppendLog(msg)
     End Sub
+
+    Private Shared Function IsTraceStepNoise(msg As String) As Boolean
+        If String.IsNullOrEmpty(msg) Then Return False
+        ' STATUS_SINGLE_STEP (x64) = 0x80000004; STATUS_WX86_SINGLE_STEP (WoW64)
+        ' = 0x4000001E.  Both are our trap-flag fire; either is trace noise.
+        Return msg.Contains("[EXCEPTION]") AndAlso
+               (msg.Contains("0x4000001E") OrElse msg.Contains("0x80000004") OrElse
+                msg.Contains("EXCEPTION_SINGLE_STEP"))
+    End Function
 
     Private Sub OnSessionStateChanged(state As DebugSession.SessionState,
                                        snap As DebugSession.StopSnapshot,
@@ -1172,8 +1326,17 @@ Public Class DebuggerForm
         End If
 
         ' Status is surfaced via the log line below — no separate status
-        ' label; the log is where users are already looking.
-        AppendLog($"— {state}: {msg}")
+        ' label; the log is where users are already looking.  During a
+        ' trace the Running/Stopped churn happens once per instruction and
+        ' overwhelms the log; skip logging those transitions while the
+        ' trace loop is driving them.
+        Dim isTraceStepTransition As Boolean =
+            _traceActive AndAlso
+            (state = DebugSession.SessionState.Running OrElse
+             state = DebugSession.SessionState.Stopped)
+        If Not isTraceStepTransition Then
+            AppendLog($"— {state}: {msg}")
+        End If
 
         ' Launch mode: PID (and consequently bitness) aren't known until
         ' CreateProcess returns inside the session's loop.  As soon as the
@@ -1424,7 +1587,74 @@ Public Class DebuggerForm
         TxtRegs.Text = label & Environment.NewLine & "Attach again to inspect threads."
         TxtStack.Text = ""
         ClearDisasmPane()
-        If DgvCallStack IsNot Nothing Then DgvCallStack.Rows.Clear()
+        ResetOnSessionEnded()
+    End Sub
+
+    ' Central "the session ended, wipe everything that was tied to it" reset.
+    ' Called from ClearPanesForEndedSession on every Detached / ExitedByTarget /
+    ' AttachFailed transition.  Keeps the log intact (it's the analyst's
+    ' history of the session) but drops every piece of state that would
+    ' otherwise be interpreted as still-live on a re-attach or otherwise
+    ' misleadingly persist stale rows in the tabbed info panes.
+    Private Sub ResetOnSessionEnded()
+        ' Kill any in-flight thread-RIP backfill so it doesn't race the
+        ' cleared DGV with rows for a defunct process.
+        Try
+            _threadRipCts?.Cancel()
+        Catch
+        End Try
+        _threadRipCts = Nothing
+
+        ' Trace: force-end if a trace was mid-run, re-enable input controls.
+        ' Doing this before we drop _lastSnap so EndTrace's symbol-resolve
+        ' loop still has something to render against.
+        If _traceActive Then
+            Try : EndTrace("session ended") : Catch : End Try
+        End If
+        If DgvTrace IsNot Nothing Then DgvTrace.Rows.Clear()
+        If _chkTraceStepOver IsNot Nothing Then _chkTraceStepOver.Enabled = True
+        If _btnTraceStart IsNot Nothing Then _btnTraceStart.Enabled = False
+        If _btnTraceCancel IsNot Nothing Then _btnTraceCancel.Enabled = False
+        If _lblTraceStatus IsNot Nothing Then _lblTraceStatus.Text = "Idle — attach a target to trace."
+
+        ' Nav history is only meaningful within a session (VAs may have
+        ' moved due to ASLR by the next attach).  Clear both stacks so
+        ' Alt+Left doesn't try to jump the disasm to a defunct address.
+        _navBack.Clear()
+        _navForward.Clear()
+        _currentDisasmVa = 0UL
+
+        ' Info tabs: drop every row.  Threads/BPs/Modules all describe live
+        ' target state; a blank pane after detach is more honest than a
+        ' frozen snapshot from the previous run.  Call Stack was already
+        ' cleared by the caller pattern, but re-clear here to keep this
+        ' function the single source of truth on reset.
+        If DgvThreads IsNot Nothing Then
+            _threadsFilling = True
+            Try : DgvThreads.Rows.Clear() : Finally : _threadsFilling = False : End Try
+        End If
+        If DgvBreakpoints IsNot Nothing Then DgvBreakpoints.Rows.Clear()
+        If DgvModules IsNot Nothing Then DgvModules.Rows.Clear()
+        If DgvCallStack IsNot Nothing Then
+            _stackFilling = True
+            Try : DgvCallStack.Rows.Clear() : Finally : _stackFilling = False : End Try
+        End If
+
+        ' Snapshots and per-target caches.  _peCache holds parsed PE
+        ' images from the previous target — a re-attach to a different
+        ' EXE would re-populate on demand anyway, and clearing frees
+        ' potentially tens of MB of parse state.
+        _lastSnap = Nothing
+        _focusTid = 0UI
+        _peCache.Clear()
+
+        ' Modeless memory-search dialog holds the dead PID and would fail
+        ' on its next OpenProcess.  Close it so the user re-opens fresh
+        ' against the next target (or none).
+        If _memSearch IsNot Nothing AndAlso Not _memSearch.IsDisposed Then
+            Try : _memSearch.Close() : Catch : End Try
+        End If
+        _memSearch = Nothing
     End Sub
 
     Private Sub DgvThreads_SelectionChanged(sender As Object, e As EventArgs)
@@ -1669,9 +1899,21 @@ Public Class DebuggerForm
 
     ' pcOverride = 0 means "disassemble from the focus thread's live RIP"
     ' (the usual on-stop refresh path).  A non-zero value comes from
-    ' DgvCallStack_SelectionChanged and disassembles from that frame's PC
-    ' instead — the "click a caller to see its code" UX.
-    Private Sub RefreshDisasm(snap As DebugSession.StopSnapshot, Optional pcOverride As ULong = 0UL)
+    ' DgvCallStack_SelectionChanged, Goto, module-entry jump, mem-search
+    ' hit, or Alt+Left/Right nav — the "click a caller to see its code" UX.
+    '
+    ' When symbols resolve for `pc`, decode is anchored at the containing
+    ' function's start VA instead of at `pc` itself.  That way the whole
+    ' function above `pc` (prologue, prior instructions, register setup)
+    ' is visible above the arrow — matching how other RE debuggers show
+    ' code — while ExtendDisasm continues to append past the last decoded
+    ' insn on PageDown.
+    Private Const DisasmReadSize As Integer = 8192
+    Private Const DisasmMaxInstructions As Integer = 500
+
+    Private Sub RefreshDisasm(snap As DebugSession.StopSnapshot,
+                                Optional pcOverride As ULong = 0UL,
+                                Optional pushHistory As Boolean = True)
         ClearDisasmPane()
         Dim r = snap.Registers
         If r Is Nothing OrElse Not r.Success Then Return
@@ -1680,17 +1922,52 @@ Public Class DebuggerForm
 
         Dim pc As ULong = If(pcOverride <> 0UL, pcOverride, r.Rip)
 
-        ' 128 bytes covers ~20-32 instructions on x64 and ~30-40 on x86 — the
-        ' pane defaults to about that many visible rows on a normal window
-        ' size, and we don't need to hold much more just to browse forward.
-        Dim ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(pc)), 128, Nothing)
+        ' Nav-history bookkeeping.  Only "goto"-style navigations (pcOverride
+        ' set) contribute to history.  Live on-stop RIP refresh resets both
+        ' stacks so history from a previous run isn't stale after Continue.
+        If pcOverride = 0UL Then
+            _navBack.Clear()
+            _navForward.Clear()
+            _currentDisasmVa = 0UL
+        ElseIf pushHistory Then
+            ' Push the CURRENT view onto back-stack so Alt+Left returns here.
+            Dim leaving As ULong = If(_currentDisasmVa <> 0UL, _currentDisasmVa, r.Rip)
+            If leaving <> pc Then _navBack.Push(leaving)
+            _navForward.Clear()
+            _currentDisasmVa = pc
+        Else
+            ' Nav in progress — _navBack/_navForward already adjusted by the
+            ' caller; just track the new view position.
+            _currentDisasmVa = pc
+        End If
+
+        ' Anchor: prefer the containing function's start so the pane shows
+        ' code ABOVE the focus line (which is what most REs want when
+        ' browsing).  Only used when the anchor sits within half the read
+        ' window of pc; further away and we'd need to read too much just to
+        ' reach pc.
+        Dim anchor As ULong = _session.TryResolveContainingFunctionStart(New IntPtr(CLng(pc)))
+        Dim readStart As ULong = pc
+        If anchor <> 0UL AndAlso anchor <= pc AndAlso (pc - anchor) < CULng(DisasmReadSize \ 2) Then
+            readStart = anchor
+        End If
+
+        Dim readSize As Integer = DisasmReadSize
+        Dim ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(readStart)), readSize, Nothing)
+        ' Retry from pc if the anchor read failed (module partly paged out at
+        ' the anchor address, for instance).  Anchor is a nice-to-have; pc
+        ' must succeed for the pane to be useful at all.
+        If (ripBytes Is Nothing OrElse ripBytes.Length = 0) AndAlso readStart <> pc Then
+            readStart = pc
+            ripBytes = XExeAndXDll.ReadRemoteBytes(hProc, New IntPtr(CLng(pc)), readSize, Nothing)
+        End If
         If ripBytes Is Nothing OrElse ripBytes.Length = 0 Then
             CodeEditor.SetText(DgvDisasm, "(RIP unreadable)" & Environment.NewLine)
             _disasmLineVA.Add(0)
             ApplyDisasmStaleIndicator()
             Return
         End If
-        ApplyBreakpointShadow(ripBytes, CLng(pc))
+        ApplyBreakpointShadow(ripBytes, CLng(readStart))
 
         ' Look up which module PC is in, so DisassembleBytes can resolve
         ' intra-module branches and IAT calls to their symbolic names
@@ -1718,13 +1995,13 @@ Public Class DebuggerForm
             End If
         End If
 
-        Dim decodeStartRva As ULong = If(modPe IsNot Nothing, CULng(CLng(pc) - baseOffset), pc)
+        Dim decodeStartRva As ULong = If(modPe IsNot Nothing, CULng(CLng(readStart) - baseOffset), readStart)
         Dim instrs = PeInspector.DisassembleBytes(
             code:=ripBytes,
             startRva:=decodeStartRva,
             bitness:=_bitness,
             fileOffset:=0,
-            maxInstructions:=32,
+            maxInstructions:=DisasmMaxInstructions,
             pe:=modPe)
 
         ' Remember what module/PE we decoded against and where the next
@@ -1734,6 +2011,7 @@ Public Class DebuggerForm
 
         Dim bpMgr = _session.Breakpoints
         Dim bpLines As New List(Of Integer)()
+        Dim focusLine As Integer = -1
         Dim sb As New StringBuilder()
         For Each ins In instrs
             ' ins.RVA is relative to the module base when we passed a PE; add
@@ -1750,24 +2028,33 @@ Public Class DebuggerForm
             If bpMgr IsNot Nothing AndAlso bpMgr.IsBreakpointAt(New IntPtr(absVA)) Then
                 bpLines.Add(lineIdx)
             End If
+            If focusLine < 0 AndAlso CULng(absVA) = pc Then focusLine = lineIdx
         Next
         CodeEditor.SetText(DgvDisasm, sb.ToString())
 
         ' Symbol margin markers: red BP dot on any line whose VA has an
-        ' active breakpoint, amber ShortArrow on line 0 (current RIP).
-        ' Both come with a matching Background marker so the whole line
-        ' tints in the corresponding colour.  A row that is BOTH a BP
-        ' hit and the current instruction gets both marker sets; the
-        ' RIP arrow reads as the primary cue thanks to the gutter icon
-        ' and the amber overpaints the darker BP tint on line 0.
+        ' active breakpoint, amber ShortArrow on the focus line (the true
+        ' RIP or the goto target).  A row that is BOTH a BP hit and the
+        ' focus row gets both marker sets; the RIP arrow reads as primary
+        ' thanks to the gutter icon.
         For Each idx In bpLines
             DgvDisasm.Lines(idx).MarkerAdd(BpMarker)
             DgvDisasm.Lines(idx).MarkerAdd(BpBgMarker)
         Next
         If DgvDisasm.Lines.Count > 0 Then
-            DgvDisasm.Lines(0).MarkerAdd(RipMarker)
-            DgvDisasm.Lines(0).MarkerAdd(RipBgMarker)
-            DgvDisasm.GotoPosition(0)
+            Dim markLine As Integer = If(focusLine >= 0, focusLine, 0)
+            DgvDisasm.Lines(markLine).MarkerAdd(RipMarker)
+            DgvDisasm.Lines(markLine).MarkerAdd(RipBgMarker)
+            ' Center the focus line in the viewport when we anchored above
+            ' it — otherwise the important instruction sits off-screen at
+            ' the bottom of the window (a 500-insn buffer with RIP at line
+            ' 30 means the user sees only lines 0..~40 by default).
+            Try
+                DgvDisasm.GotoPosition(DgvDisasm.Lines(markLine).Position)
+                DgvDisasm.ScrollCaret()
+            Catch
+                DgvDisasm.GotoPosition(0)
+            End Try
         End If
 
         ApplyDisasmStaleIndicator()

@@ -1396,6 +1396,25 @@ Public Class DebugSession
         Return result
     End Function
 
+    ' Returns the start VA of the function containing addr, or 0 if no
+    ' symbol resolves.  Uses SymFromAddr under the shared _symHandle so
+    ' callers (DebuggerForm's disasm anchor logic) can decode from the
+    ' function prologue instead of starting mid-body.  The 1 MB
+    ' displacement cap filters out section-scope "catch-all" pseudo-symbols
+    ' that would anchor decode absurdly far above the real function.
+    Public Function TryResolveContainingFunctionStart(addr As IntPtr) As ULong
+        If _symHandle = IntPtr.Zero Then Return 0UL
+        Dim v As ULong = CULng(addr.ToInt64())
+        If v = 0UL Then Return 0UL
+        Dim name As String = Nothing
+        Dim disp As ULong = 0UL
+        Dim modBase As ULong = 0UL
+        If Not SymbolResolver.SymbolizeAddress(_symHandle, v, name, disp, modBase) Then Return 0UL
+        If String.IsNullOrEmpty(name) Then Return 0UL
+        If disp > &H100000UL Then Return 0UL
+        Return v - disp
+    End Function
+
     ' Finds which loaded module contains addr and returns its base + on-disk
     ' path so callers (DebuggerForm's disassembly resolver) can load the
     ' matching PE and get exports/imports for symbolic display.  Uses the
