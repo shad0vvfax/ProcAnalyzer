@@ -43,6 +43,7 @@ Public Class DebuggerForm
     Private DgvCallStack As DataGridView ' symbolised stack of _focusTid
     Private DgvModules As DataGridView   ' loaded modules from _session.GetLoadedModules
     Private _modulesContextMenu As ContextMenuStrip
+    Private _regStack As SplitContainer  ' TxtRegs | TxtStack side-by-side; kept centered
 
     ' BP-to-BP execution trace.  When active, every Stopped event is
     ' consumed silently: RIP + symbol are appended to the trace log, a
@@ -388,8 +389,19 @@ Public Class DebuggerForm
         ' full pane height shows every register + a healthy stack window
         ' without either pane needing to scroll.
         Dim regStack As New SplitContainer() With {
-            .Dock = DockStyle.Fill, .Orientation = Orientation.Vertical
+            .Dock = DockStyle.Fill, .Orientation = Orientation.Vertical,
+            .Panel1MinSize = 40, .Panel2MinSize = 40,
+            .FixedPanel = FixedPanel.None
         }
+        _regStack = regStack
+        ' Centering the split needs to happen AFTER the container has its
+        ' final width — during the constructor's control-tree assembly, the
+        ' container is still sized to the SplitContainer default (~150px)
+        ' and setting SplitterDistance there computes a distance the layout
+        ' engine then scales proportionally, ending up ~25/75 instead of
+        ' 50/50.  Shown fires once WinForms has finished the first real
+        ' layout pass; SizeChanged handles every subsequent user-resize.
+        AddHandler regStack.SizeChanged, Sub() CenterRegStackSplit()
         rightTop.Panel2.Controls.Add(regStack)
 
         TxtRegs = New TextBox() With {
@@ -462,12 +474,15 @@ Public Class DebuggerForm
         mainSplit.Panel2.Controls.Add(DgvDisasm)
 
         ' Split sizes only settle after the form has laid out.  Set them after
-        ' Handle exists so the layout math sees real client sizes.
+        ' Handle exists so the layout math sees real client sizes.  regStack
+        ' is Vertical (side-by-side) so its SplitterDistance is Panel1's
+        ' WIDTH — CenterRegStackSplit takes the container width and gives
+        ' each pane exactly half.
         AddHandler Me.Shown, Sub()
                                  mainSplit.SplitterDistance = CInt(Me.ClientSize.Height * 0.55)
                                  topSplit.SplitterDistance = CInt(topSplit.ClientSize.Width * 0.55)
                                  rightTop.SplitterDistance = CInt(rightTop.ClientSize.Height * 0.28)
-                                 regStack.SplitterDistance = CInt(regStack.ClientSize.Height * 0.55)
+                                 CenterRegStackSplit()
                                  _session.Start()
                              End Sub
 
@@ -528,6 +543,22 @@ Public Class DebuggerForm
                     e.Handled = True
                 End If
         End Select
+    End Sub
+
+    ' Puts the registers/stack splitter at the midpoint so both textboxes
+    ' end up the same width.  Called from Shown (once WinForms has settled
+    ' the first real layout) and from regStack.SizeChanged (so a user resize
+    ' of the whole form keeps the split even).  Silently no-ops if the
+    ' container is currently too narrow to honor both Panel1MinSize and
+    ' Panel2MinSize — otherwise SplitterDistance throws.
+    Private Sub CenterRegStackSplit()
+        If _regStack Is Nothing Then Return
+        Dim minSum As Integer = _regStack.Panel1MinSize + _regStack.Panel2MinSize + _regStack.SplitterWidth
+        If _regStack.Width < minSum Then Return
+        Try
+            _regStack.SplitterDistance = (_regStack.Width - _regStack.SplitterWidth) \ 2
+        Catch
+        End Try
     End Sub
 
     Private Sub NavDisasmBack()

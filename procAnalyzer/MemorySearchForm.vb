@@ -36,6 +36,11 @@ Public Class MemorySearchForm
 
     Private ReadOnly _pid As Integer
     Private _cts As CancellationTokenSource
+    ' Backing store for virtual-mode DGV.  Search results land here; the
+    ' DGV asks us for cell values via CellValueNeeded rather than us
+    ' inserting rows.  Scales cleanly to tens of thousands of hits with
+    ' no per-row DataGridViewRow allocation.
+    Private _hits As New List(Of Hit)()
 
     Private WithEvents _btnSearch As Button
     Private WithEvents _btnCancel As Button
@@ -58,54 +63,84 @@ Public Class MemorySearchForm
         Me.StartPosition = FormStartPosition.CenterParent
         Me.Font = New Font("Segoe UI", 9.0!)
 
-        Dim topPanel As New Panel() With {.Dock = DockStyle.Top, .Height = 84, .Padding = New Padding(8)}
-        Dim lblPattern As New Label() With {.Text = "Pattern:", .Location = New Point(10, 12), .Width = 60}
+        ' ── Top panel: [inputs (Fill)] [button-strip (Right)] ──────────────
+        ' A previous version anchored the Search/Cancel buttons Top+Right at
+        ' fixed X coords.  On any window wider than the initial 900px the
+        ' anchor snapshot was wrong and pushed the buttons off-screen (or
+        ' under the growing pattern textbox).  Docking sidesteps the whole
+        ' anchor-distance-at-set-time trap: the sub-panel takes the right
+        ' 200px, the input panel fills what's left, no matter how wide the
+        ' form ever gets.
+        Dim topPanel As New Panel() With {.Dock = DockStyle.Top, .Height = 84}
+
+        ' Fixed-width button strip; buttons stacked vertically so Search
+        ' sits on the same row as the Pattern textbox (Y=8) and Cancel on
+        ' the same row as the Type combo (Y=40) — matches the input grid
+        ' the eye is already tracking.
+        Dim topButtons As New Panel() With {.Dock = DockStyle.Right, .Width = 110}
+        _btnSearch = New Button() With {
+            .Text = "Search", .Location = New Point(6, 8), .Width = 96, .Height = 26
+        }
+        _btnCancel = New Button() With {
+            .Text = "Cancel", .Location = New Point(6, 40), .Width = 96, .Height = 26, .Enabled = False
+        }
+        topButtons.Controls.AddRange({_btnSearch, _btnCancel})
+
+        Dim topInputs As New Panel() With {.Dock = DockStyle.Fill, .Padding = New Padding(8, 8, 4, 8)}
+        Dim lblPattern As New Label() With {.Text = "Pattern:", .Location = New Point(2, 12), .Width = 60}
         _txtPattern = New TextBox() With {
-            .Location = New Point(74, 8), .Width = 620,
+            .Location = New Point(66, 8), .Width = 400,
             .Anchor = AnchorStyles.Top Or AnchorStyles.Left Or AnchorStyles.Right,
             .Font = New Font("Consolas", 10.0!)
         }
-        Dim lblKind As New Label() With {.Text = "Type:", .Location = New Point(10, 44), .Width = 60}
+        Dim lblKind As New Label() With {.Text = "Type:", .Location = New Point(2, 44), .Width = 60}
         _cboKind = New ComboBox() With {
-            .Location = New Point(74, 40), .Width = 160,
+            .Location = New Point(66, 40), .Width = 200,
             .DropDownStyle = ComboBoxStyle.DropDownList
         }
         _cboKind.Items.AddRange(New Object() {"Hex bytes  (48 8B ?? 24)", "ASCII string", "UTF-16 string"})
         _cboKind.SelectedIndex = 0
+        topInputs.Controls.AddRange({lblPattern, _txtPattern, lblKind, _cboKind})
 
-        _btnSearch = New Button() With {
-            .Text = "Search", .Location = New Point(700, 6), .Width = 90, .Height = 26,
-            .Anchor = AnchorStyles.Top Or AnchorStyles.Right
-        }
-        _btnCancel = New Button() With {
-            .Text = "Cancel", .Location = New Point(700, 38), .Width = 90, .Height = 26,
-            .Anchor = AnchorStyles.Top Or AnchorStyles.Right, .Enabled = False
-        }
-        topPanel.Controls.AddRange({lblPattern, _txtPattern, lblKind, _cboKind, _btnSearch, _btnCancel})
+        ' Fill-child added FIRST so the docked child carves out its edge
+        ' from the space the Fill child claimed — same WinForms gotcha the
+        ' debugger form's InitDialog documents.
+        topPanel.Controls.Add(topInputs)
+        topPanel.Controls.Add(topButtons)
 
         _dgv = New DataGridView() With {
             .Dock = DockStyle.Fill, .ReadOnly = True,
             .AllowUserToAddRows = False, .AllowUserToDeleteRows = False,
             .AllowUserToResizeRows = False, .RowHeadersVisible = False,
             .SelectionMode = DataGridViewSelectionMode.FullRowSelect, .MultiSelect = False,
-            .AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None
+            .AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None,
+            .VirtualMode = True
         }
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colAddr", .HeaderText = "Address", .Width = 160})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colProt", .HeaderText = "Protection", .Width = 120})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPreview", .HeaderText = "Preview", .Width = 560})
+        AppUtils.EnableDoubleBuffering(_dgv)
+        AddHandler _dgv.CellValueNeeded, AddressOf Dgv_CellValueNeeded
 
+        ' ── Bottom panel: [status (Fill)] [Close (Right)] ──────────────────
         Dim bottomPanel As New Panel() With {.Dock = DockStyle.Bottom, .Height = 36}
-        _lblStatus = New Label() With {
-            .Text = "", .Location = New Point(10, 10), .Width = 700,
-            .Anchor = AnchorStyles.Left Or AnchorStyles.Top Or AnchorStyles.Right
-        }
+        Dim bottomButtons As New Panel() With {.Dock = DockStyle.Right, .Width = 100}
         _btnClose = New Button() With {
-            .Text = "Close", .Location = New Point(800, 4), .Width = 80, .Height = 26,
-            .Anchor = AnchorStyles.Top Or AnchorStyles.Right, .DialogResult = DialogResult.OK
+            .Text = "Close", .Location = New Point(6, 4), .Width = 88, .Height = 28,
+            .DialogResult = DialogResult.OK
         }
-        bottomPanel.Controls.AddRange({_lblStatus, _btnClose})
+        bottomButtons.Controls.Add(_btnClose)
+
+        _lblStatus = New Label() With {
+            .Text = "", .Dock = DockStyle.Fill, .Padding = New Padding(10, 10, 4, 4)
+        }
+        bottomPanel.Controls.Add(_lblStatus)
+        bottomPanel.Controls.Add(bottomButtons)
         Me.CancelButton = _btnClose
 
+        ' Same Fill-first, docked-after pattern here.  Adding DGV before
+        ' the top/bottom panels lets them carve out their edges from what
+        ' the DGV's Fill would otherwise claim.
         Me.Controls.Add(_dgv)
         Me.Controls.Add(bottomPanel)
         Me.Controls.Add(topPanel)
@@ -131,7 +166,8 @@ Public Class MemorySearchForm
         Dim ct = _cts.Token
         _btnSearch.Enabled = False
         _btnCancel.Enabled = True
-        _dgv.Rows.Clear()
+        _hits.Clear()
+        _dgv.RowCount = 0
         _lblStatus.Text = "Searching..."
 
         Dim pid = _pid
@@ -142,9 +178,9 @@ Public Class MemorySearchForm
             Else
                 _lblStatus.Text = $"{hits.Count} hit(s)."
             End If
-            For Each h In hits
-                _dgv.Rows.Add($"0x{h.Address:X}", h.Protection, h.Preview)
-            Next
+            _hits = hits
+            _dgv.RowCount = _hits.Count
+            _dgv.Invalidate()
         Catch ex As Exception
             _lblStatus.Text = $"Search failed: {ex.Message}"
         Finally
@@ -153,20 +189,26 @@ Public Class MemorySearchForm
         End Try
     End Sub
 
+    ' Virtual-mode row painter.  Called by the DGV for each cell it needs
+    ' to draw; runs once per visible cell per repaint, so it must stay
+    ' cheap — no allocations beyond the format strings.
+    Private Sub Dgv_CellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
+        If e.RowIndex < 0 OrElse e.RowIndex >= _hits.Count Then Return
+        Dim h = _hits(e.RowIndex)
+        Select Case e.ColumnIndex
+            Case 0 : e.Value = $"0x{h.Address:X}"
+            Case 1 : e.Value = h.Protection
+            Case 2 : e.Value = h.Preview
+        End Select
+    End Sub
+
     Private Sub _btnCancel_Click(sender As Object, e As EventArgs) Handles _btnCancel.Click
         _cts?.Cancel()
     End Sub
 
     Private Sub Dgv_CellDoubleClick(sender As Object, e As DataGridViewCellEventArgs)
-        If e.RowIndex < 0 Then Return
-        Dim s = _dgv.Rows(e.RowIndex).Cells(0).Value?.ToString()
-        If String.IsNullOrEmpty(s) Then Return
-        Dim raw = s.Trim().TrimStart("0"c).TrimStart("x"c, "X"c)
-        Dim v As ULong = 0UL
-        If ULong.TryParse(raw, Globalization.NumberStyles.HexNumber,
-                          Globalization.CultureInfo.InvariantCulture, v) Then
-            RaiseEvent JumpRequested(Me, v)
-        End If
+        If e.RowIndex < 0 OrElse e.RowIndex >= _hits.Count Then Return
+        RaiseEvent JumpRequested(Me, _hits(e.RowIndex).Address)
     End Sub
 
     ' ── Pattern parsing ────────────────────────────────────────────────────
@@ -233,7 +275,11 @@ Public Class MemorySearchForm
     Private Const PROCESS_QUERY_INFORMATION As UInteger = &H400UI
     Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
 
-    Private Const MaxHits As Integer = 500
+    ' With the DGV in VirtualMode there is no per-row DataGridViewRow
+    ' allocation, so we can afford far more hits — the only cost is the
+    ' _hits List's memory (~40 bytes per Hit → ~2 MB for 50k).  Practical
+    ' searches on a busy target routinely return thousands.
+    Private Const MaxHits As Integer = 50000
     Private Const MaxChunk As Integer = 4 * 1024 * 1024   ' 4 MB per RPM
 
     <StructLayout(LayoutKind.Sequential)>
