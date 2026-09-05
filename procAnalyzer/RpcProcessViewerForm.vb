@@ -61,6 +61,9 @@ Public Class RpcProcessViewerForm
         Me.Controls.Add(tbl)
 
         ' ── Toolbar ────────────────────────────────────────────────────
+        ' Uniform button height + consistent horizontal padding.  The
+        ' vertical separator visually groups "attach" vs "walk selected"
+        ' actions so the two Walk buttons read as a pair.
         Dim toolbar As New FlowLayoutPanel() With {
             .Dock = DockStyle.Fill,
             .AutoSize = True,
@@ -68,17 +71,35 @@ Public Class RpcProcessViewerForm
             .FlowDirection = FlowDirection.LeftToRight,
             .Margin = New Padding(0, 0, 0, 4)
         }
-        _btnReattach = New Button() With {.Text = "Re-attach && re-probe", .AutoSize = True}
+        Dim buttonSize = New Size(0, 28)   ' width auto, height uniform
+        Dim buttonMargin = New Padding(0, 0, 6, 0)
+
+        _btnReattach = New Button() With {
+            .Text = "Re-attach && re-probe",
+            .AutoSize = True,
+            .MinimumSize = buttonSize,
+            .Margin = buttonMargin
+        }
+        Dim sep As New Label() With {
+            .AutoSize = False,
+            .Size = New Size(2, 24),
+            .BorderStyle = BorderStyle.Fixed3D,
+            .Margin = New Padding(6, 2, 12, 2)
+        }
         _btnWalkPointer = New Button() With {
             .Text = "Walk selected: *(SIMPLE_DICT*)VA",
             .AutoSize = True,
-            .Margin = New Padding(12, 0, 4, 0)
+            .MinimumSize = buttonSize,
+            .Margin = buttonMargin
         }
         _btnWalkEmbedded = New Button() With {
             .Text = "Walk selected: embedded SIMPLE_DICT",
-            .AutoSize = True
+            .AutoSize = True,
+            .MinimumSize = buttonSize,
+            .Margin = buttonMargin
         }
         toolbar.Controls.Add(_btnReattach)
+        toolbar.Controls.Add(sep)
         toolbar.Controls.Add(_btnWalkPointer)
         toolbar.Controls.Add(_btnWalkEmbedded)
         tbl.Controls.Add(toolbar, 0, 0)
