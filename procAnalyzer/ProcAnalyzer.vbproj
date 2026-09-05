@@ -132,6 +132,10 @@
     <Compile Include="ProcessMonitorForm.vb" />
     <Compile Include="ProcessTreeForm.vb" />
     <Compile Include="ObjectNamespaceForm.vb" />
+    <Compile Include="RpcEnumerator.vb" />
+    <Compile Include="RpcWellKnownUuids.vb" />
+    <Compile Include="RpcUuidEditForm.vb" />
+    <Compile Include="RpcViewerForm.vb" />
     <Compile Include="CodeEditor.vb" />
     <Compile Include="DecompilerForm.vb" />
     <Compile Include="ProcessModuleSnapshot.vb" />

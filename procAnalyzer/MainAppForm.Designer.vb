@@ -48,6 +48,7 @@ Partial Class MainAppForm
         ToolStripMenuItemUtilities = New ToolStripMenuItem()
         ToolStripMenuItemApiHash = New ToolStripMenuItem()
         ToolStripMenuItemObjectNamespace = New ToolStripMenuItem()
+        ToolStripMenuItemRpcViewer = New ToolStripMenuItem()
         ToolStripMenuItemBulkReports = New ToolStripMenuItem()
         ToolStripMenuItemBatchScan = New ToolStripMenuItem()
         ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
@@ -246,7 +247,7 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemUtilities
         ' 
-        ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace})
+        ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace, ToolStripMenuItemRpcViewer})
         ToolStripMenuItemUtilities.Name = "ToolStripMenuItemUtilities"
         ToolStripMenuItemUtilities.Size = New Size(270, 34)
         ToolStripMenuItemUtilities.Text = "Utilities"
@@ -262,6 +263,12 @@ Partial Class MainAppForm
         ToolStripMenuItemObjectNamespace.Name = "ToolStripMenuItemObjectNamespace"
         ToolStripMenuItemObjectNamespace.Size = New Size(331, 34)
         ToolStripMenuItemObjectNamespace.Text = "Object Namespace Browser"
+        '
+        ' ToolStripMenuItemRpcViewer
+        '
+        ToolStripMenuItemRpcViewer.Name = "ToolStripMenuItemRpcViewer"
+        ToolStripMenuItemRpcViewer.Size = New Size(331, 34)
+        ToolStripMenuItemRpcViewer.Text = "RPC Endpoint Mapper Viewer"
         ' 
         ' ToolStripMenuItemBulkReports
         ' 
@@ -508,6 +515,7 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemBatchScan As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemJsonToHtml As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemObjectNamespace As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemRpcViewer As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemReloadYaraRules As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemYaraDebug As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemAbout As ToolStripMenuItem

@@ -683,6 +683,14 @@ Public Class MainAppForm
         frm.Show()
     End Sub
 
+    Private Sub ToolStripMenuItemRpcViewer_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemRpcViewer.Click
+        Dim frm As New RpcViewerForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        frm.Show()
+    End Sub
+
     ' Batch scan and YARA reload live here (rather than in DisplayForm's More
     ' dropdown) because neither one has anything to do with the currently-
     ' selected process — batch scanning a folder is a global-file-triage
