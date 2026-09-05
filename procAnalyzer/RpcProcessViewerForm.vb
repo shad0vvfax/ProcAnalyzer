@@ -30,6 +30,7 @@ Public Class RpcProcessViewerForm
     Private ReadOnly _btnReattach As Button
     Private ReadOnly _btnWalkPointer As Button
     Private ReadOnly _btnWalkEmbedded As Button
+    Private ReadOnly _btnDumpSymbols As Button
     Private ReadOnly _txtHeader As TextBox
     Private ReadOnly _hexPane As Scintilla
     Private ReadOnly _logPane As Scintilla
@@ -98,10 +99,24 @@ Public Class RpcProcessViewerForm
             .MinimumSize = buttonSize,
             .Margin = buttonMargin
         }
+        Dim sep2 As New Label() With {
+            .AutoSize = False,
+            .Size = New Size(2, 24),
+            .BorderStyle = BorderStyle.Fixed3D,
+            .Margin = New Padding(6, 2, 12, 2)
+        }
+        _btnDumpSymbols = New Button() With {
+            .Text = "Dump rpcrt4 symbols…",
+            .AutoSize = True,
+            .MinimumSize = buttonSize,
+            .Margin = buttonMargin
+        }
         toolbar.Controls.Add(_btnReattach)
         toolbar.Controls.Add(sep)
         toolbar.Controls.Add(_btnWalkPointer)
         toolbar.Controls.Add(_btnWalkEmbedded)
+        toolbar.Controls.Add(sep2)
+        toolbar.Controls.Add(_btnDumpSymbols)
         tbl.Controls.Add(toolbar, 0, 0)
 
         ' ── Header ─────────────────────────────────────────────────────
@@ -160,8 +175,71 @@ Public Class RpcProcessViewerForm
         AddHandler _btnReattach.Click, Sub(s, e) RunAttach()
         AddHandler _btnWalkPointer.Click, Sub(s, e) OpenDictWalker("pointer")
         AddHandler _btnWalkEmbedded.Click, Sub(s, e) OpenDictWalker("embedded")
+        AddHandler _btnDumpSymbols.Click, Sub(s, e) RunDumpSymbols()
         AddHandler _globalsGrid.SelectionChanged, Sub(s, e) RenderHexPaneForSelection()
         AddHandler Me.Shown, Sub(s, e) RunAttach()
+    End Sub
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' On-demand rpcrt4 symbol enumeration.  Runs the same broad search the
+    ' post-lookup diagnostic runs (feature + prefix masks, plain-C globals
+    ' only for feature masks), but decoupled from the "nothing resolved"
+    ' trigger — useful when 5/5 globals resolved but the walked dicts are
+    ' all empty and we want to hunt for the actual busy roots.
+    ' ─────────────────────────────────────────────────────────────────────
+    Private Async Sub RunDumpSymbols()
+        If _lastAttachment Is Nothing OrElse String.IsNullOrEmpty(_lastAttachment.Rpcrt4Path) Then
+            _lblStatus.Text = "Attach first."
+            Return
+        End If
+        Dim rpcrt4Path = _lastAttachment.Rpcrt4Path
+
+        _btnDumpSymbols.Enabled = False
+        CodeEditor.AppendLog(_logPane, Environment.NewLine & "── rpcrt4 symbol dump ──" & Environment.NewLine)
+        _lblStatus.Text = "Enumerating rpcrt4 symbols…"
+
+        Dim sb As New StringBuilder()
+        Try
+            Await Task.Run(Sub() EnumerateRpcrt4Symbols(rpcrt4Path, sb))
+        Catch ex As Exception
+            sb.AppendLine($"Enumeration threw: {ex.GetType().Name}: {ex.Message}")
+        End Try
+
+        CodeEditor.AppendLog(_logPane, sb.ToString())
+        _btnDumpSymbols.Enabled = True
+        _lblStatus.Text = "Symbol dump complete."
+    End Sub
+
+    Private Shared Sub EnumerateRpcrt4Symbols(rpcrt4Path As String, sb As StringBuilder)
+        ' Feature masks — filter to plain-C globals (no ::, <, `) so we
+        ' see data-like symbols instead of C++ methods.
+        Dim featureMasks = {"*Dict*", "*ddress*", "*nterface*", "*List*", "*Hash*", "*Table*"}
+        For Each mask In featureMasks
+            Dim hits = SymbolResolver.EnumerateMatchingSymbols(rpcrt4Path, mask, Nothing)
+            Dim globals = hits.Where(Function(h)
+                                         If String.IsNullOrEmpty(h.Name) Then Return False
+                                         If h.Name.Contains("::") Then Return False
+                                         If h.Name.Contains("<") Then Return False
+                                         If h.Name.Contains("`") Then Return False
+                                         Return True
+                                     End Function).ToList()
+            sb.AppendLine($"'{mask}': {hits.Count} total, {globals.Count} plain-C globals")
+            For Each h In globals.OrderBy(Function(x) x.Rva)
+                sb.AppendLine($"  0x{h.Rva:X6}  {h.Name}")
+            Next
+            sb.AppendLine()
+        Next
+
+        ' Prefix masks — unfiltered.  Catches whole-symbol families.
+        Dim prefixMasks = {"Rpcp*", "g_*", "gp*", "Async*"}
+        For Each mask In prefixMasks
+            Dim hits = SymbolResolver.EnumerateMatchingSymbols(rpcrt4Path, mask, Nothing)
+            sb.AppendLine($"'{mask}': {hits.Count} matches")
+            For Each h In hits.OrderBy(Function(x) x.Rva).Take(60)
+                sb.AppendLine($"  0x{h.Rva:X6}  {h.Name}")
+            Next
+            sb.AppendLine()
+        Next
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -211,7 +289,9 @@ Public Class RpcProcessViewerForm
         AppUtils.Log("RpcWalker", $"PID {att.Pid} {att.ProcessName}: {resolvedOk}/{att.Globals.Count} rpcrt4 globals resolved.")
 
         ' Auto-select the first resolved row so the hex pane populates
-        ' without an extra click.
+        ' without an extra click.  Setting CurrentCell to a row that is
+        ' already current (row 0 after Rows.Add) doesn't fire
+        ' SelectionChanged, so we force the render explicitly.
         For i As Integer = 0 To _globalsGrid.Rows.Count - 1
             Dim g = TryCast(_globalsGrid.Rows(i).Tag, RpcProcessWalker.ResolvedGlobal)
             If g IsNot Nothing AndAlso g.ResolveError Is Nothing Then
@@ -219,6 +299,7 @@ Public Class RpcProcessViewerForm
                 Exit For
             End If
         Next
+        RenderHexPaneForSelection()
     End Sub
 
     Private Sub RenderAttachment(att As RpcProcessWalker.RpcProcessAttachment)
