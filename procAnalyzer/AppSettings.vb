@@ -262,16 +262,24 @@ Public Module AppSettings
         End Get
     End Property
 
-    ' Effective on-disk PDB cache path. Defaults to <exe>\Includes\symbols,
-    ' the same path the resolver has always used when no override is set.
+    ' Effective on-disk PDB cache path.  Defaults to
+    ' %AppData%\ProcAnalyzer\symbols — a per-user location that is always
+    ' writable regardless of where the exe is installed.  The old default
+    ' (<exe>\Includes\symbols) is silently unwritable on any Program Files
+    ' install, and symsrv fails quietly in that case: SymFromNameW then
+    ' returns ERROR_MOD_NOT_FOUND for every symbol because the PDB was
+    ' never cached.  An explicit `symbol_cache_path` in settings.json still
+    ' wins over this default so an operator with a shared symbol share can
+    ' point at it.
     Public ReadOnly Property SymbolCachePath As String
         Get
             EnsureLoaded()
             If Not String.IsNullOrWhiteSpace(_merged.SymbolCachePath) Then
                 Return _merged.SymbolCachePath.Trim()
             End If
-            Dim inc = IncludesDir
-            Return If(String.IsNullOrEmpty(inc), String.Empty, Path.Combine(inc, "symbols"))
+            Dim appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
+            If String.IsNullOrEmpty(appData) Then Return String.Empty
+            Return Path.Combine(appData, "ProcAnalyzer", "symbols")
         End Get
     End Property
 

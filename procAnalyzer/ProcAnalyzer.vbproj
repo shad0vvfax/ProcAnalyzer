@@ -136,6 +136,9 @@
     <Compile Include="RpcWellKnownUuids.vb" />
     <Compile Include="RpcUuidEditForm.vb" />
     <Compile Include="RpcViewerForm.vb" />
+    <Compile Include="RpcProcessWalker.vb" />
+    <Compile Include="RpcProcessViewerForm.vb" />
+    <Compile Include="RpcDictViewerForm.vb" />
     <Compile Include="CodeEditor.vb" />
     <Compile Include="DecompilerForm.vb" />
     <Compile Include="ProcessModuleSnapshot.vb" />

@@ -332,28 +332,51 @@ Public Class RpcViewerForm
             ("Negotiate", RpcEnumerator.RPC_C_AUTHN_GSS_NEGOTIATE),
             ("Kerberos", RpcEnumerator.RPC_C_AUTHN_GSS_KERBEROS)
         }
-        Dim allUnknownIf = True
+        ' Tally the exact status codes so the diagnostic footer can name the
+        ' pattern precisely instead of scraping the error string.
+        Dim statuses As New List(Of Integer)()
+        Dim anySuccess = False
         For Each p In probes
             Dim err As String = Nothing
-            Dim name = RpcEnumerator.QueryServerPrincName(ent.StringBinding, p.Svc, err)
+            Dim st As Integer = RpcEnumerator.RPC_S_OK
+            Dim name = RpcEnumerator.QueryServerPrincName(ent.StringBinding, p.Svc, err, st)
+            statuses.Add(st)
             If name Is Nothing Then
                 sb.AppendLine($"  {p.Label,-16} — {err}")
-                ' Track whether every failure was 1717 so the footer note only
-                ' fires when the diagnosis actually applies.
-                If InStr(err, "1717") = 0 Then allUnknownIf = False
             Else
+                anySuccess = True
                 sb.AppendLine($"  {p.Label,-16} — {If(String.IsNullOrWhiteSpace(name), "(empty)", name)}")
-                allUnknownIf = False
             End If
         Next
-        If allUnknownIf Then
+
+        Dim allEqual = Function(code As Integer) statuses.All(Function(s) s = code)
+
+        If Not anySuccess Then
             sb.AppendLine()
-            sb.AppendLine("Note: every probe returned RPC_S_UNKNOWN_IF (1717).  The server did not")
-            sb.AppendLine("register the RPC management interface, which is common for hardened")
-            sb.AppendLine("ncalrpc listeners — the server explicitly disabled it via a security")
-            sb.AppendLine("callback on RpcServerRegisterIfEx / RpcServerRegisterIf3.  There is no")
-            sb.AppendLine("public API path to get a princ name in that case; phase 2's per-process")
-            sb.AppendLine("walker can read the same info out of the server's own rpcrt4 state.")
+            If allEqual(1717) Then
+                sb.AppendLine("Note: every probe returned RPC_S_UNKNOWN_IF (1717).  The server did not")
+                sb.AppendLine("register the RPC management interface, which is common for hardened")
+                sb.AppendLine("ncalrpc listeners — the server explicitly disabled it via a security")
+                sb.AppendLine("callback on RpcServerRegisterIfEx / RpcServerRegisterIf3.  There is no")
+                sb.AppendLine("public API path to get a princ name in that case; phase 2's per-process")
+                sb.AppendLine("walker can read the same info out of the server's own rpcrt4 state.")
+            ElseIf allEqual(1747) Then
+                sb.AppendLine("Note: every probe returned RPC_S_UNKNOWN_AUTHN_SERVICE (1747).  The")
+                sb.AppendLine("server registered no principal name for any of the authn services we")
+                sb.AppendLine("checked — either it doesn't authenticate its clients at all (many")
+                sb.AppendLine("ncalrpc COM/OLE endpoints work this way) or it uses an authn service")
+                sb.AppendLine("outside the four we probe here.  The RPC management interface itself")
+                sb.AppendLine("is up (calls got through and were answered), just with no SPNs to")
+                sb.AppendLine("report.")
+            End If
+        ElseIf statuses(0) = 1747 AndAlso statuses.Skip(1).All(Function(s) s = RpcEnumerator.RPC_S_OK) Then
+            ' The extremely common "no unauth SPN, but NTLM/Negotiate/Kerberos
+            ' all agree" shape — worth naming since the raw output looks like
+            ' a partial failure when it's actually the healthy case.
+            sb.AppendLine()
+            sb.AppendLine("Note: NONE returning 1747 while NTLM/Negotiate/Kerberos succeed is the")
+            sb.AppendLine("expected shape for an authenticated server — there is no such thing as")
+            sb.AppendLine("an ""unauth"" principal name, so the server simply hasn't registered one.")
         End If
         _txtDetails.Text = sb.ToString()
         _lblStatus.Text = "Query Princ Name: complete."

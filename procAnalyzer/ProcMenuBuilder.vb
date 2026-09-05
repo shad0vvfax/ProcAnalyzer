@@ -131,6 +131,7 @@ Friend Class ProcMenuBuilder
         m.DropDownItems.Add("Vectored Exception Handlers", Nothing, AddressOf OnVeh)
         m.DropDownItems.Add("SEH Function Tables", Nothing, AddressOf OnSehTables)
         m.DropDownItems.Add("Syscalls (SSN Table)", Nothing, AddressOf OnViewSyscalls)
+        m.DropDownItems.Add("RPC Runtime (rpcrt4 walker)", Nothing, AddressOf OnRpcRuntime)
         Return m
     End Function
 
@@ -341,6 +342,16 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ProcessActions.ShowSyscallViewer(pid, Owner)
+    End Sub
+
+    Private Sub OnRpcRuntime(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        Dim f As New RpcProcessViewerForm(pid) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Owner.Left + 60, Owner.Top - 100)
+        }
+        f.Show()
     End Sub
 
     Private Sub OnPebLdrWalk(sender As Object, e As EventArgs)

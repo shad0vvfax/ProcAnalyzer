@@ -393,11 +393,14 @@ Public Module RpcEnumerator
 
     Public Function QueryServerPrincName(stringBinding As String,
                                          authnSvc As UInteger,
-                                         ByRef err As String) As String
+                                         ByRef err As String,
+                                         ByRef statusOut As Integer) As String
         err = Nothing
+        statusOut = RPC_S_OK
         Dim binding As IntPtr = IntPtr.Zero
         Dim status = RpcBindingFromStringBindingW(stringBinding, binding)
         If status <> RPC_S_OK Then
+            statusOut = status
             err = FormatRpcStatus("RpcBindingFromStringBindingW", status)
             Return Nothing
         End If
@@ -406,6 +409,7 @@ Public Module RpcEnumerator
             RpcMgmtSetComTimeout(binding, 3UI)
             Dim pName As IntPtr = IntPtr.Zero
             status = RpcMgmtInqServerPrincNameW(binding, authnSvc, pName)
+            statusOut = status
             If status <> RPC_S_OK Then
                 err = FormatRpcStatus("RpcMgmtInqServerPrincNameW", status)
                 Return Nothing
@@ -418,6 +422,15 @@ Public Module RpcEnumerator
         Finally
             If binding <> IntPtr.Zero Then RpcBindingFree(binding)
         End Try
+    End Function
+
+    ' Older overload — kept so any caller that doesn't care about the status
+    ' code doesn't need to declare a throwaway variable.
+    Public Function QueryServerPrincName(stringBinding As String,
+                                         authnSvc As UInteger,
+                                         ByRef err As String) As String
+        Dim ignored As Integer = RPC_S_OK
+        Return QueryServerPrincName(stringBinding, authnSvc, err, ignored)
     End Function
 
     Public Function QueryStats(stringBinding As String, ByRef err As String) As RpcServerStats
@@ -484,35 +497,44 @@ Public Module RpcEnumerator
         Return $"{fn} → {status} (0x{status:X4}) [{RpcStatusLabel(status)}]"
     End Function
 
-    ' Human labels for the RPC status codes worth calling out.  Anything not
-    ' listed falls back to "unknown" — the numeric code + hex is still shown
-    ' by FormatRpcStatus so the caller can look it up in winerror.h.
+    ' Human labels for the RPC status codes worth calling out.  Values match
+    ' winerror.h — anything not listed falls back to "unknown" (the numeric
+    ' code + hex still ships with FormatRpcStatus so the caller can look it
+    ' up).
     Public Function RpcStatusLabel(status As Integer) As String
         Select Case status
             Case RPC_S_OK : Return "success"
             Case RPC_S_NO_MORE_ELEMENTS : Return "no more elements"
             Case EPT_S_NOT_REGISTERED : Return "endpoint not registered"
             Case EPT_S_CANT_PERFORM_OP : Return "endpoint mapper unavailable"
-            Case 5 : Return "access denied"                                  ' RPC_S_ACCESS_DENIED
+            Case 5 : Return "access denied"                                  ' RPC_S_ACCESS_DENIED (also E_ACCESSDENIED)
             Case 87 : Return "invalid parameter"                             ' ERROR_INVALID_PARAMETER
-            Case 1706 : Return "invalid binding"                             ' RPC_S_INVALID_BINDING
-            Case 1707 : Return "wrong protseq for binding"
-            Case 1708 : Return "protseq not supported"
-            Case 1717 : Return "unknown interface (mgmt disabled)"           ' RPC_S_UNKNOWN_IF — server hasn't registered the mgmt interface
+            Case 1700 : Return "invalid string binding"                      ' RPC_S_INVALID_STRING_BINDING
+            Case 1701 : Return "wrong kind of binding"                       ' RPC_S_WRONG_KIND_OF_BINDING
+            Case 1702 : Return "invalid binding"                             ' RPC_S_INVALID_BINDING
+            Case 1703 : Return "protseq not supported"                       ' RPC_S_PROTSEQ_NOT_SUPPORTED
+            Case 1706 : Return "invalid endpoint format"                     ' RPC_S_INVALID_ENDPOINT_FORMAT
+            Case 1707 : Return "invalid net addr"                            ' RPC_S_INVALID_NET_ADDR
+            Case 1708 : Return "no endpoint found"                           ' RPC_S_NO_ENDPOINT_FOUND
+            Case 1715 : Return "not listening"                               ' RPC_S_NOT_LISTENING
+            Case 1716 : Return "unknown manager type"                        ' RPC_S_UNKNOWN_MGR_TYPE
+            Case 1717 : Return "unknown interface (mgmt disabled)"           ' RPC_S_UNKNOWN_IF — server didn't register the mgmt interface
+            Case 1718 : Return "no bindings"                                 ' RPC_S_NO_BINDINGS
             Case 1721 : Return "out of resources"                            ' RPC_S_OUT_OF_RESOURCES
-            Case 1722 : Return "server unavailable"
-            Case 1723 : Return "server too busy"
-            Case 1725 : Return "call cancelled"
-            Case 1726 : Return "call did not execute"
-            Case 1727 : Return "protocol error"
-            Case 1743 : Return "unknown manager type"                        ' RPC_S_UNKNOWN_MGR_TYPE
-            Case 1745 : Return "unknown authn type"                          ' RPC_S_UNKNOWN_AUTHN_TYPE
-            Case 1746 : Return "invalid authn level"
-            Case 1747 : Return "auth identity invalid"
-            Case 1750 : Return "no princ name registered"                    ' RPC_S_NO_PRINC_NAME
-            Case 1751 : Return "not RPC error"
-            Case 1764 : Return "wrong kind of binding"
-            Case 1783 : Return "stub received bad data"
+            Case 1722 : Return "server unavailable"                          ' RPC_S_SERVER_UNAVAILABLE
+            Case 1723 : Return "server too busy"                             ' RPC_S_SERVER_TOO_BUSY
+            Case 1725 : Return "no call active"                              ' RPC_S_NO_CALL_ACTIVE
+            Case 1726 : Return "call failed"                                 ' RPC_S_CALL_FAILED
+            Case 1727 : Return "call did not execute"                        ' RPC_S_CALL_FAILED_DNE
+            Case 1728 : Return "protocol error"                              ' RPC_S_PROTOCOL_ERROR
+            Case 1741 : Return "unknown authn type"                          ' RPC_S_UNKNOWN_AUTHN_TYPE
+            Case 1745 : Return "procnum out of range"                        ' RPC_S_PROCNUM_OUT_OF_RANGE
+            Case 1746 : Return "binding has no auth"                         ' RPC_S_BINDING_HAS_NO_AUTH
+            Case 1747 : Return "authn service not registered"                ' RPC_S_UNKNOWN_AUTHN_SERVICE — server registered no SPN for this authn
+            Case 1748 : Return "unknown authn level"                         ' RPC_S_UNKNOWN_AUTHN_LEVEL
+            Case 1749 : Return "invalid auth identity"                       ' RPC_S_INVALID_AUTH_IDENTITY
+            Case 1750 : Return "unknown authz service"                       ' RPC_S_UNKNOWN_AUTHZ_SERVICE
+            Case 1783 : Return "stub received bad data"                      ' RPC_X_BAD_STUB_DATA
             Case Else : Return "unknown"
         End Select
     End Function

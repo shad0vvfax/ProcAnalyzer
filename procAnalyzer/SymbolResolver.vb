@@ -2396,6 +2396,69 @@ Public Module SymbolResolver
         End SyncLock
     End Function
 
+    ' Diagnostic sibling of LookupSymbolRva: enumerate every symbol in a
+    ' module's PDB whose name matches `mask` (DbgHelp wildcards — "*Dict*"
+    ' etc.).  Returns (Name, Rva) pairs; empty when nothing matched or the
+    ' PDB couldn't be loaded.  Uses the same one-shot session pattern as
+    ' LookupSymbolRva so callers don't disturb a persistent debugger
+    ' session.
+    Public Function EnumerateMatchingSymbols(dllPath As String, mask As String,
+                                             Optional debugAction As Action(Of String) = Nothing) As List(Of (Name As String, Rva As ULong))
+        Dim results As New List(Of (Name As String, Rva As ULong))()
+        If String.IsNullOrEmpty(dllPath) OrElse Not File.Exists(dllPath) Then Return results
+        If String.IsNullOrEmpty(mask) Then Return results
+
+        EnsureCaches(debugAction)
+        Dim symbolCachePath = AppSettings.SymbolCachePath
+        Try
+            If Not Directory.Exists(symbolCachePath) Then Directory.CreateDirectory(symbolCachePath)
+        Catch
+        End Try
+        Dim symPath As String = AppSettings.BuildSymPath(symbolCachePath)
+
+        Dim hProcess As IntPtr = New IntPtr(Interlocked.Increment(_sessionCounter) + 100)
+
+        SyncLock _dbgHelpLock
+            SymSetOptions(SYMOPT_UNDNAME Or SYMOPT_LOAD_LINES Or SYMOPT_FAIL_CRITICAL_ERRORS)
+            If Not SymInitializeW(hProcess, symPath, False) Then
+                AppUtils.DebugLog("Symbols", $"EnumerateMatchingSymbols:SymInitialize failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                Return results
+            End If
+            Try
+                Dim modBase As ULong = SymLoadModuleExW(hProcess, IntPtr.Zero, dllPath, Nothing, 0, 0, IntPtr.Zero, 0)
+                If modBase = 0 Then
+                    Dim err = Marshal.GetLastWin32Error()
+                    If err <> 0 Then
+                        AppUtils.DebugLog("Symbols", $"EnumerateMatchingSymbols:SymLoadModuleEx failed for '{dllPath}' (err {err})", debugAction)
+                        Return results
+                    End If
+                End If
+
+                Dim collected = results
+                Dim cb As SYM_ENUMERATESYMBOLS_CALLBACK =
+                    Function(pSymInfo As IntPtr, symSize As UInteger, ctx As IntPtr) As Boolean
+                        Try
+                            Dim si As SYMBOL_INFOW = Marshal.PtrToStructure(Of SYMBOL_INFOW)(pSymInfo)
+                            Dim name = If(si.Name, "")
+                            If si.NameLen > 0 AndAlso si.NameLen < name.Length Then
+                                name = name.Substring(0, si.NameLen)
+                            End If
+                            Dim rva As ULong = If(modBase <> 0UL, si.Address - modBase, si.Address)
+                            collected.Add((name, rva))
+                        Catch
+                        End Try
+                        Return True   ' keep enumerating
+                    End Function
+
+                SymEnumSymbolsW(hProcess, modBase, mask, cb, IntPtr.Zero)
+                GC.KeepAlive(cb)
+            Finally
+                SymCleanup(hProcess)
+            End Try
+        End SyncLock
+        Return results
+    End Function
+
     ' ═══════════════════════════════════════════════════════════════════════════
     ' Persistent-session symbolisation (SymFromAddr, line info, StackWalk64).
     ' Used by the interactive debugger, where the cost of SymInitialize/Cleanup
