@@ -748,12 +748,17 @@ Public Class SnippetCallForm
         }
         tbl.Controls.Add(txtPrev, 0, 4)
 
-        ' Button row — use a FlowLayoutPanel so Apply/Cancel sit side by side
+        ' Button row — right-aligned per Windows dialog convention
+        ' (OK/Copy left of Cancel/Close, both hugging the right edge).
+        ' FlowDirection.RightToLeft adds the first child at the right,
+        ' each subsequent child to its left; so Close first, Copy second
+        ' renders as "[    Copy] [Close]" flush right.
         Dim btnPanel As New FlowLayoutPanel() With {
             .Dock = DockStyle.Fill,
-            .FlowDirection = FlowDirection.LeftToRight,
+            .FlowDirection = FlowDirection.RightToLeft,
             .AutoSize = True,
-            .Margin = New Padding(0)
+            .Margin = New Padding(0),
+            .Padding = New Padding(0)
         }
         Dim btnW As Integer = CInt(Math.Round(88 * dpiScale))
         Dim btnH As Integer = CInt(Math.Round(30 * dpiScale))
@@ -766,16 +771,17 @@ Public Class SnippetCallForm
         Dim btnCopy As New Button() With {
             .Text = "Copy",
             .Size = New Drawing.Size(btnW, btnH),
-            .DialogResult = DialogResult.OK
+            .DialogResult = DialogResult.OK,
+            .Margin = New Padding(0, 0, 6, 0)
         }
         Dim btnClose As New Button() With {
             .Text = "Close",
             .Size = New Drawing.Size(btnW, btnH),
             .DialogResult = DialogResult.Cancel,
-            .Margin = New Padding(6, 0, 0, 0)
+            .Margin = New Padding(0)
         }
-        btnPanel.Controls.Add(btnCopy)
         btnPanel.Controls.Add(btnClose)
+        btnPanel.Controls.Add(btnCopy)
         tbl.Controls.Add(btnPanel, 0, 5)
 
         dlg.AcceptButton = btnCopy

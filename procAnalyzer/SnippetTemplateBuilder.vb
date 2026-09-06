@@ -23,9 +23,15 @@ Imports System.Text.RegularExpressions
 ' helpful comments and idiom selection, not for building packable bytes.
 ' TryBuildIdiom() handles types that need real construction code
 ' (UNICODE_STRING, OBJECT_ATTRIBUTES, IO_STATUS_BLOCK, LARGE_INTEGER,
-' SECURITY_ATTRIBUTES, HANDLE, raw string pointers). Extend it as you
-' hit new types — a wrong or missing entry only means slightly less
-' convenient starter code, never a mis-packed struct.
+' SECURITY_ATTRIBUTES, HANDLE, raw string pointers). It runs the incoming
+' TypeName through TryCanonicalize() to strip CONST/P/LP/PC/* wrappers
+' down to a base name, then dispatches through the _idioms Dictionary.
+' Adding a new idiom is ONE entry in BuildIdiomTable() — the helpers
+' Output / InputLocal / ConstAware cover the common shapes; drop to
+' a raw multi-line Sub lambda for the odd custom cases (HANDLE,
+' OBJECT_ATTRIBUTES, CONTEXT, SECURITY_DESCRIPTOR, raw string ptrs). A wrong or missing entry
+' only means slightly less convenient starter code, never a mis-packed
+' struct.
 ' TryGetKnownPointerInnerScalar covers the P<Scalar> output-param
 ' pattern (PULONG, PHANDLE, PLUID, etc.) without needing a type tree.
 ' Every generated Result struct is followed by SNIPPET_ASSERT_FITS(Result)
@@ -310,300 +316,400 @@ Public Module SnippetTemplateBuilder
         Return plan
     End Function
 
-    ' Returns True (and fully populates plan) when typeUpper matches a
-    ' well-known idiom worth real construction code instead of a bare
-    ' zero-initialised local. Extend this as you hit more of these.
+    ' ---- Idiom dispatch --------------------------------------------------
+    '
+    ' TryBuildIdiom normalizes the incoming type name (strips CONST /
+    ' trailing * / P|LP|PC pointer prefixes) and looks the canonical base
+    ' name up in _idioms.  One entry per canonical base name; adding a new
+    ' idiom is ONE Dictionary insertion in BuildIdiomTable().
+    '
+    ' Behavior split from the old two-Select design:
+    '
+    '   * Types the SDK/phnt headers wrap in typedef aliases (LPFILETIME,
+    '     PSYSTEMTIME, POBJECT_ATTRIBUTES, ...) canonicalize down to their
+    '     base names (FILETIME, SYSTEMTIME, OBJECT_ATTRIBUTES) via the
+    '     prefix strip, so one entry covers every alias variant of a type.
+    '   * Raw C syntax the PDB fallback path produces (`FILETIME*`,
+    '     `CONST OBJECT_ATTRIBUTES*`) reaches the same base names after
+    '     CONST / trailing-* strip, and the IsConst flag lets an entry
+    '     branch input-local vs output-field where it matters.
+    '   * String pointer aliases (PWSTR, LPCWSTR, PCSTR, ...) are folded
+    '     to canonical WCHAR / CHAR by a small explicit alias table inside
+    '     TryCanonicalize, since prefix stripping alone can't reduce them
+    '     to a single base name.
+
+    Private Class IdiomContext
+        Public Property Plan As ParamPlan
+        Public Property Param As SymbolResolver.ResolvedParameter
+        Public Property IsConst As Boolean
+    End Class
+
+    Private Delegate Sub IdiomAction(ctx As IdiomContext)
+
+    Private ReadOnly _idioms As Dictionary(Of String, IdiomAction) = BuildIdiomTable()
+
+    ' Idiom keys allowed to fire on a bare (non-pointer, non-const) source
+    ' form.  Every other entry is pointer-shaped — its code emits `&x` /
+    ' `&result->x` / assumes an addressable local — and firing it on a
+    ' by-value struct param would produce wrong C.
+    Private ReadOnly _scalarShapedIdioms As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {"HANDLE", "ACCESS_MASK"}
+
     Private Function TryBuildIdiom(p As SymbolResolver.ResolvedParameter, plan As ParamPlan) As Boolean
-        ' Guard against a Nothing TypeName — the PDB fallback path can hand
-        ' us a parameter with no resolved type string at all, and every
-        ' Select-Case below would NRE on .Trim().  Nothing → no idiom match;
-        ' PlanParameter's tree-based branches take over from here.
-        If String.IsNullOrWhiteSpace(p.TypeName) Then Return False
-        Dim typeUpper = p.TypeName.Trim().ToUpperInvariant()
+        Dim canonical = TryCanonicalize(p.TypeName)
+        If Not canonical.HasValue Then Return False
 
-        Select Case typeUpper
+        Dim key = canonical.Value.BaseName
+        ' Symmetric shape check: reject when the source form's pointer-ness
+        ' doesn't match the entry's shape category.
+        '   - bare `POINT`/`FILETIME` (by value) must not fire a pointer idiom
+        '   - `PHANDLE`/`LPHANDLE` (pointer output) must not fire the scalar
+        '     HANDLE idiom — PHANDLE falls through to the tree branch or to
+        '     TryGetKnownPointerInnerScalar, which produce the right
+        '     `&result->handle` output-field code.
+        Dim isScalarIdiom = _scalarShapedIdioms.Contains(key)
+        If canonical.Value.WasPointer = isScalarIdiom Then Return False
 
-            ' ── NT object path / attribute structs ───────────────────────────────────
-            Case "POBJECT_ATTRIBUTES", "PCOBJECT_ATTRIBUTES"
-                Dim pathVar = plan.Name & "Path"
-                plan.LocalDeclLines.Add($"UNICODE_STRING {pathVar};")
-                plan.LocalDeclLines.Add($"RtlInitUnicodeString(&{pathVar}, L""\\??\\C:\\TODO\\path""); /* TODO */")
-                plan.LocalDeclLines.Add($"OBJECT_ATTRIBUTES {plan.Name};")
-                plan.LocalDeclLines.Add($"InitializeObjectAttributes(&{plan.Name}, &{pathVar}, OBJ_CASE_INSENSITIVE, NULL, NULL);")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+        Dim action As IdiomAction = Nothing
+        If Not _idioms.TryGetValue(key, action) Then Return False
 
-            Case "PUNICODE_STRING", "PCUNICODE_STRING"
-                plan.LocalDeclLines.Add($"UNICODE_STRING {plan.Name};")
-                plan.LocalDeclLines.Add($"RtlInitUnicodeString(&{plan.Name}, L""TODO""); /* TODO */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+        action(New IdiomContext With {
+            .Plan = plan,
+            .Param = p,
+            .IsConst = canonical.Value.IsConst
+        })
+        Return True
+    End Function
 
-            Case "PLARGE_INTEGER"
-                plan.LocalDeclLines.Add($"LARGE_INTEGER {plan.Name};")
-                plan.LocalDeclLines.Add($"{plan.Name}.QuadPart = 0; /* TODO */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+    ' Reduces a raw or typedef'd type name to (BaseName, IsConst, WasPointer)
+    ' suitable for _idioms lookup.  WasPointer says whether the source form
+    ' expresses a pointer at all — set by any of `CONST X`, trailing `*`,
+    ' `P`/`LP`/`PC`/`LPC` prefix strip, or a string-alias hit.  Returns
+    ' Nothing when no canonicalization applies (bare scalars like "ULONG"
+    ' — those fall through to PlanParameter's tree-based branches).
+    Private Function TryCanonicalize(typeName As String) As (BaseName As String, IsConst As Boolean, WasPointer As Boolean)?
+        If String.IsNullOrWhiteSpace(typeName) Then Return Nothing
+        Dim upper = typeName.Trim().ToUpperInvariant()
+        Dim isConst = False
+        Dim wasPointer = False
 
-            ' ── NT I/O ───────────────────────────────────────────────────────────────
-            Case "PIO_STATUS_BLOCK"
-                plan.ResultFieldType = "IO_STATUS_BLOCK"
-                plan.ResultFieldComment = $"out: {p.Name} (Status, Information)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+        ' Leading CONST — raw C syntax like "CONST FILETIME*".  Only makes
+        ' sense on pointer forms; the trailing `*` handles the pointer bit.
+        If upper.StartsWith("CONST ") Then
+            isConst = True
+            upper = upper.Substring(6).Trim()
+        End If
 
-            ' ── Thread context — in-out; ContextFlags must be set before the call ───
-            Case "PCONTEXT", "LPCONTEXT"
-                plan.ResultFieldType = "CONTEXT"
-                plan.ResultFieldComment = $"out/in: {p.Name}"
-                plan.LocalDeclLines.Add($"result->{plan.Name}.ContextFlags = CONTEXT_ALL; /* TODO: narrow flags; fill registers before NtSetContextThread */")
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+        ' Trailing * — raw C pointer syntax.  Typedef aliases don't have
+        ' one; stripping is a no-op for them.
+        If upper.EndsWith("*") Then
+            wasPointer = True
+            upper = upper.TrimEnd("*"c, " "c).Trim()
+        End If
 
-            ' ── Win32 process creation ───────────────────────────────────────────────
-            Case "LPSTARTUPINFOW", "PSTARTUPINFOW"
-                plan.LocalDeclLines.Add($"STARTUPINFOW {plan.Name} = {{ sizeof(STARTUPINFOW) }}; /* TODO: fill in fields */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+        ' Exact match on the base name — hits for raw syntax reduced to
+        ' its struct name (FILETIME after "CONST FILETIME*" strip), and
+        ' for names that came in bare (HANDLE, WCHAR).  WasPointer stays
+        ' False for bare non-pointer forms — the caller filters those out.
+        If _idioms.ContainsKey(upper) Then Return (upper, isConst, wasPointer)
 
-            Case "LPSTARTUPINFOA", "PSTARTUPINFOA"
-                plan.LocalDeclLines.Add($"STARTUPINFOA {plan.Name} = {{ sizeof(STARTUPINFOA) }}; /* TODO: fill in fields */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
-
-            Case "LPPROCESS_INFORMATION", "PPROCESS_INFORMATION"
-                plan.ResultFieldType = "PROCESS_INFORMATION"
-                plan.ResultFieldComment = $"out: {p.Name} (hProcess, hThread, dwProcessId, dwThreadId)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
-
-            ' ── Win32 async I/O ──────────────────────────────────────────────────────
-            Case "LPOVERLAPPED", "POVERLAPPED"
-                plan.LocalDeclLines.Add($"OVERLAPPED {plan.Name} = {{0}}; /* pass NULL instead for synchronous I/O */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
-
-            ' ── Win32 time structs (always output) ──────────────────────────────────
-            Case "LPSYSTEMTIME", "PSYSTEMTIME"
-                plan.ResultFieldType = "SYSTEMTIME"
-                plan.ResultFieldComment = $"out: {p.Name}"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
-
-            Case "LPFILETIME", "PFILETIME"
-                plan.ResultFieldType = "FILETIME"
-                plan.ResultFieldComment = $"out: {p.Name}"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
-
-            ' ── Win32 system / memory info (always output) ──────────────────────────
-            Case "LPSYSTEM_INFO", "PSYSTEM_INFO"
-                plan.ResultFieldType = "SYSTEM_INFO"
-                plan.ResultFieldComment = $"out: {p.Name}"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
-
-            Case "LPMEMORY_BASIC_INFORMATION", "PMEMORY_BASIC_INFORMATION"
-                plan.ResultFieldType = "MEMORY_BASIC_INFORMATION"
-                plan.ResultFieldComment = $"out: {p.Name} (BaseAddress, RegionSize, State, Protect, Type)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
-
-            Case "LPWIN32_FIND_DATAW", "PWIN32_FIND_DATAW"
-                plan.ResultFieldType = "WIN32_FIND_DATAW"
-                plan.ResultFieldComment = $"out: {p.Name} (cFileName, nFileSizeLow/High, dwFileAttributes)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
-
-            Case "LPWIN32_FIND_DATAA", "PWIN32_FIND_DATAA"
-                plan.ResultFieldType = "WIN32_FIND_DATAA"
-                plan.ResultFieldComment = $"out: {p.Name} (cFileName, nFileSizeLow/High, dwFileAttributes)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
-
-            ' ── Security (complex; NULL is valid for most optional SD params) ────────
-            Case "PSECURITY_ATTRIBUTES", "LPSECURITY_ATTRIBUTES"
-                plan.LocalDeclLines.Add($"SECURITY_ATTRIBUTES {plan.Name} = {{ sizeof(SECURITY_ATTRIBUTES), NULL, FALSE }}; /* TODO */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
-
-            Case "PSECURITY_DESCRIPTOR", "LPSECURITY_DESCRIPTOR"
-                plan.LocalDeclLines.Add($"PSECURITY_DESCRIPTOR {plan.Name} = NULL; /* TODO: construct or pass NULL for default */")
-                plan.CallArgExpr = plan.Name
-                Return True
-
-            Case "PGENERIC_MAPPING"
-                ' Required non-optional input — NULL crashes. Fill all four fields.
-                plan.LocalDeclLines.Add($"GENERIC_MAPPING {plan.Name} = {{ FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_GENERIC_ALL }}; /* TODO: use the right _GENERIC_* constants for your object type */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
-
-            ' ── HANDLE scalar: guess self-referencing handle from param name ─────────
-            ' Tightened to an exact-name allowlist — the old "contains PROCESS"
-            ' rule fired for SourceProcessHandle / TargetProcessHandle (e.g.
-            ' NtDuplicateObject), where the caller almost never wants the
-            ' current process.  Unknown names get the TODO local so the
-            ' analyst is prompted to supply a real handle explicitly.
-            Case "HANDLE"
-                Dim nameUp = plan.Name.ToUpperInvariant()
-                Dim selfProcess = {"HPROCESS", "PROCESSHANDLE", "PROCESS"}
-                Dim selfThread = {"HTHREAD", "THREADHANDLE", "THREAD"}
-                If selfProcess.Contains(nameUp) Then
-                    plan.LocalDeclLines.Add($"HANDLE {plan.Name} = NtCurrentProcess();")
-                ElseIf selfThread.Contains(nameUp) Then
-                    plan.LocalDeclLines.Add($"HANDLE {plan.Name} = NtCurrentThread();")
-                Else
-                    plan.LocalDeclLines.Add($"HANDLE {plan.Name} = 0; /* TODO: supply a valid handle */")
-                End If
-                plan.CallArgExpr = plan.Name
-                Return True
-
-            ' ── Raw string pointers — inline literal, no local needed ────────────────
-            Case "PWSTR", "PWCHAR", "LPWSTR", "PCWSTR", "LPCWSTR", "WCHAR*", "CONST WCHAR*"
-                plan.CallArgExpr = "L""TODO"""
-                Return True
-
-            Case "PSTR", "PCHAR", "LPSTR", "PCSTR", "LPCSTR", "CHAR*", "CONST CHAR*"
-                plan.CallArgExpr = """TODO"""
-                Return True
-
-            Case Else
-                ' No typedef match — fall through to raw-pointer normalization below.
+        ' String-pointer aliases don't reduce to a single base name via
+        ' prefix strip alone (PWSTR/PWCHAR/LPWSTR all mean the same thing
+        ' but have different roots), so map them explicitly.  All string-
+        ' pointer aliases are inherently pointer forms.
+        Select Case upper
+            Case "PWSTR", "PWCHAR", "LPWSTR" : Return ("WCHAR", isConst, True)
+            Case "PCWSTR", "LPCWSTR", "PCWCHAR" : Return ("WCHAR", True, True)
+            Case "PSTR", "PCHAR", "LPSTR" : Return ("CHAR", isConst, True)
+            Case "PCSTR", "LPCSTR", "PCCHAR" : Return ("CHAR", True, True)
         End Select
 
-        ' Second pass: header-text resolver gives raw C syntax ("X*" / "CONST X*")
-        ' instead of Win32 typedef names (LPFILETIME, PSYSTEMTIME, etc.).
-        ' Strip CONST + trailing * to get the base struct name; use const-ness to
-        ' pick input (local zero-init) vs output (Result field) where it matters.
-        Dim isConst = typeUpper.StartsWith("CONST ")
-        Dim baseName = If(isConst, typeUpper.Substring(6), typeUpper).TrimEnd("*"c, " "c).Trim()
-
-        Select Case baseName
-            Case "FILETIME"
-                If isConst Then
-                    plan.LocalDeclLines.Add($"FILETIME {plan.Name} = {{0}}; /* TODO: fill in dwLowDateTime, dwHighDateTime */")
-                    plan.CallArgExpr = $"&{plan.Name}"
-                Else
-                    plan.ResultFieldType = "FILETIME"
-                    plan.ResultFieldComment = $"out: {p.Name}"
-                    plan.CallArgExpr = $"&result->{plan.Name}"
+        ' Strip a pointer prefix — longest first so "LPC"/"PC" (pointer to
+        ' const) win over "LP"/"P".  Only accept the strip if it lands on
+        ' a known base name; otherwise we'd wrongly canonicalize things
+        ' like POINT ("OINT") or PROCESS_INFORMATION ("ROCESS_INFORMATION").
+        Dim prefixes = {("LPC", True), ("PC", True), ("LP", False), ("P", False)}
+        For Each prefix In prefixes
+            If upper.Length > prefix.Item1.Length AndAlso upper.StartsWith(prefix.Item1) Then
+                Dim stripped = upper.Substring(prefix.Item1.Length)
+                If _idioms.ContainsKey(stripped) Then
+                    Return (stripped, isConst OrElse prefix.Item2, True)
                 End If
-                Return True
+            End If
+        Next
 
-            Case "SYSTEMTIME"
-                If isConst Then
-                    plan.LocalDeclLines.Add($"SYSTEMTIME {plan.Name} = {{0}}; /* TODO: fill in wYear, wMonth, wDay, etc. */")
-                    plan.CallArgExpr = $"&{plan.Name}"
-                Else
-                    plan.ResultFieldType = "SYSTEMTIME"
-                    plan.ResultFieldComment = $"out: {p.Name}"
-                    plan.CallArgExpr = $"&result->{plan.Name}"
-                End If
-                Return True
+        Return Nothing
+    End Function
 
-            Case "LARGE_INTEGER"
-                If isConst Then
-                    plan.LocalDeclLines.Add($"LARGE_INTEGER {plan.Name};")
-                    plan.LocalDeclLines.Add($"{plan.Name}.QuadPart = 0; /* TODO */")
-                    plan.CallArgExpr = $"&{plan.Name}"
-                Else
-                    plan.ResultFieldType = "LARGE_INTEGER"
-                    plan.ResultFieldComment = $"out: {p.Name}"
-                    plan.CallArgExpr = $"&result->{plan.Name}"
-                End If
-                Return True
+    ' ---- Helper builders for the common idiom shapes ---------------------
 
-            Case "OBJECT_ATTRIBUTES"
-                Dim pathVar = plan.Name & "Path"
-                plan.LocalDeclLines.Add($"UNICODE_STRING {pathVar};")
-                plan.LocalDeclLines.Add($"RtlInitUnicodeString(&{pathVar}, L""\\??\\C:\\TODO\\path""); /* TODO */")
-                plan.LocalDeclLines.Add($"OBJECT_ATTRIBUTES {plan.Name};")
-                plan.LocalDeclLines.Add($"InitializeObjectAttributes(&{plan.Name}, &{pathVar}, OBJ_CASE_INSENSITIVE, NULL, NULL);")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+    ' Output struct — call fills the field, we allocate nothing.
+    Private Function Output(baseType As String, Optional memberHint As String = Nothing) As IdiomAction
+        Return Sub(ctx)
+                   ctx.Plan.ResultFieldType = baseType
+                   ctx.Plan.ResultFieldComment = If(String.IsNullOrEmpty(memberHint),
+                                                    $"out: {ctx.Param.Name}",
+                                                    $"out: {ctx.Param.Name} ({memberHint})")
+                   ctx.Plan.CallArgExpr = $"&result->{ctx.Plan.Name}"
+               End Sub
+    End Function
 
-            Case "UNICODE_STRING"
-                plan.LocalDeclLines.Add($"UNICODE_STRING {plan.Name};")
-                plan.LocalDeclLines.Add($"RtlInitUnicodeString(&{plan.Name}, L""TODO""); /* TODO */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+    ' Input struct — caller allocates a local, brace-initializes it, passes
+    ' its address.  `initSuffix` is everything after the "=" (e.g. "{0}" or
+    ' "{ sizeof(STARTUPINFOW) }").  `comment`, if given, is emitted as a
+    ' /* … */ tail on the declaration line.
+    Private Function InputLocal(baseType As String, initSuffix As String, Optional comment As String = Nothing) As IdiomAction
+        Return Sub(ctx)
+                   Dim tail = If(String.IsNullOrEmpty(comment), "", $" /* {comment} */")
+                   ctx.Plan.LocalDeclLines.Add($"{baseType} {ctx.Plan.Name} = {initSuffix};{tail}")
+                   ctx.Plan.CallArgExpr = $"&{ctx.Plan.Name}"
+               End Sub
+    End Function
 
-            Case "IO_STATUS_BLOCK"
-                plan.ResultFieldType = "IO_STATUS_BLOCK"
-                plan.ResultFieldComment = $"out: {p.Name} (Status, Information)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+    ' Const-aware struct — `const X*` is an input local; bare `X*` is an
+    ' output Result field.  Used for the time/timestamp structs where both
+    ' shapes appear across the Win32 surface.
+    Private Function ConstAware(baseType As String, inputInit As String, Optional inputComment As String = Nothing) As IdiomAction
+        Dim inputImpl = InputLocal(baseType, inputInit, inputComment)
+        Dim outputImpl = Output(baseType)
+        Return Sub(ctx)
+                   If ctx.IsConst Then
+                       inputImpl(ctx)
+                   Else
+                       outputImpl(ctx)
+                   End If
+               End Sub
+    End Function
 
-            Case "CONTEXT"
-                plan.ResultFieldType = "CONTEXT"
-                plan.ResultFieldComment = $"out/in: {p.Name}"
-                plan.LocalDeclLines.Add($"result->{plan.Name}.ContextFlags = CONTEXT_ALL; /* TODO: narrow flags; fill registers before NtSetContextThread */")
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+    ' Input struct whose first (or only) required-before-call field is
+    ' `sizeof(struct)` — STARTUPINFOW, SECURITY_QUALITY_OF_SERVICE,
+    ' DEVMODEW, etc.  Emits `X x = { sizeof(X) };`.
+    Private Function InputCbSize(baseType As String, Optional comment As String = Nothing) As IdiomAction
+        Return InputLocal(baseType, $"{{ sizeof({baseType}) }}", comment)
+    End Function
 
-            Case "OVERLAPPED"
-                plan.LocalDeclLines.Add($"OVERLAPPED {plan.Name} = {{0}}; /* pass NULL instead for synchronous I/O */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+    ' In-out struct where the caller sets a size field (cbSize / dwSize /
+    ' length) before the call and the API fills the rest — WINDOWPLACEMENT,
+    ' MONITORINFO, PROCESSENTRY32W, MODULEENTRY32W, ...  Lives in Result so
+    ' the analyst inspects what came back.
+    Private Function InOutCbSize(baseType As String, sizeField As String) As IdiomAction
+        Return Sub(ctx)
+                   ctx.Plan.ResultFieldType = baseType
+                   ctx.Plan.ResultFieldComment = $"in/out: {ctx.Param.Name} — pre-call sets {sizeField}"
+                   ctx.Plan.LocalDeclLines.Add($"result->{ctx.Plan.Name}.{sizeField} = sizeof({baseType});")
+                   ctx.Plan.CallArgExpr = $"&result->{ctx.Plan.Name}"
+               End Sub
+    End Function
 
-            Case "SECURITY_ATTRIBUTES"
-                plan.LocalDeclLines.Add($"SECURITY_ATTRIBUTES {plan.Name} = {{ sizeof(SECURITY_ATTRIBUTES), NULL, FALSE }}; /* TODO */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+    ' ---- Table ------------------------------------------------------------
 
-            Case "SECURITY_DESCRIPTOR"
-                plan.LocalDeclLines.Add($"PSECURITY_DESCRIPTOR {plan.Name} = NULL; /* TODO: construct or pass NULL for default */")
-                plan.CallArgExpr = plan.Name
-                Return True
+    Private Function BuildIdiomTable() As Dictionary(Of String, IdiomAction)
+        Dim t As New Dictionary(Of String, IdiomAction)(StringComparer.OrdinalIgnoreCase)
 
-            Case "GENERIC_MAPPING"
-                plan.LocalDeclLines.Add($"GENERIC_MAPPING {plan.Name} = {{ FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_GENERIC_ALL }}; /* TODO: use the right _GENERIC_* constants for your object type */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+        ' Output-only structs — call fills the Result field.
+        t("IO_STATUS_BLOCK") = Output("IO_STATUS_BLOCK", "Status, Information")
+        t("PROCESS_INFORMATION") = Output("PROCESS_INFORMATION", "hProcess, hThread, dwProcessId, dwThreadId")
+        t("SYSTEM_INFO") = Output("SYSTEM_INFO")
+        t("MEMORY_BASIC_INFORMATION") = Output("MEMORY_BASIC_INFORMATION", "BaseAddress, RegionSize, State, Protect, Type")
+        t("WIN32_FIND_DATAW") = Output("WIN32_FIND_DATAW", "cFileName, nFileSizeLow/High, dwFileAttributes")
+        t("WIN32_FIND_DATAA") = Output("WIN32_FIND_DATAA", "cFileName, nFileSizeLow/High, dwFileAttributes")
 
-            Case "PROCESS_INFORMATION"
-                plan.ResultFieldType = "PROCESS_INFORMATION"
-                plan.ResultFieldComment = $"out: {p.Name} (hProcess, hThread, dwProcessId, dwThreadId)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+        ' Input-only structs — caller fills, passes address.
+        t("OVERLAPPED") = InputLocal("OVERLAPPED", "{0}", "pass NULL instead for synchronous I/O")
+        t("SECURITY_ATTRIBUTES") = InputLocal("SECURITY_ATTRIBUTES", "{ sizeof(SECURITY_ATTRIBUTES), NULL, FALSE }", "TODO")
+        t("STARTUPINFOW") = InputCbSize("STARTUPINFOW", "TODO: fill in fields")
+        t("STARTUPINFOA") = InputCbSize("STARTUPINFOA", "TODO: fill in fields")
+        t("SECURITY_QUALITY_OF_SERVICE") = InputCbSize("SECURITY_QUALITY_OF_SERVICE",
+            "TODO: set ImpersonationLevel (SecurityAnonymous..SecurityDelegation)")
+        ' GENERIC_MAPPING is a required non-optional input — NULL crashes.
+        t("GENERIC_MAPPING") = InputLocal("GENERIC_MAPPING",
+            "{ FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_GENERIC_ALL }",
+            "TODO: use the right _GENERIC_* constants for your object type")
+        ' CLIENT_ID — {UniqueProcess, UniqueThread}, used by NtOpenProcess /
+        ' NtOpenThread when passed alongside an OBJECT_ATTRIBUTES.
+        t("CLIENT_ID") = InputLocal("CLIENT_ID", "{ 0, 0 }",
+            "TODO: fill in UniqueProcess (HANDLE) and/or UniqueThread (HANDLE)")
 
-            Case "STARTUPINFOW"
-                plan.LocalDeclLines.Add($"STARTUPINFOW {plan.Name} = {{ sizeof(STARTUPINFOW) }}; /* TODO: fill in fields */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+        ' In-out cbSize / dwSize / length — caller stamps the size, API fills.
+        t("WINDOWPLACEMENT") = InOutCbSize("WINDOWPLACEMENT", "length")
+        t("MONITORINFO") = InOutCbSize("MONITORINFO", "cbSize")
+        t("MONITORINFOEXW") = InOutCbSize("MONITORINFOEXW", "cbSize")
+        t("MONITORINFOEXA") = InOutCbSize("MONITORINFOEXA", "cbSize")
+        t("SCROLLINFO") = InOutCbSize("SCROLLINFO", "cbSize")
+        t("DEVMODEW") = InOutCbSize("DEVMODEW", "dmSize")
+        t("DEVMODEA") = InOutCbSize("DEVMODEA", "dmSize")
+        t("PROCESSENTRY32W") = InOutCbSize("PROCESSENTRY32W", "dwSize")
+        t("PROCESSENTRY32") = InOutCbSize("PROCESSENTRY32", "dwSize")
+        t("MODULEENTRY32W") = InOutCbSize("MODULEENTRY32W", "dwSize")
+        t("MODULEENTRY32") = InOutCbSize("MODULEENTRY32", "dwSize")
+        t("THREADENTRY32") = InOutCbSize("THREADENTRY32", "dwSize")
+        t("HEAPENTRY32") = InOutCbSize("HEAPENTRY32", "dwSize")
+        t("HEAPLIST32") = InOutCbSize("HEAPLIST32", "dwSize")
 
-            Case "STARTUPINFOA"
-                plan.LocalDeclLines.Add($"STARTUPINFOA {plan.Name} = {{ sizeof(STARTUPINFOA) }}; /* TODO: fill in fields */")
-                plan.CallArgExpr = $"&{plan.Name}"
-                Return True
+        ' NT query-information outputs — every field is filled by the API.
+        ' Analyst inspects the Result struct after the call returns.
+        t("PROCESS_BASIC_INFORMATION") = Output("PROCESS_BASIC_INFORMATION",
+            "ExitStatus, PebBaseAddress, AffinityMask, BasePriority, UniqueProcessId, InheritedFromUniqueProcessId")
+        t("THREAD_BASIC_INFORMATION") = Output("THREAD_BASIC_INFORMATION",
+            "ExitStatus, TebBaseAddress, ClientId, AffinityMask, Priority, BasePriority")
+        t("SYSTEM_BASIC_INFORMATION") = Output("SYSTEM_BASIC_INFORMATION",
+            "NumberOfProcessors, PageSize, NumberOfPhysicalPages, MinimumUserModeAddress, MaximumUserModeAddress")
 
-            Case "SYSTEM_INFO"
-                plan.ResultFieldType = "SYSTEM_INFO"
-                plan.ResultFieldComment = $"out: {p.Name}"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+        t("FILE_BASIC_INFORMATION") = Output("FILE_BASIC_INFORMATION",
+            "CreationTime, LastAccessTime, LastWriteTime, ChangeTime, FileAttributes")
+        t("FILE_STANDARD_INFORMATION") = Output("FILE_STANDARD_INFORMATION",
+            "AllocationSize, EndOfFile, NumberOfLinks, DeletePending, Directory")
+        t("FILE_INTERNAL_INFORMATION") = Output("FILE_INTERNAL_INFORMATION", "IndexNumber")
+        t("FILE_POSITION_INFORMATION") = Output("FILE_POSITION_INFORMATION", "CurrentByteOffset")
+        t("FILE_NETWORK_OPEN_INFORMATION") = Output("FILE_NETWORK_OPEN_INFORMATION",
+            "CreationTime, LastAccessTime, LastWriteTime, ChangeTime, AllocationSize, EndOfFile, FileAttributes")
+        t("FILE_ATTRIBUTE_TAG_INFORMATION") = Output("FILE_ATTRIBUTE_TAG_INFORMATION", "FileAttributes, ReparseTag")
 
-            Case "MEMORY_BASIC_INFORMATION"
-                plan.ResultFieldType = "MEMORY_BASIC_INFORMATION"
-                plan.ResultFieldComment = $"out: {p.Name} (BaseAddress, RegionSize, State, Protect, Type)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+        t("KEY_BASIC_INFORMATION") = Output("KEY_BASIC_INFORMATION",
+            "LastWriteTime, TitleIndex, NameLength, Name")
+        t("KEY_FULL_INFORMATION") = Output("KEY_FULL_INFORMATION",
+            "LastWriteTime, TitleIndex, ClassOffset, ClassLength, SubKeys, MaxNameLen, MaxClassLen, Values, MaxValueNameLen, MaxValueDataLen")
+        t("KEY_NODE_INFORMATION") = Output("KEY_NODE_INFORMATION",
+            "LastWriteTime, TitleIndex, ClassOffset, ClassLength, NameLength, Name")
+        t("KEY_VALUE_BASIC_INFORMATION") = Output("KEY_VALUE_BASIC_INFORMATION",
+            "TitleIndex, Type, NameLength, Name")
+        t("KEY_VALUE_PARTIAL_INFORMATION") = Output("KEY_VALUE_PARTIAL_INFORMATION",
+            "TitleIndex, Type, DataLength, Data")
+        t("KEY_VALUE_FULL_INFORMATION") = Output("KEY_VALUE_FULL_INFORMATION",
+            "TitleIndex, Type, DataOffset, DataLength, NameLength, Name")
 
-            Case "WIN32_FIND_DATAW"
-                plan.ResultFieldType = "WIN32_FIND_DATAW"
-                plan.ResultFieldComment = $"out: {p.Name} (cFileName, nFileSizeLow/High, dwFileAttributes)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+        t("OBJECT_BASIC_INFORMATION") = Output("OBJECT_BASIC_INFORMATION",
+            "Attributes, GrantedAccess, HandleCount, PointerCount")
+        t("OBJECT_TYPE_INFORMATION") = Output("OBJECT_TYPE_INFORMATION",
+            "TypeName, TotalNumberOfObjects, TotalNumberOfHandles, ValidAccessMask")
+        t("OBJECT_NAME_INFORMATION") = Output("OBJECT_NAME_INFORMATION", "Name")
 
-            Case "WIN32_FIND_DATAA"
-                plan.ResultFieldType = "WIN32_FIND_DATAA"
-                plan.ResultFieldComment = $"out: {p.Name} (cFileName, nFileSizeLow/High, dwFileAttributes)"
-                plan.CallArgExpr = $"&result->{plan.Name}"
-                Return True
+        t("SECTION_BASIC_INFORMATION") = Output("SECTION_BASIC_INFORMATION",
+            "BaseAddress, AllocationAttributes, MaximumSize")
+        t("SECTION_IMAGE_INFORMATION") = Output("SECTION_IMAGE_INFORMATION",
+            "TransferAddress, ZeroBits, MaximumStackSize, CommittedStackSize, SubSystemType, ImageCharacteristics, DllCharacteristics, Machine")
 
-            Case Else
-                Return False
-        End Select
+        ' Win32 general-purpose outputs.
+        t("MSG") = Output("MSG", "hwnd, message, wParam, lParam, time, pt")
+        t("BY_HANDLE_FILE_INFORMATION") = Output("BY_HANDLE_FILE_INFORMATION",
+            "dwFileAttributes, ftCreationTime, ftLastAccessTime, ftLastWriteTime, nFileSizeLow/High, nNumberOfLinks, nFileIndexLow/High")
+        t("WIN32_FILE_ATTRIBUTE_DATA") = Output("WIN32_FILE_ATTRIBUTE_DATA",
+            "dwFileAttributes, ftCreationTime, ftLastAccessTime, ftLastWriteTime, nFileSizeLow/High")
+        t("CONSOLE_SCREEN_BUFFER_INFO") = Output("CONSOLE_SCREEN_BUFFER_INFO",
+            "dwSize, dwCursorPosition, wAttributes, srWindow, dwMaximumWindowSize")
+        t("CONSOLE_CURSOR_INFO") = Output("CONSOLE_CURSOR_INFO", "dwSize, bVisible")
+        t("INPUT_RECORD") = Output("INPUT_RECORD", "EventType, Event (KEY_EVENT/MOUSE_EVENT/...)")
+
+        ' Advapi32 token outputs — GetTokenInformation with the matching class.
+        ' Variable-length ones (TOKEN_USER, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL)
+        ' still work: SNIPPET_ASSERT_FITS(Result) fails the build if the
+        ' concrete Result outgrows SNIPPET_OUTBUF_SIZE, prompting the
+        ' analyst to size the buffer explicitly.
+        t("TOKEN_USER") = Output("TOKEN_USER", "User.Sid, User.Attributes")
+        t("TOKEN_GROUPS") = Output("TOKEN_GROUPS", "GroupCount, Groups[]")
+        t("TOKEN_STATISTICS") = Output("TOKEN_STATISTICS",
+            "TokenId, AuthenticationId, ExpirationTime, TokenType, ImpersonationLevel, DynamicCharged, DynamicAvailable, GroupCount, PrivilegeCount, ModifiedId")
+        t("TOKEN_ELEVATION") = Output("TOKEN_ELEVATION", "TokenIsElevated")
+        t("TOKEN_MANDATORY_LABEL") = Output("TOKEN_MANDATORY_LABEL", "Label.Sid, Label.Attributes")
+        t("TOKEN_SOURCE") = Output("TOKEN_SOURCE", "SourceName, SourceIdentifier")
+        t("TOKEN_OWNER") = Output("TOKEN_OWNER", "Owner (PSID)")
+        t("TOKEN_PRIMARY_GROUP") = Output("TOKEN_PRIMARY_GROUP", "PrimaryGroup (PSID)")
+
+        ' NT string structs — same shape as UNICODE_STRING but for ANSI/OEM.
+        Dim ansiStringInit As IdiomAction =
+            Sub(ctx)
+                ctx.Plan.LocalDeclLines.Add($"ANSI_STRING {ctx.Plan.Name};")
+                ctx.Plan.LocalDeclLines.Add($"RtlInitAnsiString(&{ctx.Plan.Name}, ""TODO""); /* TODO */")
+                ctx.Plan.CallArgExpr = $"&{ctx.Plan.Name}"
+            End Sub
+        t("ANSI_STRING") = ansiStringInit
+        t("STRING") = ansiStringInit   ' STRING is a typedef of ANSI_STRING in NT
+        t("OEM_STRING") = ansiStringInit
+
+        ' Const-aware: const pointer → input local, bare pointer → output field.
+        t("FILETIME") = ConstAware("FILETIME", "{0}", "TODO: fill in dwLowDateTime, dwHighDateTime")
+        t("SYSTEMTIME") = ConstAware("SYSTEMTIME", "{0}", "TODO: fill in wYear, wMonth, wDay, etc.")
+
+        ' LARGE_INTEGER defaults to input regardless of constness — most
+        ' ntdll uses (NtWaitFor*, NtDelayExecution, file offsets, timeouts)
+        ' are input.  Rare out-LARGE_INTEGER callers (NtQueryPerformanceCounter,
+        ' GetFileSizeEx) edit the generated snippet by hand.
+        t("LARGE_INTEGER") = Sub(ctx)
+                                 ctx.Plan.LocalDeclLines.Add($"LARGE_INTEGER {ctx.Plan.Name};")
+                                 ctx.Plan.LocalDeclLines.Add($"{ctx.Plan.Name}.QuadPart = 0; /* TODO */")
+                                 ctx.Plan.CallArgExpr = $"&{ctx.Plan.Name}"
+                             End Sub
+
+        ' Constructed structs — real multi-line setup, not a brace init.
+        t("OBJECT_ATTRIBUTES") = Sub(ctx)
+                                     Dim pathVar = ctx.Plan.Name & "Path"
+                                     ctx.Plan.LocalDeclLines.Add($"UNICODE_STRING {pathVar};")
+                                     ctx.Plan.LocalDeclLines.Add($"RtlInitUnicodeString(&{pathVar}, L""\\??\\C:\\TODO\\path""); /* TODO */")
+                                     ctx.Plan.LocalDeclLines.Add($"OBJECT_ATTRIBUTES {ctx.Plan.Name};")
+                                     ctx.Plan.LocalDeclLines.Add($"InitializeObjectAttributes(&{ctx.Plan.Name}, &{pathVar}, OBJ_CASE_INSENSITIVE, NULL, NULL);")
+                                     ctx.Plan.CallArgExpr = $"&{ctx.Plan.Name}"
+                                 End Sub
+
+        t("UNICODE_STRING") = Sub(ctx)
+                                  ctx.Plan.LocalDeclLines.Add($"UNICODE_STRING {ctx.Plan.Name};")
+                                  ctx.Plan.LocalDeclLines.Add($"RtlInitUnicodeString(&{ctx.Plan.Name}, L""TODO""); /* TODO */")
+                                  ctx.Plan.CallArgExpr = $"&{ctx.Plan.Name}"
+                              End Sub
+
+        ' CONTEXT is in-out; lives in Result so the analyst can inspect
+        ' returned registers, plus a pre-call ContextFlags initialization.
+        t("CONTEXT") = Sub(ctx)
+                           ctx.Plan.ResultFieldType = "CONTEXT"
+                           ctx.Plan.ResultFieldComment = $"out/in: {ctx.Param.Name}"
+                           ctx.Plan.LocalDeclLines.Add($"result->{ctx.Plan.Name}.ContextFlags = CONTEXT_ALL; /* TODO: narrow flags; fill registers before NtSetContextThread */")
+                           ctx.Plan.CallArgExpr = $"&result->{ctx.Plan.Name}"
+                       End Sub
+
+        ' SECURITY_DESCRIPTOR — the parameter is already a pointer type
+        ' (opaque handle-shaped), so no & of a local: declare PSD, pass
+        ' the pointer variable directly.
+        t("SECURITY_DESCRIPTOR") = Sub(ctx)
+                                       ctx.Plan.LocalDeclLines.Add($"PSECURITY_DESCRIPTOR {ctx.Plan.Name} = NULL; /* TODO: construct or pass NULL for default */")
+                                       ctx.Plan.CallArgExpr = ctx.Plan.Name
+                                   End Sub
+
+        ' HANDLE scalar — exact-name allowlist to guess self-referencing
+        ' handles.  Any other name gets a TODO so the analyst supplies a
+        ' real handle explicitly (avoids the old false positive that
+        ' matched SourceProcessHandle / TargetProcessHandle to the
+        ' current process).
+        Dim selfProcess = New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {"HPROCESS", "PROCESSHANDLE", "PROCESS"}
+        Dim selfThread = New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {"HTHREAD", "THREADHANDLE", "THREAD"}
+        t("HANDLE") = Sub(ctx)
+                          Dim nameUp = ctx.Plan.Name.ToUpperInvariant()
+                          If selfProcess.Contains(nameUp) Then
+                              ctx.Plan.LocalDeclLines.Add($"HANDLE {ctx.Plan.Name} = NtCurrentProcess();")
+                          ElseIf selfThread.Contains(nameUp) Then
+                              ctx.Plan.LocalDeclLines.Add($"HANDLE {ctx.Plan.Name} = NtCurrentThread();")
+                          Else
+                              ctx.Plan.LocalDeclLines.Add($"HANDLE {ctx.Plan.Name} = 0; /* TODO: supply a valid handle */")
+                          End If
+                          ctx.Plan.CallArgExpr = ctx.Plan.Name
+                      End Sub
+
+        ' ACCESS_MASK scalar input — 0 is technically valid but fails almost
+        ' every NT open (STATUS_ACCESS_DENIED / STATUS_INVALID_PARAMETER),
+        ' so the TODO nudges the analyst toward the Flag Ref. dialog to
+        ' compose a real mask (SECTION_ALL_ACCESS, PROCESS_QUERY_INFORMATION
+        ' | READ_CONTROL, etc.).
+        t("ACCESS_MASK") = Sub(ctx)
+                               ctx.Plan.LocalDeclLines.Add($"ACCESS_MASK {ctx.Plan.Name} = 0; /* TODO: compose via Flag Ref. — 0 fails almost every NT open */")
+                               ctx.Plan.CallArgExpr = ctx.Plan.Name
+                           End Sub
+
+        ' Raw string pointers — inline literal at the call site, no local.
+        ' Canonicalized to WCHAR / CHAR by the string-alias table in
+        ' TryCanonicalize (covers PWSTR/LPWSTR/PCWSTR/... and the ASCII
+        ' equivalents).  Bare WCHAR* / CONST WCHAR* also land here after
+        ' the CONST + * strip.
+        t("WCHAR") = Sub(ctx) ctx.Plan.CallArgExpr = "L""TODO"""
+        t("CHAR") = Sub(ctx) ctx.Plan.CallArgExpr = """TODO"""
+
+        Return t
     End Function
 
     ' Maps well-known P*/LP* type names to their inner type so no-tree pointer
