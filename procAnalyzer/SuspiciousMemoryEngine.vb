@@ -251,9 +251,9 @@ Public Module SuspiciousMemoryEngine
     ' are all "high-confidence" — the byte sequences are specific
     ' enough that a false positive would be exceptional.  Tightest
     ' match wins; a hit here short-circuits the generic shellcode
-    ' table below.
+    ' table below.  Order: most-specific first, generic GetPC last.
     Private Function ClassifyLoaderPrologue(b As Byte()) As String
-        If b Is Nothing OrElse b.Length < 8 Then Return Nothing
+        If b Is Nothing OrElse b.Length < 6 Then Return Nothing
 
         ' sRDI x64: E8 00 00 00 00 5B 48 81 EB ii ii ii ii
         If b.Length >= 13 AndAlso
@@ -262,13 +262,22 @@ Public Module SuspiciousMemoryEngine
             Return "sRDI x64 bootstrap (call+pop rbx / sub rbx,imm32)"
         End If
 
+        ' CS EnterKernel-style / BokuLoader UDRL: E8 00 00 00 00 5B 48 83 EB 05
+        ' Sibling of sRDI but with an 8-bit displacement (sub rbx,imm8)
+        ' instead of imm32.  Common in Cobalt Strike UDRLs.
+        If b.Length >= 10 AndAlso
+           b(0) = &HE8 AndAlso b(1) = 0 AndAlso b(2) = 0 AndAlso b(3) = 0 AndAlso b(4) = 0 AndAlso
+           b(5) = &H5B AndAlso b(6) = &H48 AndAlso b(7) = &H83 AndAlso b(8) = &HEB Then
+            Return "CS/BokuLoader UDRL bootstrap (call+pop rbx / sub rbx,imm8)"
+        End If
+
         ' Cobalt-Strike-shape stager: FC 48 83 E4 F0 E8
         If b(0) = &HFC AndAlso b.Length >= 6 AndAlso
            b(1) = &H48 AndAlso b(2) = &H83 AndAlso b(3) = &HE4 AndAlso b(4) = &HF0 AndAlso b(5) = &HE8 Then
             Return "Cobalt-Strike-shape stager (cld ; and rsp,-16 ; call)"
         End If
 
-        ' Metasploit x86 stager: FC E8 82 00 00 00 60
+        ' Metasploit x86 stager: FC E8 xx xx 00 00 60
         If b(0) = &HFC AndAlso b.Length >= 7 AndAlso b(1) = &HE8 AndAlso b(6) = &H60 Then
             Return "Metasploit x86 stager (cld ; call ; pushad)"
         End If
@@ -280,8 +289,76 @@ Public Module SuspiciousMemoryEngine
             Return "Fewer-style ReflectiveLoader (push rbx ; call+pop rbx)"
         End If
 
+        ' Donut v1 PIC wrapper: E8 ?? ?? 00 00 5A EB 04 E9
+        ' call+pop rdx ; jmp +4 ; jmp rel32.  Displacement bytes vary
+        ' per build; the 5A EB 04 E9 tail is the tell.
+        If b.Length >= 9 AndAlso
+           b(0) = &HE8 AndAlso b(3) = 0 AndAlso b(4) = 0 AndAlso
+           b(5) = &H5A AndAlso b(6) = &HEB AndAlso b(7) = &H4 AndAlso b(8) = &HE9 Then
+            Return "Donut v1 PIC wrapper (call+pop rdx ; jmp+4 ; jmp rel32)"
+        End If
+
+        ' Hell's Gate / Halo's Gate / SysWhispers WoW64-aware syscall
+        ' dispatcher:
+        '   4C 8B D1 B8 ss ss 00 00     mov r10, rcx ; mov eax, ssn
+        '   F6 04 25 08 03 FE 7F 01     test byte [KUSER_SHARED_DATA+0x308], 1
+        '   75 03                        jnz +3
+        '   0F 05                        syscall
+        '   C3                           ret
+        ' Bytes 4-5 are the SSN low word (variable).  A superset of the
+        ' generic "syscall wrapper" in ClassifyShellcode below and worth
+        ' its own named label.
+        If b.Length >= 21 AndAlso
+           b(0) = &H4C AndAlso b(1) = &H8B AndAlso b(2) = &HD1 AndAlso b(3) = &HB8 AndAlso
+           b(6) = 0 AndAlso b(7) = 0 AndAlso
+           b(8) = &HF6 AndAlso b(9) = &H4 AndAlso b(10) = &H25 AndAlso
+           b(11) = &H8 AndAlso b(12) = &H3 AndAlso b(13) = &HFE AndAlso b(14) = &H7F AndAlso
+           b(15) = &H1 AndAlso b(16) = &H75 AndAlso b(17) = &H3 AndAlso
+           b(18) = &HF AndAlso b(19) = &H5 AndAlso b(20) = &HC3 Then
+            Return "Hell's-Gate-shape direct-syscall dispatcher (WoW64-aware)"
+        End If
+
+        ' MSF/CS block_api PEB walker — x86: 60 89 E5 31 D2 64 8B 52 30
+        ' pushad ; mov ebp,esp ; xor edx,edx ; mov edx, fs:[edx+0x30]
+        ' Stephen Fewer's API-hashing prologue, present in essentially
+        ' every MSF/CS x86 payload past the initial FC-prefix stub.
+        ' Fires on migrated or second-stage shellcode that entered
+        ' without the cld/call preamble.
+        If b.Length >= 9 AndAlso
+           b(0) = &H60 AndAlso b(1) = &H89 AndAlso b(2) = &HE5 AndAlso
+           b(3) = &H31 AndAlso b(4) = &HD2 AndAlso
+           b(5) = &H64 AndAlso b(6) = &H8B AndAlso b(7) = &H52 AndAlso b(8) = &H30 Then
+            Return "MSF/CS block_api PEB walker (x86)"
+        End If
+
+        ' Reflective-loader PEB→Ldr walk — x64:
+        '   48 8B 52 60   mov rdx, [rdx+0x60]   (Peb->Ldr)
+        '   48 8B 52 18   mov rdx, [rdx+0x18]   (Ldr->InLoadOrderModuleList)
+        '   48 8B 52 20   mov rdx, [rdx+0x20]   (Flink)
+        ' Idiomatic three-hop dereference that resolves LoadLibrary /
+        ' GetProcAddress by hash — sRDI, Fewer, MSF, CS, Havoc, Donut
+        ' all emit these exact 12 bytes.  Very specific in unbacked
+        ' exec memory.
+        If b.Length >= 12 AndAlso
+           b(0) = &H48 AndAlso b(1) = &H8B AndAlso b(2) = &H52 AndAlso b(3) = &H60 AndAlso
+           b(4) = &H48 AndAlso b(5) = &H8B AndAlso b(6) = &H52 AndAlso b(7) = &H18 AndAlso
+           b(8) = &H48 AndAlso b(9) = &H8B AndAlso b(10) = &H52 AndAlso b(11) = &H20 Then
+            Return "reflective-loader PEB→Ldr walk (x64)"
+        End If
+
+        ' Reflective-loader PEB→Ldr walk — x86:
+        '   8B 52 0C   mov edx, [edx+0x0C]  (Peb->Ldr)
+        '   8B 52 14   mov edx, [edx+0x14]  (InMemoryOrderModuleList)
+        ' Same idea, 32-bit register form.
+        If b.Length >= 6 AndAlso
+           b(0) = &H8B AndAlso b(1) = &H52 AndAlso b(2) = &HC AndAlso
+           b(3) = &H8B AndAlso b(4) = &H52 AndAlso b(5) = &H14 Then
+            Return "reflective-loader PEB→Ldr walk (x86)"
+        End If
+
         ' Generic GetPC: E8 00 00 00 00 5X
-        If b(0) = &HE8 AndAlso b(1) = 0 AndAlso b(2) = 0 AndAlso b(3) = 0 AndAlso b(4) = 0 AndAlso
+        If b.Length >= 6 AndAlso
+           b(0) = &HE8 AndAlso b(1) = 0 AndAlso b(2) = 0 AndAlso b(3) = 0 AndAlso b(4) = 0 AndAlso
            (b(5) And &HF8) = &H58 Then
             Return "generic GetPC (call $+5 ; pop reg)"
         End If
