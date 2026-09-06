@@ -441,10 +441,10 @@ Public Class ApiHashResolverForm
             paths.Add(_initialModulePath)
         ElseIf scope.StartsWith("Loaded modules") AndAlso _initialPid > 0 Then
             Try
-                For Each m In HandleEnumerator.EnumerateModules(_initialPid)
-                    If Not String.IsNullOrWhiteSpace(m.FileName) AndAlso File.Exists(m.FileName) Then
-                        If Not paths.Contains(m.FileName, StringComparer.OrdinalIgnoreCase) Then
-                            paths.Add(m.FileName)
+                For Each m In ProcessModuleSnapshot.Enumerate(_initialPid)
+                    If Not String.IsNullOrWhiteSpace(m.FullPath) AndAlso File.Exists(m.FullPath) Then
+                        If Not paths.Contains(m.FullPath, StringComparer.OrdinalIgnoreCase) Then
+                            paths.Add(m.FullPath)
                         End If
                     End If
                 Next

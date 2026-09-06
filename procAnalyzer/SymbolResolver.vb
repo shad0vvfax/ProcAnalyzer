@@ -2916,27 +2916,20 @@ Public Module SymbolResolver
     ' frame just shows blank symbol / module info.
     Public Function OpenSymbolSessionAndRegisterAll(hProcess As IntPtr, pid As Integer,
                                                      Optional debugAction As Action(Of String) = Nothing,
-                                                     Optional preEnumeratedModules As List(Of HandleEnumerator.ModuleInfo) = Nothing) As IntPtr
+                                                     Optional preEnumeratedModules As List(Of ProcessModuleSnapshot.ModuleRecord) = Nothing) As IntPtr
         Dim hSym As IntPtr = OpenSymbolSession(hProcess, debugAction)
         If hSym = IntPtr.Zero Then Return IntPtr.Zero
 
         ' Callers that already have a module snapshot (SehChainViewer needs one
         ' anyway to attribute frames to on-disk PE paths) can pass it in and
         ' skip a duplicate Toolhelp32 + full-address-space VirtualQueryEx sweep.
-        Dim mods = If(preEnumeratedModules, HandleEnumerator.EnumerateModules(pid, debugAction))
+        Dim mods = If(preEnumeratedModules, ProcessModuleSnapshot.Enumerate(pid, IntPtr.Zero, True, debugAction))
         Dim registered As Integer = 0
         For Each mi In mods
-            If String.IsNullOrEmpty(mi.FileName) OrElse Not IO.File.Exists(mi.FileName) Then Continue For
-
-            Dim baseUL As ULong = 0UL
-            Dim baseStr As String = If(mi.BaseAddress, "")
-            If baseStr.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then
-                baseStr = baseStr.Substring(2)
-            End If
-            If Not ULong.TryParse(baseStr, Globalization.NumberStyles.HexNumber,
-                                   Globalization.CultureInfo.InvariantCulture, baseUL) Then Continue For
-
-            If LoadModule(hSym, mi.FileName, baseUL, mi.Size, debugAction) Then registered += 1
+            If String.IsNullOrEmpty(mi.FullPath) OrElse Not IO.File.Exists(mi.FullPath) Then Continue For
+            Dim baseUL As ULong = CULng(mi.BaseAddress.ToInt64())
+            If baseUL = 0UL Then Continue For
+            If LoadModule(hSym, mi.FullPath, baseUL, mi.Size, debugAction) Then registered += 1
         Next
         AppUtils.DebugLog("SymSession", $"RegisterAll:registered {registered}/{mods.Count} module(s) for PID {pid}", debugAction)
         Return hSym

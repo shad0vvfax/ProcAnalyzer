@@ -173,7 +173,19 @@ Public Module RpcProcessWalker
         Public Property IsTargetX64 As Boolean
         Public Property AttachError As String            ' populated on OpenProcess / discovery failure
         Public Property Globals As New List(Of ResolvedGlobal)()
+
+        ' Full module inventory of the target, captured once at attach.
+        ' Used by the object decoder to classify callback / DLL-base
+        ' pointers as "modname+0xoffset" instead of raw VAs.
+        Public Property LoadedModules As List(Of ProcessModuleSnapshot.ModuleRecord)
     End Class
+
+    ' Shared cache — the module list of the target currently being walked.
+    ' Set by AttachAndProbe before it hands the attachment back; consulted
+    ' by ClassifyPointerAsModuleOffset() during typed decoding.  A per-walk
+    ' field is acceptable because each walk runs single-threaded end-to-end.
+    Private _currentTargetModules As List(Of ProcessModuleSnapshot.ModuleRecord) = Nothing
+    Private _currentTargetWow64 As Boolean = False
 
     ' ─────────────────────────────────────────────────────────────────────
     ' P/Invoke
@@ -265,15 +277,25 @@ Public Module RpcProcessWalker
                 AppUtils.DebugLog("RpcWalker", $"IsWow64Process2 failed for PID {pid}: {Marshal.GetLastWin32Error()}", debugAction)
             End If
 
+            ' WOW64 support is scoped: attach, symbol resolution, hex peeks,
+            ' and generic container walks all work — the target's rpcrt4
+            ' lives at %WINDIR%\SysWOW64\rpcrt4.dll and its symbol names
+            ' match the 64-bit build.  The typed decoders however use
+            ' offsets researched against 64-bit rpcrt4 (0x30/0x38/0x48/…)
+            ' which are different on x86; running them would produce
+            ' garbage.  We let the walk proceed but flag decoders off.
             If att.IsWow64 Then
-                att.AttachError = $"Target is a WOW64 (32-bit) process — phase 2a supports x64 targets only.  Skipping."
-                Return att
+                LogIfSet(debugAction, $"Target is WOW64 (x86-on-x64) — attaching with 32-bit rpcrt4, but typed decoders are disabled (their offsets are x64-specific).")
             End If
 
             ' Find rpcrt4 in the target's module list.  ProcessModuleSnapshot
             ' already handles the Toolhelp → psapi fallback for packaged and
-            ' AppContainer targets, so we don't have to.
+            ' AppContainer targets, so we don't have to.  Keep the full
+            ' module list around too — the decoders use it to classify
+            ' callback pointers as "modname+0xoffset".
             Dim modules = ProcessModuleSnapshot.Enumerate(pid, hProc)
+            att.LoadedModules = modules
+            _currentTargetModules = modules
             Dim rpcrt4 = modules?.FirstOrDefault(Function(m) String.Equals(m.Name, "rpcrt4.dll", StringComparison.OrdinalIgnoreCase))
             If rpcrt4 Is Nothing Then
                 att.AttachError = "rpcrt4.dll is not loaded in this process (or the module list was unavailable)."
@@ -283,6 +305,27 @@ Public Module RpcProcessWalker
             att.Rpcrt4Base = CULng(rpcrt4.BaseAddress.ToInt64())
             att.Rpcrt4Size = rpcrt4.Size
             att.Rpcrt4Path = If(rpcrt4.FullPath, String.Empty)
+
+            ' WOW64 targets report their rpcrt4 path as "C:\Windows\System32\RPCRT4.dll"
+            ' from the 32-bit process's own view (the filesystem redirector maps
+            ' System32 → SysWOW64 for them).  Opening that path from our 64-bit
+            ' walker gets the *64-bit* rpcrt4 — whose RVAs differ from the 32-bit
+            ' build, breaking every symbol resolution.  Override to the explicit
+            ' SysWOW64 path, which reads the 32-bit DLL directly from any bitness.
+            If att.IsWow64 Then
+                Dim winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
+                If Not String.IsNullOrEmpty(winDir) Then
+                    Dim wow64Path = IO.Path.Combine(winDir, "SysWOW64", "rpcrt4.dll")
+                    If IO.File.Exists(wow64Path) Then
+                        LogIfSet(debugAction, $"WOW64 target: overriding rpcrt4 symbol path from '{att.Rpcrt4Path}' to '{wow64Path}' (32-bit DLL for correct RVAs).")
+                        att.Rpcrt4Path = wow64Path
+                    Else
+                        LogIfSet(debugAction, $"WOW64 target: expected SysWOW64\rpcrt4.dll at '{wow64Path}' but file was not found.  Symbol resolution will use the target-reported path and produce wrong RVAs.")
+                    End If
+                End If
+            End If
+
+            _currentTargetWow64 = att.IsWow64
 
             ' Resolve every requested global.  LookupSymbolRva reuses the
             ' bundled dbghelp + symbol cache, so a cold session downloads the
@@ -321,15 +364,13 @@ Public Module RpcProcessWalker
                 g.TargetVa = att.Rpcrt4Base + rva
                 anyResolved = True
 
-                ' Deref one pointer-sized value at the target VA.  For a
-                ' healthy pointer-to-dict global (SIMPLE_DICT*) this is a
-                ' heap pointer to the dict struct we'll walk in phase 2b;
-                ' for an embedded-dict global the same 8 bytes are the
-                ' dict's Array field.  The hex peeks below let the UI show
-                ' which shape we've hit.
+                ' Deref one pointer-sized value at the target VA.  On x64
+                ' that's 8 bytes; on WOW64 targets the 32-bit rpcrt4 stores
+                ' 4-byte pointers, so reading 8 bytes would splice in the
+                ' next field's bytes and produce a nonsense value.
                 Dim ptrValue As ULong = 0UL
                 Dim readErr As String = Nothing
-                If TryReadUlong(hProc, g.TargetVa, ptrValue, readErr) Then
+                If TryReadTargetPtr(hProc, g.TargetVa, att.IsWow64, ptrValue, readErr) Then
                     g.DereferencedPtr = ptrValue
                 Else
                     g.ReadError = readErr
@@ -548,12 +589,23 @@ Public Module RpcProcessWalker
             Return result
         End If
 
+        Dim isWow64 = IsCurrentTargetWow64()
+        ' Default entryStride of 8 is a plain PVOID slot on x64; on WOW64
+        ' the same "plain PVOID" is 4 bytes.  Larger caller-supplied strides
+        ' (16 for ProviderList tagged records, etc.) are preserved as-is —
+        ' they describe a record shape, not a pointer, so they don't scale
+        ' with pointer size.
+        If isWow64 AndAlso entryStride = 8 Then
+            entryStride = 4
+            LogIfSet(log, "  WOW64 target — entryStride 8 auto-adjusted to 4 (PVOID width).")
+        End If
+
         Try
             Dim dictVa As ULong = rootVa
             If String.Equals(interpretation, "pointer", StringComparison.OrdinalIgnoreCase) Then
                 Dim ptrErr As String = Nothing
                 Dim deref As ULong
-                If Not TryReadUlong(hProc, rootVa, deref, ptrErr) Then
+                If Not TryReadTargetPtr(hProc, rootVa, isWow64, deref, ptrErr) Then
                     result.ReadError = ptrErr
                     Return result
                 End If
@@ -579,17 +631,18 @@ Public Module RpcProcessWalker
                 LogIfSet(log, $"  SourceVa peek failed: {wideErr}")
             End If
 
-            ' Header read.
+            ' Header read — 16 bytes on x86, 24 on x64.
+            Dim hdrSize = ArchSimpleDictHdrSize(isWow64)
             Dim hdrErr As String = Nothing
-            Dim hdr = TryReadBytes(hProc, dictVa, SimpleDictSize, hdrErr)
+            Dim hdr = TryReadBytes(hProc, dictVa, hdrSize, hdrErr)
             If hdr Is Nothing Then
                 result.ReadError = If(hdrErr, "unknown ReadProcessMemory failure at dict header")
                 Return result
             End If
-            result.ArrayPtr = BitConverter.ToUInt64(hdr, 0)
-            result.Size = BitConverter.ToUInt32(hdr, 8)
-            result.Used = BitConverter.ToUInt32(hdr, 12)
-            result.SizeIncrement = BitConverter.ToUInt32(hdr, 16)
+            result.ArrayPtr = ArchReadPtrFromBytes(hdr, ArchSimpleDictArrayOff(isWow64), isWow64)
+            result.Size = ArchReadUlongFromBytes(hdr, ArchSimpleDictSizeOff(isWow64))
+            result.Used = ArchReadUlongFromBytes(hdr, ArchSimpleDictUsedOff(isWow64))
+            result.SizeIncrement = ArchReadUlongFromBytes(hdr, ArchSimpleDictIncOff(isWow64))
 
             ' Sanity filter.  Kept conservative — a genuine SIMPLE_DICT
             ' never has Used > Size or Size > 256K in any rpcrt4 dict I've
@@ -628,11 +681,14 @@ Public Module RpcProcessWalker
                     Continue For
                 End If
 
-                ' First 8 bytes as a candidate pointer.  For classic SIMPLE_DICT
-                ' this IS the entry; for tagged records this is the tag (which
-                ' typically fails IsPlausibleUserAddress) and the real pointer
-                ' lives further in — the decoder handles that.
-                entry.EntryPtr = BitConverter.ToUInt64(entry.SlotPeek, 0)
+                ' First pointer-width bytes as a candidate pointer.  For
+                ' classic SIMPLE_DICT this IS the entry; for tagged records
+                ' this is the tag (which typically fails
+                ' IsPlausibleUserAddress) and the real pointer lives further
+                ' in — the decoder handles that.
+                If entry.SlotPeek.Length >= ArchPtrSize(isWow64) Then
+                    entry.EntryPtr = ArchReadPtrFromBytes(entry.SlotPeek, 0, isWow64)
+                End If
                 If IsPlausibleUserAddress(entry.EntryPtr) Then
                     Dim peekErr As String = Nothing
                     entry.Peek = TryReadBytes(hProc, entry.EntryPtr, 128, peekErr)
@@ -678,6 +734,17 @@ Public Module RpcProcessWalker
                                   Optional decoderKind As String = Nothing,
                                   Optional maxEntries As Integer = 256,
                                   Optional log As Action(Of String) = Nothing) As SimpleDict
+        ' Suppress typed decoders on WOW64 targets.  Their struct offsets
+        ' were reverse-engineered against 64-bit rpcrt4; the 32-bit build
+        ' packs fields at half-width (ptr 4, LIST_ENTRY 8, UNICODE_STRING
+        ' 8, RTL_CS 24) so the same numeric offsets land on wrong fields
+        ' and produce misleading output.  Detected via the target-modules
+        ' cache: rpcrt4 loaded from SysWOW64 == WOW64 target.
+        If IsCurrentTargetWow64() AndAlso Not String.IsNullOrEmpty(decoderKind) Then
+            LogIfSet(log, $"WalkContainer: WOW64 target detected — disabling typed decoder '{decoderKind}' (offsets are x64-specific).")
+            decoderKind = Nothing
+        End If
+
         Select Case kind
             Case ContainerKind.SimpleDict
                 Return WalkSimpleDict(pid, rootVa, interpretation, maxEntries, entryStride, decoderKind, log)
@@ -692,6 +759,14 @@ Public Module RpcProcessWalker
                 r.SanityNote = $"unknown container kind: {kind}"
                 Return r
         End Select
+    End Function
+
+    ' Authoritative WOW64 flag captured at attach time.  Path-parsing the
+    ' target's rpcrt4.FullPath is unreliable — WOW64 targets report their
+    ' 32-bit DLL as living under System32 (via the file-system redirector),
+    ' so a path check returns False when the process is actually WOW64.
+    Private Function IsCurrentTargetWow64() As Boolean
+        Return _currentTargetWow64
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -719,18 +794,21 @@ Public Module RpcProcessWalker
             Return result
         End If
 
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim ptrSize = ArchPtrSize(isWow64)
+
         Try
             Dim headErr As String = Nothing
             result.SourcePeek = TryReadBytes(hProc, headVa, 128, headErr)
 
             Dim headFlink As ULong, headBlink As ULong
             Dim readErr As String = Nothing
-            If Not TryReadUlong(hProc, headVa, headFlink, readErr) Then
+            If Not TryReadTargetPtr(hProc, headVa, isWow64, headFlink, readErr) Then
                 result.ReadError = readErr
                 LogIfSet(log, $"  read Flink at head failed: {readErr}")
                 Return result
             End If
-            If Not TryReadUlong(hProc, headVa + 8UL, headBlink, readErr) Then
+            If Not TryReadTargetPtr(hProc, headVa + CULng(ptrSize), isWow64, headBlink, readErr) Then
                 result.ReadError = readErr
                 LogIfSet(log, $"  read Blink at head failed: {readErr}")
                 Return result
@@ -783,7 +861,7 @@ Public Module RpcProcessWalker
                 End If
 
                 result.Entries.Add(entry)
-                current = BitConverter.ToUInt64(entry.Peek, 0)
+                current = ArchReadPtrFromBytes(entry.Peek, 0, isWow64)
                 idx += 1
             End While
 
@@ -827,8 +905,11 @@ Public Module RpcProcessWalker
             Return result
         End If
 
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim ptrSize = ArchPtrSize(isWow64)
+
         Try
-            Dim byteLen = maxBuckets * 8
+            Dim byteLen = maxBuckets * ptrSize
             Dim readErr As String = Nothing
             Dim bucketBytes = TryReadBytes(hProc, dirVa, byteLen, readErr)
             If bucketBytes IsNot Nothing AndAlso bucketBytes.Length >= 128 Then
@@ -846,7 +927,7 @@ Public Module RpcProcessWalker
 
             Dim buckets As New List(Of ULong)()
             For i As Integer = 0 To maxBuckets - 1
-                buckets.Add(BitConverter.ToUInt64(bucketBytes, i * 8))
+                buckets.Add(ArchReadPtrFromBytes(bucketBytes, i * ptrSize, isWow64))
             Next
 
             ' Sentinel detection.  NULL is treated as "unused slot", not as
@@ -888,7 +969,7 @@ Public Module RpcProcessWalker
                 If Not IsPlausibleUserAddress(bucketPtr) Then Continue For
 
                 nonEmpty += 1
-                Dim slotVa = dirVa + CULng(bucketIdx * 8)
+                Dim slotVa = dirVa + CULng(bucketIdx * ptrSize)
                 LogIfSet(log, $"  bucket #{bucketIdx} @ 0x{slotVa:X16}: 0x{bucketPtr:X16} — walking chain")
 
                 Dim current = bucketPtr
@@ -934,7 +1015,7 @@ Public Module RpcProcessWalker
                     End If
                     result.Entries.Add(entry)
 
-                    Dim nextP = BitConverter.ToUInt64(entry.Peek, 0)
+                    Dim nextP = ArchReadPtrFromBytes(entry.Peek, 0, isWow64)
                     If nextP = slotVa OrElse nextP = bucketPtr Then
                         LogIfSet(log, $"    chain looped back at depth {depth + 1}")
                         Exit While
@@ -966,6 +1047,7 @@ Public Module RpcProcessWalker
         End If
         LogIfSet(log, $"InspectCriticalSection: pid={pid} va=0x{va:X16}")
 
+        Dim isWow64 = IsCurrentTargetWow64()
         Dim hProc = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
         If hProc = IntPtr.Zero Then
             result.ReadError = $"OpenProcess failed ({Marshal.GetLastWin32Error()})"
@@ -987,7 +1069,7 @@ Public Module RpcProcessWalker
                 .Kind = "RTL_CRITICAL_SECTION",
                 .SlotPeek = result.SourcePeek
             }
-            DecodeCriticalSectionBytes(result.SourcePeek, entry.TypedDetails, entry.TypedNotes)
+            DecodeCriticalSectionBytes(result.SourcePeek, entry.TypedDetails, entry.TypedNotes, isWow64)
             entry.TypedSummary = String.Join("  ",
                 entry.TypedDetails.Take(3).Select(Function(kv) $"{kv.Name}={kv.Value}"))
             result.Entries.Add(entry)
@@ -1001,32 +1083,42 @@ Public Module RpcProcessWalker
         Return result
     End Function
 
-    ' Decode 40 bytes at the start of the buffer as an x64 RTL_CRITICAL_SECTION.
+    ' Decode a RTL_CRITICAL_SECTION at the start of the buffer.  Layout
+    ' width scales with pointer size:
+    '   x64 (40 bytes): DebugInfo(8) LockCount(4) RecursionCount(4)
+    '                   OwningThread(8) LockSemaphore(8) SpinCount(8)
+    '   x86 (24 bytes): DebugInfo(4) LockCount(4) RecursionCount(4)
+    '                   OwningThread(4) LockSemaphore(4) SpinCount(4)
     ' Reused by DecodeAssociationEntry / GlobalMgmtInterface probes when
     ' those decoders spot a critical-section-shaped block inside a larger
-    ' record.  Adds labelled fields to `details` and interpretation hints
-    ' to `notes`.
+    ' record.  Callers that don't know the target arch can pass isWow64=False
+    ' — that's the safe default for the 64-bit-only decoder paths.
     Friend Sub DecodeCriticalSectionBytes(bytes As Byte(),
                                           details As List(Of (Name As String, Value As String)),
-                                          notes As List(Of String))
-        If bytes.Length < 40 Then
-            notes.Add($"buffer too short ({bytes.Length}) for RTL_CRITICAL_SECTION (need 40)")
+                                          notes As List(Of String),
+                                          Optional isWow64 As Boolean = False)
+        Dim needed = ArchCritSectionSize(isWow64)
+        If bytes.Length < needed Then
+            notes.Add($"buffer too short ({bytes.Length}) for RTL_CRITICAL_SECTION (need {needed} on {If(isWow64, "x86", "x64")})")
             Return
         End If
-        Dim debugInfo = BitConverter.ToUInt64(bytes, 0)
-        Dim lockCount = BitConverter.ToInt32(bytes, 8)
-        Dim recursionCount = BitConverter.ToInt32(bytes, 12)
-        Dim owningThread = BitConverter.ToUInt64(bytes, 16)
-        Dim lockSemaphore = BitConverter.ToUInt64(bytes, 24)
-        Dim spinCount = BitConverter.ToUInt64(bytes, 32)
 
+        Dim ptr = ArchPtrSize(isWow64)
+        Dim debugInfo = ArchReadPtrFromBytes(bytes, 0, isWow64)
+        Dim lockCount = BitConverter.ToInt32(bytes, ptr)
+        Dim recursionCount = BitConverter.ToInt32(bytes, ptr + 4)
+        Dim owningThread = ArchReadPtrFromBytes(bytes, ptr + 8, isWow64)
+        Dim lockSemaphore = ArchReadPtrFromBytes(bytes, ptr + 8 + ptr, isWow64)
+        Dim spinCount = ArchReadPtrFromBytes(bytes, ptr + 8 + ptr * 2, isWow64)
+
+        Dim sentinel = If(isWow64, CULng(&HFFFFFFFFUI), &HFFFFFFFFFFFFFFFFUL)
         Dim debugStr As String
-        If debugInfo = &HFFFFFFFFFFFFFFFFUL Then
+        If debugInfo = sentinel Then
             debugStr = "-1 (RTL_CRITICAL_SECTION_FLAG_NO_DEBUG_INFO)"
         ElseIf debugInfo = 0UL Then
             debugStr = "NULL (uninitialised?)"
         Else
-            debugStr = $"0x{debugInfo:X16} (debug info block)"
+            debugStr = $"0x{debugInfo:X} (debug info block)"
         End If
         details.Add(("DebugInfo", debugStr))
 
@@ -1039,8 +1131,8 @@ Public Module RpcProcessWalker
         details.Add(("LockCount", lockStr))
         details.Add(("RecursionCount", recursionCount.ToString()))
         details.Add(("OwningThread (TID)", $"{owningThread} (0x{owningThread:X})"))
-        details.Add(("LockSemaphore", $"0x{lockSemaphore:X16}"))
-        details.Add(("SpinCount", $"0x{spinCount:X16}"))
+        details.Add(("LockSemaphore", $"0x{lockSemaphore:X}"))
+        details.Add(("SpinCount", $"0x{spinCount:X}"))
 
         If lockCount = -1 AndAlso recursionCount = 0 AndAlso owningThread = 0UL Then
             notes.Add("looks like a fully-initialised, unlocked critical section")
@@ -1100,16 +1192,19 @@ Public Module RpcProcessWalker
         End If
 
         Dim uuidText As String = Nothing
+        Dim uuidName As String = Nothing
         If entry.Peek.Length >= &H30 Then
             Dim g = TryReadGuidFromBytes(entry.Peek, &H20)
             If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
                 uuidText = g.Value.ToString("D").ToUpperInvariant()
-                entry.TypedDetails.Add(("UUID @+0x20", uuidText))
+                Dim named = RpcWellKnownUuids.LookupWithSource(g.Value)
+                If Not String.IsNullOrEmpty(named.Name) Then
+                    uuidName = named.Name
+                    entry.TypedDetails.Add(("UUID @+0x20", $"{uuidText}  — {named.Name} ({named.Source})"))
+                Else
+                    entry.TypedDetails.Add(("UUID @+0x20", uuidText))
+                End If
             ElseIf g.HasValue Then
-                ' Record what we saw, but don't promote it into the summary
-                ' — the bytes at +0x20 on this thread record don't look like
-                ' a UUID at all (usually another Flink/heap pointer or an
-                ' inline string).
                 entry.TypedNotes.Add($"+0x20 does not look like a UUID (raw: {g.Value.ToString("D").ToUpperInvariant()})")
             End If
         End If
@@ -1132,7 +1227,9 @@ Public Module RpcProcessWalker
 
         Dim parts As New List(Of String)()
         parts.Add($"va=0x{entry.EntryPtr:X16}")
-        If uuidText IsNot Nothing Then parts.Add($"uuid={uuidText}")
+        If uuidText IsNot Nothing Then
+            parts.Add(If(uuidName IsNot Nothing, $"iid={uuidName}", $"uuid={uuidText}"))
+        End If
         If nameText IsNot Nothing Then parts.Add($"name=""{nameText}""")
         entry.TypedSummary = String.Join("  ", parts)
     End Sub
@@ -1260,13 +1357,27 @@ Public Module RpcProcessWalker
         End If
     End Sub
 
-    ' ObjectTable entry — layout not fully understood.  Try GUID at a
-    ' handful of common offsets (past a LIST_ENTRY header, past a vtable+
-    ' refcount, at struct start) and take the first that looks like a real
-    ' UUID per LooksLikePlausibleGuid.  Report the offset that landed so a
-    ' pattern can emerge across processes.
+    ' ObjectTable entry — a real rpcrt4-internal object record (not a
+    ' UUID-keyed COM object).  Observed layout across dozens of entries on
+    ' modern Windows 10.0.26200:
+    '
+    '   +0x00  LIST_ENTRY  Chain1 (Flink, Blink)          — hash-bucket
+    '   +0x10  LIST_ENTRY  Chain2                          — secondary list
+    '   +0x20  LIST_ENTRY  Chain3                          — tertiary list
+    '   +0x30  PVOID       vtable / callback pointer       (into a DLL)
+    '   +0x38  PVOID       vtable / callback pointer 2
+    '   +0x40  ULONG64     size or state value
+    '   +0x48  UNICODE_STRING  str1 { Length, MaxLen, pad, Buffer }
+    '   +0x58  UNICODE_STRING  str2
+    '   +0x68  ULONG       marker (0xA2CC pattern)
+    '   +0x70..0x78  two pointers (usually same value = tail sentinel)
+    '
+    ' The two UNICODE_STRINGs are the interesting fields — they carry the
+    ' object's identifying names (interface name / endpoint / whatever).
+    ' We also try a GUID at a handful of offsets as a fallback in case a
+    ' different object type sits in the same table.
     Private Sub DecodeObjectEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
-        entry.Kind = "OBJECT-guess"
+        entry.Kind = "RPC_OBJECT"
         If entry.EntryPtr = 0UL Then
             entry.TypedNotes.Add("null slot")
             Return
@@ -1276,30 +1387,127 @@ Public Module RpcProcessWalker
             Return
         End If
         If entry.Peek Is Nothing OrElse entry.Peek.Length < 40 Then
-            entry.TypedNotes.Add("payload peek too short for GUID inspection")
+            entry.TypedNotes.Add("payload peek too short for object decode")
             Return
         End If
 
         entry.TypedDetails.Add(("Object VA", $"0x{entry.EntryPtr:X16}"))
 
-        ' Offsets tried in order.  0x10 is "past a LIST_ENTRY", 0x18 is
-        ' "past LIST_ENTRY + one field", 0x20 matches the pattern observed
-        ' in ThreadListHead entries, 0x08 is "past a vtable" (older RPC).
-        Dim offsets = New Integer() {&H10, &H18, &H20, &H8, 0}
-        For Each off In offsets
+        ' Two pointers at +0x30 and +0x38.  In practice the majority of
+        ' entries in this table are loaded-module records (see below): +0x30
+        ' is the DLL base (page-aligned to 64 KB), +0x38 is a specific
+        ' function pointer inside the DLL (entry point / init routine).
+        ' We label them generically here and rewrite the labels below once
+        ' we know the record type.
+        Dim v1 As ULong = 0UL
+        Dim v2 As ULong = 0UL
+        If entry.Peek.Length >= &H40 Then
+            v1 = BitConverter.ToUInt64(entry.Peek, &H30)
+            v2 = BitConverter.ToUInt64(entry.Peek, &H38)
+        End If
+
+        ' UNICODE_STRINGs at +0x48 and +0x58.
+        Dim str1 = TryReadEmbeddedUnicodeString(hProc, entry.Peek, &H48, log)
+        Dim str2 = TryReadEmbeddedUnicodeString(hProc, entry.Peek, &H58, log)
+
+        ' Loaded-module recognition: the surrounding-quote strings look
+        ' like a `C:\…\foo.dll` full path plus `foo.dll` short name.  Test
+        ' both trimmed of the wrapping quotes.  When it matches, promote
+        ' the record kind and label the callback slots accurately.
+        Dim s1 = If(str1, "").Trim(""""c)
+        Dim s2 = If(str2, "").Trim(""""c)
+        Dim isModule = Not String.IsNullOrEmpty(s1) AndAlso Not String.IsNullOrEmpty(s2) AndAlso
+                       (s1.Contains(":\") OrElse s1.StartsWith("\\")) AndAlso
+                       s1.EndsWith(s2, StringComparison.OrdinalIgnoreCase)
+
+        If isModule Then
+            entry.Kind = "LOADED_MODULE"
+            If IsPlausibleUserAddress(v1) Then entry.TypedDetails.Add(("DllBase @+0x30", $"0x{v1:X16}{FormatModuleTag(v1)}"))
+            If IsPlausibleUserAddress(v2) Then entry.TypedDetails.Add(("EntryPoint @+0x38", $"0x{v2:X16}{FormatModuleTag(v2)}"))
+            entry.TypedDetails.Add(("FullPath @+0x48", str1))
+            entry.TypedDetails.Add(("ShortName @+0x58", str2))
+            LogIfSet(log, $"  slot#{entry.Index}: LOADED_MODULE {s2} base=0x{v1:X16}")
+        Else
+            If IsPlausibleUserAddress(v1) Then entry.TypedDetails.Add(("Callback @+0x30", $"0x{v1:X16}{FormatModuleTag(v1)}"))
+            If IsPlausibleUserAddress(v2) Then entry.TypedDetails.Add(("Callback @+0x38", $"0x{v2:X16}{FormatModuleTag(v2)}"))
+            If str1 IsNot Nothing Then entry.TypedDetails.Add(("Name1 @+0x48", str1))
+            If str2 IsNot Nothing Then entry.TypedDetails.Add(("Name2 @+0x58", str2))
+        End If
+
+        ' Fallback UUID probe — some entries in the same table use a
+        ' different type (we saw one such at MIDL 0x89ABCDEF marker).
+        Dim uuidHit As String = Nothing
+        Dim uuidOff As Integer = -1
+        Dim uuidName As String = Nothing
+        For Each off In New Integer() {&H10, &H18, &H20, &H8, 0}
             If entry.Peek.Length < off + 16 Then Continue For
             Dim g = TryReadGuidFromBytes(entry.Peek, off)
             If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
-                Dim uuidStr = g.Value.ToString("D").ToUpperInvariant()
-                entry.TypedDetails.Add(($"UUID @+0x{off:X}", uuidStr))
-                entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  uuid@+0x{off:X}={uuidStr}"
-                Return
+                uuidHit = g.Value.ToString("D").ToUpperInvariant()
+                uuidOff = off
+                Dim named = RpcWellKnownUuids.LookupWithSource(g.Value)
+                If Not String.IsNullOrEmpty(named.Name) Then
+                    uuidName = named.Name
+                    entry.TypedDetails.Add(($"UUID @+0x{off:X}", $"{uuidHit}  — {named.Name} ({named.Source})"))
+                Else
+                    entry.TypedDetails.Add(($"UUID @+0x{off:X}", uuidHit))
+                End If
+                Exit For
             End If
         Next
 
-        entry.TypedNotes.Add("no plausible UUID at offsets 0x10/0x18/0x20/0x08/0x00 — layout unknown, may not be a UUID-keyed object")
-        entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  (no UUID at common offsets)"
+        ' Summary — for a module record, lead with the short name so the
+        ' entries list reads as a legible module inventory; otherwise fall
+        ' back to raw name / UUID / VA.
+        Dim summary As New List(Of String)()
+        summary.Add($"obj=0x{entry.EntryPtr:X16}")
+        If isModule Then
+            summary.Add($"module={s2}")
+            If IsPlausibleUserAddress(v1) Then summary.Add($"base=0x{v1:X16}")
+        Else
+            If str1 IsNot Nothing Then summary.Add($"name1={str1}")
+            If str2 IsNot Nothing Then summary.Add($"name2={str2}")
+        End If
+        If uuidHit IsNot Nothing Then
+            summary.Add(If(uuidName IsNot Nothing, $"iid@+0x{uuidOff:X}={uuidName}", $"uuid@+0x{uuidOff:X}={uuidHit}"))
+        End If
+        entry.TypedSummary = String.Join("  ", summary)
+
+        If Not isModule AndAlso str1 Is Nothing AndAlso str2 Is Nothing AndAlso uuidHit Is Nothing Then
+            entry.TypedNotes.Add("no readable strings at +0x48/+0x58 and no UUID at common offsets — either a different object subtype or the strings live at other offsets")
+        End If
     End Sub
+
+    ' Read a UNICODE_STRING at `bytes[offset .. offset+16)` and, if the
+    ' fields sanity-check, follow the Buffer pointer to read the wide-string
+    ' from the target process.  Returns the string (quoted, at most ~64
+    ' chars) or Nothing if the field doesn't look like a UNICODE_STRING or
+    ' the read fails.
+    '
+    ' UNICODE_STRING layout on x64:
+    '   +0x00  USHORT  Length          (bytes, not chars)
+    '   +0x02  USHORT  MaximumLength
+    '   +0x04  ULONG   pad             (alignment)
+    '   +0x08  PWSTR   Buffer
+    ' Total 16 bytes.
+    Private Function TryReadEmbeddedUnicodeString(hProc As IntPtr, bytes As Byte(), offset As Integer, log As Action(Of String)) As String
+        If bytes Is Nothing OrElse offset + 16 > bytes.Length Then Return Nothing
+        Dim len = BitConverter.ToUInt16(bytes, offset)
+        Dim maxLen = BitConverter.ToUInt16(bytes, offset + 2)
+        Dim buf = BitConverter.ToUInt64(bytes, offset + 8)
+
+        ' Gate: len > 0, len ≤ maxLen ≤ 1024, len even, Buffer plausible.
+        If len = 0 Then Return Nothing
+        If len > maxLen Then Return Nothing
+        If maxLen > 1024 Then Return Nothing
+        If (len And 1) <> 0 Then Return Nothing
+        If Not IsPlausibleUserAddress(buf) Then Return Nothing
+
+        Dim maxChars = Math.Min(64, CInt(len \ 2))
+        Dim s = TryReadShortWideString(hProc, buf, maxChars, log)
+        If String.IsNullOrEmpty(s) Then Return Nothing
+        Return $"""{s}"""
+    End Function
 
     ' ─────────────────────────────────────────────────────────────────────
     ' Small decoder helpers
@@ -1312,14 +1520,23 @@ Public Module RpcProcessWalker
         Return New Guid(g)
     End Function
 
-    ' Filter obvious garbage GUIDs.  Real UUIDs and CLSIDs typically have
-    ' Data1 that is not a plausible user-space VA — legitimate low-value
-    ' COM IIDs (e.g. IRemUnknown = 00000136-…) have Data1 < 0x10000 which
-    ' fails IsPlausibleUserAddress, and legitimate DCE UUIDs like
-    ' E1AF8308-5D1F-11C9-… have Data1 that isn't in the target's heap-VA
-    ' range.  Pointer bytes misread as a GUID look like a live heap VA
-    ' (0x00000292xxxxxxxx pattern in the reports so far) — that's the
-    ' strongest single-signal discriminator.
+    ' Filter obvious garbage GUIDs.  Layered rejections, most specific first:
+    '
+    '   1. all-zero / all-0xFF Data1..Data3 halves → uninitialised memory
+    '   2. first 8 bytes decode as a plausible user-space VA → pointer bytes
+    '      mis-cast as a GUID (e.g. Flink of a LIST_ENTRY at the wrong
+    '      offset).  Legitimate low-value COM IIDs like 00000136-…
+    '      (IObjectExporter) have Data1 way below the min-VA threshold, so
+    '      this check doesn't cost us any real hits.
+    '   3. Data4[0] variant bits in the reserved-for-future range
+    '      (top 3 bits = 111) — no shipping UUID uses that variant
+    '   4. UTF-16-ASCII pattern in the first 8 bytes (every odd byte = 0
+    '      AND at least four even bytes are printable ASCII) → the "GUID"
+    '      is actually an inline wide-string field the decoder mis-cast.
+    '      This catches cases like `0073006D-0076-0063-…` where the bytes
+    '      spell "msvc…" in UTF-16.  No real UUID matches this pattern —
+    '      GUIDs have random bytes throughout, so the "every odd byte
+    '      is exactly zero" constraint is astronomically unlikely.
     Private Function LooksLikePlausibleGuid(g As Guid) As Boolean
         Dim b = g.ToByteArray()
         Dim allZero As Boolean = True
@@ -1330,19 +1547,30 @@ Public Module RpcProcessWalker
         Next
         If allZero OrElse allFf Then Return False
 
-        ' First 8 bytes as a little-endian pointer.  If it's a plausible
-        ' user-space VA the "GUID" is almost certainly a Flink or other
-        ' record pointer we mis-cast — reject.
         Dim asPtr = BitConverter.ToUInt64(b, 0)
         If IsPlausibleUserAddress(asPtr) Then Return False
 
-        ' Variant bits in Data4[0] (b[8]) top 3 bits are 111xxxxx only in
-        ' the reserved-for-future variant space — modern UUIDs never use
-        ' this range.  Rejects a chunk of pointer-shaped garbage that
-        ' happens to have Data4[0] in 0xE0..0xFF.
         If (b(8) And &HE0) = &HE0 Then Return False
 
+        If LooksLikeUtf16AsciiRun(b, 0, 8) Then Return False
+
         Return True
+    End Function
+
+    ' True when bytes[offset..offset+len) match the UTF-16LE ASCII pattern:
+    ' every odd byte is exactly 0, and at least half the even bytes are
+    ' printable ASCII (0x20..0x7E).  Requires len to be even and ≥ 4.  Used
+    ' to catch inline wide-string fields that leak into GUID decoding.
+    Private Function LooksLikeUtf16AsciiRun(bytes As Byte(), offset As Integer, len As Integer) As Boolean
+        If bytes Is Nothing OrElse len < 4 OrElse (len And 1) <> 0 Then Return False
+        If offset + len > bytes.Length Then Return False
+        Dim printable As Integer = 0
+        For i As Integer = 0 To len - 1 Step 2
+            If bytes(offset + i + 1) <> 0 Then Return False
+            Dim ch = bytes(offset + i)
+            If ch >= &H20 AndAlso ch < &H7F Then printable += 1
+        Next
+        Return printable * 2 >= len   ' at least half printable
     End Function
 
     ' Best-effort UTF-16LE readout at a target VA.  Reads up to `maxChars`
@@ -1374,6 +1602,31 @@ Public Module RpcProcessWalker
     Private Sub LogIfSet(log As Action(Of String), msg As String)
         If log IsNot Nothing Then log(msg)
     End Sub
+
+    ' Format helper: appends `  (modname+0xoffset)` when the VA falls in
+    ' one of the target's loaded modules, otherwise returns "".
+    Private Function FormatModuleTag(va As ULong) As String
+        Dim tag = ClassifyPointerAsModuleOffset(va)
+        Return If(String.IsNullOrEmpty(tag), "", $"  ({tag})")
+    End Function
+
+    ' Classify a target-space VA against the cached module list.  Returns
+    ' `<modname>+0x<offset>` when `va` falls inside a loaded module's
+    ' [base .. base+size) range, or empty string when it doesn't (heap
+    ' addresses, unloaded modules, or when the module list wasn't captured).
+    Private Function ClassifyPointerAsModuleOffset(va As ULong) As String
+        If _currentTargetModules Is Nothing OrElse va = 0UL Then Return String.Empty
+        Dim uva = va
+        For Each m In _currentTargetModules
+            Dim base = CULng(m.BaseAddress.ToInt64())
+            If base = 0UL Then Continue For
+            Dim size = CULng(m.Size)
+            If uva >= base AndAlso uva < base + size Then
+                Return $"{m.Name}+0x{(uva - base):X}"
+            End If
+        Next
+        Return String.Empty
+    End Function
 
     ' Cheap heuristic for "this looks like a user-space VA on x64 Windows".
     ' User space is 0x00000000_00010000 .. 0x00007FFF_FFFFFFFF (positive
@@ -1408,6 +1661,87 @@ Public Module RpcProcessWalker
             Return Nothing
         End If
         Return buf
+    End Function
+
+    ' Target-arch-aware pointer read: 8 bytes on x64, 4 bytes on WOW64.
+    ' The returned value is zero-extended to ULong either way so callers
+    ' see a uniform representation.
+    Private Function TryReadTargetPtr(hProc As IntPtr, targetVa As ULong, isWow64 As Boolean,
+                                       ByRef value As ULong, ByRef err As String) As Boolean
+        value = 0UL
+        err = Nothing
+        Dim size = If(isWow64, 4, 8)
+        Dim buf(size - 1) As Byte
+        Dim bytesRead As IntPtr
+        Dim ok = ReadProcessMemory(hProc, New IntPtr(CLng(targetVa)), buf, New IntPtr(size), bytesRead)
+        If Not ok Then
+            err = $"ReadProcessMemory failed at 0x{targetVa:X16} (Win32 error {Marshal.GetLastWin32Error()})"
+            Return False
+        End If
+        If bytesRead.ToInt64() <> size Then
+            err = $"short read at 0x{targetVa:X16} ({bytesRead.ToInt64()} of {size} bytes)"
+            Return False
+        End If
+        If isWow64 Then
+            value = CULng(BitConverter.ToUInt32(buf, 0))
+        Else
+            value = BitConverter.ToUInt64(buf, 0)
+        End If
+        Return True
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Architecture helpers — pointer width and struct sizes per target arch
+    ' ─────────────────────────────────────────────────────────────────────
+    Private Function ArchPtrSize(isWow64 As Boolean) As Integer
+        Return If(isWow64, 4, 8)
+    End Function
+
+    ' SIMPLE_DICT: {PVOID Array; ULONG Size; ULONG Used; ULONG SizeIncrement}
+    ' → 16 bytes on x86, 24 bytes on x64 (Array widens + padding after Used).
+    Private Function ArchSimpleDictHdrSize(isWow64 As Boolean) As Integer
+        Return If(isWow64, 16, SimpleDictSize)
+    End Function
+
+    ' Reads a pointer-width value at a byte-array offset (uses ArchPtrSize).
+    Private Function ArchReadPtrFromBytes(bytes As Byte(), offset As Integer, isWow64 As Boolean) As ULong
+        If isWow64 Then Return CULng(BitConverter.ToUInt32(bytes, offset))
+        Return BitConverter.ToUInt64(bytes, offset)
+    End Function
+
+    ' Reads a ULONG at a byte-array offset (always 4 bytes; used for Size /
+    ' Used / SizeIncrement, which are ULONG regardless of arch).
+    Private Function ArchReadUlongFromBytes(bytes As Byte(), offset As Integer) As UInteger
+        Return BitConverter.ToUInt32(bytes, offset)
+    End Function
+
+    ' Byte offsets of the SIMPLE_DICT fields per arch.
+    Private Function ArchSimpleDictArrayOff(isWow64 As Boolean) As Integer
+        Return 0
+    End Function
+
+    Private Function ArchSimpleDictSizeOff(isWow64 As Boolean) As Integer
+        Return If(isWow64, 4, 8)
+    End Function
+
+    Private Function ArchSimpleDictUsedOff(isWow64 As Boolean) As Integer
+        Return If(isWow64, 8, 12)
+    End Function
+
+    Private Function ArchSimpleDictIncOff(isWow64 As Boolean) As Integer
+        Return If(isWow64, 12, 16)
+    End Function
+
+    ' LIST_ENTRY: {PVOID Flink; PVOID Blink} → 8 bytes on x86, 16 bytes on x64.
+    Private Function ArchListEntrySize(isWow64 As Boolean) As Integer
+        Return If(isWow64, 8, 16)
+    End Function
+
+    ' RTL_CRITICAL_SECTION: {PVOID DebugInfo; LONG LockCount; LONG RecursionCount;
+    ' HANDLE OwningThread; HANDLE LockSemaphore; ULONG_PTR SpinCount}.
+    ' 24 bytes on x86, 40 on x64 (each HANDLE / ULONG_PTR widens).
+    Private Function ArchCritSectionSize(isWow64 As Boolean) As Integer
+        Return If(isWow64, 24, 40)
     End Function
 
     ' 8-byte pointer read.  ReadProcessMemory is happy to return short reads

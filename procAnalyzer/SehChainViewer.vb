@@ -238,9 +238,9 @@ Public Module SehChainViewer
         Try
             ' Enumerate once and reuse for both the sym-session registration
             ' and our per-frame on-disk PE lookup.  The Toolhelp32 + full
-            ' address-space VirtualQueryEx sweep inside EnumerateModules
-            ' isn't free on large targets and was previously running twice.
-            Dim mods = HandleEnumerator.EnumerateModules(pid, debugAction)
+            ' address-space VirtualQueryEx sweep inside Enumerate isn't free
+            ' on large targets and was previously running twice.
+            Dim mods = ProcessModuleSnapshot.Enumerate(pid, IntPtr.Zero, True, debugAction)
 
             ' One-shot flavor: registers every currently-loaded module with
             ' the sym session up front so StackWalk64 can find .pdata and
@@ -266,17 +266,10 @@ Public Module SehChainViewer
                 result.ErrorMessage = "Stack walk returned no frames."
                 Return
             End If
-            Dim modByBase As New Dictionary(Of ULong, HandleEnumerator.ModuleInfo)()
+            Dim modByBase As New Dictionary(Of ULong, ProcessModuleSnapshot.ModuleRecord)()
             For Each m In mods
-                Dim baseUL As ULong = 0UL
-                Dim baseStr As String = If(m.BaseAddress, "")
-                If baseStr.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then
-                    baseStr = baseStr.Substring(2)
-                End If
-                If ULong.TryParse(baseStr, Globalization.NumberStyles.HexNumber,
-                                   Globalization.CultureInfo.InvariantCulture, baseUL) Then
-                    If Not modByBase.ContainsKey(baseUL) Then modByBase(baseUL) = m
-                End If
+                Dim baseUL As ULong = CULng(m.BaseAddress.ToInt64())
+                If baseUL <> 0UL AndAlso Not modByBase.ContainsKey(baseUL) Then modByBase(baseUL) = m
             Next
 
             ' Cache parsed PEs by module base — the same DLL owns many
@@ -302,10 +295,10 @@ Public Module SehChainViewer
 
                 ' Find the module path — StackWalk's frame has short name but
                 ' not path.  Look up by base against our snapshot.
-                Dim modInfo As HandleEnumerator.ModuleInfo = Nothing
+                Dim modInfo As ProcessModuleSnapshot.ModuleRecord = Nothing
                 If Not modByBase.TryGetValue(modBase, modInfo) OrElse
-                   String.IsNullOrEmpty(modInfo.FileName) OrElse
-                   Not File.Exists(modInfo.FileName) Then
+                   String.IsNullOrEmpty(modInfo.FullPath) OrElse
+                   Not File.Exists(modInfo.FullPath) Then
                     entry.Note = If(String.IsNullOrEmpty(fr.ModuleShortName),
                                     "module path not found",
                                     $"module path not found for {fr.ModuleShortName}")
@@ -316,9 +309,9 @@ Public Module SehChainViewer
                 Dim pe As PeInspector.PeFileInfo = Nothing
                 If Not peCache.TryGetValue(modBase, pe) Then
                     Try
-                        pe = PeInspector.ParsePe(modInfo.FileName)
+                        pe = PeInspector.ParsePe(modInfo.FullPath)
                     Catch ex As Exception
-                        AppUtils.DebugLog("SEH", $"WalkX64Chain: ParsePe({modInfo.FileName}) threw: {ex.Message}", debugAction)
+                        AppUtils.DebugLog("SEH", $"WalkX64Chain: ParsePe({modInfo.FullPath}) threw: {ex.Message}", debugAction)
                     End Try
                     peCache(modBase) = pe
                 End If

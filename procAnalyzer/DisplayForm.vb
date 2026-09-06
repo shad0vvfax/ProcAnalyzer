@@ -1017,7 +1017,7 @@ Public Class DisplayForm
         ' Manual-mapped rows carry no on-disk FileName — the eject path is
         ' completely different (no PEB.Ldr entry to FreeLibrary), so branch
         ' before VerifyIsDll (which reads Path.GetExtension on an empty string).
-        Dim mi = TryCast(Dgv2.CurrentRow.Tag, HandleEnumerator.ModuleInfo)
+        Dim mi = TryCast(Dgv2.CurrentRow.Tag, ProcessModuleSnapshot.ModuleRecord)
         If mi IsNot Nothing AndAlso mi.IsManualMapped Then
             EjectManualMappedFromDgv(mi)
             Return
@@ -1047,18 +1047,10 @@ Public Class DisplayForm
         End Select
     End Sub
 
-    Private Sub EjectManualMappedFromDgv(mi As HandleEnumerator.ModuleInfo)
-        Dim baseHex As String = mi.BaseAddress
-        If String.IsNullOrEmpty(baseHex) Then
+    Private Sub EjectManualMappedFromDgv(mi As ProcessModuleSnapshot.ModuleRecord)
+        Dim baseVal As Long = mi.BaseAddress.ToInt64()
+        If baseVal = 0 Then
             AppUtils.Log("Eject", "Manual-map eject: row has no BaseAddress.")
-            Return
-        End If
-
-        Dim baseVal As Long
-        If Not Long.TryParse(baseHex.TrimStart("0"c).TrimStart("x"c, "X"c),
-                              Globalization.NumberStyles.HexNumber,
-                              Globalization.CultureInfo.InvariantCulture, baseVal) Then
-            AppUtils.Log("Eject", $"Manual-map eject: could not parse base '{baseHex}'.")
             Return
         End If
 
@@ -1312,13 +1304,14 @@ Public Class DisplayForm
         Try
             ' Enumerate modules off the UI thread — CreateToolhelp32Snapshot can block briefly.
             Dim modules = Await Task.Run(Function()
-                                             Return HandleEnumerator.EnumerateModules(pid, _log)
+                                             Return ProcessModuleSnapshot.Enumerate(pid, IntPtr.Zero, True, _log)
                                          End Function)
 
             Dim rowList As New List(Of DataGridViewRow)(modules.Count)
             For Each m In modules
                 Dim row As New DataGridViewRow()
-                row.CreateCells(Me.Dgv2, m.Name, m.FileName, m.BaseAddress, m.Size)
+                Dim baseHex = "0x" & m.BaseAddress.ToInt64().ToString("X")
+                row.CreateCells(Me.Dgv2, m.Name, m.FullPath, baseHex, m.Size)
                 row.Tag = m
                 If m.IsManualMapped Then
                     row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
@@ -2589,12 +2582,11 @@ Public Class DisplayForm
 
         ' Manual-mapped DLLs have no on-disk path — route them through the
         ' remote-memory export walker instead of the file-based one.
-        Dim mi = TryCast(Dgv2.CurrentRow.Tag, HandleEnumerator.ModuleInfo)
+        Dim mi = TryCast(Dgv2.CurrentRow.Tag, ProcessModuleSnapshot.ModuleRecord)
         If mi IsNot Nothing AndAlso mi.IsManualMapped Then
-            Dim baseAddr As Long
-            If Not Long.TryParse(mi.BaseAddress.TrimStart("0"c).TrimStart("x"c, "X"c),
-                                  Globalization.NumberStyles.HexNumber, Nothing, baseAddr) Then
-                AppUtils.Log("MMExports", $"Could not parse manual-mapped base: {mi.BaseAddress}")
+            Dim baseAddr As Long = mi.BaseAddress.ToInt64()
+            If baseAddr = 0 Then
+                AppUtils.Log("MMExports", $"Manual-mapped row has no BaseAddress.")
                 Return
             End If
             Await ViewManualMappedExportedFunctions(CurrentProcessId, baseAddr, mi.Name)
@@ -5922,19 +5914,15 @@ Public Class DisplayForm
 
         Try
             Await Task.Run(Sub()
-                               Dim mods = HandleEnumerator.EnumerateModules(pid)
+                               Dim mods = ProcessModuleSnapshot.Enumerate(pid)
                                Dim m = mods.FirstOrDefault(Function(x) x.Name.Equals(modName, StringComparison.OrdinalIgnoreCase))
                                If m Is Nothing Then Throw New Exception($"Module '{modName}' not found in PID {pid}")
 
-                               Dim modBase As Long = 0
-                               If Not Long.TryParse(m.BaseAddress.TrimStart("0"c).TrimStart("x"c, "X"c),
-                                                    Globalization.NumberStyles.HexNumber, Nothing, modBase) Then
-                                   Throw New Exception($"Could not parse module base: {m.BaseAddress}")
-                               End If
+                               Dim modBase As Long = m.BaseAddress.ToInt64()
 
                                Dim rva = CULng(va - modBase)
-                               Dim pe = GetOrParsePe(m.FileName)
-                               If pe Is Nothing OrElse Not pe.IsValidPe Then Throw New Exception($"Could not parse PE: {m.FileName}")
+                               Dim pe = GetOrParsePe(m.FullPath)
+                               If pe Is Nothing OrElse Not pe.IsValidPe Then Throw New Exception($"Could not parse PE: {m.FullPath}")
 
                                instrs = PeInspector.DisassembleFunctionAtRva(pe, rva, -1, _log, True)
                                If instrs Is Nothing OrElse instrs.Count = 0 Then Throw New Exception("No instructions disassembled.")

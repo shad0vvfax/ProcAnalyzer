@@ -252,13 +252,9 @@ Public Module HandleEnumerator
         Public szExePath As String
     End Structure
 
-    Public Class ModuleInfo
-        Public Property Name As String
-        Public Property FileName As String
-        Public Property BaseAddress As String
-        Public Property Size As UInteger
-        Public Property IsManualMapped As Boolean
-    End Class
+    ' ModuleInfo class removed — module enumeration is now unified in
+    ' ProcessModuleSnapshot (both the loader list and the manual-map
+    ' sweep), returning ProcessModuleSnapshot.ModuleRecord.
 
     Public Class NativeProcessInfo
         Public Property ProcessId As Integer
@@ -1098,273 +1094,15 @@ Public Module HandleEnumerator
         Return New Win32Exception(errorCode).Message
     End Function
 
-    Public Function EnumerateModules(pid As Integer,
-                                 Optional debugAction As Action(Of String) = Nothing) As List(Of ModuleInfo)
-
-        Dim result As New List(Of ModuleInfo)
-        Dim hSnap As IntPtr = IntPtr.Zero
-
-        Try
-            hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(pid))
-
-            If hSnap = INVALID_HANDLE_VALUE Then
-                Dim err = GetWin32ErrorMessage()
-                AppUtils.DebugLog("Modules", $"ERROR: CreateToolhelp32Snapshot(MODULE) failed. Error={err}", debugAction)
-                Return result
-            End If
-
-            Dim me32 As New MODULEENTRY32W()
-            ' dwSize must be set before the First call; Module32NextW does not require it.
-            me32.dwSize = CUInt(Marshal.SizeOf(GetType(MODULEENTRY32W)))
-
-            If Not Module32FirstW(hSnap, me32) Then
-                Dim err = GetWin32ErrorMessage()
-                AppUtils.DebugLog("Modules", $"ERROR: Module32FirstW failed. Error={err}", debugAction)
-                Return result
-            End If
-
-            Do
-                result.Add(New ModuleInfo With {
-                .Name = me32.szModule,
-                .FileName = me32.szExePath,
-                .BaseAddress = "0x" & me32.modBaseAddr.ToInt64().ToString("X"),
-                .Size = me32.modBaseSize
-            })
-            Loop While Module32NextW(hSnap, me32)
-
-            AppUtils.DebugLog("Modules", $"PID {pid} has {result.Count} module(s).", debugAction)
-
-        Catch ex As Exception
-            AppUtils.DebugLog("Modules", $"ERROR: EnumerateModules failed for PID {pid}: {ex.GetType().Name}: {ex.Message}", debugAction)
-        Finally
-            If hSnap <> IntPtr.Zero AndAlso hSnap <> INVALID_HANDLE_VALUE Then
-                CloseHandle(hSnap)
-            End If
-        End Try
-
-        ' Toolhelp32 only reflects PEB.Ldr, so any manually-mapped DLL
-        ' (XExeAndXDll.InjectDllManualMap) is invisible above.  Scan the
-        ' address space for PE-shaped MEM_PRIVATE regions and fold the hits
-        ' into the same list — dedup against the Toolhelp32 bases so an
-        ' image that somehow ends up in both lists is only reported once.
-        Try
-            Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
-            For Each m In result
-                If Not String.IsNullOrEmpty(m.BaseAddress) Then seen.Add(m.BaseAddress)
-            Next
-
-            Dim manualMapped = EnumerateManualMappedImages(pid, debugAction)
-            Dim added As Integer = 0
-            For Each mm In manualMapped
-                If seen.Add(mm.BaseAddress) Then
-                    result.Add(mm)
-                    added += 1
-                End If
-            Next
-
-            If added > 0 Then
-                AppUtils.DebugLog("Modules",
-                    $"PID {pid} additionally has {added} manual-mapped image(s).",
-                    debugAction)
-            End If
-        Catch ex As Exception
-            AppUtils.DebugLog("Modules",
-                $"WARNING: manual-map scan failed for PID {pid}: {ex.GetType().Name}: {ex.Message}",
-                debugAction)
-        End Try
-
-        Return result
-    End Function
-
-    ' ─────────────────────────────────────────────────────────────────────────
-    ' Manual-map (reflective) DLL detection
-    ' ─────────────────────────────────────────────────────────────────────────
-    ' Toolhelp32 / EnumProcessModules only see PEB.Ldr; a manual-mapped image
-    ' (XExeAndXDll.InjectDllManualMap) never gets a Ldr entry, so none of the
-    ' loader-based enumerators surface it.  The image is still visible in raw
-    ' address space: the mapping is a single VirtualAllocEx block of
-    ' MEM_PRIVATE pages that starts with a valid PE header.
+    ' EnumerateModules / EnumerateManualMappedImages / TryReadExportName
+    ' have moved to ProcessModuleSnapshot.  Callers now use
+    ' ProcessModuleSnapshot.Enumerate(pid, hProc, includeManualMapped:=True).
     '
-    ' Detection heuristic (very high signal, near-zero false positive):
-    '   • VirtualQueryEx walks the address space.
-    '   • Only regions where BaseAddress == AllocationBase are considered —
-    '     that's the first region of each reservation, so we never report
-    '     the same image twice even if VirtualProtectEx subdivided it.
-    '   • Region must be MEM_COMMIT + MEM_PRIVATE (loader-mapped images are
-    '     MEM_IMAGE and already show up above).
-    '   • First page must begin with "MZ", contain a valid e_lfanew pointing
-    '     at "PE\0\0", declare Machine=AMD64, Magic=PE32+, and IMAGE_FILE_DLL
-    '     set — five independent checks, so a coincidence is astronomical.
-    '
-    ' On a hit, the export directory's Name RVA is read to recover the DLL's
-    ' self-reported filename (kernel32 etc. only report the module name, not
-    ' the on-disk path — same convention as EnumerateModules for consistency).
-    <DllImport("kernel32.dll", SetLastError:=True)>
-    Private Function VirtualQueryEx(hProcess As IntPtr,
-                                    lpAddress As IntPtr,
-                                    ByRef lpBuffer As XExeAndXDll.MEMORY_BASIC_INFORMATION,
-                                    dwLength As Integer) As Integer
-    End Function
+    ' Manual-map detection moved to ProcessModuleSnapshot.  The public
+    ' entry point is ProcessModuleSnapshot.Enumerate(..., includeManualMapped:=True).
+    ' GetManualMappedExports below stays here — it's a different job (walking
+    ' the in-memory export table of a specific manual-mapped image).
 
-    Private Const MEM_COMMIT_MM As UInteger = &H1000UI
-    Private Const MEM_PRIVATE_MM As UInteger = &H20000UI
-    Private Const IMAGE_FILE_DLL As UShort = &H2000US
-    Private Const IMAGE_FILE_MACHINE_I386 As UShort = &H14CUS
-    Private Const IMAGE_FILE_MACHINE_AMD64 As UShort = &H8664US
-    Private Const IMAGE_NT_OPTIONAL_HDR32_MAGIC As UShort = &H10BUS
-    Private Const IMAGE_NT_OPTIONAL_HDR64_MAGIC As UShort = &H20BUS
-
-    Public Function EnumerateManualMappedImages(pid As Integer,
-                                                Optional debugAction As Action(Of String) = Nothing
-                                                ) As List(Of ModuleInfo)
-
-        Dim results As New List(Of ModuleInfo)
-
-        Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
-                                False, CUInt(pid))
-        If hProc = IntPtr.Zero Then
-            AppUtils.DebugLog("MMImages",
-                $"OpenProcess failed for PID {pid} " &
-                $"(err {Marshal.GetLastWin32Error()})", debugAction)
-            Return results
-        End If
-
-        Try
-            Dim mbi As New XExeAndXDll.MEMORY_BASIC_INFORMATION()
-            Dim mbiSize As Integer = Marshal.SizeOf(mbi)
-            Dim hdr(&HFFF) As Byte              ' one page is enough for DOS + PE + a few directories
-            Dim addr As Long = 0
-            Dim bytesRead As Integer = 0
-
-            Do While VirtualQueryEx(hProc, New IntPtr(addr), mbi, mbiSize) = mbiSize
-                Dim regionSize As Long = mbi.RegionSize.ToInt64()
-                Dim baseAddr As Long = mbi.BaseAddress.ToInt64()
-                Dim nextAddr As Long = baseAddr + regionSize
-                If nextAddr <= addr Then Exit Do     ' overflow / wrap guard
-
-                If mbi.State = MEM_COMMIT_MM AndAlso
-                   mbi.Type = MEM_PRIVATE_MM AndAlso
-                   mbi.AllocationBase = mbi.BaseAddress AndAlso
-                   regionSize >= &H1000L AndAlso
-                   ReadProcessMemory_HE(hProc, mbi.BaseAddress, hdr, hdr.Length, bytesRead) AndAlso
-                   bytesRead >= &H40 Then
-
-                    ' MZ at 0, e_lfanew at 0x3C
-                    If hdr(0) = &H4D AndAlso hdr(1) = &H5A Then
-                        Dim e_lfanew As Integer = BitConverter.ToInt32(hdr, &H3C)
-
-                        ' Needs to fit the FileHeader (20 B) + at least the SizeOfImage
-                        ' field of the OptionalHeader (56 B into it) inside the buffer.
-                        If e_lfanew > 0 AndAlso e_lfanew + &H58 <= bytesRead AndAlso
-                           hdr(e_lfanew) = &H50 AndAlso hdr(e_lfanew + 1) = &H45 AndAlso
-                           hdr(e_lfanew + 2) = 0 AndAlso hdr(e_lfanew + 3) = 0 Then
-
-                            Dim machine As UShort = BitConverter.ToUInt16(hdr, e_lfanew + 4)
-                            Dim characteristics As UShort = BitConverter.ToUInt16(hdr, e_lfanew + &H16)
-                            Dim optMagic As UShort = BitConverter.ToUInt16(hdr, e_lfanew + &H18)
-                            Dim sizeOfImage As UInteger = BitConverter.ToUInt32(hdr, e_lfanew + &H50)
-
-                            ' PE32 (x86) or PE32+ (x64) DLL — both bitnesses are
-                            ' now valid manual-map results.  The machine field
-                            ' and optional-header magic must agree.  512 MB
-                            ' SizeOfImage is a generous sanity cap either way.
-                            Dim is64 As Boolean = machine = IMAGE_FILE_MACHINE_AMD64 AndAlso
-                                                    optMagic = IMAGE_NT_OPTIONAL_HDR64_MAGIC
-                            Dim is32 As Boolean = machine = IMAGE_FILE_MACHINE_I386 AndAlso
-                                                    optMagic = IMAGE_NT_OPTIONAL_HDR32_MAGIC
-
-                            If (is64 OrElse is32) AndAlso
-                               (characteristics And IMAGE_FILE_DLL) <> 0US AndAlso
-                               sizeOfImage > 0UI AndAlso sizeOfImage <= &H20000000UI Then
-
-                                ' Recover the DLL's self-reported name from Data
-                                ' Directory 0 (Export).  PE32+ locates it at
-                                ' e_lfanew + 0x88; PE32 at e_lfanew + 0x78.
-                                ' A DLL without exports is still counted; it
-                                ' just falls back to a generic tag.
-                                Dim expDirOff As Integer = If(is64, &H88, &H78)
-                                Dim modName As String = "<manual-mapped>"
-                                If e_lfanew + expDirOff + 4 <= bytesRead Then
-                                    Dim expDirRva As UInteger = BitConverter.ToUInt32(hdr, e_lfanew + expDirOff)
-                                    If expDirRva <> 0UI AndAlso CULng(expDirRva) + 16UL <= CULng(sizeOfImage) Then
-                                        Dim recovered = TryReadExportName(hProc, baseAddr, expDirRva, sizeOfImage)
-                                        If Not String.IsNullOrEmpty(recovered) Then
-                                            modName = recovered
-                                        End If
-                                    End If
-                                End If
-
-                                results.Add(New ModuleInfo With {
-                                    .Name = modName,
-                                    .FileName = "",
-                                    .BaseAddress = "0x" & baseAddr.ToString("X"),
-                                    .Size = If(sizeOfImage > CUInt(Int32.MaxValue),
-                                               CUInt(Int32.MaxValue), sizeOfImage),
-                                    .IsManualMapped = True
-                                })
-
-                                AppUtils.DebugLog("Modules",
-                                    $"Manual-mapped DLL '{modName}' at 0x{baseAddr:X} " &
-                                    $"(SizeOfImage=0x{sizeOfImage:X})", debugAction)
-                            End If
-                        End If
-                    End If
-                End If
-
-                addr = nextAddr
-            Loop
-
-        Catch ex As Exception
-            AppUtils.DebugLog("MMImages",
-                $"ERROR: EnumerateManualMappedImages failed for PID {pid}: " &
-                $"{ex.GetType().Name}: {ex.Message}", debugAction)
-        Finally
-            CloseHandle(hProc)
-        End Try
-
-        Return results
-    End Function
-
-    ' Reads the IMAGE_EXPORT_DIRECTORY.Name string at the given RVA, walking
-    ' the remote memory (there is no on-disk anchor for a manual-mapped
-    ' image, only the mapped image itself).  Returns Nothing on any read
-    ' failure or if the string is not printable ASCII.
-    Private Function TryReadExportName(hProc As IntPtr,
-                                       remoteBase As Long,
-                                       expDirRva As UInteger,
-                                       sizeOfImage As UInteger) As String
-        Try
-            Dim expDir(15) As Byte      ' Characteristics..Name span
-            Dim n As Integer = 0
-            If Not ReadProcessMemory_HE(hProc,
-                                        New IntPtr(remoteBase + CLng(expDirRva)),
-                                        expDir, expDir.Length, n) OrElse n < 16 Then
-                Return Nothing
-            End If
-
-            Dim nameRva As UInteger = BitConverter.ToUInt32(expDir, 12)
-            If nameRva = 0UI OrElse CULng(nameRva) >= CULng(sizeOfImage) Then Return Nothing
-
-            Dim nameBuf(255) As Byte
-            If Not ReadProcessMemory_HE(hProc,
-                                        New IntPtr(remoteBase + CLng(nameRva)),
-                                        nameBuf, nameBuf.Length, n) OrElse n < 1 Then
-                Return Nothing
-            End If
-
-            Dim strLen As Integer = Array.IndexOf(nameBuf, CByte(0), 0, n)
-            If strLen <= 0 Then Return Nothing
-
-            For i As Integer = 0 To strLen - 1
-                Dim b As Byte = nameBuf(i)
-                If b < &H20 OrElse b > &H7E Then Return Nothing
-            Next
-
-            Return System.Text.Encoding.ASCII.GetString(nameBuf, 0, strLen)
-        Catch
-            Return Nothing
-        End Try
-    End Function
 
     ' Enumerates exports of a manual-mapped DLL by walking its export directory
     ' in the target's own memory.  Returns the same "Name:0xRRRRRRRR" strings
@@ -1592,30 +1330,27 @@ Public Module HandleEnumerator
             Return $"Could not parse address: {addressHex}"
         End If
 
-        Dim modules = EnumerateModules(pid)
-        Dim containing As ModuleInfo = Nothing
+        Dim modules = ProcessModuleSnapshot.Enumerate(pid)
+        Dim containing As ProcessModuleSnapshot.ModuleRecord = Nothing
         Dim moduleBase As Long = 0
 
         For Each m In modules
-            Dim baseStr = m.BaseAddress.TrimStart("0"c).TrimStart("x"c, "X"c)
-            Dim mBase As Long = 0
-            If Long.TryParse(baseStr, Globalization.NumberStyles.HexNumber, Nothing, mBase) Then
-                If va >= mBase AndAlso va < mBase + CLng(m.Size) Then
-                    containing = m
-                    moduleBase = mBase
-                    Exit For
-                End If
+            Dim mBase As Long = m.BaseAddress.ToInt64()
+            If mBase <> 0 AndAlso va >= mBase AndAlso va < mBase + CLng(m.Size) Then
+                containing = m
+                moduleBase = mBase
+                Exit For
             End If
         Next
 
         If containing Is Nothing Then Return $"0x{va:X}  (address not in any loaded module)"
 
         Dim rva As Long = va - moduleBase
-        Dim modName = IO.Path.GetFileName(containing.FileName)
+        Dim modName = IO.Path.GetFileName(containing.FullPath)
 
-        If Not String.IsNullOrEmpty(containing.FileName) AndAlso IO.File.Exists(containing.FileName) Then
+        If Not String.IsNullOrEmpty(containing.FullPath) AndAlso IO.File.Exists(containing.FullPath) Then
             Try
-                Dim pe = PeInspector.ParsePe(containing.FileName)
+                Dim pe = PeInspector.ParsePe(containing.FullPath)
                 If pe?.ExportDirectory?.Functions IsNot Nothing AndAlso pe.ExportDirectory.Functions.Count > 0 Then
                     Dim bestExp As PeInspector.ExportedFunction = Nothing
                     Dim bestDelta As Long = Long.MaxValue
