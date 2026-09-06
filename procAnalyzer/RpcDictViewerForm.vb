@@ -83,7 +83,7 @@ Public Class RpcDictViewerForm
         }
         tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
         tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))         ' toolbar
-        tbl.RowStyles.Add(New RowStyle(SizeType.Absolute, 110.0!)) ' header
+        tbl.RowStyles.Add(New RowStyle(SizeType.Absolute, 170.0!)) ' header (tall enough for sanity-failure banner)
         tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 40.0!))   ' entries grid
         tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 32.0!))   ' hex/typed pane
         tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 28.0!))   ' walker log pane
@@ -204,7 +204,24 @@ Public Class RpcDictViewerForm
 
     Private Sub RenderHeader(dict As RpcProcessWalker.SimpleDict)
         Dim sb As New StringBuilder()
-        sb.AppendLine($"Root VA:        0x{_rootVa:X16}   (container: {dict.Kind}, decoder: {If(_decoderKind, "(none)")})")
+
+        ' Distinguish "empty container" (LooksSane = True, Entries = 0 — e.g.
+        ' a LIST_ENTRY whose Flink loops back to itself) from "not a container
+        ' of this kind at all" (LooksSane = False).  The first is a valid
+        ' answer; the second means we picked the wrong container kind and
+        ' every field below the banner is meaningless.  Promote the second
+        ' case to the very top so it can't be misread as valid metadata.
+        If Not dict.LooksSane Then
+            sb.AppendLine("╔═══════════════════════════════════════════════════════════════════════╗")
+            sb.AppendLine($"║  ** NOT A {dict.Kind.ToString().ToUpperInvariant()} **  (sanity check FAILED)")
+            sb.AppendLine("║  Kind label below is only the requested interpretation.  The fields")
+            sb.AppendLine("║  it derives (Array/Size/Used, Flink, etc.) come from bytes that do")
+            sb.AppendLine("║  NOT match this container's shape — treat them as raw memory.  See")
+            sb.AppendLine("║  raw hex below to identify the actual container type.")
+            sb.AppendLine("╚═══════════════════════════════════════════════════════════════════════╝")
+        End If
+
+        sb.AppendLine($"Root VA:        0x{_rootVa:X16}   (container: {dict.Kind}{If(dict.LooksSane, "", " [ASSUMED — sanity FAILED]")}, decoder: {If(_decoderKind, "(none)")})")
         sb.AppendLine($"Struct at:      0x{dict.SourceVa:X16}")
         Select Case dict.Kind
             Case RpcProcessWalker.ContainerKind.SimpleDict

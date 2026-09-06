@@ -277,15 +277,18 @@ Public Module RpcProcessWalker
                 AppUtils.DebugLog("RpcWalker", $"IsWow64Process2 failed for PID {pid}: {Marshal.GetLastWin32Error()}", debugAction)
             End If
 
-            ' WOW64 support is scoped: attach, symbol resolution, hex peeks,
-            ' and generic container walks all work — the target's rpcrt4
-            ' lives at %WINDIR%\SysWOW64\rpcrt4.dll and its symbol names
-            ' match the 64-bit build.  The typed decoders however use
-            ' offsets researched against 64-bit rpcrt4 (0x30/0x38/0x48/…)
-            ' which are different on x86; running them would produce
-            ' garbage.  We let the walk proceed but flag decoders off.
+            ' WOW64 support: attach, symbol resolution, hex peeks, and
+            ' generic container walks all work — the target's rpcrt4 lives
+            ' at %WINDIR%\SysWOW64\rpcrt4.dll and its symbol names match
+            ' the 64-bit build.  The typed decoders switch to arch-aware
+            ' offset paths on WOW64: LIST_ENTRY / SIMPLE_DICT / RTL_CS use
+            ' verified pointer-shrunk offsets; the Thread decoder uses
+            ' scan-based probes for UUID/Name/State; Provider / Association
+            ' / Object use best-guess pointer-shrunk offsets with per-entry
+            ' "unvalidated" notes, since we don't yet have populated x86
+            ' Provider/Object tables to spot-check against.
             If att.IsWow64 Then
-                LogIfSet(debugAction, $"Target is WOW64 (x86-on-x64) — attaching with 32-bit rpcrt4, but typed decoders are disabled (their offsets are x64-specific).")
+                LogIfSet(debugAction, $"Target is WOW64 (x86-on-x64) — attaching with 32-bit rpcrt4.  Typed decoders use arch-aware offsets (Thread verified on Battle.net; Provider/Association/Object are best-guess until populated x86 targets validate them).")
             End If
 
             ' Find rpcrt4 in the target's module list.  ProcessModuleSnapshot
@@ -576,8 +579,14 @@ Public Module RpcProcessWalker
             result.SanityNote = "invalid pid or root VA"
             Return result
         End If
-        If entryStride < 8 OrElse entryStride > 256 Then
-            result.SanityNote = $"entryStride {entryStride} out of range [8..256]"
+        ' Min stride is one PVOID: 4 on x86 (WOW64), 8 on x64.  A caller
+        ' passing stride=4 on x64 has almost certainly made a mistake
+        ' (there's nothing 4-byte wide in x64 rpcrt4 dicts) — keep the
+        ' minimum tied to arch so the sanity gate stays a real check
+        ' instead of a permanent floor.
+        Dim minStride = If(IsCurrentTargetWow64(), 4, 8)
+        If entryStride < minStride OrElse entryStride > 256 Then
+            result.SanityNote = $"entryStride {entryStride} out of range [{minStride}..256] on this arch"
             Return result
         End If
         LogIfSet(log, $"WalkSimpleDict: pid={pid} rootVa=0x{rootVa:X16} interp={interpretation} stride={entryStride} decoder={If(decoderKind, "(none)")}")
@@ -590,15 +599,14 @@ Public Module RpcProcessWalker
         End If
 
         Dim isWow64 = IsCurrentTargetWow64()
-        ' Default entryStride of 8 is a plain PVOID slot on x64; on WOW64
-        ' the same "plain PVOID" is 4 bytes.  Larger caller-supplied strides
-        ' (16 for ProviderList tagged records, etc.) are preserved as-is —
-        ' they describe a record shape, not a pointer, so they don't scale
-        ' with pointer size.
-        If isWow64 AndAlso entryStride = 8 Then
-            entryStride = 4
-            LogIfSet(log, "  WOW64 target — entryStride 8 auto-adjusted to 4 (PVOID width).")
-        End If
+        ' entryStride is the caller's responsibility: it names the record
+        ' width, and for tagged records that shrinks with arch (e.g.
+        ' ProviderList is 16 on x64 with u64/u64, 8 on x86 with u32/u32).
+        ' Blanket "shrink stride 8 → 4 on WOW64" is wrong for ProviderList
+        ' on x86 where 8 IS the record width, so we do NOT auto-adjust —
+        ' every caller that dispatches by Label picks the arch-correct
+        ' stride itself, and manual walkers pick ArchPtrSize when they
+        ' mean "plain PVOID slot".
 
         Try
             Dim dictVa As ULong = rootVa
@@ -734,15 +742,16 @@ Public Module RpcProcessWalker
                                   Optional decoderKind As String = Nothing,
                                   Optional maxEntries As Integer = 256,
                                   Optional log As Action(Of String) = Nothing) As SimpleDict
-        ' Suppress typed decoders on WOW64 targets.  Their struct offsets
-        ' were reverse-engineered against 64-bit rpcrt4; the 32-bit build
-        ' packs fields at half-width (ptr 4, LIST_ENTRY 8, UNICODE_STRING
-        ' 8, RTL_CS 24) so the same numeric offsets land on wrong fields
-        ' and produce misleading output.  Detected via the target-modules
-        ' cache: rpcrt4 loaded from SysWOW64 == WOW64 target.
+        ' On WOW64 the decoders switch to arch-aware offset tables
+        ' (pointer-shrunk from x64 by the standard rules: PVOID 8→4,
+        ' LIST_ENTRY 16→8, UNICODE_STRING 16→8, GUID stays 16, ULONG stays
+        ' 4).  The x86 layouts are best-guess and not yet verified against
+        ' a private PDB — each decoded entry carries an explicit "x86
+        ' unvalidated" note so the operator can spot-check against the raw
+        ' hex.  If a layout turns out wrong on a given build, add a note
+        ' here and adjust the offset table in the decoder body.
         If IsCurrentTargetWow64() AndAlso Not String.IsNullOrEmpty(decoderKind) Then
-            LogIfSet(log, $"WalkContainer: WOW64 target detected — disabling typed decoder '{decoderKind}' (offsets are x64-specific).")
-            decoderKind = Nothing
+            LogIfSet(log, $"WalkContainer: WOW64 target — decoder '{decoderKind}' will use x86 (pointer-shrunk) offsets.  Verify against hex.")
         End If
 
         Select Case kind
@@ -1176,102 +1185,208 @@ Public Module RpcProcessWalker
         End Select
     End Sub
 
-    ' Thread record hanging off ThreadListHead.  Observed layout on a real
-    ' svchost's rpcrt4 (from the phase-2a hex peek):
-    '   +0x00  LIST_ENTRY.Flink
-    '   +0x08  LIST_ENTRY.Blink
-    '   +0x10  reserved / zero
-    '   +0x18  reserved / zero
-    '   +0x1C  ULONG  State-or-flags   (saw value 7 on a live thread)
-    '   +0x20  GUID   UUID              (saw the DCE-1.0 mgmt-if UUID)
-    '   +0x30  ULONG  count / next word (saw value 3)
-    '   +0x38  WCHAR  Name[…]           (saw "mca…")
-    ' Confidence: MEDIUM — offsets from one process; may vary by build.
+    ' Thread record hanging off ThreadListHead.
+    '
+    ' x64 (observed on real svchost, offsets are fixed):
+    '   +0x00  LIST_ENTRY.Flink   (16-byte LIST_ENTRY)
+    '   +0x1C  ULONG   State-or-flags
+    '   +0x20  GUID    UUID
+    '   +0x38  WCHAR   Name[…]
+    '
+    ' x86 (observed on Battle.net 32-bit; layout is NOT a pure "halve
+    ' every pointer" shrink of the x64 record):
+    '   +0x00  LIST_ENTRY.Flink   (8-byte LIST_ENTRY)
+    '   +0x30  WCHAR   Name[…]    (verified: Battle.net's env-block record
+    '                              had "BDK_BIN_PATH=C:\\Program File" at
+    '                              this exact offset)
+    '   • UUID and State offsets are unknown — the bytes at +0x14 and the
+    '     other candidate offsets on this build decode to nonsense GUIDs
+    '     (mostly 000000000-A278-198B pattern where the "Data2/Data3" are
+    '     actually pointer bytes into the 0x19xxxxxx heap range).  Skip
+    '     the fixed UUID probe on x86 and scan-probe instead — much
+    '     lower false-positive rate.
     Private Sub DecodeThreadRecord(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
         entry.Kind = "THREAD_RECORD"
-        If entry.Peek Is Nothing OrElse entry.Peek.Length < 64 Then
-            entry.TypedNotes.Add("peek too short for thread-record decode")
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim ptrHex = If(isWow64, "X8", "X16")
+        Dim offBlink = If(isWow64, 4, 8)
+        Dim minLen = If(isWow64, 16, 64)
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < minLen Then
+            entry.TypedNotes.Add($"peek too short for thread-record decode (need {minLen} bytes on {If(isWow64, "x86", "x64")})")
             Return
         End If
 
-        Dim flink = BitConverter.ToUInt64(entry.Peek, 0)
-        Dim blink = BitConverter.ToUInt64(entry.Peek, 8)
-        entry.TypedDetails.Add(("Flink", $"0x{flink:X16}"))
-        entry.TypedDetails.Add(("Blink", $"0x{blink:X16}"))
-
-        If entry.Peek.Length >= &H20 Then
-            Dim state = BitConverter.ToUInt32(entry.Peek, &H1C)
-            entry.TypedDetails.Add(("State (u32 @0x1C)", $"{state} (0x{state:X})"))
-        End If
+        Dim flink = ArchReadPtrFromBytes(entry.Peek, 0, isWow64)
+        Dim blink = ArchReadPtrFromBytes(entry.Peek, offBlink, isWow64)
+        entry.TypedDetails.Add(("Flink", $"0x{flink.ToString(ptrHex)}"))
+        entry.TypedDetails.Add(($"Blink @+0x{offBlink:X}", $"0x{blink.ToString(ptrHex)}"))
 
         Dim uuidText As String = Nothing
         Dim uuidName As String = Nothing
-        If entry.Peek.Length >= &H30 Then
-            Dim g = TryReadGuidFromBytes(entry.Peek, &H20)
-            If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
-                uuidText = g.Value.ToString("D").ToUpperInvariant()
-                Dim named = RpcWellKnownUuids.LookupWithSource(g.Value)
-                If Not String.IsNullOrEmpty(named.Name) Then
-                    uuidName = named.Name
-                    entry.TypedDetails.Add(("UUID @+0x20", $"{uuidText}  — {named.Name} ({named.Source})"))
-                Else
-                    entry.TypedDetails.Add(("UUID @+0x20", uuidText))
+        Dim uuidOffFound As Integer = -1
+        Dim nameText As String = Nothing
+        Dim nameOffFound As Integer = -1
+        Dim stateValue As UInteger = 0
+        Dim stateOffFound As Integer = -1
+
+        If isWow64 Then
+            ' Scan for the first plausible GUID at 4-byte-aligned offsets
+            ' after the LIST_ENTRY (0x08 .. 0x40).  Report only the first
+            ' hit — real thread records only carry one UUID at most.
+            For probeOff As Integer = 8 To Math.Min(entry.Peek.Length - 16, &H40) Step 4
+                Dim g = TryReadGuidFromBytes(entry.Peek, probeOff)
+                If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
+                    uuidText = g.Value.ToString("D").ToUpperInvariant()
+                    uuidOffFound = probeOff
+                    Dim named = RpcWellKnownUuids.LookupWithSource(g.Value)
+                    If Not String.IsNullOrEmpty(named.Name) Then
+                        uuidName = named.Name
+                        entry.TypedDetails.Add(($"UUID @+0x{probeOff:X} (scan)", $"{uuidText}  — {named.Name} ({named.Source})"))
+                    Else
+                        entry.TypedDetails.Add(($"UUID @+0x{probeOff:X} (scan)", uuidText))
+                    End If
+                    Exit For
                 End If
-            ElseIf g.HasValue Then
-                entry.TypedNotes.Add($"+0x20 does not look like a UUID (raw: {g.Value.ToString("D").ToUpperInvariant()})")
+            Next
+            If uuidOffFound < 0 Then
+                entry.TypedNotes.Add("no plausible GUID at +0x08..+0x40 — this record may not carry a UUID")
+            End If
+
+            ' Scan for the first WCHAR run (≥4 printable ASCII chars) at
+            ' 2-byte-aligned offsets from 0x18 onwards.  Real records
+            ' either have a Name field (env block, thread name, DLL path)
+            ' or don't; missing is a valid answer.
+            For probeOff As Integer = &H18 To Math.Min(entry.Peek.Length - 8, &H50) Step 2
+                Dim candidate = ExtractWideAsciiRun(entry.Peek, probeOff, 32)
+                If candidate.Length >= 4 Then
+                    nameText = candidate
+                    nameOffFound = probeOff
+                    entry.TypedDetails.Add(($"Name @+0x{probeOff:X} (scan)", $"""{candidate}"""))
+                    Exit For
+                End If
+            Next
+
+            ' State-or-flags scan: a small non-zero ULONG (< 0x100) at an
+            ' aligned offset in [0x08..0x20].  Usually 3 / 7 in observed
+            ' records; skip when nothing plausible fits.
+            For probeOff As Integer = 8 To Math.Min(entry.Peek.Length - 4, &H20) Step 4
+                Dim v = BitConverter.ToUInt32(entry.Peek, probeOff)
+                If v > 0UI AndAlso v < &H100UI Then
+                    stateValue = v
+                    stateOffFound = probeOff
+                    entry.TypedDetails.Add(($"State (u32 @+0x{probeOff:X}, scan)", $"{v} (0x{v:X})"))
+                    Exit For
+                End If
+            Next
+        Else
+            ' x64 — fixed offsets, well tested.
+            Dim state = BitConverter.ToUInt32(entry.Peek, &H1C)
+            entry.TypedDetails.Add(("State (u32 @+0x1C)", $"{state} (0x{state:X})"))
+            stateValue = state
+            stateOffFound = &H1C
+
+            If entry.Peek.Length >= &H30 Then
+                Dim g = TryReadGuidFromBytes(entry.Peek, &H20)
+                If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
+                    uuidText = g.Value.ToString("D").ToUpperInvariant()
+                    uuidOffFound = &H20
+                    Dim named = RpcWellKnownUuids.LookupWithSource(g.Value)
+                    If Not String.IsNullOrEmpty(named.Name) Then
+                        uuidName = named.Name
+                        entry.TypedDetails.Add(("UUID @+0x20", $"{uuidText}  — {named.Name} ({named.Source})"))
+                    Else
+                        entry.TypedDetails.Add(("UUID @+0x20", uuidText))
+                    End If
+                ElseIf g.HasValue Then
+                    entry.TypedNotes.Add($"+0x20 does not look like a UUID (raw: {g.Value.ToString("D").ToUpperInvariant()})")
+                End If
+            End If
+
+            If entry.Peek.Length >= &H40 Then
+                Dim candidate = ExtractWideAsciiRun(entry.Peek, &H38, 32)
+                If candidate.Length > 0 Then
+                    nameText = candidate
+                    nameOffFound = &H38
+                    entry.TypedDetails.Add(("Name @+0x38", $"""{candidate}"""))
+                End If
             End If
         End If
 
-        Dim nameText As String = Nothing
-        If entry.Peek.Length >= &H40 Then
-            Dim sbName As New Text.StringBuilder()
-            Dim i As Integer = &H38
-            While i + 1 < entry.Peek.Length AndAlso sbName.Length < 32
-                Dim ch As Integer = entry.Peek(i) Or (CInt(entry.Peek(i + 1)) << 8)
-                If ch = 0 Then Exit While
-                If ch < 32 OrElse ch > 126 Then sbName.Append("."c) Else sbName.Append(ChrW(ch))
-                i += 2
-            End While
-            If sbName.Length > 0 Then
-                nameText = sbName.ToString()
-                entry.TypedDetails.Add(("Name @+0x38", $"""{nameText}"""))
-            End If
+        If isWow64 Then
+            entry.TypedNotes.Add("x86 decoder — scan-based probes for UUID / Name / State (fixed offsets differ per build); LIST_ENTRY offsets are fixed")
         End If
 
         Dim parts As New List(Of String)()
-        parts.Add($"va=0x{entry.EntryPtr:X16}")
+        parts.Add($"va=0x{entry.EntryPtr.ToString(ptrHex)}")
         If uuidText IsNot Nothing Then
-            parts.Add(If(uuidName IsNot Nothing, $"iid={uuidName}", $"uuid={uuidText}"))
+            parts.Add(If(uuidName IsNot Nothing, $"iid={uuidName}", $"uuid={uuidText}@+0x{uuidOffFound:X}"))
         End If
-        If nameText IsNot Nothing Then parts.Add($"name=""{nameText}""")
+        If nameText IsNot Nothing Then parts.Add($"name=""{nameText}""@+0x{nameOffFound:X}")
         entry.TypedSummary = String.Join("  ", parts)
     End Sub
 
-    ' ProviderList entry layout observed in a real svchost's rpcrt4:
-    '   offset 0x00: ULONG64  Kind      (security-package tag; 0x0D was the
-    '                                    observed value on one svchost — the
-    '                                    stable RPC_C_AUTHN_* mapping is
-    '                                    inconsistent so we log raw + hex)
-    '   offset 0x08: PVOID    Payload   (heap pointer to the provider struct)
-    ' The pointed-to payload appears to be a SECURITY_PACKAGE record whose
-    ' first field is either a UNICODE_STRING (Length/Max/Buffer) or a pointer
-    ' to a wide-string name.  We try UNICODE_STRING first (more informative)
+    ' Extract a UTF-16LE ASCII run starting at `offset`, up to `maxChars`
+    ' code units, stopping at NUL / non-printable.  Returns just the
+    ' printable prefix — no dots substituted — so a run of "AAAA" followed
+    ' by binary junk returns "AAAA", not "AAAA........".  Empty string
+    ' when no printable char sits at `offset`.
+    Private Function ExtractWideAsciiRun(bytes As Byte(), offset As Integer, maxChars As Integer) As String
+        Dim sb As New Text.StringBuilder()
+        Dim i As Integer = offset
+        While i + 1 < bytes.Length AndAlso sb.Length < maxChars
+            Dim hi = bytes(i + 1)
+            If hi <> 0 Then Exit While   ' not ASCII UTF-16
+            Dim ch = bytes(i)
+            If ch = 0 Then Exit While
+            If ch < 32 OrElse ch > 126 Then Exit While
+            sb.Append(ChrW(ch))
+            i += 2
+        End While
+        Return sb.ToString()
+    End Function
+
+    ' ProviderList entry layout.
+    ' x64 (observed on real svchost):
+    '   +0x00  ULONG64  Kind     (security-package tag; 0x0D on one svchost)
+    '   +0x08  PVOID    Payload  (heap pointer to the provider struct)
+    '   → 16-byte tagged record; ProviderList walked as SIMPLE_DICT with
+    '     stride=16, "embedded".
+    ' x86 (pointer-shrunk best-guess, UNVALIDATED):
+    '   +0x00  ULONG    Kind     (tag)
+    '   +0x04  PVOID    Payload  (4-byte pointer)
+    '   → 8-byte tagged record; ProviderList should be walked with stride=8
+    '     on WOW64.  RpcProcessViewerForm.OpenTypedWalker sets this.
+    '
+    ' The pointed-to payload is a SECURITY_PACKAGE-like record whose first
+    ' field is a UNICODE_STRING (Length/MaxLength/[pad]/Buffer).  On x64
+    ' the padding pushes Buffer to +0x08; on x86 there's no padding so
+    ' Buffer sits at +0x04.  We try the arch-native UNICODE_STRING first
     ' and fall back to raw first-pointer-as-wstr.
     Private Sub DecodeProviderEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
         entry.Kind = "PROVIDER"
-        If entry.SlotPeek Is Nothing OrElse entry.SlotPeek.Length < 16 Then
-            entry.TypedNotes.Add("slot peek is < 16 bytes — cannot decode Provider fields")
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim slotSize = If(isWow64, 8, 16)
+        Dim payloadOff = If(isWow64, 4, 8)
+        Dim ptrHex = If(isWow64, "X8", "X16")
+
+        If entry.SlotPeek Is Nothing OrElse entry.SlotPeek.Length < slotSize Then
+            entry.TypedNotes.Add($"slot peek < {slotSize} bytes — cannot decode Provider fields on {If(isWow64, "x86", "x64")}")
             Return
         End If
 
-        Dim tag = BitConverter.ToUInt64(entry.SlotPeek, 0)
-        Dim payload = BitConverter.ToUInt64(entry.SlotPeek, 8)
-        entry.TypedDetails.Add(("Kind (u64 @0)", $"0x{tag:X} ({tag})"))
-        entry.TypedDetails.Add(("Payload ptr", $"0x{payload:X16}"))
-        entry.TypedSummary = $"kind=0x{tag:X}  payload=0x{payload:X16}"
+        Dim tag As ULong
+        If isWow64 Then
+            tag = CULng(BitConverter.ToUInt32(entry.SlotPeek, 0))
+        Else
+            tag = BitConverter.ToUInt64(entry.SlotPeek, 0)
+        End If
+        Dim payload = ArchReadPtrFromBytes(entry.SlotPeek, payloadOff, isWow64)
+        entry.TypedDetails.Add(($"Kind ({If(isWow64, "u32", "u64")} @0)", $"0x{tag:X} ({tag})"))
+        entry.TypedDetails.Add(($"Payload ptr @+0x{payloadOff:X}", $"0x{payload.ToString(ptrHex)}"))
+        entry.TypedSummary = $"kind=0x{tag:X}  payload=0x{payload.ToString(ptrHex)}"
 
         If Not IsPlausibleUserAddress(payload) Then
-            If payload <> 0UL Then entry.TypedNotes.Add($"payload 0x{payload:X16} not a plausible VA")
+            If payload <> 0UL Then entry.TypedNotes.Add($"payload 0x{payload.ToString(ptrHex)} not a plausible VA")
             Return
         End If
 
@@ -1283,97 +1398,113 @@ Public Module RpcProcessWalker
             Return
         End If
 
-        ' Try UNICODE_STRING at offset 0: USHORT Length, USHORT MaxLength,
-        ' ULONG pad, PVOID Buffer.  Sanity gates ensure a random 8 bytes
-        ' won't be mis-decoded as a valid string header.
+        ' UNICODE_STRING at offset 0 of the payload record.  Buffer offset
+        ' is arch-dependent: +0x08 on x64 (natural alignment of PWSTR after
+        ' USHORT/USHORT/ULONG pad), +0x04 on x86 (no pad — PWSTR is 4).
+        Dim usBufOff = If(isWow64, 4, 8)
         Dim uslen = BitConverter.ToUInt16(payloadBytes, 0)
         Dim usmax = BitConverter.ToUInt16(payloadBytes, 2)
-        Dim usbuf = BitConverter.ToUInt64(payloadBytes, 8)
+        Dim usbuf = ArchReadPtrFromBytes(payloadBytes, usBufOff, isWow64)
         If uslen > 0 AndAlso uslen <= usmax AndAlso usmax <= 512 AndAlso
            (uslen And 1) = 0 AndAlso IsPlausibleUserAddress(usbuf) Then
             Dim maxChars = Math.Min(64, CInt(usmax \ 2))
             Dim s = TryReadShortWideString(hProc, usbuf, maxChars, log)
             If Not String.IsNullOrEmpty(s) Then
                 entry.TypedDetails.Add(("Payload → UNICODE_STRING",
-                    $"Len={uslen} Max={usmax} Buf=0x{usbuf:X16} → ""{s}"""))
+                    $"Len={uslen} Max={usmax} Buf=0x{usbuf.ToString(ptrHex)} → ""{s}"""))
                 entry.TypedSummary &= $"  name=""{s}"""
-                CountPluasibleCodePointers(payloadBytes, 16, 96, entry)
+                CountPlausibleCodePointers(payloadBytes, slotSize, 96, entry, isWow64)
+                If isWow64 Then entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated)")
                 Return
             End If
         End If
 
-        ' Fallback: interpret first 8 bytes at payload as pointer-to-wstr.
-        Dim firstPtr = BitConverter.ToUInt64(payloadBytes, 0)
-        entry.TypedDetails.Add(("Payload[0..8]", $"0x{firstPtr:X16}"))
+        ' Fallback: interpret payload's first pointer-width bytes as a
+        ' pointer-to-wstr.  Rare on real records but harmless on ones where
+        ' the first field isn't a UNICODE_STRING at all.
+        Dim firstPtr = ArchReadPtrFromBytes(payloadBytes, 0, isWow64)
+        entry.TypedDetails.Add(($"Payload[0..{ArchPtrSize(isWow64)}]", $"0x{firstPtr.ToString(ptrHex)}"))
         If IsPlausibleUserAddress(firstPtr) Then
             Dim s2 = TryReadShortWideString(hProc, firstPtr, 32, log)
             If Not String.IsNullOrEmpty(s2) Then
-                entry.TypedDetails.Add(("Payload[0..8] as WSTR", $"""{s2}"""))
+                entry.TypedDetails.Add(($"Payload[0..{ArchPtrSize(isWow64)}] as WSTR", $"""{s2}"""))
                 entry.TypedSummary &= $"  name~""{s2}"""
             End If
         End If
 
-        CountPluasibleCodePointers(payloadBytes, 8, 120, entry)
+        CountPlausibleCodePointers(payloadBytes, ArchPtrSize(isWow64), 120, entry, isWow64)
+        If isWow64 Then entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated); verify against payload raw bytes")
     End Sub
 
-    ' Count how many 8-byte-aligned pointers in the given byte-window look
+    ' Count how many pointer-aligned pointers in the given byte-window look
     ' like user-space VAs.  In a SECURITY_PACKAGE-shaped record the tail
     ' is a function-pointer table (Init/Get/…); a high count is a strong
-    ' hint we're looking at the right kind of struct.
-    Private Sub CountPluasibleCodePointers(bytes As Byte(),
+    ' hint we're looking at the right kind of struct.  Stride matches the
+    ' target's pointer width so the same helper works on x64 and WOW64.
+    Private Sub CountPlausibleCodePointers(bytes As Byte(),
                                            firstOffset As Integer,
                                            lastOffset As Integer,
-                                           entry As SimpleDictEntry)
+                                           entry As SimpleDictEntry,
+                                           isWow64 As Boolean)
         Dim n As Integer = 0
-        Dim last = Math.Min(lastOffset, bytes.Length - 8)
+        Dim ptrSize = ArchPtrSize(isWow64)
+        Dim last = Math.Min(lastOffset, bytes.Length - ptrSize)
         Dim off = firstOffset
         While off <= last
-            Dim p = BitConverter.ToUInt64(bytes, off)
+            Dim p = ArchReadPtrFromBytes(bytes, off, isWow64)
             If IsPlausibleUserAddress(p) Then n += 1
-            off += 8
+            off += ptrSize
         End While
         entry.TypedDetails.Add(($"Plausible-VA slots @+0x{firstOffset:X}..0x{lastOffset:X}", n.ToString()))
     End Sub
 
-    ' AssociationDict entry layout: 8-byte plain PVOID → LRPC_CASSOCIATION.
-    ' We follow the pointer and read 128 bytes; without the private PDB the
-    ' fields we can call out with confidence are limited to the first word
-    ' (usually vtable on a C++ class) and the second (often refcount).
+    ' AssociationDict entry layout: pointer-width plain PVOID slot →
+    ' LRPC_CASSOCIATION record.  Without the private PDB the fields we
+    ' can call out with confidence are limited to the first pointer
+    ' (usually vtable on a C++ class) and the next pointer-width word
+    ' (often refcount).  Vtable sanity + module-tagging is the strongest
+    ' cross-check: real C++ vtables live in the module's .rdata, so a
+    ' plausible-VA vtable classified into a real DLL is a good sign.
     Private Sub DecodeAssociationEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
         entry.Kind = "LRPC_CASSOCIATION*"
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim ptrSize = ArchPtrSize(isWow64)
+        Dim ptrHex = If(isWow64, "X8", "X16")
+
         If entry.EntryPtr = 0UL Then
             entry.TypedNotes.Add("null slot")
             Return
         End If
         If Not IsPlausibleUserAddress(entry.EntryPtr) Then
-            entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr:X16} not a plausible VA")
+            entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr.ToString(ptrHex)} not a plausible VA")
             Return
         End If
-        If entry.Peek Is Nothing Then
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < ptrSize Then
             entry.TypedNotes.Add("no payload peek available")
             Return
         End If
 
-        Dim vtable = BitConverter.ToUInt64(entry.Peek, 0)
-        entry.TypedDetails.Add(("VA", $"0x{entry.EntryPtr:X16}"))
-        entry.TypedDetails.Add(("Vtable (guess)", $"0x{vtable:X16}"))
-        If entry.Peek.Length >= 16 Then
-            Dim word1 = BitConverter.ToUInt64(entry.Peek, 8)
-            entry.TypedDetails.Add(("+0x08", $"0x{word1:X16}"))
+        Dim vtable = ArchReadPtrFromBytes(entry.Peek, 0, isWow64)
+        entry.TypedDetails.Add(("VA", $"0x{entry.EntryPtr.ToString(ptrHex)}"))
+        entry.TypedDetails.Add(("Vtable (guess)", $"0x{vtable.ToString(ptrHex)}{FormatModuleTag(vtable)}"))
+        If entry.Peek.Length >= 2 * ptrSize Then
+            Dim word1 = ArchReadPtrFromBytes(entry.Peek, ptrSize, isWow64)
+            entry.TypedDetails.Add(($"+0x{ptrSize:X}", $"0x{word1.ToString(ptrHex)}"))
         End If
-        entry.TypedSummary = $"assoc=0x{entry.EntryPtr:X16}  vtable=0x{vtable:X16}"
+        entry.TypedSummary = $"assoc=0x{entry.EntryPtr.ToString(ptrHex)}  vtable=0x{vtable.ToString(ptrHex)}"
 
-        ' Vtable sanity: real C++ vtables live in the module's .rdata, so a
-        ' plausible-VA vtable is a good sign we're reading the right thing.
         If Not IsPlausibleUserAddress(vtable) Then
             entry.TypedNotes.Add("vtable slot doesn't look like a code pointer — may not be an LRPC_CASSOCIATION")
+        End If
+        If isWow64 Then
+            entry.TypedNotes.Add("x86 decoder — pointer-shrunk from x64 (unvalidated); verify vtable falls in a module")
         End If
     End Sub
 
     ' ObjectTable entry — a real rpcrt4-internal object record (not a
-    ' UUID-keyed COM object).  Observed layout across dozens of entries on
-    ' modern Windows 10.0.26200:
+    ' UUID-keyed COM object).
     '
+    ' x64 (observed across dozens of entries on Windows 10.0.26200):
     '   +0x00  LIST_ENTRY  Chain1 (Flink, Blink)          — hash-bucket
     '   +0x10  LIST_ENTRY  Chain2                          — secondary list
     '   +0x20  LIST_ENTRY  Chain3                          — tertiary list
@@ -1385,48 +1516,59 @@ Public Module RpcProcessWalker
     '   +0x68  ULONG       marker (0xA2CC pattern)
     '   +0x70..0x78  two pointers (usually same value = tail sentinel)
     '
-    ' The two UNICODE_STRINGs are the interesting fields — they carry the
-    ' object's identifying names (interface name / endpoint / whatever).
-    ' We also try a GUID at a handful of offsets as a fallback in case a
-    ' different object type sits in the same table.
+    ' x86 (pointer-shrunk best-guess, UNVALIDATED):
+    '   +0x00  LIST_ENTRY (8) Chain1
+    '   +0x08  LIST_ENTRY (8) Chain2
+    '   +0x10  LIST_ENTRY (8) Chain3
+    '   +0x18  PVOID (4) callback1
+    '   +0x1C  PVOID (4) callback2
+    '   +0x20  ULONG (4) size-or-state       (was ULONG64 on x64 — likely
+    '                                         still 4-byte on x86 given the
+    '                                         natural x86 packing of an
+    '                                         ULONG_PTR)
+    '   +0x24  UNICODE_STRING (8) str1 { USHORT, USHORT, PWSTR }
+    '   +0x2C  UNICODE_STRING (8) str2
+    '   +0x34  ULONG marker
+    '   +0x38..0x40  two pointers
+    '
+    ' Two UNICODE_STRINGs carry the object's identifying names.  Loaded-
+    ' module records show up as a `C:\…\foo.dll` FullPath + `foo.dll`
+    ' short-name pair; we promote those to Kind = LOADED_MODULE.
     Private Sub DecodeObjectEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
         entry.Kind = "RPC_OBJECT"
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim ptrHex = If(isWow64, "X8", "X16")
+
         If entry.EntryPtr = 0UL Then
             entry.TypedNotes.Add("null slot")
             Return
         End If
         If Not IsPlausibleUserAddress(entry.EntryPtr) Then
-            entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr:X16} not a plausible VA")
-            Return
-        End If
-        If entry.Peek Is Nothing OrElse entry.Peek.Length < 40 Then
-            entry.TypedNotes.Add("payload peek too short for object decode")
+            entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr.ToString(ptrHex)} not a plausible VA")
             Return
         End If
 
-        entry.TypedDetails.Add(("Object VA", $"0x{entry.EntryPtr:X16}"))
-
-        ' Two pointers at +0x30 and +0x38.  In practice the majority of
-        ' entries in this table are loaded-module records (see below): +0x30
-        ' is the DLL base (page-aligned to 64 KB), +0x38 is a specific
-        ' function pointer inside the DLL (entry point / init routine).
-        ' We label them generically here and rewrite the labels below once
-        ' we know the record type.
-        Dim v1 As ULong = 0UL
-        Dim v2 As ULong = 0UL
-        If entry.Peek.Length >= &H40 Then
-            v1 = BitConverter.ToUInt64(entry.Peek, &H30)
-            v2 = BitConverter.ToUInt64(entry.Peek, &H38)
+        ' Arch-aware offset table.  See the layout comments above for the
+        ' shrink derivation.  Names match the x64 field names — only the
+        ' offsets change.
+        Dim offCb1 = If(isWow64, &H18, &H30)
+        Dim offCb2 = If(isWow64, &H1C, &H38)
+        Dim offStr1 = If(isWow64, &H24, &H48)
+        Dim offStr2 = If(isWow64, &H2C, &H58)
+        Dim minLen = If(isWow64, offStr2 + 8, offStr2 + 16)
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < minLen Then
+            entry.TypedNotes.Add($"payload peek too short for {If(isWow64, "x86", "x64")} object decode (need {minLen} bytes)")
+            Return
         End If
 
-        ' UNICODE_STRINGs at +0x48 and +0x58.
-        Dim str1 = TryReadEmbeddedUnicodeString(hProc, entry.Peek, &H48, log)
-        Dim str2 = TryReadEmbeddedUnicodeString(hProc, entry.Peek, &H58, log)
+        entry.TypedDetails.Add(("Object VA", $"0x{entry.EntryPtr.ToString(ptrHex)}"))
 
-        ' Loaded-module recognition: the surrounding-quote strings look
-        ' like a `C:\…\foo.dll` full path plus `foo.dll` short name.  Test
-        ' both trimmed of the wrapping quotes.  When it matches, promote
-        ' the record kind and label the callback slots accurately.
+        Dim v1 = ArchReadPtrFromBytes(entry.Peek, offCb1, isWow64)
+        Dim v2 = ArchReadPtrFromBytes(entry.Peek, offCb2, isWow64)
+
+        Dim str1 = TryReadEmbeddedUnicodeString(hProc, entry.Peek, offStr1, isWow64, log)
+        Dim str2 = TryReadEmbeddedUnicodeString(hProc, entry.Peek, offStr2, isWow64, log)
+
         Dim s1 = If(str1, "").Trim(""""c)
         Dim s2 = If(str2, "").Trim(""""c)
         Dim isModule = Not String.IsNullOrEmpty(s1) AndAlso Not String.IsNullOrEmpty(s2) AndAlso
@@ -1435,24 +1577,28 @@ Public Module RpcProcessWalker
 
         If isModule Then
             entry.Kind = "LOADED_MODULE"
-            If IsPlausibleUserAddress(v1) Then entry.TypedDetails.Add(("DllBase @+0x30", $"0x{v1:X16}{FormatModuleTag(v1)}"))
-            If IsPlausibleUserAddress(v2) Then entry.TypedDetails.Add(("EntryPoint @+0x38", $"0x{v2:X16}{FormatModuleTag(v2)}"))
-            entry.TypedDetails.Add(("FullPath @+0x48", str1))
-            entry.TypedDetails.Add(("ShortName @+0x58", str2))
-            LogIfSet(log, $"  slot#{entry.Index}: LOADED_MODULE {s2} base=0x{v1:X16}")
+            If IsPlausibleUserAddress(v1) Then entry.TypedDetails.Add(($"DllBase @+0x{offCb1:X}", $"0x{v1.ToString(ptrHex)}{FormatModuleTag(v1)}"))
+            If IsPlausibleUserAddress(v2) Then entry.TypedDetails.Add(($"EntryPoint @+0x{offCb2:X}", $"0x{v2.ToString(ptrHex)}{FormatModuleTag(v2)}"))
+            entry.TypedDetails.Add(($"FullPath @+0x{offStr1:X}", str1))
+            entry.TypedDetails.Add(($"ShortName @+0x{offStr2:X}", str2))
+            LogIfSet(log, $"  slot#{entry.Index}: LOADED_MODULE {s2} base=0x{v1.ToString(ptrHex)}")
         Else
-            If IsPlausibleUserAddress(v1) Then entry.TypedDetails.Add(("Callback @+0x30", $"0x{v1:X16}{FormatModuleTag(v1)}"))
-            If IsPlausibleUserAddress(v2) Then entry.TypedDetails.Add(("Callback @+0x38", $"0x{v2:X16}{FormatModuleTag(v2)}"))
-            If str1 IsNot Nothing Then entry.TypedDetails.Add(("Name1 @+0x48", str1))
-            If str2 IsNot Nothing Then entry.TypedDetails.Add(("Name2 @+0x58", str2))
+            If IsPlausibleUserAddress(v1) Then entry.TypedDetails.Add(($"Callback @+0x{offCb1:X}", $"0x{v1.ToString(ptrHex)}{FormatModuleTag(v1)}"))
+            If IsPlausibleUserAddress(v2) Then entry.TypedDetails.Add(($"Callback @+0x{offCb2:X}", $"0x{v2.ToString(ptrHex)}{FormatModuleTag(v2)}"))
+            If str1 IsNot Nothing Then entry.TypedDetails.Add(($"Name1 @+0x{offStr1:X}", str1))
+            If str2 IsNot Nothing Then entry.TypedDetails.Add(($"Name2 @+0x{offStr2:X}", str2))
         End If
 
-        ' Fallback UUID probe — some entries in the same table use a
-        ' different type (we saw one such at MIDL 0x89ABCDEF marker).
+        ' Fallback UUID probe — some entries use a different subtype.  Probe
+        ' offsets are LIST_ENTRY boundaries + a couple near the start; on
+        ' x86 the same relative positions are half the numeric offset.
         Dim uuidHit As String = Nothing
         Dim uuidOff As Integer = -1
         Dim uuidName As String = Nothing
-        For Each off In New Integer() {&H10, &H18, &H20, &H8, 0}
+        Dim uuidProbes = If(isWow64,
+                            New Integer() {&H8, &HC, &H10, &H4, 0},
+                            New Integer() {&H10, &H18, &H20, &H8, 0})
+        For Each off In uuidProbes
             If entry.Peek.Length < off + 16 Then Continue For
             Dim g = TryReadGuidFromBytes(entry.Peek, off)
             If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
@@ -1469,14 +1615,11 @@ Public Module RpcProcessWalker
             End If
         Next
 
-        ' Summary — for a module record, lead with the short name so the
-        ' entries list reads as a legible module inventory; otherwise fall
-        ' back to raw name / UUID / VA.
         Dim summary As New List(Of String)()
-        summary.Add($"obj=0x{entry.EntryPtr:X16}")
+        summary.Add($"obj=0x{entry.EntryPtr.ToString(ptrHex)}")
         If isModule Then
             summary.Add($"module={s2}")
-            If IsPlausibleUserAddress(v1) Then summary.Add($"base=0x{v1:X16}")
+            If IsPlausibleUserAddress(v1) Then summary.Add($"base=0x{v1.ToString(ptrHex)}")
         Else
             If str1 IsNot Nothing Then summary.Add($"name1={str1}")
             If str2 IsNot Nothing Then summary.Add($"name2={str2}")
@@ -1487,27 +1630,30 @@ Public Module RpcProcessWalker
         entry.TypedSummary = String.Join("  ", summary)
 
         If Not isModule AndAlso str1 Is Nothing AndAlso str2 Is Nothing AndAlso uuidHit Is Nothing Then
-            entry.TypedNotes.Add("no readable strings at +0x48/+0x58 and no UUID at common offsets — either a different object subtype or the strings live at other offsets")
+            entry.TypedNotes.Add($"no readable strings at +0x{offStr1:X}/+0x{offStr2:X} and no UUID at common offsets — either a different object subtype or the strings live at other offsets")
+        End If
+        If isWow64 Then
+            entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated); if strings/UUID all fail, offsets may be off — check raw hex")
         End If
     End Sub
 
-    ' Read a UNICODE_STRING at `bytes[offset .. offset+16)` and, if the
+    ' Read a UNICODE_STRING at `bytes[offset .. offset+size)` and, if the
     ' fields sanity-check, follow the Buffer pointer to read the wide-string
     ' from the target process.  Returns the string (quoted, at most ~64
     ' chars) or Nothing if the field doesn't look like a UNICODE_STRING or
     ' the read fails.
     '
-    ' UNICODE_STRING layout on x64:
-    '   +0x00  USHORT  Length          (bytes, not chars)
-    '   +0x02  USHORT  MaximumLength
-    '   +0x04  ULONG   pad             (alignment)
-    '   +0x08  PWSTR   Buffer
-    ' Total 16 bytes.
-    Private Function TryReadEmbeddedUnicodeString(hProc As IntPtr, bytes As Byte(), offset As Integer, log As Action(Of String)) As String
-        If bytes Is Nothing OrElse offset + 16 > bytes.Length Then Return Nothing
+    ' UNICODE_STRING layout:
+    '   x64 (16 bytes): USHORT Length; USHORT MaxLen; ULONG pad; PVOID Buffer
+    '   x86  (8 bytes): USHORT Length; USHORT MaxLen;             PWSTR Buffer
+    ' The 4-byte pad only exists on x64 to align the 8-byte Buffer pointer.
+    Private Function TryReadEmbeddedUnicodeString(hProc As IntPtr, bytes As Byte(), offset As Integer, isWow64 As Boolean, log As Action(Of String)) As String
+        Dim size = If(isWow64, 8, 16)
+        Dim bufOff = If(isWow64, 4, 8)
+        If bytes Is Nothing OrElse offset + size > bytes.Length Then Return Nothing
         Dim len = BitConverter.ToUInt16(bytes, offset)
         Dim maxLen = BitConverter.ToUInt16(bytes, offset + 2)
-        Dim buf = BitConverter.ToUInt64(bytes, offset + 8)
+        Dim buf = ArchReadPtrFromBytes(bytes, offset + bufOff, isWow64)
 
         ' Gate: len > 0, len ≤ maxLen ≤ 1024, len even, Buffer plausible.
         If len = 0 Then Return Nothing
@@ -1541,9 +1687,16 @@ Public Module RpcProcessWalker
     '      offset).  Legitimate low-value COM IIDs like 00000136-…
     '      (IObjectExporter) have Data1 way below the min-VA threshold, so
     '      this check doesn't cost us any real hits.
-    '   3. Data4[0] variant bits in the reserved-for-future range
+    '   3. On WOW64 targets, any 4-byte-aligned window at offsets 4 or 8
+    '      that looks like a plausible 32-bit user VA → the {u32 zero, u32
+    '      ptr, u32 flags} tuple shape shows up all over rpcrt4's per-thread
+    '      records and gets misread as GUID {Data1, Data2/Data3, Data4}.
+    '      Real GUIDs' bytes are essentially random; the probability that a
+    '      real GUID's bytes at these windows happen to be a page-aligned
+    '      value in [0x10000..0x7FFFFFFF] is negligible.
+    '   4. Data4[0] variant bits in the reserved-for-future range
     '      (top 3 bits = 111) — no shipping UUID uses that variant
-    '   4. UTF-16-ASCII pattern in the first 8 bytes (every odd byte = 0
+    '   5. UTF-16-ASCII pattern in the first 8 bytes (every odd byte = 0
     '      AND at least four even bytes are printable ASCII) → the "GUID"
     '      is actually an inline wide-string field the decoder mis-cast.
     '      This catches cases like `0073006D-0076-0063-…` where the bytes
@@ -1563,10 +1716,32 @@ Public Module RpcProcessWalker
         Dim asPtr = BitConverter.ToUInt64(b, 0)
         If IsPlausibleUserAddress(asPtr) Then Return False
 
+        If IsCurrentTargetWow64() Then
+            Dim mid1 = BitConverter.ToUInt32(b, 4)
+            Dim mid2 = BitConverter.ToUInt32(b, 8)
+            If IsPlausibleUserAddress32(mid1) Then Return False
+            If IsPlausibleUserAddress32(mid2) Then Return False
+        End If
+
         If (b(8) And &HE0) = &HE0 Then Return False
 
         If LooksLikeUtf16AsciiRun(b, 0, 8) Then Return False
 
+        Return True
+    End Function
+
+    ' Cheap heuristic for "this looks like a user-space VA on 32-bit Windows".
+    ' User space is 0x00010000 .. 0x7FFFFFFF (2 GB) — kernel space starts at
+    ' 0x80000000.  4-byte alignment matches heap-allocated blocks and any
+    ' loaded-module section a pointer would sensibly reference on x86.
+    ' Values whose top bit is clear but which sit above 0x7FFFFFFF are
+    ' technically LARGEADDRESSAWARE user space, but rpcrt4 records don't
+    ' typically encode those, so the 2 GB gate is fine for false-positive
+    ' filtering.
+    Private Function IsPlausibleUserAddress32(va As UInteger) As Boolean
+        If va < &H10000UI Then Return False
+        If va >= &H80000000UI Then Return False
+        If (va And 3UI) <> 0UI Then Return False
         Return True
     End Function
 

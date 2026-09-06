@@ -155,16 +155,44 @@ Public Class RpcProcessViewerForm
         _globalsGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 260})
         tbl.Controls.Add(_globalsGrid, 0, 2)
 
-        ' Manual pointer / embedded walks live on the row's right-click
-        ' menu — useful when investigating a global that doesn't have a
-        ' typed decoder yet, but out of the way for casual use where the
-        ' auto button covers everything the known-good globals need.
-        ' Attached AFTER _globalsGrid is instantiated (obviously).
+        ' Manual walks live on the row's right-click menu — useful when
+        ' investigating a global that doesn't have a typed decoder yet, or
+        ' when confirming that a global whose auto-walk failed sanity is
+        ' actually a different container kind.  One submenu per container
+        ' kind avoids the old "SimpleDict is the only option" default that
+        ' silently mislabelled non-dict globals (RPC_SERVER_INTERFACE etc.)
+        ' with a SimpleDict header even after the sanity check refused.
+        ' Attached AFTER _globalsGrid is instantiated.
         Dim gridCtx As New ContextMenuStrip()
-        Dim miManualPointer = gridCtx.Items.Add("Walk manually: *(SIMPLE_DICT*)VA (pointer)")
-        Dim miManualEmbedded = gridCtx.Items.Add("Walk manually: embedded SIMPLE_DICT")
-        AddHandler miManualPointer.Click, Sub(s, e) OpenDictWalker("pointer")
-        AddHandler miManualEmbedded.Click, Sub(s, e) OpenDictWalker("embedded")
+
+        Dim miSimple = New ToolStripMenuItem("Walk as SIMPLE_DICT")
+        Dim miSimpleP = miSimple.DropDownItems.Add("… *(SIMPLE_DICT*)VA (pointer)")
+        Dim miSimpleE = miSimple.DropDownItems.Add("… embedded at VA")
+        AddHandler miSimpleP.Click, Sub(s, e) OpenGenericWalker(RpcProcessWalker.ContainerKind.SimpleDict, "pointer")
+        AddHandler miSimpleE.Click, Sub(s, e) OpenGenericWalker(RpcProcessWalker.ContainerKind.SimpleDict, "embedded")
+
+        Dim miList = New ToolStripMenuItem("Walk as LIST_ENTRY chain")
+        Dim miListE = miList.DropDownItems.Add("… head embedded at VA")
+        Dim miListP = miList.DropDownItems.Add("… head at *(LIST_ENTRY*)VA (pointer)")
+        AddHandler miListE.Click, Sub(s, e) OpenGenericWalker(RpcProcessWalker.ContainerKind.ListEntry, "embedded")
+        AddHandler miListP.Click, Sub(s, e) OpenGenericWalker(RpcProcessWalker.ContainerKind.ListEntry, "pointer")
+
+        Dim miHash = New ToolStripMenuItem("Walk as hash directory")
+        Dim miHashE = miHash.DropDownItems.Add("… buckets embedded at VA")
+        Dim miHashP = miHash.DropDownItems.Add("… buckets at *(PVOID*)VA (pointer)")
+        AddHandler miHashE.Click, Sub(s, e) OpenGenericWalker(RpcProcessWalker.ContainerKind.HashDirectory, "embedded")
+        AddHandler miHashP.Click, Sub(s, e) OpenGenericWalker(RpcProcessWalker.ContainerKind.HashDirectory, "pointer")
+
+        Dim miCs = New ToolStripMenuItem("Inspect as RTL_CRITICAL_SECTION")
+        Dim miCsE = miCs.DropDownItems.Add("… embedded at VA")
+        Dim miCsP = miCs.DropDownItems.Add("… at *(RTL_CS*)VA (pointer)")
+        AddHandler miCsE.Click, Sub(s, e) OpenGenericWalker(RpcProcessWalker.ContainerKind.CriticalSection, "embedded")
+        AddHandler miCsP.Click, Sub(s, e) OpenGenericWalker(RpcProcessWalker.ContainerKind.CriticalSection, "pointer")
+
+        gridCtx.Items.Add(miSimple)
+        gridCtx.Items.Add(miList)
+        gridCtx.Items.Add(miHash)
+        gridCtx.Items.Add(miCs)
         _globalsGrid.ContextMenuStrip = gridCtx
 
         ' ── Hex pane (Scintilla, monospace, read-only) ────────────────
@@ -438,14 +466,46 @@ Public Class RpcProcessViewerForm
     ' Phase 2b entry: open the dict walker on the selected global
     ' ─────────────────────────────────────────────────────────────────────
 
-    Private Sub OpenDictWalker(interpretation As String)
+    ' Manual walk: caller picked BOTH the container kind and the pointer
+    ' interpretation via the context menu, so we don't have to guess.  For
+    ' the "pointer" mode on non-SimpleDict kinds we pre-dereference here so
+    ' the sub-form always receives a "root VA already resolved" address
+    ' regardless of container kind — the SimpleDict walker still handles
+    ' its own deref internally, so we keep that path unchanged.
+    Private Sub OpenGenericWalker(kind As RpcProcessWalker.ContainerKind, interpretation As String)
         Dim g = CurrentGlobal()
         If g Is Nothing OrElse g.TargetVa = 0UL Then
             _lblStatus.Text = "Select a resolved row first."
             Return
         End If
 
-        Dim f As New RpcDictViewerForm(_pid, g.Label, g.TargetVa, interpretation) With {
+        Dim rootVa As ULong = g.TargetVa
+        Dim effectiveInterp As String = interpretation
+
+        ' SimpleDict walker consumes the interpretation itself; every other
+        ' walker takes an already-resolved root VA.  So for those kinds,
+        ' translate "pointer" into a pre-dereferenced rootVa here.
+        If kind <> RpcProcessWalker.ContainerKind.SimpleDict AndAlso
+           String.Equals(interpretation, "pointer", StringComparison.OrdinalIgnoreCase) Then
+            If g.DereferencedPtr = 0UL Then
+                _lblStatus.Text = $"Cannot walk as {kind} via pointer — *(PVOID*)VA is NULL."
+                Return
+            End If
+            rootVa = g.DereferencedPtr
+            effectiveInterp = "embedded"
+        End If
+
+        ' Manual walks default to "plain PVOID slot" stride, which shrinks
+        ' with target arch.  Only SimpleDict actually uses stride; the
+        ' other kinds ignore it, but we still pass the arch-correct value
+        ' so the header prints truthfully.
+        Dim isWow64 = _lastAttachment IsNot Nothing AndAlso _lastAttachment.IsWow64
+        Dim manualStride = If(isWow64, 4, 8)
+
+        Dim f As New RpcDictViewerForm(_pid, g.Label, rootVa, effectiveInterp,
+                                       entryStride:=manualStride,
+                                       decoderKind:=Nothing,
+                                       containerKind:=kind) With {
             .StartPosition = FormStartPosition.Manual,
             .Location = New Point(Me.Left + 40, Me.Top + 40)
         }
@@ -532,6 +592,14 @@ Public Class RpcProcessViewerForm
         ' walker's params.  Order is deliberate — root types first
         ' (associations / objects), then providers, then per-thread, then
         ' the leaf lock at the end.
+        ' Arch-specific tweaks:
+        '  • ProviderList slot stride is the tagged-record width (16 on x64,
+        '    8 on x86 — the u64/u64 pair shrinks to u32/u32)
+        '  • ObjectTable is a hash directory on x64 (starts at +0x18) but
+        '    inline LIST_ENTRY-only header on WOW64 (walk head @ deref, no
+        '    decoder — nothing to decode when the list is empty)
+        Dim providerStride = If(att.IsWow64, 8, 16)
+        Dim pvoidStride = If(att.IsWow64, 4, 8)
         Dim walkPlan = New(Label As String,
                            Container As RpcProcessWalker.ContainerKind,
                            Interp As String,
@@ -539,11 +607,11 @@ Public Class RpcProcessViewerForm
                            Kind As String,
                            RootOffset As ULong,
                            UseDeref As Boolean)() {
-            ("AssociationDict", RpcProcessWalker.ContainerKind.SimpleDict, "pointer", 8, RpcProcessWalker.DecoderKindAssociation, 0UL, False),
+            ("AssociationDict", RpcProcessWalker.ContainerKind.SimpleDict, "pointer", pvoidStride, RpcProcessWalker.DecoderKindAssociation, 0UL, False),
             If(att.IsWow64,
                 ("ObjectTable", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, CType(Nothing, String), 0UL, True),
                 ("ObjectTable", RpcProcessWalker.ContainerKind.HashDirectory, "pointer", 8, RpcProcessWalker.DecoderKindObject, &H18UL, True)),
-            ("ProviderList", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", 16, RpcProcessWalker.DecoderKindProvider, 0UL, False),
+            ("ProviderList", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", providerStride, RpcProcessWalker.DecoderKindProvider, 0UL, False),
             ("ThreadListHead", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, RpcProcessWalker.DecoderKindThread, 0UL, False),
             ("AddressListLock", RpcProcessWalker.ContainerKind.CriticalSection, "pointer", 8, Nothing, 0UL, False)
         }
@@ -720,16 +788,27 @@ Public Class RpcProcessViewerForm
         Dim container = RpcProcessWalker.ContainerKind.SimpleDict
         Dim rootVa As ULong = g.TargetVa
 
+        Dim isWow64 = _lastAttachment IsNot Nothing AndAlso _lastAttachment.IsWow64
+
         Select Case g.Label
             Case "ProviderList"
                 container = RpcProcessWalker.ContainerKind.SimpleDict
                 interpretation = "embedded"
-                stride = 16
+                ' x64: tagged record is {u64 Kind, u64 Payload} → stride 16.
+                ' x86: {u32 Kind, u32 Payload} → stride 8.  The generic
+                ' WalkSimpleDict auto-adjusts stride 8 → 4 on WOW64 (that's
+                ' the PVOID width), but we want the RECORD stride here (8),
+                ' not the pointer stride, so pass 8 explicitly and let it
+                ' pass through as-is.  Since WalkSimpleDict only adjusts
+                ' when stride = 8 for the natural PVOID-array case, and
+                ' here 8 IS the record width on x86, we're fine.  On x64
+                ' pass 16 — the record width there.
+                stride = If(isWow64, 8, 16)
                 decoder = RpcProcessWalker.DecoderKindProvider
             Case "AssociationDict"
                 container = RpcProcessWalker.ContainerKind.SimpleDict
                 interpretation = "pointer"
-                stride = 8
+                stride = If(isWow64, 4, 8)   ' plain PVOID slot
                 decoder = RpcProcessWalker.DecoderKindAssociation
             Case "ObjectTable"
                 If g.DereferencedPtr = 0UL Then
@@ -739,14 +818,13 @@ Public Class RpcProcessViewerForm
                 ' Container shape observed on x64:  LIST_ENTRY head (16) +
                 ' 2 ULONGs (8) + bucket array starting at +0x18 — walk as
                 ' HashDirectory.
-                ' Observed on WOW64:  LIST_ENTRY head (8) + ULONG (4), then
-                ' the struct just holds inline wide-string / config data,
-                ' not a bucket array.  Walking a hash directory there
-                ' reads UTF-16 bytes as bucket pointers and produces
-                ' garbage — route it as a plain LIST_ENTRY chain instead,
-                ' which honestly reports "empty list" when the head is
-                ' self-referential.
-                If _lastAttachment IsNot Nothing AndAlso _lastAttachment.IsWow64 Then
+                ' On WOW64 the observed struct is LIST_ENTRY head (8) + ULONG
+                ' (4), then inline wide-string / config data rather than a
+                ' bucket array.  Route as a plain LIST_ENTRY chain there —
+                ' the head is typically self-referential (empty list), which
+                ' the LIST_ENTRY walker reports honestly.  Keep the object
+                ' decoder off for that path (there's no list to decode).
+                If isWow64 Then
                     container = RpcProcessWalker.ContainerKind.ListEntry
                     decoder = Nothing
                     rootVa = g.DereferencedPtr
