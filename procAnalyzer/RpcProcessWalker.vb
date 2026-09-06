@@ -138,6 +138,11 @@ Public Module RpcProcessWalker
         ' operator can eyeball what the struct actually is — hash table,
         ' LIST_ENTRY head, custom container, etc.
         Public Property SourcePeek As Byte()
+
+        ' Container kind that produced this result — SimpleDict / ListEntry /
+        ' HashDirectory / CriticalSection.  Lets the UI phrase the header
+        ' correctly regardless of which walker ran.
+        Public Property Kind As ContainerKind = ContainerKind.SimpleDict
     End Class
 
     Public Class SimpleDictEntry
@@ -503,6 +508,20 @@ Public Module RpcProcessWalker
     Public Const DecoderKindProvider As String = "provider"
     Public Const DecoderKindAssociation As String = "association"
     Public Const DecoderKindObject As String = "object"
+    Public Const DecoderKindThread As String = "thread"
+
+    ' Container kinds understood by the unified WalkContainer entry point.
+    ' SimpleDict is the classic PVOID*/Size/Used array; ListEntry follows a
+    ' Windows LIST_ENTRY Flink chain until it loops back to the head;
+    ' HashDirectory reads an array of LIST_ENTRY* buckets and walks each
+    ' non-sentinel bucket's chain; CriticalSection is a leaf inspection —
+    ' single "entry" that decodes an RTL_CRITICAL_SECTION in place.
+    Public Enum ContainerKind
+        SimpleDict
+        ListEntry
+        HashDirectory
+        CriticalSection
+    End Enum
 
     Public Function WalkSimpleDict(pid As Integer,
                                    rootVa As ULong,
@@ -642,6 +661,364 @@ Public Module RpcProcessWalker
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────
+    ' Unified dispatch entry point.  UI callers construct one of these per
+    ' click; the walker picks the right underlying routine based on `kind`.
+    ' Extra params are only meaningful for some kinds:
+    '   SimpleDict      — uses interpretation, entryStride
+    '   ListEntry       — rootVa IS the head; other params ignored
+    '   HashDirectory   — rootVa is where the bucket array starts (caller
+    '                     adds any header offset before calling)
+    '   CriticalSection — rootVa is the crit-section VA; leaf inspection
+    ' ─────────────────────────────────────────────────────────────────────
+    Public Function WalkContainer(pid As Integer,
+                                  kind As ContainerKind,
+                                  rootVa As ULong,
+                                  Optional interpretation As String = "pointer",
+                                  Optional entryStride As Integer = 8,
+                                  Optional decoderKind As String = Nothing,
+                                  Optional maxEntries As Integer = 256,
+                                  Optional log As Action(Of String) = Nothing) As SimpleDict
+        Select Case kind
+            Case ContainerKind.SimpleDict
+                Return WalkSimpleDict(pid, rootVa, interpretation, maxEntries, entryStride, decoderKind, log)
+            Case ContainerKind.ListEntry
+                Return WalkListEntry(pid, rootVa, decoderKind, maxEntries, log)
+            Case ContainerKind.HashDirectory
+                Return WalkHashDirectory(pid, rootVa, decoderKind, maxEntries, log)
+            Case ContainerKind.CriticalSection
+                Return InspectCriticalSection(pid, rootVa, log)
+            Case Else
+                Dim r As New SimpleDict() With {.Kind = kind, .SourceVa = rootVa}
+                r.SanityNote = $"unknown container kind: {kind}"
+                Return r
+        End Select
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' LIST_ENTRY chain walker.
+    ' Reads the head at `headVa` (16 bytes: Flink@0, Blink@8), then follows
+    ' Flink through each entry until we cycle back to the head or exceed
+    ' maxEntries.  Each entry gets a 128-byte peek of its containing record.
+    ' ─────────────────────────────────────────────────────────────────────
+    Public Function WalkListEntry(pid As Integer,
+                                  headVa As ULong,
+                                  Optional decoderKind As String = Nothing,
+                                  Optional maxEntries As Integer = 256,
+                                  Optional log As Action(Of String) = Nothing) As SimpleDict
+        Dim result As New SimpleDict() With {.Kind = ContainerKind.ListEntry, .SourceVa = headVa}
+        If pid <= 0 OrElse headVa = 0UL Then
+            result.SanityNote = "invalid pid or head VA"
+            Return result
+        End If
+        LogIfSet(log, $"WalkListEntry: pid={pid} headVa=0x{headVa:X16} decoder={If(decoderKind, "(none)")}")
+
+        Dim hProc = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            result.ReadError = $"OpenProcess failed ({Marshal.GetLastWin32Error()})"
+            LogIfSet(log, result.ReadError)
+            Return result
+        End If
+
+        Try
+            Dim headErr As String = Nothing
+            result.SourcePeek = TryReadBytes(hProc, headVa, 128, headErr)
+
+            Dim headFlink As ULong, headBlink As ULong
+            Dim readErr As String = Nothing
+            If Not TryReadUlong(hProc, headVa, headFlink, readErr) Then
+                result.ReadError = readErr
+                LogIfSet(log, $"  read Flink at head failed: {readErr}")
+                Return result
+            End If
+            If Not TryReadUlong(hProc, headVa + 8UL, headBlink, readErr) Then
+                result.ReadError = readErr
+                LogIfSet(log, $"  read Blink at head failed: {readErr}")
+                Return result
+            End If
+
+            result.ArrayPtr = headFlink
+            result.LooksSane = True
+            LogIfSet(log, $"  head: Flink=0x{headFlink:X16} Blink=0x{headBlink:X16}")
+
+            If headFlink = headVa Then
+                result.SanityNote = "list is empty (Flink loops back to head)"
+                LogIfSet(log, "  list is empty (Flink loops back to head)")
+                Return result
+            End If
+
+            Dim current = headFlink
+            Dim idx As Integer = 0
+            While idx < maxEntries AndAlso current <> headVa
+                If Not IsPlausibleUserAddress(current) Then
+                    LogIfSet(log, $"  entry #{idx} @ 0x{current:X16} not a plausible VA — aborting walk")
+                    Exit While
+                End If
+
+                Dim entry As New SimpleDictEntry() With {
+                    .Index = idx,
+                    .SlotVa = current,
+                    .EntryPtr = current
+                }
+                Dim peekErr As String = Nothing
+                entry.Peek = TryReadBytes(hProc, current, 128, peekErr)
+                If entry.Peek IsNot Nothing AndAlso entry.Peek.Length >= 32 Then
+                    Dim sp(31) As Byte
+                    Array.Copy(entry.Peek, 0, sp, 0, 32)
+                    entry.SlotPeek = sp
+                End If
+                If entry.Peek Is Nothing Then
+                    entry.ReadError = peekErr
+                    result.Entries.Add(entry)
+                    LogIfSet(log, $"  entry #{idx} @ 0x{current:X16}: {peekErr}")
+                    Exit While
+                End If
+
+                If Not String.IsNullOrEmpty(decoderKind) Then
+                    Try
+                        DispatchDecoder(decoderKind, hProc, entry, log)
+                    Catch ex As Exception
+                        entry.TypedNotes.Add($"decoder threw: {ex.GetType().Name}: {ex.Message}")
+                        LogIfSet(log, $"  entry #{idx}: decoder threw: {ex.Message}")
+                    End Try
+                End If
+
+                result.Entries.Add(entry)
+                current = BitConverter.ToUInt64(entry.Peek, 0)
+                idx += 1
+            End While
+
+            result.Used = CUInt(result.Entries.Count)
+            result.Size = result.Used
+            LogIfSet(log, $"WalkListEntry: done, {result.Entries.Count} entries collected.")
+        Finally
+            CloseHandle(hProc)
+        End Try
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Hash-directory walker.
+    ' Reads `maxBuckets` pointers at `dirVa`, picks the most-common pointer
+    ' as the "empty bucket" sentinel, then walks each non-sentinel bucket
+    ' as a LIST_ENTRY chain.  Bucket walks are depth-capped separately so
+    ' one pathological chain can't monopolise the total entry budget.
+    '
+    ' Confidence: MEDIUM — the sentinel heuristic assumes most buckets are
+    ' empty on lightly-loaded tables.  On a saturated table the "sentinel"
+    ' might be a real bucket that happens to repeat, but that's rare in
+    ' practice for rpcrt4-internal tables.
+    ' ─────────────────────────────────────────────────────────────────────
+    Public Function WalkHashDirectory(pid As Integer,
+                                      dirVa As ULong,
+                                      Optional decoderKind As String = Nothing,
+                                      Optional maxEntries As Integer = 256,
+                                      Optional log As Action(Of String) = Nothing,
+                                      Optional maxBuckets As Integer = 64) As SimpleDict
+        Dim result As New SimpleDict() With {.Kind = ContainerKind.HashDirectory, .SourceVa = dirVa}
+        If pid <= 0 OrElse dirVa = 0UL Then
+            result.SanityNote = "invalid pid or directory VA"
+            Return result
+        End If
+        LogIfSet(log, $"WalkHashDirectory: pid={pid} dirVa=0x{dirVa:X16} decoder={If(decoderKind, "(none)")} maxBuckets={maxBuckets}")
+
+        Dim hProc = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            result.ReadError = $"OpenProcess failed ({Marshal.GetLastWin32Error()})"
+            Return result
+        End If
+
+        Try
+            Dim byteLen = maxBuckets * 8
+            Dim readErr As String = Nothing
+            Dim bucketBytes = TryReadBytes(hProc, dirVa, byteLen, readErr)
+            If bucketBytes IsNot Nothing AndAlso bucketBytes.Length >= 128 Then
+                Dim sp(127) As Byte
+                Array.Copy(bucketBytes, 0, sp, 0, 128)
+                result.SourcePeek = sp
+            Else
+                result.SourcePeek = bucketBytes
+            End If
+            If bucketBytes Is Nothing Then
+                result.ReadError = readErr
+                LogIfSet(log, $"  read directory failed: {readErr}")
+                Return result
+            End If
+
+            Dim buckets As New List(Of ULong)()
+            For i As Integer = 0 To maxBuckets - 1
+                buckets.Add(BitConverter.ToUInt64(bucketBytes, i * 8))
+            Next
+            Dim sentinel = buckets.GroupBy(Function(x) x) _
+                                  .OrderByDescending(Function(g) g.Count()) _
+                                  .First().Key
+            Dim sentinelHits = buckets.Where(Function(v) v = sentinel).Count()
+            LogIfSet(log, $"  sentinel (most-common bucket value): 0x{sentinel:X16} — appears {sentinelHits} of {maxBuckets} times")
+            result.ArrayPtr = sentinel
+            result.Size = CUInt(maxBuckets)
+
+            Dim nonEmpty As Integer = 0
+            Dim idx As Integer = 0
+            For bucketIdx As Integer = 0 To maxBuckets - 1
+                Dim bucketPtr = buckets(bucketIdx)
+                If bucketPtr = sentinel Then Continue For
+                If bucketPtr = 0UL OrElse Not IsPlausibleUserAddress(bucketPtr) Then Continue For
+
+                nonEmpty += 1
+                Dim slotVa = dirVa + CULng(bucketIdx * 8)
+                LogIfSet(log, $"  bucket #{bucketIdx} @ 0x{slotVa:X16}: 0x{bucketPtr:X16} — walking chain")
+
+                Dim current = bucketPtr
+                Dim depth As Integer = 0
+                While idx < maxEntries AndAlso depth < 32
+                    If Not IsPlausibleUserAddress(current) Then
+                        LogIfSet(log, $"    chain node #{depth} @ 0x{current:X16} not plausible — aborting this chain")
+                        Exit While
+                    End If
+
+                    Dim entry As New SimpleDictEntry() With {
+                        .Index = idx,
+                        .SlotVa = current,
+                        .EntryPtr = current
+                    }
+                    Dim peekErr2 As String = Nothing
+                    entry.Peek = TryReadBytes(hProc, current, 128, peekErr2)
+                    If entry.Peek IsNot Nothing AndAlso entry.Peek.Length >= 32 Then
+                        Dim sp2(31) As Byte
+                        Array.Copy(entry.Peek, 0, sp2, 0, 32)
+                        entry.SlotPeek = sp2
+                    End If
+                    If entry.Peek Is Nothing Then
+                        entry.ReadError = peekErr2
+                        result.Entries.Add(entry)
+                        Exit While
+                    End If
+
+                    If Not String.IsNullOrEmpty(decoderKind) Then
+                        Try
+                            DispatchDecoder(decoderKind, hProc, entry, log)
+                        Catch ex As Exception
+                            entry.TypedNotes.Add($"decoder threw: {ex.Message}")
+                        End Try
+                    End If
+                    result.Entries.Add(entry)
+
+                    Dim nextP = BitConverter.ToUInt64(entry.Peek, 0)
+                    If nextP = slotVa OrElse nextP = bucketPtr Then
+                        LogIfSet(log, $"    chain looped back at depth {depth + 1}")
+                        Exit While
+                    End If
+                    current = nextP
+                    depth += 1
+                    idx += 1
+                End While
+            Next
+
+            result.Used = CUInt(nonEmpty)
+            result.LooksSane = True
+            LogIfSet(log, $"WalkHashDirectory: {result.Entries.Count} entries across {nonEmpty} non-empty buckets (of {maxBuckets} scanned)")
+        Finally
+            CloseHandle(hProc)
+        End Try
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' RTL_CRITICAL_SECTION leaf inspector.
+    ' Reads the 40-byte struct at `va`, decodes it, and returns a single
+    ' "entry" so the existing viewer form can render it just like any walk.
+    ' ─────────────────────────────────────────────────────────────────────
+    Public Function InspectCriticalSection(pid As Integer, va As ULong, Optional log As Action(Of String) = Nothing) As SimpleDict
+        Dim result As New SimpleDict() With {.Kind = ContainerKind.CriticalSection, .SourceVa = va}
+        If pid <= 0 OrElse va = 0UL Then
+            result.SanityNote = "invalid pid or VA"
+            Return result
+        End If
+        LogIfSet(log, $"InspectCriticalSection: pid={pid} va=0x{va:X16}")
+
+        Dim hProc = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            result.ReadError = $"OpenProcess failed ({Marshal.GetLastWin32Error()})"
+            Return result
+        End If
+        Try
+            Dim err As String = Nothing
+            result.SourcePeek = TryReadBytes(hProc, va, 64, err)
+            If result.SourcePeek Is Nothing Then
+                result.ReadError = err
+                LogIfSet(log, $"  read failed: {err}")
+                Return result
+            End If
+
+            Dim entry As New SimpleDictEntry() With {
+                .Index = 0,
+                .SlotVa = va,
+                .EntryPtr = va,
+                .Kind = "RTL_CRITICAL_SECTION",
+                .SlotPeek = result.SourcePeek
+            }
+            DecodeCriticalSectionBytes(result.SourcePeek, entry.TypedDetails, entry.TypedNotes)
+            entry.TypedSummary = String.Join("  ",
+                entry.TypedDetails.Take(3).Select(Function(kv) $"{kv.Name}={kv.Value}"))
+            result.Entries.Add(entry)
+            result.LooksSane = True
+            result.Used = 1UI
+            result.Size = 1UI
+            LogIfSet(log, $"InspectCriticalSection: done — {entry.TypedSummary}")
+        Finally
+            CloseHandle(hProc)
+        End Try
+        Return result
+    End Function
+
+    ' Decode 40 bytes at the start of the buffer as an x64 RTL_CRITICAL_SECTION.
+    ' Reused by DecodeAssociationEntry / GlobalMgmtInterface probes when
+    ' those decoders spot a critical-section-shaped block inside a larger
+    ' record.  Adds labelled fields to `details` and interpretation hints
+    ' to `notes`.
+    Friend Sub DecodeCriticalSectionBytes(bytes As Byte(),
+                                          details As List(Of (Name As String, Value As String)),
+                                          notes As List(Of String))
+        If bytes.Length < 40 Then
+            notes.Add($"buffer too short ({bytes.Length}) for RTL_CRITICAL_SECTION (need 40)")
+            Return
+        End If
+        Dim debugInfo = BitConverter.ToUInt64(bytes, 0)
+        Dim lockCount = BitConverter.ToInt32(bytes, 8)
+        Dim recursionCount = BitConverter.ToInt32(bytes, 12)
+        Dim owningThread = BitConverter.ToUInt64(bytes, 16)
+        Dim lockSemaphore = BitConverter.ToUInt64(bytes, 24)
+        Dim spinCount = BitConverter.ToUInt64(bytes, 32)
+
+        Dim debugStr As String
+        If debugInfo = &HFFFFFFFFFFFFFFFFUL Then
+            debugStr = "-1 (RTL_CRITICAL_SECTION_FLAG_NO_DEBUG_INFO)"
+        ElseIf debugInfo = 0UL Then
+            debugStr = "NULL (uninitialised?)"
+        Else
+            debugStr = $"0x{debugInfo:X16} (debug info block)"
+        End If
+        details.Add(("DebugInfo", debugStr))
+
+        Dim lockStr = lockCount.ToString()
+        If lockCount = -1 Then
+            lockStr &= " (unlocked)"
+        ElseIf lockCount >= 0 Then
+            lockStr &= " (locked)"
+        End If
+        details.Add(("LockCount", lockStr))
+        details.Add(("RecursionCount", recursionCount.ToString()))
+        details.Add(("OwningThread (TID)", $"{owningThread} (0x{owningThread:X})"))
+        details.Add(("LockSemaphore", $"0x{lockSemaphore:X16}"))
+        details.Add(("SpinCount", $"0x{spinCount:X16}"))
+
+        If lockCount = -1 AndAlso recursionCount = 0 AndAlso owningThread = 0UL Then
+            notes.Add("looks like a fully-initialised, unlocked critical section")
+        ElseIf lockCount >= 0 AndAlso owningThread > 0UL Then
+            notes.Add($"locked by TID {owningThread} (recursion={recursionCount})")
+        End If
+    End Sub
+
+    ' ─────────────────────────────────────────────────────────────────────
     ' Typed decoders — best-guess struct interpretations for known dicts
     ' ─────────────────────────────────────────────────────────────────────
     '
@@ -656,16 +1033,84 @@ Public Module RpcProcessWalker
             Case DecoderKindProvider : DecodeProviderEntry(hProc, entry, log)
             Case DecoderKindAssociation : DecodeAssociationEntry(hProc, entry, log)
             Case DecoderKindObject : DecodeObjectEntry(hProc, entry, log)
+            Case DecoderKindThread : DecodeThreadRecord(hProc, entry, log)
             Case Else
                 entry.TypedNotes.Add($"unknown decoderKind '{kind}'")
                 LogIfSet(log, $"  slot#{entry.Index}: unknown decoderKind '{kind}'")
         End Select
     End Sub
 
+    ' Thread record hanging off ThreadListHead.  Observed layout on a real
+    ' svchost's rpcrt4 (from the phase-2a hex peek):
+    '   +0x00  LIST_ENTRY.Flink
+    '   +0x08  LIST_ENTRY.Blink
+    '   +0x10  reserved / zero
+    '   +0x18  reserved / zero
+    '   +0x1C  ULONG  State-or-flags   (saw value 7 on a live thread)
+    '   +0x20  GUID   UUID              (saw the DCE-1.0 mgmt-if UUID)
+    '   +0x30  ULONG  count / next word (saw value 3)
+    '   +0x38  WCHAR  Name[…]           (saw "mca…")
+    ' Confidence: MEDIUM — offsets from one process; may vary by build.
+    Private Sub DecodeThreadRecord(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        entry.Kind = "THREAD_RECORD"
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < 64 Then
+            entry.TypedNotes.Add("peek too short for thread-record decode")
+            Return
+        End If
+
+        Dim flink = BitConverter.ToUInt64(entry.Peek, 0)
+        Dim blink = BitConverter.ToUInt64(entry.Peek, 8)
+        entry.TypedDetails.Add(("Flink", $"0x{flink:X16}"))
+        entry.TypedDetails.Add(("Blink", $"0x{blink:X16}"))
+
+        If entry.Peek.Length >= &H20 Then
+            Dim state = BitConverter.ToUInt32(entry.Peek, &H1C)
+            entry.TypedDetails.Add(("State (u32 @0x1C)", $"{state} (0x{state:X})"))
+        End If
+
+        Dim uuidText As String = Nothing
+        If entry.Peek.Length >= &H30 Then
+            Dim g = TryReadGuidFromBytes(entry.Peek, &H20)
+            If g.HasValue Then
+                uuidText = g.Value.ToString("D").ToUpperInvariant()
+                Dim label = If(LooksLikePlausibleGuid(g.Value), "UUID @+0x20", "UUID @+0x20 (looks null/uninitialised)")
+                entry.TypedDetails.Add((label, uuidText))
+            End If
+        End If
+
+        Dim nameText As String = Nothing
+        If entry.Peek.Length >= &H40 Then
+            Dim sbName As New Text.StringBuilder()
+            Dim i As Integer = &H38
+            While i + 1 < entry.Peek.Length AndAlso sbName.Length < 32
+                Dim ch As Integer = entry.Peek(i) Or (CInt(entry.Peek(i + 1)) << 8)
+                If ch = 0 Then Exit While
+                If ch < 32 OrElse ch > 126 Then sbName.Append("."c) Else sbName.Append(ChrW(ch))
+                i += 2
+            End While
+            If sbName.Length > 0 Then
+                nameText = sbName.ToString()
+                entry.TypedDetails.Add(("Name @+0x38", $"""{nameText}"""))
+            End If
+        End If
+
+        Dim parts As New List(Of String)()
+        parts.Add($"va=0x{entry.EntryPtr:X16}")
+        If uuidText IsNot Nothing Then parts.Add($"uuid={uuidText}")
+        If nameText IsNot Nothing Then parts.Add($"name=""{nameText}""")
+        entry.TypedSummary = String.Join("  ", parts)
+    End Sub
+
     ' ProviderList entry layout observed in a real svchost's rpcrt4:
-    '   offset 0x00: ULONG64  Kind      (e.g. 0x0D — security-package tag)
+    '   offset 0x00: ULONG64  Kind      (security-package tag; 0x0D was the
+    '                                    observed value on one svchost — the
+    '                                    stable RPC_C_AUTHN_* mapping is
+    '                                    inconsistent so we log raw + hex)
     '   offset 0x08: PVOID    Payload   (heap pointer to the provider struct)
-    ' Requires stride ≥ 16.
+    ' The pointed-to payload appears to be a SECURITY_PACKAGE record whose
+    ' first field is either a UNICODE_STRING (Length/Max/Buffer) or a pointer
+    ' to a wide-string name.  We try UNICODE_STRING first (more informative)
+    ' and fall back to raw first-pointer-as-wstr.
     Private Sub DecodeProviderEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
         entry.Kind = "PROVIDER"
         If entry.SlotPeek Is Nothing OrElse entry.SlotPeek.Length < 16 Then
@@ -675,34 +1120,73 @@ Public Module RpcProcessWalker
 
         Dim tag = BitConverter.ToUInt64(entry.SlotPeek, 0)
         Dim payload = BitConverter.ToUInt64(entry.SlotPeek, 8)
-        entry.TypedDetails.Add(("Kind", $"0x{tag:X} ({tag})"))
-        entry.TypedDetails.Add(("Payload", $"0x{payload:X16}"))
+        entry.TypedDetails.Add(("Kind (u64 @0)", $"0x{tag:X} ({tag})"))
+        entry.TypedDetails.Add(("Payload ptr", $"0x{payload:X16}"))
         entry.TypedSummary = $"kind=0x{tag:X}  payload=0x{payload:X16}"
 
-        If IsPlausibleUserAddress(payload) Then
-            Dim err As String = Nothing
-            Dim payloadBytes = TryReadBytes(hProc, payload, 64, err)
-            If payloadBytes IsNot Nothing Then
-                Dim firstPtr = BitConverter.ToUInt64(payloadBytes, 0)
-                entry.TypedDetails.Add(("Payload[0..8]", $"0x{firstPtr:X16}"))
-                ' First word of a security provider record on this build often
-                ' looks like a vtable / owned-string pointer.  If it points at
-                ' a wide-string, decode the first ~16 characters — that's how
-                ' provider names surface in the hex peeks.
-                If IsPlausibleUserAddress(firstPtr) Then
-                    Dim s = TryReadShortWideString(hProc, firstPtr, 32, log)
-                    If Not String.IsNullOrEmpty(s) Then
-                        entry.TypedDetails.Add(("Payload[0..8] as WSTR", s))
-                        entry.TypedSummary &= $"  name~""{s}"""
-                    End If
-                End If
-            Else
-                entry.TypedNotes.Add($"payload read failed: {err}")
-                LogIfSet(log, $"  slot#{entry.Index}: payload read failed: {err}")
-            End If
-        ElseIf payload <> 0UL Then
-            entry.TypedNotes.Add($"payload 0x{payload:X16} not a plausible VA")
+        If Not IsPlausibleUserAddress(payload) Then
+            If payload <> 0UL Then entry.TypedNotes.Add($"payload 0x{payload:X16} not a plausible VA")
+            Return
         End If
+
+        Dim err As String = Nothing
+        Dim payloadBytes = TryReadBytes(hProc, payload, 128, err)
+        If payloadBytes Is Nothing Then
+            entry.TypedNotes.Add($"payload read failed: {err}")
+            LogIfSet(log, $"  slot#{entry.Index}: payload read failed: {err}")
+            Return
+        End If
+
+        ' Try UNICODE_STRING at offset 0: USHORT Length, USHORT MaxLength,
+        ' ULONG pad, PVOID Buffer.  Sanity gates ensure a random 8 bytes
+        ' won't be mis-decoded as a valid string header.
+        Dim uslen = BitConverter.ToUInt16(payloadBytes, 0)
+        Dim usmax = BitConverter.ToUInt16(payloadBytes, 2)
+        Dim usbuf = BitConverter.ToUInt64(payloadBytes, 8)
+        If uslen > 0 AndAlso uslen <= usmax AndAlso usmax <= 512 AndAlso
+           (uslen And 1) = 0 AndAlso IsPlausibleUserAddress(usbuf) Then
+            Dim maxChars = Math.Min(64, CInt(usmax \ 2))
+            Dim s = TryReadShortWideString(hProc, usbuf, maxChars, log)
+            If Not String.IsNullOrEmpty(s) Then
+                entry.TypedDetails.Add(("Payload → UNICODE_STRING",
+                    $"Len={uslen} Max={usmax} Buf=0x{usbuf:X16} → ""{s}"""))
+                entry.TypedSummary &= $"  name=""{s}"""
+                CountPluasibleCodePointers(payloadBytes, 16, 96, entry)
+                Return
+            End If
+        End If
+
+        ' Fallback: interpret first 8 bytes at payload as pointer-to-wstr.
+        Dim firstPtr = BitConverter.ToUInt64(payloadBytes, 0)
+        entry.TypedDetails.Add(("Payload[0..8]", $"0x{firstPtr:X16}"))
+        If IsPlausibleUserAddress(firstPtr) Then
+            Dim s2 = TryReadShortWideString(hProc, firstPtr, 32, log)
+            If Not String.IsNullOrEmpty(s2) Then
+                entry.TypedDetails.Add(("Payload[0..8] as WSTR", $"""{s2}"""))
+                entry.TypedSummary &= $"  name~""{s2}"""
+            End If
+        End If
+
+        CountPluasibleCodePointers(payloadBytes, 8, 120, entry)
+    End Sub
+
+    ' Count how many 8-byte-aligned pointers in the given byte-window look
+    ' like user-space VAs.  In a SECURITY_PACKAGE-shaped record the tail
+    ' is a function-pointer table (Init/Get/…); a high count is a strong
+    ' hint we're looking at the right kind of struct.
+    Private Sub CountPluasibleCodePointers(bytes As Byte(),
+                                           firstOffset As Integer,
+                                           lastOffset As Integer,
+                                           entry As SimpleDictEntry)
+        Dim n As Integer = 0
+        Dim last = Math.Min(lastOffset, bytes.Length - 8)
+        Dim off = firstOffset
+        While off <= last
+            Dim p = BitConverter.ToUInt64(bytes, off)
+            If IsPlausibleUserAddress(p) Then n += 1
+            off += 8
+        End While
+        entry.TypedDetails.Add(($"Plausible-VA slots @+0x{firstOffset:X}..0x{lastOffset:X}", n.ToString()))
     End Sub
 
     ' AssociationDict entry layout: 8-byte plain PVOID → LRPC_CASSOCIATION.

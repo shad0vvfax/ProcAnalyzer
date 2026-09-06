@@ -34,6 +34,7 @@ Public Class RpcDictViewerForm
     Private ReadOnly _interpretation As String
     Private ReadOnly _entryStride As Integer
     Private ReadOnly _decoderKind As String
+    Private ReadOnly _containerKind As RpcProcessWalker.ContainerKind
 
     Private ReadOnly _txtHeader As TextBox
     Private ReadOnly _entriesGrid As DataGridView
@@ -49,16 +50,28 @@ Public Class RpcDictViewerForm
                    rootVa As ULong,
                    interpretation As String,
                    Optional entryStride As Integer = 8,
-                   Optional decoderKind As String = Nothing)
+                   Optional decoderKind As String = Nothing,
+                   Optional containerKind As RpcProcessWalker.ContainerKind = RpcProcessWalker.ContainerKind.SimpleDict)
         _pid = pid
         _label = label
         _rootVa = rootVa
         _interpretation = interpretation
         _entryStride = entryStride
         _decoderKind = decoderKind
+        _containerKind = containerKind
 
-        Dim titleSuffix = If(String.IsNullOrEmpty(decoderKind), interpretation, $"{interpretation}, decoder={decoderKind}, stride={entryStride}")
-        Me.Text = $"SIMPLE_DICT walker — PID {pid} · {label} · {titleSuffix}"
+        Dim titleSuffix As String
+        Select Case containerKind
+            Case RpcProcessWalker.ContainerKind.ListEntry
+                titleSuffix = $"LIST_ENTRY chain, decoder={If(decoderKind, "(none)")}"
+            Case RpcProcessWalker.ContainerKind.HashDirectory
+                titleSuffix = $"hash directory, decoder={If(decoderKind, "(none)")}"
+            Case RpcProcessWalker.ContainerKind.CriticalSection
+                titleSuffix = "RTL_CRITICAL_SECTION"
+            Case Else
+                titleSuffix = If(String.IsNullOrEmpty(decoderKind), interpretation, $"{interpretation}, decoder={decoderKind}, stride={entryStride}")
+        End Select
+        Me.Text = $"Container walker — PID {pid} · {label} · {titleSuffix}"
         Me.Size = New Size(1220, 800)
         Me.MinimumSize = New Size(820, 500)
 
@@ -159,8 +172,8 @@ Public Class RpcDictViewerForm
 
         Dim dict As RpcProcessWalker.SimpleDict = Nothing
         Try
-            dict = Await Task.Run(Function() RpcProcessWalker.WalkSimpleDict(
-                _pid, _rootVa, _interpretation, 256, _entryStride, _decoderKind, log))
+            dict = Await Task.Run(Function() RpcProcessWalker.WalkContainer(
+                _pid, _containerKind, _rootVa, _interpretation, _entryStride, _decoderKind, 256, log))
         Catch ex As Exception
             _txtHeader.Text = $"WalkSimpleDict threw: {ex.GetType().Name}: {ex.Message}"
             _lblStatus.Text = "Walk failed."
@@ -191,9 +204,18 @@ Public Class RpcDictViewerForm
 
     Private Sub RenderHeader(dict As RpcProcessWalker.SimpleDict)
         Dim sb As New StringBuilder()
-        sb.AppendLine($"Root VA:        0x{_rootVa:X16}   (interpretation: {_interpretation}, stride: {_entryStride}, decoder: {If(_decoderKind, "(none)")})")
-        sb.AppendLine($"Dict struct at: 0x{dict.SourceVa:X16}")
-        sb.AppendLine($"Array = 0x{dict.ArrayPtr:X16}   Size = {dict.Size:N0}   Used = {dict.Used:N0}   SizeIncrement = {dict.SizeIncrement}")
+        sb.AppendLine($"Root VA:        0x{_rootVa:X16}   (container: {dict.Kind}, decoder: {If(_decoderKind, "(none)")})")
+        sb.AppendLine($"Struct at:      0x{dict.SourceVa:X16}")
+        Select Case dict.Kind
+            Case RpcProcessWalker.ContainerKind.SimpleDict
+                sb.AppendLine($"Array = 0x{dict.ArrayPtr:X16}   Size = {dict.Size:N0}   Used = {dict.Used:N0}   SizeIncrement = {dict.SizeIncrement}")
+            Case RpcProcessWalker.ContainerKind.ListEntry
+                sb.AppendLine($"First entry (Flink) = 0x{dict.ArrayPtr:X16}   Walked = {dict.Used:N0}")
+            Case RpcProcessWalker.ContainerKind.HashDirectory
+                sb.AppendLine($"Empty-bucket sentinel = 0x{dict.ArrayPtr:X16}   Buckets scanned = {dict.Size:N0}   Non-empty buckets = {dict.Used:N0}")
+            Case RpcProcessWalker.ContainerKind.CriticalSection
+                sb.AppendLine("(leaf: RTL_CRITICAL_SECTION — see entry below for decoded fields)")
+        End Select
         If Not dict.LooksSane Then
             sb.AppendLine()
             If dict.ReadError IsNot Nothing Then

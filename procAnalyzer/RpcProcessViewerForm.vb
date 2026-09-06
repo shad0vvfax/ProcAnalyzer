@@ -527,10 +527,23 @@ Public Class RpcProcessViewerForm
         sb.AppendLine("═══════════════════════════════════════════════════════════════")
         sb.AppendLine("  TYPED DICT WALKS")
         sb.AppendLine("═══════════════════════════════════════════════════════════════")
-        Dim walkPlan = New(Label As String, Interp As String, Stride As Integer, Kind As String)() {
-            ("AssociationDict", "pointer", 8, RpcProcessWalker.DecoderKindAssociation),
-            ("ObjectTable", "pointer", 8, RpcProcessWalker.DecoderKindObject),
-            ("ProviderList", "embedded", 16, RpcProcessWalker.DecoderKindProvider)
+        ' Each walk plan says how to interpret one global for the report.
+        ' Container kind picks the walker; the remaining fields feed the
+        ' walker's params.  Order is deliberate — root types first
+        ' (associations / objects), then providers, then per-thread, then
+        ' the leaf lock at the end.
+        Dim walkPlan = New(Label As String,
+                           Container As RpcProcessWalker.ContainerKind,
+                           Interp As String,
+                           Stride As Integer,
+                           Kind As String,
+                           RootOffset As ULong,
+                           UseDeref As Boolean)() {
+            ("AssociationDict", RpcProcessWalker.ContainerKind.SimpleDict, "pointer", 8, RpcProcessWalker.DecoderKindAssociation, 0UL, False),
+            ("ObjectTable", RpcProcessWalker.ContainerKind.HashDirectory, "pointer", 8, RpcProcessWalker.DecoderKindObject, &H18UL, True),
+            ("ProviderList", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", 16, RpcProcessWalker.DecoderKindProvider, 0UL, False),
+            ("ThreadListHead", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, RpcProcessWalker.DecoderKindThread, 0UL, False),
+            ("AddressListLock", RpcProcessWalker.ContainerKind.CriticalSection, "pointer", 8, Nothing, 0UL, False)
         }
         For Each plan In walkPlan
             Dim g = att.Globals.FirstOrDefault(Function(x) x.Label = plan.Label)
@@ -540,7 +553,15 @@ Public Class RpcProcessViewerForm
                 sb.AppendLine()
                 Continue For
             End If
-            DumpTypedWalkSection(sb, plan.Label, plan.Interp, plan.Stride, plan.Kind, g.TargetVa)
+            Dim baseVa = If(plan.UseDeref, g.DereferencedPtr, g.TargetVa)
+            If plan.UseDeref AndAlso g.DereferencedPtr = 0UL Then
+                sb.AppendLine("───────────────────────────────────────────────────────────────")
+                sb.AppendLine($"Skipping {plan.Label}: deref pointer is NULL, nothing to walk.")
+                sb.AppendLine()
+                Continue For
+            End If
+            Dim rootVa = baseVa + plan.RootOffset
+            DumpTypedWalkSection(sb, plan.Label, plan.Container, plan.Interp, plan.Stride, plan.Kind, rootVa)
         Next
     End Sub
 
@@ -577,20 +598,30 @@ Public Class RpcProcessViewerForm
 
     Private Sub DumpTypedWalkSection(sb As StringBuilder,
                                      label As String,
+                                     container As RpcProcessWalker.ContainerKind,
                                      interp As String,
                                      stride As Integer,
                                      kind As String,
                                      rootVa As ULong)
         sb.AppendLine("───────────────────────────────────────────────────────────────")
-        sb.AppendLine($"Walking {label}   (interp={interp}, stride={stride}, decoder={kind})")
+        sb.AppendLine($"Walking {label}   (container={container}, interp={interp}, stride={stride}, decoder={If(kind, "(none)")})")
         sb.AppendLine($"Root VA:   0x{rootVa:X16}")
 
         Dim logLines As New List(Of String)()
         Dim log As Action(Of String) = Sub(msg) logLines.Add(msg)
-        Dim dict = RpcProcessWalker.WalkSimpleDict(_pid, rootVa, interp, 256, stride, kind, log)
+        Dim dict = RpcProcessWalker.WalkContainer(_pid, container, rootVa, interp, stride, kind, 256, log)
 
         sb.AppendLine($"Struct at: 0x{dict.SourceVa:X16}")
-        sb.AppendLine($"Array=0x{dict.ArrayPtr:X16}  Size={dict.Size}  Used={dict.Used}  SizeIncrement={dict.SizeIncrement}  LooksSane={dict.LooksSane}")
+        Select Case dict.Kind
+            Case RpcProcessWalker.ContainerKind.SimpleDict
+                sb.AppendLine($"Array=0x{dict.ArrayPtr:X16}  Size={dict.Size}  Used={dict.Used}  SizeIncrement={dict.SizeIncrement}  LooksSane={dict.LooksSane}")
+            Case RpcProcessWalker.ContainerKind.ListEntry
+                sb.AppendLine($"First entry (Flink)=0x{dict.ArrayPtr:X16}  Walked={dict.Used}  LooksSane={dict.LooksSane}")
+            Case RpcProcessWalker.ContainerKind.HashDirectory
+                sb.AppendLine($"Sentinel=0x{dict.ArrayPtr:X16}  BucketsScanned={dict.Size}  NonEmptyBuckets={dict.Used}  LooksSane={dict.LooksSane}")
+            Case RpcProcessWalker.ContainerKind.CriticalSection
+                sb.AppendLine("(leaf: RTL_CRITICAL_SECTION — see decoded entry below)")
+        End Select
         If Not dict.LooksSane AndAlso Not String.IsNullOrEmpty(dict.SanityNote) Then
             sb.AppendLine($"SanityNote: {dict.SanityNote}")
         End If
@@ -684,25 +715,46 @@ Public Class RpcProcessViewerForm
         Dim interpretation As String = "pointer"
         Dim stride As Integer = 8
         Dim decoder As String = Nothing
+        Dim container = RpcProcessWalker.ContainerKind.SimpleDict
+        Dim rootVa As ULong = g.TargetVa
 
         Select Case g.Label
             Case "ProviderList"
+                container = RpcProcessWalker.ContainerKind.SimpleDict
                 interpretation = "embedded"
                 stride = 16
                 decoder = RpcProcessWalker.DecoderKindProvider
             Case "AssociationDict"
+                container = RpcProcessWalker.ContainerKind.SimpleDict
                 interpretation = "pointer"
                 stride = 8
                 decoder = RpcProcessWalker.DecoderKindAssociation
             Case "ObjectTable"
-                interpretation = "pointer"
-                stride = 8
+                ' ObjectTable's dereferenced struct is a hash-table-shaped
+                ' container: 16-byte LIST_ENTRY head + counters, then the
+                ' bucket array starting at offset 0x18.  Walk the bucket
+                ' array directly with the hash walker.
+                container = RpcProcessWalker.ContainerKind.HashDirectory
                 decoder = RpcProcessWalker.DecoderKindObject
+                rootVa = g.DereferencedPtr + &H18UL
+                If g.DereferencedPtr = 0UL Then
+                    _lblStatus.Text = "ObjectTable deref pointer is NULL — nothing to walk."
+                    Return
+                End If
+            Case "ThreadListHead"
+                ' The global IS the LIST_ENTRY head; walk directly.
+                container = RpcProcessWalker.ContainerKind.ListEntry
+                decoder = RpcProcessWalker.DecoderKindThread
+                rootVa = g.TargetVa
+            Case "AddressListLock"
+                ' Leaf inspection — decode the RTL_CRITICAL_SECTION in place.
+                container = RpcProcessWalker.ContainerKind.CriticalSection
+                rootVa = g.TargetVa
             Case Else
                 _lblStatus.Text = $"No typed decoder for {g.Label} — opening generic walker instead."
         End Select
 
-        Dim f As New RpcDictViewerForm(_pid, g.Label, g.TargetVa, interpretation, stride, decoder) With {
+        Dim f As New RpcDictViewerForm(_pid, g.Label, rootVa, interpretation, stride, decoder, container) With {
             .StartPosition = FormStartPosition.Manual,
             .Location = New Point(Me.Left + 40, Me.Top + 40)
         }
