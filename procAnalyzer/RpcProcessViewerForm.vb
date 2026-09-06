@@ -1,6 +1,7 @@
 Option Strict Off
 Option Infer On
 
+Imports System.IO
 Imports System.Text
 Imports System.Threading.Tasks
 Imports ScintillaNET
@@ -28,8 +29,8 @@ Public Class RpcProcessViewerForm
 
     Private ReadOnly _globalsGrid As DataGridView
     Private ReadOnly _btnReattach As Button
-    Private ReadOnly _btnWalkPointer As Button
-    Private ReadOnly _btnWalkEmbedded As Button
+    Private ReadOnly _btnWalkTyped As Button
+    Private ReadOnly _btnDumpReport As Button
     Private ReadOnly _btnDumpSymbols As Button
     Private ReadOnly _txtHeader As TextBox
     Private ReadOnly _hexPane As Scintilla
@@ -87,14 +88,8 @@ Public Class RpcProcessViewerForm
             .BorderStyle = BorderStyle.Fixed3D,
             .Margin = New Padding(6, 2, 12, 2)
         }
-        _btnWalkPointer = New Button() With {
-            .Text = "Walk selected: *(SIMPLE_DICT*)VA",
-            .AutoSize = True,
-            .MinimumSize = buttonSize,
-            .Margin = buttonMargin
-        }
-        _btnWalkEmbedded = New Button() With {
-            .Text = "Walk selected: embedded SIMPLE_DICT",
+        _btnWalkTyped = New Button() With {
+            .Text = "Walk typed (auto)",
             .AutoSize = True,
             .MinimumSize = buttonSize,
             .Margin = buttonMargin
@@ -105,17 +100,25 @@ Public Class RpcProcessViewerForm
             .BorderStyle = BorderStyle.Fixed3D,
             .Margin = New Padding(6, 2, 12, 2)
         }
+        _btnDumpReport = New Button() With {
+            .Text = "Dump full report…",
+            .AutoSize = True,
+            .MinimumSize = buttonSize,
+            .Margin = buttonMargin,
+            .Enabled = False
+        }
         _btnDumpSymbols = New Button() With {
             .Text = "Dump rpcrt4 symbols…",
             .AutoSize = True,
             .MinimumSize = buttonSize,
-            .Margin = buttonMargin
+            .Margin = buttonMargin,
+            .Enabled = False
         }
         toolbar.Controls.Add(_btnReattach)
         toolbar.Controls.Add(sep)
-        toolbar.Controls.Add(_btnWalkPointer)
-        toolbar.Controls.Add(_btnWalkEmbedded)
+        toolbar.Controls.Add(_btnWalkTyped)
         toolbar.Controls.Add(sep2)
+        toolbar.Controls.Add(_btnDumpReport)
         toolbar.Controls.Add(_btnDumpSymbols)
         tbl.Controls.Add(toolbar, 0, 0)
 
@@ -152,6 +155,18 @@ Public Class RpcProcessViewerForm
         _globalsGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 260})
         tbl.Controls.Add(_globalsGrid, 0, 2)
 
+        ' Manual pointer / embedded walks live on the row's right-click
+        ' menu — useful when investigating a global that doesn't have a
+        ' typed decoder yet, but out of the way for casual use where the
+        ' auto button covers everything the known-good globals need.
+        ' Attached AFTER _globalsGrid is instantiated (obviously).
+        Dim gridCtx As New ContextMenuStrip()
+        Dim miManualPointer = gridCtx.Items.Add("Walk manually: *(SIMPLE_DICT*)VA (pointer)")
+        Dim miManualEmbedded = gridCtx.Items.Add("Walk manually: embedded SIMPLE_DICT")
+        AddHandler miManualPointer.Click, Sub(s, e) OpenDictWalker("pointer")
+        AddHandler miManualEmbedded.Click, Sub(s, e) OpenDictWalker("embedded")
+        _globalsGrid.ContextMenuStrip = gridCtx
+
         ' ── Hex pane (Scintilla, monospace, read-only) ────────────────
         _hexPane = CodeEditor.CreateLogView()
         tbl.Controls.Add(_hexPane, 0, 3)
@@ -173,8 +188,8 @@ Public Class RpcProcessViewerForm
 
         ' ── Wiring ─────────────────────────────────────────────────────
         AddHandler _btnReattach.Click, Sub(s, e) RunAttach()
-        AddHandler _btnWalkPointer.Click, Sub(s, e) OpenDictWalker("pointer")
-        AddHandler _btnWalkEmbedded.Click, Sub(s, e) OpenDictWalker("embedded")
+        AddHandler _btnWalkTyped.Click, Sub(s, e) OpenTypedWalker()
+        AddHandler _btnDumpReport.Click, Sub(s, e) RunDumpReport()
         AddHandler _btnDumpSymbols.Click, Sub(s, e) RunDumpSymbols()
         AddHandler _globalsGrid.SelectionChanged, Sub(s, e) RenderHexPaneForSelection()
         AddHandler Me.Shown, Sub(s, e) RunAttach()
@@ -253,8 +268,8 @@ Public Class RpcProcessViewerForm
         End If
 
         _btnReattach.Enabled = False
-        _btnWalkPointer.Enabled = False
-        _btnWalkEmbedded.Enabled = False
+        _btnWalkTyped.Enabled = False
+        _btnDumpReport.Enabled = False
         _txtHeader.Text = $"Attaching to PID {_pid}, resolving symbols…" & Environment.NewLine &
                           "(first attach downloads the rpcrt4 PDB — 10-30 s on a cold cache)."
         _globalsGrid.Rows.Clear()
@@ -281,8 +296,14 @@ Public Class RpcProcessViewerForm
         RenderAttachment(att)
         CodeEditor.AppendLog(_logPane, logSb.ToString())
         _btnReattach.Enabled = True
-        _btnWalkPointer.Enabled = True
-        _btnWalkEmbedded.Enabled = True
+
+        ' Only enable the walk / dump actions when we actually attached and
+        ' at least found rpcrt4 — otherwise clicking them would just report
+        ' "select a resolved row first" or "attach first".
+        Dim canOperate = String.IsNullOrEmpty(att.AttachError) AndAlso att.Rpcrt4Base <> 0UL
+        _btnWalkTyped.Enabled = canOperate
+        _btnDumpReport.Enabled = canOperate
+        _btnDumpSymbols.Enabled = canOperate
 
         Dim resolvedOk = att.Globals.Where(Function(g) g.ResolveError Is Nothing AndAlso g.ReadError Is Nothing).Count()
         _lblStatus.Text = $"PID {att.Pid} ({att.ProcessName}): {resolvedOk}/{att.Globals.Count} globals fully resolved."
@@ -311,9 +332,18 @@ Public Class RpcProcessViewerForm
         If att.Rpcrt4Base <> 0UL Then
             sb.AppendLine($"rpcrt4.dll:     base=0x{att.Rpcrt4Base:X16}  size=0x{att.Rpcrt4Size:X}   ({att.Rpcrt4Path})")
         End If
-        sb.AppendLine($"Target arch:    " &
-                      If(att.IsWow64, "WOW64 (x86 in x64)",
-                         If(att.IsTargetX64, "x64 native", "non-x64 (proceeding best-effort)")))
+
+        ' Only report the arch when the attach actually succeeded — the
+        ' bitness fields are left at their defaults (both False) when
+        ' OpenProcess fails, and reporting that as "non-x64 proceeding
+        ' best-effort" is misleading.
+        If String.IsNullOrEmpty(att.AttachError) Then
+            sb.AppendLine($"Target arch:    " &
+                          If(att.IsWow64, "WOW64 (x86 in x64)",
+                             If(att.IsTargetX64, "x64 native", "non-x64 (proceeding best-effort)")))
+        Else
+            sb.AppendLine("Target arch:    (unknown — attach failed)")
+        End If
         sb.AppendLine($"Symbol cache:   {AppSettings.SymbolCachePath}")
         _txtHeader.Text = sb.ToString()
 
@@ -416,6 +446,263 @@ Public Class RpcProcessViewerForm
         End If
 
         Dim f As New RpcDictViewerForm(_pid, g.Label, g.TargetVa, interpretation) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 40, Me.Top + 40)
+        }
+        f.Show()
+    End Sub
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Full-report dump — one file that captures everything the operator
+    ' would otherwise gather by clicking through the UI and screenshotting.
+    ' Writes: attachment header → per-global metadata + 64-byte hex peeks
+    ' → typed walk (with per-entry hex + walker log) for each of the three
+    ' known dicts.  Runs on the pool so the UI stays responsive; the file
+    ' path is what the user picked in the SaveFileDialog.
+    ' ─────────────────────────────────────────────────────────────────────
+    Private Async Sub RunDumpReport()
+        If _lastAttachment Is Nothing OrElse _lastAttachment.Rpcrt4Base = 0UL Then
+            _lblStatus.Text = "Attach first."
+            Return
+        End If
+
+        Dim outPath As String = Nothing
+        Using sfd As New SaveFileDialog()
+            sfd.Title = "Save RPC walker report"
+            sfd.Filter = "Text (*.txt)|*.txt|All files (*.*)|*.*"
+            sfd.FileName = $"rpc-report-pid{_pid}-{DateTime.Now:yyyyMMdd-HHmmss}.txt"
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            outPath = sfd.FileName
+        End Using
+
+        _btnDumpReport.Enabled = False
+        _lblStatus.Text = "Building full report…"
+
+        Dim att = _lastAttachment
+        Try
+            Await Task.Run(Sub()
+                               Dim sb As New StringBuilder()
+                               BuildFullReport(sb, att)
+                               File.WriteAllText(outPath, sb.ToString())
+                           End Sub)
+            _lblStatus.Text = $"Report written: {outPath}"
+            AppUtils.Log("RpcWalker", $"Full report written: {outPath}")
+            CodeEditor.AppendLog(_logPane, Environment.NewLine & $"── report saved → {outPath} ──" & Environment.NewLine)
+        Catch ex As Exception
+            _lblStatus.Text = $"Report failed: {ex.Message}"
+            AppUtils.Log("RpcWalker", $"Report failed: {ex.GetType().Name}: {ex.Message}")
+        Finally
+            _btnDumpReport.Enabled = True
+        End Try
+    End Sub
+
+    ' Runs on the thread pool.  Must not touch UI controls.
+    Private Sub BuildFullReport(sb As StringBuilder, att As RpcProcessWalker.RpcProcessAttachment)
+        sb.AppendLine("═══════════════════════════════════════════════════════════════")
+        sb.AppendLine("  RPC PROCESS WALKER — FULL REPORT")
+        sb.AppendLine("═══════════════════════════════════════════════════════════════")
+        sb.AppendLine($"Generated:    {DateTime.Now:yyyy-MM-dd HH:mm:ss}")
+        sb.AppendLine($"PID:          {att.Pid}  ({att.ProcessName})")
+        Dim archStr = If(att.IsWow64, "WOW64 (x86 in x64)",
+                         If(att.IsTargetX64, "x64 native", "non-x64"))
+        sb.AppendLine($"Target arch:  {archStr}")
+        If Not String.IsNullOrEmpty(att.AttachError) Then
+            sb.AppendLine($"AttachError:  {att.AttachError}")
+        End If
+        sb.AppendLine($"rpcrt4.dll:   base=0x{att.Rpcrt4Base:X16}  size=0x{att.Rpcrt4Size:X}")
+        sb.AppendLine($"              path={att.Rpcrt4Path}")
+        sb.AppendLine($"Symbol cache: {AppSettings.SymbolCachePath}")
+        sb.AppendLine()
+
+        ' Section 1: per-global inventory
+        sb.AppendLine("═══════════════════════════════════════════════════════════════")
+        sb.AppendLine("  RPCRT4 GLOBALS (resolved + 64-byte hex peeks)")
+        sb.AppendLine("═══════════════════════════════════════════════════════════════")
+        For Each g In att.Globals
+            DumpGlobalSection(sb, g)
+        Next
+
+        ' Section 2: typed walks — only for the three known dicts, in a
+        ' fixed order so the report shape is stable across attaches.
+        sb.AppendLine("═══════════════════════════════════════════════════════════════")
+        sb.AppendLine("  TYPED DICT WALKS")
+        sb.AppendLine("═══════════════════════════════════════════════════════════════")
+        Dim walkPlan = New(Label As String, Interp As String, Stride As Integer, Kind As String)() {
+            ("AssociationDict", "pointer", 8, RpcProcessWalker.DecoderKindAssociation),
+            ("ObjectTable", "pointer", 8, RpcProcessWalker.DecoderKindObject),
+            ("ProviderList", "embedded", 16, RpcProcessWalker.DecoderKindProvider)
+        }
+        For Each plan In walkPlan
+            Dim g = att.Globals.FirstOrDefault(Function(x) x.Label = plan.Label)
+            If g Is Nothing OrElse g.TargetVa = 0UL OrElse g.ResolveError IsNot Nothing Then
+                sb.AppendLine("───────────────────────────────────────────────────────────────")
+                sb.AppendLine($"Skipping {plan.Label}: not resolved on this target.")
+                sb.AppendLine()
+                Continue For
+            End If
+            DumpTypedWalkSection(sb, plan.Label, plan.Interp, plan.Stride, plan.Kind, g.TargetVa)
+        Next
+    End Sub
+
+    Private Sub DumpGlobalSection(sb As StringBuilder, g As RpcProcessWalker.ResolvedGlobal)
+        sb.AppendLine("───────────────────────────────────────────────────────────────")
+        sb.AppendLine($"Global:    {g.Label}")
+        sb.AppendLine($"Symbol:    {If(String.IsNullOrEmpty(g.SymbolName), $"(tried: {g.CandidatesTried})", g.SymbolName)}")
+        If g.Rva <> 0UL Then sb.AppendLine($"RVA:       0x{g.Rva:X}")
+        If g.TargetVa <> 0UL Then sb.AppendLine($"TargetVA:  0x{g.TargetVa:X16}")
+        sb.AppendLine($"*(PVOID*): 0x{g.DereferencedPtr:X16}")
+
+        If g.ResolveError IsNot Nothing Then
+            sb.AppendLine($"Status:    PDB: {g.ResolveError}")
+        ElseIf g.ReadError IsNot Nothing Then
+            sb.AppendLine($"Status:    RPM: {g.ReadError}")
+        Else
+            sb.AppendLine("Status:    ok")
+        End If
+
+        If g.PeekBytes IsNot Nothing AndAlso g.TargetVa <> 0UL Then
+            sb.AppendLine()
+            sb.AppendLine($"Embedded view (64 bytes @ TargetVa):")
+            AppendReportHexDump(sb, g.PeekBytes, g.TargetVa, "")
+        End If
+        If g.DereferencedPeek IsNot Nothing AndAlso g.DereferencedPtr <> 0UL Then
+            sb.AppendLine()
+            sb.AppendLine($"Pointed-to view (64 bytes @ *(PVOID*)VA):")
+            AppendReportHexDump(sb, g.DereferencedPeek, g.DereferencedPtr, "")
+        ElseIf g.DereferencedPtr = 0UL AndAlso g.ResolveError Is Nothing Then
+            sb.AppendLine("Pointed-to view: (deref pointer is NULL)")
+        End If
+        sb.AppendLine()
+    End Sub
+
+    Private Sub DumpTypedWalkSection(sb As StringBuilder,
+                                     label As String,
+                                     interp As String,
+                                     stride As Integer,
+                                     kind As String,
+                                     rootVa As ULong)
+        sb.AppendLine("───────────────────────────────────────────────────────────────")
+        sb.AppendLine($"Walking {label}   (interp={interp}, stride={stride}, decoder={kind})")
+        sb.AppendLine($"Root VA:   0x{rootVa:X16}")
+
+        Dim logLines As New List(Of String)()
+        Dim log As Action(Of String) = Sub(msg) logLines.Add(msg)
+        Dim dict = RpcProcessWalker.WalkSimpleDict(_pid, rootVa, interp, 256, stride, kind, log)
+
+        sb.AppendLine($"Struct at: 0x{dict.SourceVa:X16}")
+        sb.AppendLine($"Array=0x{dict.ArrayPtr:X16}  Size={dict.Size}  Used={dict.Used}  SizeIncrement={dict.SizeIncrement}  LooksSane={dict.LooksSane}")
+        If Not dict.LooksSane AndAlso Not String.IsNullOrEmpty(dict.SanityNote) Then
+            sb.AppendLine($"SanityNote: {dict.SanityNote}")
+        End If
+        If Not String.IsNullOrEmpty(dict.ReadError) Then
+            sb.AppendLine($"ReadError:  {dict.ReadError}")
+        End If
+
+        If dict.SourcePeek IsNot Nothing Then
+            sb.AppendLine()
+            sb.AppendLine($"Struct raw (128 bytes @ SourceVa):")
+            AppendReportHexDump(sb, dict.SourcePeek, dict.SourceVa, "")
+        End If
+
+        sb.AppendLine()
+        sb.AppendLine("Walker log:")
+        For Each line In logLines
+            sb.AppendLine("  " & line)
+        Next
+
+        If dict.Entries.Count > 0 Then
+            sb.AppendLine()
+            sb.AppendLine($"Entries ({dict.Entries.Count}):")
+            For Each e In dict.Entries
+                sb.AppendLine($"  ─ entry #{e.Index}  slotVa=0x{e.SlotVa:X16}  entryPtr=0x{e.EntryPtr:X16}  kind={e.Kind}")
+                If Not String.IsNullOrEmpty(e.TypedSummary) Then
+                    sb.AppendLine($"      summary: {e.TypedSummary}")
+                End If
+                For Each field In e.TypedDetails
+                    sb.AppendLine($"      {field.Name,-22} {field.Value}")
+                Next
+                If e.TypedNotes IsNot Nothing Then
+                    For Each n In e.TypedNotes
+                        sb.AppendLine($"      note: {n}")
+                    Next
+                End If
+                If e.SlotPeek IsNot Nothing Then
+                    sb.AppendLine("      slot raw:")
+                    AppendReportHexDump(sb, e.SlotPeek, e.SlotVa, "        ")
+                End If
+                If e.Peek IsNot Nothing Then
+                    sb.AppendLine("      pointed-to raw:")
+                    AppendReportHexDump(sb, e.Peek, e.EntryPtr, "        ")
+                End If
+                sb.AppendLine()
+            Next
+        End If
+        sb.AppendLine()
+    End Sub
+
+    ' Same 16-byte-per-line hex+ASCII layout the UI uses, with an optional
+    ' leading indent so nested sections read cleanly in the report.
+    Private Shared Sub AppendReportHexDump(sb As StringBuilder, bytes As Byte(), baseVa As ULong, indent As String)
+        If bytes Is Nothing OrElse bytes.Length = 0 Then Return
+        Dim i As Integer = 0
+        While i < bytes.Length
+            Dim rowLen = Math.Min(16, bytes.Length - i)
+            sb.Append(indent)
+            sb.Append($"0x{baseVa + CULng(i):X16}  ")
+
+            Dim hex As New StringBuilder(16 * 3 + 2)
+            Dim ascii As New StringBuilder(16)
+            For j As Integer = 0 To 15
+                If j = 8 Then hex.Append(" ")
+                If j < rowLen Then
+                    Dim b = bytes(i + j)
+                    hex.Append(b.ToString("X2"))
+                    hex.Append(" ")
+                    ascii.Append(If(b >= 32 AndAlso b < 127, ChrW(b), "."c))
+                Else
+                    hex.Append("   ")
+                    ascii.Append(" ")
+                End If
+            Next
+            sb.Append(hex.ToString())
+            sb.Append(" ")
+            sb.AppendLine(ascii.ToString())
+            i += rowLen
+        End While
+    End Sub
+
+    ' Auto-typed walk: uses the selected row's Label to pick the right
+    ' interpretation, stride, and decoder.  Unknown labels fall through to
+    ' the generic "pointer, stride 8" walk so the user still gets something.
+    Private Sub OpenTypedWalker()
+        Dim g = CurrentGlobal()
+        If g Is Nothing OrElse g.TargetVa = 0UL Then
+            _lblStatus.Text = "Select a resolved row first."
+            Return
+        End If
+
+        Dim interpretation As String = "pointer"
+        Dim stride As Integer = 8
+        Dim decoder As String = Nothing
+
+        Select Case g.Label
+            Case "ProviderList"
+                interpretation = "embedded"
+                stride = 16
+                decoder = RpcProcessWalker.DecoderKindProvider
+            Case "AssociationDict"
+                interpretation = "pointer"
+                stride = 8
+                decoder = RpcProcessWalker.DecoderKindAssociation
+            Case "ObjectTable"
+                interpretation = "pointer"
+                stride = 8
+                decoder = RpcProcessWalker.DecoderKindObject
+            Case Else
+                _lblStatus.Text = $"No typed decoder for {g.Label} — opening generic walker instead."
+        End Select
+
+        Dim f As New RpcDictViewerForm(_pid, g.Label, g.TargetVa, interpretation, stride, decoder) With {
             .StartPosition = FormStartPosition.Manual,
             .Location = New Point(Me.Left + 40, Me.Top + 40)
         }

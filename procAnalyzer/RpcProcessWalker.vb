@@ -28,16 +28,28 @@ Public Module RpcProcessWalker
     ' ─────────────────────────────────────────────────────────────────────
 
     ' The rpcrt4 root globals we want as walker entry points.  Naming has
-    ' shifted several times across Windows builds — RpcView-era names
+    ' shifted several times across Windows builds — the RpcView-era names
     ' (RpcpAddressDict / RpcpInterfaceDict) are gone on Win 10.0.26200; the
-    ' modern (current-build-observed) globals below are AssociationDict,
-    ' AddressList / AddressListLock, and GlobalManagementInterface.  Each
-    ' row lists candidates in preferred-name order — we take the first hit.
+    ' modern set is the one observed in Microsoft's public PDB via the
+    ' post-lookup / Dump-symbols enumeration.  Each row lists candidates
+    ' in preferred-name order — we take the first hit.
+    '
+    ' Grouped roughly:
+    '   • Registration roots  — dictionaries / tables that hold servers,
+    '     addresses, transports, security providers, objects, thread pool
+    '   • Configuration       — the built-in management interface record,
+    '     the firewall table
+    '   • Activity counters   — non-zero values immediately tell us
+    '     whether the target actually does RPC as client or server
     '
     ' If a Windows update renames one, the walker's post-lookup diagnostic
-    ' logs the plain-C globals matching *Dict*, *ddress*, *nterface*, plus
-    ' the Rpcp* / g_* / List* prefixes — enough to spot the new name and
-    ' add it here without a code archaeology dig.
+    ' logs the plain-C globals matching *Dict*, *ddress*, *nterface*, *List*,
+    ' *Hash*, *Table*, plus the Rpcp* / g_* / gp* / Async* prefixes — enough
+    ' to spot a rename without a code archaeology dig.
+    ' Rows are grouped conceptually (registration roots first, then
+    ' configuration, then activity counters) — VB doesn't allow comments
+    ' inside a collection initializer, so the grouping is implicit in the
+    ' declaration order rather than tagged inline.
     Public ReadOnly DefaultRpcrt4Globals As (Label As String, Candidates As String())() = {
         ("AddressList",
             New String() {"AddressList", "gAddressList", "g_AddressList",
@@ -46,11 +58,28 @@ Public Module RpcProcessWalker
             New String() {"AddressListLock", "gAddressListLock", "g_AddressListLock"}),
         ("AssociationDict",
             New String() {"AssociationDict", "gAssociationDict", "g_AssociationDict"}),
+        ("ObjectTable",
+            New String() {"ObjectTable", "gObjectTable", "g_ObjectTable"}),
+        ("TransportTable",
+            New String() {"TransportTable", "gTransportTable"}),
+        ("ThreadListHead",
+            New String() {"ThreadListHead", "gThreadListHead"}),
+        ("ProviderList",
+            New String() {"ProviderList", "gProviderList"}),
         ("GlobalMgmtInterface",
             New String() {"GlobalManagementInterface", "gGlobalManagementInterface", "g_GlobalManagementInterface"}),
-        ("InterfaceDict",
-            New String() {"RpcpInterfaceDict", "InterfaceDict", "gInterfaceDict",
-                          "FwRtIfDict", "FwRtIfDictCopy"})
+        ("FwRtIfDict",
+            New String() {"FwRtIfDict", "FwRtIfDictCopy"}),
+        ("pFirewallTable",
+            New String() {"pFirewallTable"}),
+        ("AsyncCallsMade",
+            New String() {"AsyncCallsMade"}),
+        ("AsyncCallsReceived",
+            New String() {"AsyncCallsReceived"}),
+        ("AsyncPipeCallsMade",
+            New String() {"AsyncPipeCallsMade"}),
+        ("AsyncPipeCallsReceived",
+            New String() {"AsyncPipeCallsReceived"})
     }
 
     Public Class ResolvedGlobal
@@ -102,14 +131,31 @@ Public Module RpcProcessWalker
         Public Property SanityNote As String     ' populated when LooksSane = False
         Public Property Entries As New List(Of SimpleDictEntry)()
         Public Property ReadError As String
+
+        ' 128-byte peek at SourceVa, populated on every walk (including the
+        ' cases where sanity checking rejected the struct as a SIMPLE_DICT).
+        ' Lets the UI show the raw layout when the parse fails so the
+        ' operator can eyeball what the struct actually is — hash table,
+        ' LIST_ENTRY head, custom container, etc.
+        Public Property SourcePeek As Byte()
     End Class
 
     Public Class SimpleDictEntry
         Public Property Index As Integer         ' slot index in Array (0..Used-1)
         Public Property SlotVa As ULong          ' address of the array slot itself
-        Public Property EntryPtr As ULong        ' pointer value read from that slot
-        Public Property Peek As Byte()           ' 32 bytes read at EntryPtr (Nothing if entry is null / read failed)
+        Public Property EntryPtr As ULong        ' first 8 bytes read from that slot (may be a tag, not a pointer)
+        Public Property SlotPeek As Byte()       ' `stride` bytes read AT SlotVa — the raw slot record (tag/ptr/etc.)
+        Public Property Peek As Byte()           ' 128 bytes at EntryPtr (Nothing when EntryPtr isn't a plausible user VA)
         Public Property ReadError As String
+
+        ' Populated by the typed decoders when WalkSimpleDict is called with
+        ' a decoderKind.  Kind names the type ("PROVIDER", "LRPC_CASSOCIATION*",
+        ' "OBJECT-guess"), Summary is a one-liner for the entries grid, and
+        ' Details / Notes drive the hex-pane's typed section.
+        Public Property Kind As String = String.Empty
+        Public Property TypedSummary As String = String.Empty
+        Public Property TypedDetails As New List(Of (Name As String, Value As String))()
+        Public Property TypedNotes As New List(Of String)()
     End Class
 
     Public Class RpcProcessAttachment
@@ -452,19 +498,34 @@ Public Module RpcProcessWalker
     ' SanityNote / ReadError set — the UI renders those instead of
     ' pretending we got a list back.
     ' ─────────────────────────────────────────────────────────────────────
+    ' Known type kinds understood by the typed decoders.  Values are the
+    ' strings callers pass as `decoderKind`; matched case-insensitively.
+    Public Const DecoderKindProvider As String = "provider"
+    Public Const DecoderKindAssociation As String = "association"
+    Public Const DecoderKindObject As String = "object"
+
     Public Function WalkSimpleDict(pid As Integer,
                                    rootVa As ULong,
                                    interpretation As String,
-                                   Optional maxEntries As Integer = 256) As SimpleDict
+                                   Optional maxEntries As Integer = 256,
+                                   Optional entryStride As Integer = 8,
+                                   Optional decoderKind As String = Nothing,
+                                   Optional log As Action(Of String) = Nothing) As SimpleDict
         Dim result As New SimpleDict()
         If pid <= 0 OrElse rootVa = 0UL Then
             result.SanityNote = "invalid pid or root VA"
             Return result
         End If
+        If entryStride < 8 OrElse entryStride > 256 Then
+            result.SanityNote = $"entryStride {entryStride} out of range [8..256]"
+            Return result
+        End If
+        LogIfSet(log, $"WalkSimpleDict: pid={pid} rootVa=0x{rootVa:X16} interp={interpretation} stride={entryStride} decoder={If(decoderKind, "(none)")}")
 
         Dim hProc = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
         If hProc = IntPtr.Zero Then
             result.ReadError = $"OpenProcess failed ({Marshal.GetLastWin32Error()})"
+            LogIfSet(log, result.ReadError)
             Return result
         End If
 
@@ -488,6 +549,16 @@ Public Module RpcProcessWalker
                 dictVa = deref
             End If
             result.SourceVa = dictVa
+
+            ' Peek 128 bytes at the struct — surfaced by the UI regardless of
+            ' whether the SIMPLE_DICT parse works, so a non-dict struct
+            ' (hash-table / LIST_ENTRY / custom container) is still visible
+            ' as raw hex instead of an empty pane.
+            Dim wideErr As String = Nothing
+            result.SourcePeek = TryReadBytes(hProc, dictVa, 128, wideErr)
+            If result.SourcePeek Is Nothing Then
+                LogIfSet(log, $"  SourceVa peek failed: {wideErr}")
+            End If
 
             ' Header read.
             Dim hdrErr As String = Nothing
@@ -521,29 +592,254 @@ Public Module RpcProcessWalker
             result.LooksSane = True
 
             Dim toRead = CInt(Math.Min(CULng(result.Used), CULng(Math.Min(maxEntries, SimpleDictMaxWalkEntries))))
+            LogIfSet(log, $"  header: Array=0x{result.ArrayPtr:X16} Size={result.Size} Used={result.Used} — walking {toRead} entries at stride {entryStride}")
             For i As Integer = 0 To toRead - 1
-                Dim slotVa = result.ArrayPtr + CULng(i) * 8UL
+                Dim slotVa = result.ArrayPtr + CULng(i) * CULng(entryStride)
                 Dim entry As New SimpleDictEntry() With {.Index = i, .SlotVa = slotVa}
 
-                Dim slotErr As String = Nothing
-                Dim entryPtr As ULong
-                If TryReadUlong(hProc, slotVa, entryPtr, slotErr) Then
-                    entry.EntryPtr = entryPtr
-                    If IsPlausibleUserAddress(entryPtr) Then
-                        Dim peekErr As String = Nothing
-                        entry.Peek = TryReadBytes(hProc, entryPtr, 32, peekErr)
-                        If entry.Peek Is Nothing Then entry.ReadError = peekErr
-                    End If
-                Else
-                    entry.ReadError = slotErr
+                ' Peek `entryStride` bytes at the slot — for plain-PVOID
+                ' dicts that's just the pointer; for tagged records it's
+                ' the whole inline record (kind/pointer/etc.).
+                Dim slotPeekErr As String = Nothing
+                entry.SlotPeek = TryReadBytes(hProc, slotVa, entryStride, slotPeekErr)
+                If entry.SlotPeek Is Nothing Then
+                    entry.ReadError = slotPeekErr
+                    LogIfSet(log, $"  slot#{i} @ 0x{slotVa:X16}: {slotPeekErr}")
+                    result.Entries.Add(entry)
+                    Continue For
+                End If
+
+                ' First 8 bytes as a candidate pointer.  For classic SIMPLE_DICT
+                ' this IS the entry; for tagged records this is the tag (which
+                ' typically fails IsPlausibleUserAddress) and the real pointer
+                ' lives further in — the decoder handles that.
+                entry.EntryPtr = BitConverter.ToUInt64(entry.SlotPeek, 0)
+                If IsPlausibleUserAddress(entry.EntryPtr) Then
+                    Dim peekErr As String = Nothing
+                    entry.Peek = TryReadBytes(hProc, entry.EntryPtr, 128, peekErr)
+                    If entry.Peek Is Nothing Then entry.ReadError = peekErr
+                End If
+
+                ' Dispatch to typed decoder if one was requested.  The decoder
+                ' populates Kind / TypedSummary / TypedDetails / TypedNotes and
+                ' may issue extra RPM reads (following payload pointers) — all
+                ' logged.
+                If Not String.IsNullOrEmpty(decoderKind) Then
+                    Try
+                        DispatchDecoder(decoderKind, hProc, entry, log)
+                    Catch ex As Exception
+                        entry.TypedNotes.Add($"decoder threw: {ex.GetType().Name}: {ex.Message}")
+                        LogIfSet(log, $"  slot#{i}: decoder threw: {ex.Message}")
+                    End Try
                 End If
                 result.Entries.Add(entry)
             Next
+            LogIfSet(log, $"WalkSimpleDict: done, {result.Entries.Count} entries collected.")
         Finally
             CloseHandle(hProc)
         End Try
         Return result
     End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Typed decoders — best-guess struct interpretations for known dicts
+    ' ─────────────────────────────────────────────────────────────────────
+    '
+    ' None of these layouts are documented; each is inferred from the hex
+    ' peeks the generic walker produced.  Every extraction that would be
+    ' fragile (guessed offset, follow-pointer read, GUID parse) is logged
+    ' and any warning is added to entry.TypedNotes so the UI can render it
+    ' honestly.  Change confidence: LOW.  Update as more evidence lands.
+
+    Private Sub DispatchDecoder(kind As String, hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        Select Case kind.ToLowerInvariant()
+            Case DecoderKindProvider : DecodeProviderEntry(hProc, entry, log)
+            Case DecoderKindAssociation : DecodeAssociationEntry(hProc, entry, log)
+            Case DecoderKindObject : DecodeObjectEntry(hProc, entry, log)
+            Case Else
+                entry.TypedNotes.Add($"unknown decoderKind '{kind}'")
+                LogIfSet(log, $"  slot#{entry.Index}: unknown decoderKind '{kind}'")
+        End Select
+    End Sub
+
+    ' ProviderList entry layout observed in a real svchost's rpcrt4:
+    '   offset 0x00: ULONG64  Kind      (e.g. 0x0D — security-package tag)
+    '   offset 0x08: PVOID    Payload   (heap pointer to the provider struct)
+    ' Requires stride ≥ 16.
+    Private Sub DecodeProviderEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        entry.Kind = "PROVIDER"
+        If entry.SlotPeek Is Nothing OrElse entry.SlotPeek.Length < 16 Then
+            entry.TypedNotes.Add("slot peek is < 16 bytes — cannot decode Provider fields")
+            Return
+        End If
+
+        Dim tag = BitConverter.ToUInt64(entry.SlotPeek, 0)
+        Dim payload = BitConverter.ToUInt64(entry.SlotPeek, 8)
+        entry.TypedDetails.Add(("Kind", $"0x{tag:X} ({tag})"))
+        entry.TypedDetails.Add(("Payload", $"0x{payload:X16}"))
+        entry.TypedSummary = $"kind=0x{tag:X}  payload=0x{payload:X16}"
+
+        If IsPlausibleUserAddress(payload) Then
+            Dim err As String = Nothing
+            Dim payloadBytes = TryReadBytes(hProc, payload, 64, err)
+            If payloadBytes IsNot Nothing Then
+                Dim firstPtr = BitConverter.ToUInt64(payloadBytes, 0)
+                entry.TypedDetails.Add(("Payload[0..8]", $"0x{firstPtr:X16}"))
+                ' First word of a security provider record on this build often
+                ' looks like a vtable / owned-string pointer.  If it points at
+                ' a wide-string, decode the first ~16 characters — that's how
+                ' provider names surface in the hex peeks.
+                If IsPlausibleUserAddress(firstPtr) Then
+                    Dim s = TryReadShortWideString(hProc, firstPtr, 32, log)
+                    If Not String.IsNullOrEmpty(s) Then
+                        entry.TypedDetails.Add(("Payload[0..8] as WSTR", s))
+                        entry.TypedSummary &= $"  name~""{s}"""
+                    End If
+                End If
+            Else
+                entry.TypedNotes.Add($"payload read failed: {err}")
+                LogIfSet(log, $"  slot#{entry.Index}: payload read failed: {err}")
+            End If
+        ElseIf payload <> 0UL Then
+            entry.TypedNotes.Add($"payload 0x{payload:X16} not a plausible VA")
+        End If
+    End Sub
+
+    ' AssociationDict entry layout: 8-byte plain PVOID → LRPC_CASSOCIATION.
+    ' We follow the pointer and read 128 bytes; without the private PDB the
+    ' fields we can call out with confidence are limited to the first word
+    ' (usually vtable on a C++ class) and the second (often refcount).
+    Private Sub DecodeAssociationEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        entry.Kind = "LRPC_CASSOCIATION*"
+        If entry.EntryPtr = 0UL Then
+            entry.TypedNotes.Add("null slot")
+            Return
+        End If
+        If Not IsPlausibleUserAddress(entry.EntryPtr) Then
+            entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr:X16} not a plausible VA")
+            Return
+        End If
+        If entry.Peek Is Nothing Then
+            entry.TypedNotes.Add("no payload peek available")
+            Return
+        End If
+
+        Dim vtable = BitConverter.ToUInt64(entry.Peek, 0)
+        entry.TypedDetails.Add(("VA", $"0x{entry.EntryPtr:X16}"))
+        entry.TypedDetails.Add(("Vtable (guess)", $"0x{vtable:X16}"))
+        If entry.Peek.Length >= 16 Then
+            Dim word1 = BitConverter.ToUInt64(entry.Peek, 8)
+            entry.TypedDetails.Add(("+0x08", $"0x{word1:X16}"))
+        End If
+        entry.TypedSummary = $"assoc=0x{entry.EntryPtr:X16}  vtable=0x{vtable:X16}"
+
+        ' Vtable sanity: real C++ vtables live in the module's .rdata, so a
+        ' plausible-VA vtable is a good sign we're reading the right thing.
+        If Not IsPlausibleUserAddress(vtable) Then
+            entry.TypedNotes.Add("vtable slot doesn't look like a code pointer — may not be an LRPC_CASSOCIATION")
+        End If
+    End Sub
+
+    ' ObjectTable entry — the layout here is the least understood.  Try two
+    ' interpretations in order and log which one lands:
+    '   A) Slot is a plain PVOID → OBJECT struct whose first 16 bytes are a
+    '      GUID (UUID of the registered object).  Common in older rpcrt4.
+    '   B) Slot is a plain PVOID → some struct with the UUID further in.
+    ' We emit whichever interpretation produces a "plausible" GUID (variant
+    ' bits set in Data4[0]).
+    Private Sub DecodeObjectEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        entry.Kind = "OBJECT-guess"
+        If entry.EntryPtr = 0UL Then
+            entry.TypedNotes.Add("null slot")
+            Return
+        End If
+        If Not IsPlausibleUserAddress(entry.EntryPtr) Then
+            entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr:X16} not a plausible VA")
+            Return
+        End If
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < 24 Then
+            entry.TypedNotes.Add("payload peek too short for GUID inspection")
+            Return
+        End If
+
+        entry.TypedDetails.Add(("Object VA", $"0x{entry.EntryPtr:X16}"))
+
+        ' Try GUID at offset 0.
+        Dim g0 = TryReadGuidFromBytes(entry.Peek, 0)
+        If g0.HasValue AndAlso LooksLikePlausibleGuid(g0.Value) Then
+            entry.TypedDetails.Add(("UUID @+0", g0.Value.ToString("D").ToUpperInvariant()))
+            entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  uuid={g0.Value.ToString("D").ToUpperInvariant()}"
+            Return
+        End If
+
+        ' Fallback: try GUID at offset 8 (after a vtable / refcount).
+        Dim g8 = TryReadGuidFromBytes(entry.Peek, 8)
+        If g8.HasValue AndAlso LooksLikePlausibleGuid(g8.Value) Then
+            entry.TypedDetails.Add(("UUID @+8", g8.Value.ToString("D").ToUpperInvariant()))
+            entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  uuid@8={g8.Value.ToString("D").ToUpperInvariant()}"
+            Return
+        End If
+
+        entry.TypedNotes.Add("no GUID found at offset 0 or 8 — layout unknown for this build")
+        entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  (no GUID at guessed offsets)"
+    End Sub
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Small decoder helpers
+    ' ─────────────────────────────────────────────────────────────────────
+
+    Private Function TryReadGuidFromBytes(bytes As Byte(), offset As Integer) As Guid?
+        If bytes Is Nothing OrElse offset + 16 > bytes.Length Then Return Nothing
+        Dim g(15) As Byte
+        Array.Copy(bytes, offset, g, 0, 16)
+        Return New Guid(g)
+    End Function
+
+    ' Filter obvious garbage GUIDs.  A real UUID's Data4[0] high bits encode
+    ' the variant (RFC 4122); 0x00 with an otherwise all-zero body is the
+    ' null GUID (fine, just uninteresting), so we only reject entries whose
+    ' first 8 bytes are all-zero or all-0xFF — both extremely unlikely for
+    ' any real registered UUID.
+    Private Function LooksLikePlausibleGuid(g As Guid) As Boolean
+        Dim b = g.ToByteArray()
+        Dim allZero As Boolean = True
+        Dim allFf As Boolean = True
+        For i As Integer = 0 To 7
+            If b(i) <> 0 Then allZero = False
+            If b(i) <> &HFF Then allFf = False
+        Next
+        Return Not allZero AndAlso Not allFf
+    End Function
+
+    ' Best-effort UTF-16LE readout at a target VA.  Reads up to `maxChars`
+    ' code units and stops at the first NUL.  Non-printable characters are
+    ' replaced with '.' so a mis-guessed pointer doesn't spam control codes
+    ' into the log.
+    Private Function TryReadShortWideString(hProc As IntPtr, targetVa As ULong, maxChars As Integer, log As Action(Of String)) As String
+        If maxChars <= 0 Then Return String.Empty
+        Dim byteLen = maxChars * 2
+        Dim err As String = Nothing
+        Dim bytes = TryReadBytes(hProc, targetVa, byteLen, err)
+        If bytes Is Nothing Then
+            LogIfSet(log, $"  wide-string read at 0x{targetVa:X16} failed: {err}")
+            Return String.Empty
+        End If
+        Dim sb As New Text.StringBuilder()
+        For i As Integer = 0 To maxChars - 1
+            Dim ch As Integer = bytes(i * 2) Or (CInt(bytes(i * 2 + 1)) << 8)
+            If ch = 0 Then Exit For
+            If ch < 32 OrElse ch > 126 Then
+                sb.Append("."c)
+            Else
+                sb.Append(ChrW(ch))
+            End If
+        Next
+        Return sb.ToString()
+    End Function
+
+    Private Sub LogIfSet(log As Action(Of String), msg As String)
+        If log IsNot Nothing Then log(msg)
+    End Sub
 
     ' Cheap heuristic for "this looks like a user-space VA on x64 Windows".
     ' User space is 0x00000000_00010000 .. 0x00007FFF_FFFFFFFF (positive

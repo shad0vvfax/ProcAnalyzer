@@ -6,21 +6,25 @@ Imports System.Threading.Tasks
 Imports ScintillaNET
 
 ' Phase-2b: SIMPLE_DICT walker for one root pointer in one target process.
-' Opened from RpcProcessViewerForm's "Walk selected …" toolbar buttons;
-' constructed with the interpretation the user asked for:
+' Opened from RpcProcessViewerForm's "Walk selected …" toolbar buttons with:
 '
-'   "pointer"  — dictVa is *(PVOID*)rootVa (typical for AssociationDict)
-'   "embedded" — dictVa IS the SIMPLE_DICT header (typical for AddressList
-'                shape globals where the struct lives inline in .data)
+'   pid           — target PID
+'   label         — friendly name of the global (drives log headings)
+'   rootVa        — global's target-space VA
+'   interpretation — "pointer" or "embedded" (see WalkSimpleDict)
+'   entryStride   — bytes per array slot; 8 for classic PVOID-array dicts,
+'                   16 for tagged records (ProviderList), etc.
+'   decoderKind   — Nothing for generic walk; otherwise a
+'                   RpcProcessWalker.DecoderKind* constant that dispatches
+'                   to a typed decoder (populates Kind / TypedSummary /
+'                   TypedDetails on each entry).
 '
-' The walker reads the header, sanity-checks it, then reads up to N entry
-' pointers and a 32-byte peek at each entry.  No type-specific
-' interpretation of the entries yet — that's phase 2c work (per-entry
-' cast to LRPC_ASSOCIATION / RPC_ADDRESS / RPC_SERVER_INTERFACE) and it
-' needs another round of PDB-guided offset investigation first.
+' Layout:
+'   toolbar → header (dict metadata) → entries grid → hex/typed pane →
+'   walker-log pane → status
 '
-' Code-only form.  Log + hex use Scintilla (via CodeEditor factories) for
-' consistent styling with the rest of the app.
+' Log and hex/typed panes are Scintilla via CodeEditor.CreateLogView() for
+' virtualised rendering and consistent monospace styling.
 Public Class RpcDictViewerForm
     Inherits Form
 
@@ -28,36 +32,48 @@ Public Class RpcDictViewerForm
     Private ReadOnly _label As String
     Private ReadOnly _rootVa As ULong
     Private ReadOnly _interpretation As String
+    Private ReadOnly _entryStride As Integer
+    Private ReadOnly _decoderKind As String
 
     Private ReadOnly _txtHeader As TextBox
     Private ReadOnly _entriesGrid As DataGridView
     Private ReadOnly _hexPane As Scintilla
+    Private ReadOnly _logPane As Scintilla
     Private ReadOnly _btnRefresh As Button
     Private ReadOnly _lblStatus As Label
 
     Private _lastDict As RpcProcessWalker.SimpleDict
 
-    Public Sub New(pid As Integer, label As String, rootVa As ULong, interpretation As String)
+    Public Sub New(pid As Integer,
+                   label As String,
+                   rootVa As ULong,
+                   interpretation As String,
+                   Optional entryStride As Integer = 8,
+                   Optional decoderKind As String = Nothing)
         _pid = pid
         _label = label
         _rootVa = rootVa
         _interpretation = interpretation
+        _entryStride = entryStride
+        _decoderKind = decoderKind
 
-        Me.Text = $"SIMPLE_DICT walker — PID {pid} · {label} · {interpretation}"
-        Me.Size = New Size(1180, 720)
-        Me.MinimumSize = New Size(760, 460)
+        Dim titleSuffix = If(String.IsNullOrEmpty(decoderKind), interpretation, $"{interpretation}, decoder={decoderKind}, stride={entryStride}")
+        Me.Text = $"SIMPLE_DICT walker — PID {pid} · {label} · {titleSuffix}"
+        Me.Size = New Size(1220, 800)
+        Me.MinimumSize = New Size(820, 500)
 
         Dim tbl As New TableLayoutPanel() With {
             .Dock = DockStyle.Fill,
             .ColumnCount = 1,
-            .RowCount = 5,
+            .RowCount = 6,
             .Padding = New Padding(6)
         }
         tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
         tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))         ' toolbar
         tbl.RowStyles.Add(New RowStyle(SizeType.Absolute, 110.0!)) ' header
-        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 55.0!))   ' entries grid
-        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 45.0!))   ' hex pane
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 40.0!))   ' entries grid
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 32.0!))   ' hex/typed pane
+        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 28.0!))   ' walker log pane
         tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))         ' status
         Me.Controls.Add(tbl)
 
@@ -97,17 +113,22 @@ Public Class RpcDictViewerForm
             .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText
         }
         AppUtils.EnableDoubleBuffering(_entriesGrid)
-        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colIdx", .HeaderText = "Idx", .Width = 60})
-        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSlot", .HeaderText = "Slot VA", .Width = 180})
-        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPtr", .HeaderText = "Entry Ptr", .Width = 180})
-        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFirst", .HeaderText = "First 8 bytes (as ptr)", .Width = 180})
-        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 300})
+        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colIdx", .HeaderText = "Idx", .Width = 50})
+        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSlot", .HeaderText = "Slot VA", .Width = 170})
+        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPtr", .HeaderText = "Entry Ptr", .Width = 170})
+        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colKind", .HeaderText = "Kind", .Width = 140})
+        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSummary", .HeaderText = "Typed Summary / Notes", .Width = 420})
+        _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 160})
         tbl.Controls.Add(_entriesGrid, 0, 2)
 
-        ' ── Hex pane for the selected entry ────────────────────────────
+        ' ── Hex + typed pane for the selected entry ────────────────────
         _hexPane = CodeEditor.CreateLogView()
         tbl.Controls.Add(_hexPane, 0, 3)
-        CodeEditor.SetText(_hexPane, "Select an entry to see its first 32 bytes.")
+        CodeEditor.SetText(_hexPane, "Select an entry to see its slot bytes, pointed-to payload, and decoded typed fields (if a decoder ran).")
+
+        ' ── Walker log pane ────────────────────────────────────────────
+        _logPane = CodeEditor.CreateLogView()
+        tbl.Controls.Add(_logPane, 0, 4)
 
         ' ── Status ─────────────────────────────────────────────────────
         _lblStatus = New Label() With {
@@ -117,7 +138,7 @@ Public Class RpcDictViewerForm
             .TextAlign = ContentAlignment.MiddleLeft,
             .Margin = New Padding(0, 4, 0, 0)
         }
-        tbl.Controls.Add(_lblStatus, 0, 4)
+        tbl.Controls.Add(_lblStatus, 0, 5)
 
         ' ── Wiring ─────────────────────────────────────────────────────
         AddHandler _btnRefresh.Click, Sub(s, e) RunWalk()
@@ -129,41 +150,48 @@ Public Class RpcDictViewerForm
         _btnRefresh.Enabled = False
         _entriesGrid.Rows.Clear()
         CodeEditor.SetText(_hexPane, "")
-        _txtHeader.Text = $"Walking {_label} at 0x{_rootVa:X16} ({_interpretation})…"
+        CodeEditor.ClearLog(_logPane)
+        _txtHeader.Text = $"Walking {_label} at 0x{_rootVa:X16} ({_interpretation}, stride={_entryStride}, decoder={If(_decoderKind, "(none)")})…"
         _lblStatus.Text = "Walking…"
+
+        Dim logSb As New StringBuilder()
+        Dim log As Action(Of String) = Sub(msg) logSb.AppendLine(msg)
 
         Dim dict As RpcProcessWalker.SimpleDict = Nothing
         Try
-            dict = Await Task.Run(Function() RpcProcessWalker.WalkSimpleDict(_pid, _rootVa, _interpretation, 256))
+            dict = Await Task.Run(Function() RpcProcessWalker.WalkSimpleDict(
+                _pid, _rootVa, _interpretation, 256, _entryStride, _decoderKind, log))
         Catch ex As Exception
             _txtHeader.Text = $"WalkSimpleDict threw: {ex.GetType().Name}: {ex.Message}"
             _lblStatus.Text = "Walk failed."
             _btnRefresh.Enabled = True
+            CodeEditor.AppendLog(_logPane, logSb.ToString())
             Return
         End Try
 
         _lastDict = dict
         RenderHeader(dict)
         RenderEntries(dict)
+        CodeEditor.AppendLog(_logPane, logSb.ToString())
         _btnRefresh.Enabled = True
 
         If dict.LooksSane Then
-            _lblStatus.Text = $"{dict.Entries.Count:N0} of {dict.Used:N0} slots walked (Size={dict.Size:N0})."
+            _lblStatus.Text = $"{dict.Entries.Count:N0} of {dict.Used:N0} slots walked (Size={dict.Size:N0}, stride={_entryStride})."
         ElseIf dict.ReadError IsNot Nothing Then
             _lblStatus.Text = $"Read failure: {dict.ReadError}"
         Else
             _lblStatus.Text = $"Not a SIMPLE_DICT: {dict.SanityNote}"
         End If
 
-        ' Auto-select first entry so the hex pane populates.
         If _entriesGrid.Rows.Count > 0 Then
             _entriesGrid.CurrentCell = _entriesGrid.Rows(0).Cells(0)
+            RenderHexForSelectedEntry()
         End If
     End Sub
 
     Private Sub RenderHeader(dict As RpcProcessWalker.SimpleDict)
         Dim sb As New StringBuilder()
-        sb.AppendLine($"Root VA:        0x{_rootVa:X16}   (interpretation: {_interpretation})")
+        sb.AppendLine($"Root VA:        0x{_rootVa:X16}   (interpretation: {_interpretation}, stride: {_entryStride}, decoder: {If(_decoderKind, "(none)")})")
         sb.AppendLine($"Dict struct at: 0x{dict.SourceVa:X16}")
         sb.AppendLine($"Array = 0x{dict.ArrayPtr:X16}   Size = {dict.Size:N0}   Used = {dict.Used:N0}   SizeIncrement = {dict.SizeIncrement}")
         If Not dict.LooksSane Then
@@ -182,24 +210,41 @@ Public Class RpcDictViewerForm
         _entriesGrid.Rows.Clear()
         If dict.Entries Is Nothing Then Return
         For Each e In dict.Entries
-            Dim firstPtr As String = ""
-            If e.Peek IsNot Nothing AndAlso e.Peek.Length >= 8 Then
-                firstPtr = $"0x{BitConverter.ToUInt64(e.Peek, 0):X16}"
+            Dim summary As String = e.TypedSummary
+            If e.TypedNotes IsNot Nothing AndAlso e.TypedNotes.Count > 0 Then
+                Dim noteText = String.Join(" | ", e.TypedNotes)
+                summary = If(String.IsNullOrEmpty(summary), $"[{noteText}]", $"{summary}  [{noteText}]")
             End If
             Dim status = If(e.ReadError, If(e.EntryPtr = 0UL, "(null slot)", "ok"))
             Dim idx = _entriesGrid.Rows.Add(
                 e.Index,
                 $"0x{e.SlotVa:X16}",
                 $"0x{e.EntryPtr:X16}",
-                firstPtr,
+                e.Kind,
+                summary,
                 status)
             _entriesGrid.Rows(idx).Tag = e
         Next
     End Sub
 
     Private Sub RenderHexForSelectedEntry()
+        ' If there are no entries at all — usually because the SIMPLE_DICT
+        ' sanity check refused the struct, or Used = 0 — fall back to
+        ' showing the raw 128-byte peek at the dict struct VA.  Otherwise
+        ' the pane is just empty white space and the operator has nothing
+        ' to look at.
         If _entriesGrid.CurrentRow Is Nothing Then
-            CodeEditor.SetText(_hexPane, "")
+            If _lastDict IsNot Nothing AndAlso _lastDict.SourcePeek IsNot Nothing Then
+                Dim sb2 As New StringBuilder()
+                sb2.AppendLine($"── struct @ 0x{_lastDict.SourceVa:X16} (raw, {_lastDict.SourcePeek.Length} bytes) ──")
+                If Not _lastDict.LooksSane Then
+                    sb2.AppendLine("(SIMPLE_DICT sanity check failed — showing raw bytes so you can identify the actual container type)")
+                End If
+                AppendHexDump(sb2, _lastDict.SourcePeek, _lastDict.SourceVa)
+                CodeEditor.SetText(_hexPane, sb2.ToString())
+            Else
+                CodeEditor.SetText(_hexPane, "")
+            End If
             Return
         End If
 
@@ -207,19 +252,46 @@ Public Class RpcDictViewerForm
         If e Is Nothing Then Return
 
         Dim sb As New StringBuilder()
-        sb.AppendLine($"── entry #{e.Index} @ 0x{e.EntryPtr:X16} ──")
-        sb.AppendLine()
-        If e.Peek Is Nothing Then
-            If e.EntryPtr = 0UL Then
-                sb.AppendLine("(null pointer in this slot)")
-            ElseIf e.ReadError IsNot Nothing Then
-                sb.AppendLine($"read error: {e.ReadError}")
-            Else
-                sb.AppendLine("(no data)")
+
+        ' Typed decode section first — most useful when a decoder ran.
+        If Not String.IsNullOrEmpty(e.Kind) Then
+            sb.AppendLine($"── typed decode ({e.Kind}) ──")
+            If Not String.IsNullOrEmpty(e.TypedSummary) Then
+                sb.AppendLine($"summary: {e.TypedSummary}")
             End If
-        Else
-            AppendHexDump(sb, e.Peek, e.EntryPtr)
+            For Each kv In e.TypedDetails
+                sb.AppendLine($"  {kv.Name,-24} {kv.Value}")
+            Next
+            If e.TypedNotes IsNot Nothing AndAlso e.TypedNotes.Count > 0 Then
+                sb.AppendLine("  notes:")
+                For Each n In e.TypedNotes
+                    sb.AppendLine($"    - {n}")
+                Next
+            End If
+            sb.AppendLine()
         End If
+
+        ' Raw slot bytes — always shown.
+        sb.AppendLine($"── slot #{e.Index} @ 0x{e.SlotVa:X16} (raw, {If(e.SlotPeek Is Nothing, 0, e.SlotPeek.Length)} bytes) ──")
+        If e.SlotPeek IsNot Nothing Then
+            AppendHexDump(sb, e.SlotPeek, e.SlotVa)
+        Else
+            sb.AppendLine("(no data at slot VA)")
+        End If
+        sb.AppendLine()
+
+        ' Pointed-to view — only when the first 8 bytes look like a real VA.
+        sb.AppendLine($"── *(PVOID*)slot = 0x{e.EntryPtr:X16} (pointed-to) ──")
+        If e.Peek IsNot Nothing Then
+            AppendHexDump(sb, e.Peek, e.EntryPtr)
+        ElseIf e.EntryPtr = 0UL Then
+            sb.AppendLine("(null pointer in this slot)")
+        ElseIf e.ReadError IsNot Nothing Then
+            sb.AppendLine($"read error: {e.ReadError}")
+        Else
+            sb.AppendLine("(not a plausible user-space VA — probably a tag / small integer, not a pointer)")
+        End If
+
         CodeEditor.SetText(_hexPane, sb.ToString())
     End Sub
 
