@@ -3,6 +3,7 @@ Option Infer On
 
 Imports System.Linq
 Imports System.Text
+Imports System.Text.RegularExpressions
 
 ' Generates a starting-point C snippet for a resolved DLL!Function call —
 ' the function's real signature, one declared local per parameter (with a
@@ -122,8 +123,12 @@ Public Module SnippetTemplateBuilder
         ' argument through the correct register (all types are 8 bytes wide
         ' in registers regardless of declared size).  Calling convention is
         ' intentionally omitted; MSVC collapses everything to the x64 ABI.
+        ' Return type is LONG_PTR (not LONG) so pointer-returning APIs
+        ' — LoadLibraryW, VirtualAllocEx, GetProcAddress, HeapAlloc, any
+        ' HANDLE-returning call — survive on x64 without the upper 32 bits
+        ' being truncated.
         If isManualMapped Then
-            Dim pfnRet As String = If(voidRet, "void", "LONG")
+            Dim pfnRet As String = If(voidRet, "void", "LONG_PTR")
             Dim pfnParams As String
             If ordered.Count = 0 Then
                 pfnParams = "void"
@@ -141,8 +146,10 @@ Public Module SnippetTemplateBuilder
         If needsResultStruct Then
             sb.AppendLine("typedef struct {")
             If Not voidRet Then
-                sb.AppendLine("    LONG returnValue;   /* the function's own return value — reinterpret as")
-                sb.AppendLine("                           NTSTATUS/HRESULT/BOOL as appropriate */")
+                sb.AppendLine("    LONG_PTR returnValue;   /* the function's own return value — reinterpret as")
+                sb.AppendLine("                               NTSTATUS/HRESULT/BOOL/HANDLE/PVOID as appropriate.")
+                sb.AppendLine("                               Width matches the target's pointer size so HANDLE-")
+                sb.AppendLine("                               and pointer-returning APIs are not truncated on x64. */")
             End If
             For Each plan In plans
                 If plan.ResultFieldType IsNot Nothing Then
@@ -186,7 +193,7 @@ Public Module SnippetTemplateBuilder
         If voidRet Then
             sb.AppendLine($"    {callExpr};")
         Else
-            sb.AppendLine($"    result->returnValue = (LONG){callExpr};")
+            sb.AppendLine($"    result->returnValue = (LONG_PTR){callExpr};")
         End If
         sb.AppendLine("}")
 
@@ -196,6 +203,9 @@ Public Module SnippetTemplateBuilder
     ' Returns True when the resolved signature declares a VOID return type.
     ' Finds the calling convention token and checks that the word immediately
     ' before it is VOID — reliable for all standard NT/Win32 signature formats.
+    ' Fallback (no CC token) uses a leading-VOID regex rather than a raw
+    ' Contains(" VOID ") — the latter would false-positive on a parameter
+    ' named VOID or on annotations like _Out_ VOID appearing mid-signature.
     Private Function IsVoidReturn(sig As String) As Boolean
         If String.IsNullOrWhiteSpace(sig) Then Return False
         Dim upper = sig.Trim().ToUpperInvariant()
@@ -209,7 +219,7 @@ Public Module SnippetTemplateBuilder
                 Return retType = "VOID"
             End If
         Next
-        Return upper.Contains(" VOID ")   ' fallback for no-cc sigs
+        Return Regex.IsMatch(upper, "^\s*VOID\s+\w")
     End Function
 
     ' Returns True when the resolved signature is marked DECLSPEC_NORETURN or
@@ -304,6 +314,11 @@ Public Module SnippetTemplateBuilder
     ' well-known idiom worth real construction code instead of a bare
     ' zero-initialised local. Extend this as you hit more of these.
     Private Function TryBuildIdiom(p As SymbolResolver.ResolvedParameter, plan As ParamPlan) As Boolean
+        ' Guard against a Nothing TypeName — the PDB fallback path can hand
+        ' us a parameter with no resolved type string at all, and every
+        ' Select-Case below would NRE on .Trim().  Nothing → no idiom match;
+        ' PlanParameter's tree-based branches take over from here.
+        If String.IsNullOrWhiteSpace(p.TypeName) Then Return False
         Dim typeUpper = p.TypeName.Trim().ToUpperInvariant()
 
         Select Case typeUpper
@@ -424,11 +439,18 @@ Public Module SnippetTemplateBuilder
                 Return True
 
             ' ── HANDLE scalar: guess self-referencing handle from param name ─────────
+            ' Tightened to an exact-name allowlist — the old "contains PROCESS"
+            ' rule fired for SourceProcessHandle / TargetProcessHandle (e.g.
+            ' NtDuplicateObject), where the caller almost never wants the
+            ' current process.  Unknown names get the TODO local so the
+            ' analyst is prompted to supply a real handle explicitly.
             Case "HANDLE"
                 Dim nameUp = plan.Name.ToUpperInvariant()
-                If nameUp.Contains("PROCESS") Then
+                Dim selfProcess = {"HPROCESS", "PROCESSHANDLE", "PROCESS"}
+                Dim selfThread = {"HTHREAD", "THREADHANDLE", "THREAD"}
+                If selfProcess.Contains(nameUp) Then
                     plan.LocalDeclLines.Add($"HANDLE {plan.Name} = NtCurrentProcess();")
-                ElseIf nameUp.Contains("THREAD") Then
+                ElseIf selfThread.Contains(nameUp) Then
                     plan.LocalDeclLines.Add($"HANDLE {plan.Name} = NtCurrentThread();")
                 Else
                     plan.LocalDeclLines.Add($"HANDLE {plan.Name} = 0; /* TODO: supply a valid handle */")

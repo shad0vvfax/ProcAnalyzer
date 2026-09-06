@@ -12,6 +12,16 @@ Public Class SnippetCallForm
     ' route DebugLog / CopyLogToClipboard through _output instead.
     Private _output As Scintilla
 
+    ' Cached fonts shared across every dynamically-built control in this
+    ' form.  Each `New Drawing.Font(...)` allocates a GDI handle that
+    ' WinForms does not auto-dispose when the control assigning it goes
+    ' away, so repeatedly opening the form (or the Flag Ref dialog) leaked
+    ' handles.  These are created once per form instance and disposed
+    ' together in Dispose(disposing:=True).
+    Private Shared ReadOnly _fntSegoe9 As New Drawing.Font("Segoe UI", 9.0F)
+    Private Shared ReadOnly _fntConsolas9 As New Drawing.Font("Consolas", 9.0F)
+    Private Shared ReadOnly _fntCourier9 As New Drawing.Font("Courier New", 9.0F)
+
     ' ── Properties set by caller ──────────────────────────────────────────────
     <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
     Public Property ProcessId As Integer
@@ -384,7 +394,7 @@ Public Class SnippetCallForm
         Dim tabHist As New TabPage("Call History")
         _listHistory = New ListBox() With {
             .Dock = DockStyle.Fill,
-            .Font = New Drawing.Font("Consolas", 9.0!),
+            .Font = _fntConsolas9,
             .BackColor = SystemColors.Window,
             .ForeColor = SystemColors.WindowText,
             .BorderStyle = System.Windows.Forms.BorderStyle.None
@@ -417,8 +427,15 @@ Public Class SnippetCallForm
         PanelResolvedParams.Controls.Clear()
         PanelResolvedParams.AutoScroll = False   ' the TextBox handles its own scrolling
 
+        ' ForeColor override is deliberate — PanelResolvedParams.ForeColor is
+        ' Color.White (set in the Designer for the dark-editor look), which
+        ' otherwise propagates through this toolbar into child Buttons whose
+        ' text then renders white on their light Windows-styled face and
+        ' disappears entirely.
         Dim toolbar As New Panel() With {
-            .Dock = DockStyle.Top, .Height = 40, .BackColor = SystemColors.Control
+            .Dock = DockStyle.Top, .Height = 40,
+            .BackColor = SystemColors.Control,
+            .ForeColor = SystemColors.ControlText
         }
 
         ' Button font is set explicitly so it doesn't inherit the form's
@@ -428,7 +445,8 @@ Public Class SnippetCallForm
             .Text = "↺ Regenerate from resolved types",
             .Location = New Drawing.Point(4, 4),
             .Size = New Drawing.Size(220, 32),
-            .Font = New Drawing.Font("Segoe UI", 9.0F),
+            .Font = _fntSegoe9,
+            .ForeColor = SystemColors.ControlText,
             .UseVisualStyleBackColor = True
         }
         AddHandler btnRegen.Click, Sub(s, e)
@@ -449,7 +467,7 @@ Public Class SnippetCallForm
             .Text = "Edit the values below, then Call Function. The compiler validates structure and layout for you.",
             .AutoSize = True,
             .Location = New Drawing.Point(232, 12),
-            .Font = New Drawing.Font("Segoe UI", 9.0F),
+            .Font = _fntSegoe9,
             .ForeColor = SystemColors.ControlText
         }
 
@@ -639,8 +657,10 @@ Public Class SnippetCallForm
 
     Private Sub ShowFlagRef()
 
-        Dim current As Long = 0
-
+        ' Composer dialog — starts from 0 and lets the analyst OR bits from
+        ' any number of flag groups together to compute a combined mask.
+        ' The dialog has no input value; there is no "current field" behind
+        ' it, so runningValue simply starts at 0.
         Dim groups = WinApiFlags.GetAllGroups()
         If groups Is Nothing OrElse groups.Length = 0 Then Return
 
@@ -723,7 +743,7 @@ Public Class SnippetCallForm
         Dim txtPrev As New TextBox() With {
             .Dock = DockStyle.Fill,
             .ReadOnly = True,
-            .Font = New Drawing.Font("Courier New", 9.0!),
+            .Font = _fntCourier9,
             .Margin = New Padding(0, 0, 0, 6)
         }
         tbl.Controls.Add(txtPrev, 0, 4)
@@ -738,15 +758,28 @@ Public Class SnippetCallForm
         Dim btnW As Integer = CInt(Math.Round(88 * dpiScale))
         Dim btnH As Integer = CInt(Math.Round(30 * dpiScale))
 
-        Dim btnCxl As New Button() With {
-            .Text = "Copy/Close",
+        ' Two distinct buttons so Escape cancels without side effects.
+        ' The previous single "Copy/Close" button was both AcceptButton
+        ' target and CancelButton, and Escape returned DialogResult.OK —
+        ' which silently pushed the composed mask to the clipboard as if
+        ' the analyst had clicked Copy.
+        Dim btnCopy As New Button() With {
+            .Text = "Copy",
             .Size = New Drawing.Size(btnW, btnH),
             .DialogResult = DialogResult.OK
         }
-        btnPanel.Controls.AddRange(btnCxl)
+        Dim btnClose As New Button() With {
+            .Text = "Close",
+            .Size = New Drawing.Size(btnW, btnH),
+            .DialogResult = DialogResult.Cancel,
+            .Margin = New Padding(6, 0, 0, 0)
+        }
+        btnPanel.Controls.Add(btnCopy)
+        btnPanel.Controls.Add(btnClose)
         tbl.Controls.Add(btnPanel, 0, 5)
 
-        dlg.CancelButton = btnCxl
+        dlg.AcceptButton = btnCopy
+        dlg.CancelButton = btnClose
 
         ' Populate group dropdown
         For Each g In groups
@@ -758,11 +791,12 @@ Public Class SnippetCallForm
 
         ' ── Additive-mode bookkeeping ─────────────────────────────────────────
         ' runningValue accumulates the combined result across every group the
-        ' user has visited in this dialog session, starting from the field's
-        ' value when the dialog opened. activeGroup tracks which group's bits
-        ' currently live in the visible CheckedListBox so they can be folded
-        ' back into runningValue before a different group replaces the list.
-        Dim runningValue As Long = current
+        ' user has visited in this dialog session — starts at 0 because the
+        ' dialog is a from-scratch composer with no input value.
+        ' activeGroup tracks which group's bits currently live in the visible
+        ' CheckedListBox so they can be folded back into runningValue before
+        ' a different group replaces the list.
+        Dim runningValue As Long = 0L
         Dim activeGroup As WinApiFlags.FlagGroup = Nothing
 
         Dim groupMaskOf As Func(Of WinApiFlags.FlagGroup, Long) =
@@ -820,9 +854,9 @@ Public Class SnippetCallForm
             End If
 
             ' Pre-check against runningValue in additive mode (so previously
-            ' configured groups stay reflected as you browse), or against the
-            ' original field value in non-additive mode.
-            Dim checkAgainst As Long = If(chkAdditive.Checked, runningValue, current)
+            ' configured groups stay reflected as you browse), or against 0
+            ' in non-additive mode (no seed value to compare against).
+            Dim checkAgainst As Long = If(chkAdditive.Checked, runningValue, 0L)
             For Each f In grp.Entries
                 Dim item As New FlagItem With {
                     .Name = f.Label,
@@ -855,7 +889,7 @@ Public Class SnippetCallForm
         Sub(s, e2)
             ' Switching the additive toggle re-syncs runningValue so neither
             ' mode is left holding stale state from the other.
-            runningValue = current
+            runningValue = 0L
             refreshPreview()
         End Sub
 
