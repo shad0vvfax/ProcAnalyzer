@@ -848,20 +848,44 @@ Public Module RpcProcessWalker
             For i As Integer = 0 To maxBuckets - 1
                 buckets.Add(BitConverter.ToUInt64(bucketBytes, i * 8))
             Next
-            Dim sentinel = buckets.GroupBy(Function(x) x) _
-                                  .OrderByDescending(Function(g) g.Count()) _
-                                  .First().Key
-            Dim sentinelHits = buckets.Where(Function(v) v = sentinel).Count()
-            LogIfSet(log, $"  sentinel (most-common bucket value): 0x{sentinel:X16} — appears {sentinelHits} of {maxBuckets} times")
+
+            ' Sentinel detection.  NULL is treated as "unused slot", not as
+            ' the shared "empty bucket" sentinel — otherwise a directory
+            ' with lots of unused slots picks 0 and then walks every real
+            ' non-null bucket (including the actual sentinel) as if it were
+            ' data, blowing the entry budget.  Rule: find the most-common
+            ' NON-NULL, plausible-VA value; that's the sentinel.  Both NULL
+            ' and this sentinel are skipped when walking.
+            Dim nonNullBuckets = buckets.Where(
+                Function(v) v <> 0UL AndAlso IsPlausibleUserAddress(v)).ToList()
+            Dim sentinel As ULong = 0UL
+            If nonNullBuckets.Count > 0 Then
+                Dim g = nonNullBuckets.GroupBy(Function(x) x) _
+                                      .OrderByDescending(Function(gg) gg.Count()) _
+                                      .First()
+                ' Only treat it as a shared sentinel if it appears at least
+                ' twice — a one-off pointer is more likely real data.
+                If g.Count() >= 2 Then sentinel = g.Key
+            End If
+            Dim nullSlots = buckets.Where(Function(v) v = 0UL).Count()
+            Dim sentinelHits = If(sentinel = 0UL, 0, buckets.Where(Function(v) v = sentinel).Count())
+            LogIfSet(log, $"  bucket-value analysis: {nullSlots} NULL slots + " &
+                          If(sentinel <> 0UL,
+                             $"sentinel 0x{sentinel:X16} × {sentinelHits}",
+                             "no non-null sentinel detected"))
             result.ArrayPtr = sentinel
             result.Size = CUInt(maxBuckets)
 
+            ' Deduplicate: walking chains that share tail structure (or
+            ' hitting a real cycle) can otherwise revisit entries indefinitely.
+            Dim seen As New HashSet(Of ULong)()
             Dim nonEmpty As Integer = 0
             Dim idx As Integer = 0
             For bucketIdx As Integer = 0 To maxBuckets - 1
                 Dim bucketPtr = buckets(bucketIdx)
+                If bucketPtr = 0UL Then Continue For
                 If bucketPtr = sentinel Then Continue For
-                If bucketPtr = 0UL OrElse Not IsPlausibleUserAddress(bucketPtr) Then Continue For
+                If Not IsPlausibleUserAddress(bucketPtr) Then Continue For
 
                 nonEmpty += 1
                 Dim slotVa = dirVa + CULng(bucketIdx * 8)
@@ -872,6 +896,10 @@ Public Module RpcProcessWalker
                 While idx < maxEntries AndAlso depth < 32
                     If Not IsPlausibleUserAddress(current) Then
                         LogIfSet(log, $"    chain node #{depth} @ 0x{current:X16} not plausible — aborting this chain")
+                        Exit While
+                    End If
+                    If Not seen.Add(current) Then
+                        LogIfSet(log, $"    chain node #{depth} @ 0x{current:X16} already seen — chain converges, stopping")
                         Exit While
                     End If
 
@@ -887,6 +915,10 @@ Public Module RpcProcessWalker
                         Array.Copy(entry.Peek, 0, sp2, 0, 32)
                         entry.SlotPeek = sp2
                     End If
+                    ' Increment `idx` before every possible add so consecutive
+                    ' bucket walks don't reuse the same index when a chain
+                    ' aborts on the first read.
+                    idx += 1
                     If entry.Peek Is Nothing Then
                         entry.ReadError = peekErr2
                         result.Entries.Add(entry)
@@ -909,7 +941,6 @@ Public Module RpcProcessWalker
                     End If
                     current = nextP
                     depth += 1
-                    idx += 1
                 End While
             Next
 
@@ -1071,10 +1102,15 @@ Public Module RpcProcessWalker
         Dim uuidText As String = Nothing
         If entry.Peek.Length >= &H30 Then
             Dim g = TryReadGuidFromBytes(entry.Peek, &H20)
-            If g.HasValue Then
+            If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
                 uuidText = g.Value.ToString("D").ToUpperInvariant()
-                Dim label = If(LooksLikePlausibleGuid(g.Value), "UUID @+0x20", "UUID @+0x20 (looks null/uninitialised)")
-                entry.TypedDetails.Add((label, uuidText))
+                entry.TypedDetails.Add(("UUID @+0x20", uuidText))
+            ElseIf g.HasValue Then
+                ' Record what we saw, but don't promote it into the summary
+                ' — the bytes at +0x20 on this thread record don't look like
+                ' a UUID at all (usually another Flink/heap pointer or an
+                ' inline string).
+                entry.TypedNotes.Add($"+0x20 does not look like a UUID (raw: {g.Value.ToString("D").ToUpperInvariant()})")
             End If
         End If
 
@@ -1224,13 +1260,11 @@ Public Module RpcProcessWalker
         End If
     End Sub
 
-    ' ObjectTable entry — the layout here is the least understood.  Try two
-    ' interpretations in order and log which one lands:
-    '   A) Slot is a plain PVOID → OBJECT struct whose first 16 bytes are a
-    '      GUID (UUID of the registered object).  Common in older rpcrt4.
-    '   B) Slot is a plain PVOID → some struct with the UUID further in.
-    ' We emit whichever interpretation produces a "plausible" GUID (variant
-    ' bits set in Data4[0]).
+    ' ObjectTable entry — layout not fully understood.  Try GUID at a
+    ' handful of common offsets (past a LIST_ENTRY header, past a vtable+
+    ' refcount, at struct start) and take the first that looks like a real
+    ' UUID per LooksLikePlausibleGuid.  Report the offset that landed so a
+    ' pattern can emerge across processes.
     Private Sub DecodeObjectEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
         entry.Kind = "OBJECT-guess"
         If entry.EntryPtr = 0UL Then
@@ -1241,31 +1275,30 @@ Public Module RpcProcessWalker
             entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr:X16} not a plausible VA")
             Return
         End If
-        If entry.Peek Is Nothing OrElse entry.Peek.Length < 24 Then
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < 40 Then
             entry.TypedNotes.Add("payload peek too short for GUID inspection")
             Return
         End If
 
         entry.TypedDetails.Add(("Object VA", $"0x{entry.EntryPtr:X16}"))
 
-        ' Try GUID at offset 0.
-        Dim g0 = TryReadGuidFromBytes(entry.Peek, 0)
-        If g0.HasValue AndAlso LooksLikePlausibleGuid(g0.Value) Then
-            entry.TypedDetails.Add(("UUID @+0", g0.Value.ToString("D").ToUpperInvariant()))
-            entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  uuid={g0.Value.ToString("D").ToUpperInvariant()}"
-            Return
-        End If
+        ' Offsets tried in order.  0x10 is "past a LIST_ENTRY", 0x18 is
+        ' "past LIST_ENTRY + one field", 0x20 matches the pattern observed
+        ' in ThreadListHead entries, 0x08 is "past a vtable" (older RPC).
+        Dim offsets = New Integer() {&H10, &H18, &H20, &H8, 0}
+        For Each off In offsets
+            If entry.Peek.Length < off + 16 Then Continue For
+            Dim g = TryReadGuidFromBytes(entry.Peek, off)
+            If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
+                Dim uuidStr = g.Value.ToString("D").ToUpperInvariant()
+                entry.TypedDetails.Add(($"UUID @+0x{off:X}", uuidStr))
+                entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  uuid@+0x{off:X}={uuidStr}"
+                Return
+            End If
+        Next
 
-        ' Fallback: try GUID at offset 8 (after a vtable / refcount).
-        Dim g8 = TryReadGuidFromBytes(entry.Peek, 8)
-        If g8.HasValue AndAlso LooksLikePlausibleGuid(g8.Value) Then
-            entry.TypedDetails.Add(("UUID @+8", g8.Value.ToString("D").ToUpperInvariant()))
-            entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  uuid@8={g8.Value.ToString("D").ToUpperInvariant()}"
-            Return
-        End If
-
-        entry.TypedNotes.Add("no GUID found at offset 0 or 8 — layout unknown for this build")
-        entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  (no GUID at guessed offsets)"
+        entry.TypedNotes.Add("no plausible UUID at offsets 0x10/0x18/0x20/0x08/0x00 — layout unknown, may not be a UUID-keyed object")
+        entry.TypedSummary = $"obj=0x{entry.EntryPtr:X16}  (no UUID at common offsets)"
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -1279,11 +1312,14 @@ Public Module RpcProcessWalker
         Return New Guid(g)
     End Function
 
-    ' Filter obvious garbage GUIDs.  A real UUID's Data4[0] high bits encode
-    ' the variant (RFC 4122); 0x00 with an otherwise all-zero body is the
-    ' null GUID (fine, just uninteresting), so we only reject entries whose
-    ' first 8 bytes are all-zero or all-0xFF — both extremely unlikely for
-    ' any real registered UUID.
+    ' Filter obvious garbage GUIDs.  Real UUIDs and CLSIDs typically have
+    ' Data1 that is not a plausible user-space VA — legitimate low-value
+    ' COM IIDs (e.g. IRemUnknown = 00000136-…) have Data1 < 0x10000 which
+    ' fails IsPlausibleUserAddress, and legitimate DCE UUIDs like
+    ' E1AF8308-5D1F-11C9-… have Data1 that isn't in the target's heap-VA
+    ' range.  Pointer bytes misread as a GUID look like a live heap VA
+    ' (0x00000292xxxxxxxx pattern in the reports so far) — that's the
+    ' strongest single-signal discriminator.
     Private Function LooksLikePlausibleGuid(g As Guid) As Boolean
         Dim b = g.ToByteArray()
         Dim allZero As Boolean = True
@@ -1292,7 +1328,21 @@ Public Module RpcProcessWalker
             If b(i) <> 0 Then allZero = False
             If b(i) <> &HFF Then allFf = False
         Next
-        Return Not allZero AndAlso Not allFf
+        If allZero OrElse allFf Then Return False
+
+        ' First 8 bytes as a little-endian pointer.  If it's a plausible
+        ' user-space VA the "GUID" is almost certainly a Flink or other
+        ' record pointer we mis-cast — reject.
+        Dim asPtr = BitConverter.ToUInt64(b, 0)
+        If IsPlausibleUserAddress(asPtr) Then Return False
+
+        ' Variant bits in Data4[0] (b[8]) top 3 bits are 111xxxxx only in
+        ' the reserved-for-future variant space — modern UUIDs never use
+        ' this range.  Rejects a chunk of pointer-shaped garbage that
+        ' happens to have Data4[0] in 0xE0..0xFF.
+        If (b(8) And &HE0) = &HE0 Then Return False
+
+        Return True
     End Function
 
     ' Best-effort UTF-16LE readout at a target VA.  Reads up to `maxChars`
@@ -1327,11 +1377,17 @@ Public Module RpcProcessWalker
 
     ' Cheap heuristic for "this looks like a user-space VA on x64 Windows".
     ' User space is 0x00000000_00010000 .. 0x00007FFF_FFFFFFFF (positive
-    ' canonical half); anything outside that range is either kernel-space,
-    ' negative-canonical, or too low to be a valid VirtualAlloc result.
+    ' canonical half).  We also require 8-byte alignment (every heap block
+    ' and module-loaded section a pointer would sensibly reference is at
+    ' least 8-byte aligned on x64) and reject values whose low 32 bits are
+    ' zero (a legitimate address whose low DWORD is exactly 0 is possible
+    ' but astronomically rare; the pattern nearly always means a corrupted
+    ' pointer where only the high half was written).
     Private Function IsPlausibleUserAddress(va As ULong) As Boolean
         If va < &H10000UL Then Return False
         If va > &H7FFFFFFFFFFFUL Then Return False
+        If (va And 7UL) <> 0UL Then Return False
+        If (va And &HFFFFFFFFUL) = 0UL Then Return False
         Return True
     End Function
 
