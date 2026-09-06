@@ -421,32 +421,54 @@ Public Module ProcessModuleSnapshot
         Return False
     End Function
 
-    ' Same shape as IsManagedProcess but for the OTHER family of JIT
-    ' runtimes we see in the wild: V8 (Chromium / Electron / Node.js /
-    ' Node-based desktop apps like VS Code, Discord, Slack, etc.).
-    ' These emit huge amounts of anonymous RX/RWX memory the same way
-    ' the CLR does — every "unbacked private RWX" row on a V8 target
-    ' is JIT noise unless positively classified otherwise.
+    ' Same shape as IsManagedProcess but for the OTHER families of JIT
+    ' runtimes we see in the wild.  Any of these emits huge amounts of
+    ' anonymous RX/RWX memory the same way the CLR does — every
+    ' "unbacked private RWX" row on such a target is JIT noise unless
+    ' positively classified otherwise.
     '
-    ' Detection markers:
-    '   * Any `.node` file (Node.js native addon — pulls V8/libuv in).
-    '   * Any libv8*.dll / v8*.dll (V8 standalone or as an embed).
-    '   * Chromium content shell / CEF / Electron main.
-    '   * Node.js standalone (`node.exe` main image or libnode.dll).
+    ' Detection markers (grouped by family):
+    '   * V8 / Chromium / Electron / Node.js — node.exe, libnode.dll,
+    '     v8*.dll, libv8*.dll, libcef.dll, electron.dll, chrome*.dll,
+    '     or any `.node` native addon (Discord voice etc. bundle those
+    '     inside a plain Electron host).
+    '   * Mono — mono*.dll, monosgen-*.dll (Unity, Xamarin, Godot
+    '     Mono, Wine .NET shims).
+    '   * Java HotSpot / OpenJDK — jvm.dll, libjvm.dll, jli.dll.
+    '   * CPython — python*.dll (2.7 through 3.x).
+    '   * Lua / LuaJIT — lua5*.dll, lua-*.dll, luajit*.dll.
+    '   * SpiderMonkey (Firefox, Thunderbird) — mozglue.dll, xul.dll,
+    '     mozjs*.dll.
     Public Function IsJitRuntimeProcess(modules As IEnumerable(Of ModuleRecord)) As Boolean
         If modules Is Nothing Then Return False
         For Each m In modules
             Dim n = If(m.Name, "").ToLowerInvariant()
+
+            ' Exact-match well-known runtime images.
             Select Case n
                 Case "node.exe", "libnode.dll",
                      "v8.dll", "v8_libbase.dll", "v8_libplatform.dll", "libv8.dll",
-                     "libcef.dll", "electron.dll", "chrome_elf.dll", "chrome.dll"
+                     "libcef.dll", "electron.dll", "chrome_elf.dll", "chrome.dll",
+                     "jvm.dll", "libjvm.dll", "jli.dll",
+                     "mozglue.dll", "xul.dll"
                     Return True
             End Select
-            ' Any Node.js native addon.  These bring V8's JIT along
-            ' whether or not node.exe / libnode.dll is the main image
-            ' (Discord voice bundles them inside a plain Electron host).
+
+            ' Node.js native addon — pulls V8's JIT in whether or not
+            ' node.exe / libnode.dll is the main image.
             If n.EndsWith(".node", StringComparison.Ordinal) Then Return True
+
+            ' Prefix-matched runtimes (versioned filenames).  Kept as
+            ' cheap StartsWith checks after the .dll-suffix guard so a
+            ' bare "monitor.dll" style name can't false-match "mono*".
+            If n.EndsWith(".dll", StringComparison.Ordinal) Then
+                If n.StartsWith("mono", StringComparison.Ordinal) Then Return True         ' mono-2.0-*.dll, monosgen-*.dll, mono.dll
+                If n.StartsWith("python", StringComparison.Ordinal) Then Return True       ' python27.dll, python310.dll, python3.dll
+                If n.StartsWith("luajit", StringComparison.Ordinal) Then Return True       ' luajit.dll, luajit-5.1.dll
+                If n.StartsWith("lua5", StringComparison.Ordinal) Then Return True         ' lua51.dll, lua5.1.dll, lua54.dll
+                If n.StartsWith("lua-", StringComparison.Ordinal) Then Return True         ' lua-5.4.dll
+                If n.StartsWith("mozjs", StringComparison.Ordinal) Then Return True        ' mozjs-*.dll (standalone SpiderMonkey)
+            End If
         Next
         Return False
     End Function

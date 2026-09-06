@@ -336,6 +336,18 @@ Public Module SuspiciousMemoryScanner
                     If isNodeAddon AndAlso r.TargetIsJitRuntime Then
                         sev = "Medium"
                         note &= "   (Node.js addon in V8/Chromium host — often legitimate; review anyway)"
+                    ElseIf r.RegionsScanned = 0 Then
+                        ' Tighten the combo: three individually-common
+                        ' APIs are only a real Ekko/Foliage tell when
+                        ' the process also has anonymous exec memory
+                        ' the beacon could actually stage into.  With
+                        ' no unclassified unbacked private-exec region
+                        ' anywhere in the target, this is almost always
+                        ' a legit service (nvcontainer, print spoolers,
+                        ' AV drivers) using timer queues + VEH + protect
+                        ' for its own reasons.  Downgrade to Medium.
+                        sev = "Medium"
+                        note &= "   (no unbacked private-exec region in target — likely benign use of the combo)"
                     End If
                     r.Findings.Add(New Finding With {
                         .Severity = sev,
