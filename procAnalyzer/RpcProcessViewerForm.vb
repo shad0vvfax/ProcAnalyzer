@@ -540,8 +540,9 @@ Public Class RpcProcessViewerForm
                            RootOffset As ULong,
                            UseDeref As Boolean)() {
             ("AssociationDict", RpcProcessWalker.ContainerKind.SimpleDict, "pointer", 8, RpcProcessWalker.DecoderKindAssociation, 0UL, False),
-            ("ObjectTable", RpcProcessWalker.ContainerKind.HashDirectory, "pointer", 8, RpcProcessWalker.DecoderKindObject,
-                If(att.IsWow64, &HCUL, &H18UL), True),
+            If(att.IsWow64,
+                ("ObjectTable", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, CType(Nothing, String), 0UL, True),
+                ("ObjectTable", RpcProcessWalker.ContainerKind.HashDirectory, "pointer", 8, RpcProcessWalker.DecoderKindObject, &H18UL, True)),
             ("ProviderList", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", 16, RpcProcessWalker.DecoderKindProvider, 0UL, False),
             ("ThreadListHead", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, RpcProcessWalker.DecoderKindThread, 0UL, False),
             ("AddressListLock", RpcProcessWalker.ContainerKind.CriticalSection, "pointer", 8, Nothing, 0UL, False)
@@ -735,16 +736,25 @@ Public Class RpcProcessViewerForm
                     _lblStatus.Text = "ObjectTable deref pointer is NULL — nothing to walk."
                     Return
                 End If
-                ' ObjectTable's dereferenced struct is a hash-table-shaped
-                ' container: LIST_ENTRY head + counters + bucket array.
-                ' On x64 the bucket array starts at offset 0x18
-                ' (LIST_ENTRY(16) + 2 ULONGs); on x86 it starts at 0x0C
-                ' (LIST_ENTRY(8) + 2 ULONGs).  Adjust per target arch so
-                ' we don't index into a wide-string field on WOW64.
-                container = RpcProcessWalker.ContainerKind.HashDirectory
-                decoder = RpcProcessWalker.DecoderKindObject
-                Dim hashDirOffset As ULong = If(_lastAttachment IsNot Nothing AndAlso _lastAttachment.IsWow64, &HCUL, &H18UL)
-                rootVa = g.DereferencedPtr + hashDirOffset
+                ' Container shape observed on x64:  LIST_ENTRY head (16) +
+                ' 2 ULONGs (8) + bucket array starting at +0x18 — walk as
+                ' HashDirectory.
+                ' Observed on WOW64:  LIST_ENTRY head (8) + ULONG (4), then
+                ' the struct just holds inline wide-string / config data,
+                ' not a bucket array.  Walking a hash directory there
+                ' reads UTF-16 bytes as bucket pointers and produces
+                ' garbage — route it as a plain LIST_ENTRY chain instead,
+                ' which honestly reports "empty list" when the head is
+                ' self-referential.
+                If _lastAttachment IsNot Nothing AndAlso _lastAttachment.IsWow64 Then
+                    container = RpcProcessWalker.ContainerKind.ListEntry
+                    decoder = Nothing
+                    rootVa = g.DereferencedPtr
+                Else
+                    container = RpcProcessWalker.ContainerKind.HashDirectory
+                    decoder = RpcProcessWalker.DecoderKindObject
+                    rootVa = g.DereferencedPtr + &H18UL
+                End If
             Case "ThreadListHead"
                 ' The global IS the LIST_ENTRY head; walk directly.
                 container = RpcProcessWalker.ContainerKind.ListEntry

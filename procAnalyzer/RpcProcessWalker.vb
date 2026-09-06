@@ -1122,8 +1122,19 @@ Public Module RpcProcessWalker
         End If
         details.Add(("DebugInfo", debugStr))
 
+        ' Zero-across-the-board is "never initialised", not "locked" — the
+        ' loader zeroes .data at startup and RtlInitializeCriticalSection
+        ' has never run for this address.  Distinguish that from a real
+        ' lock (LockCount ≥ 0 with a non-null owner or a non-null
+        ' DebugInfo).
+        Dim looksUninitialised = (debugInfo = 0UL AndAlso lockCount = 0 AndAlso
+                                  recursionCount = 0 AndAlso owningThread = 0UL AndAlso
+                                  lockSemaphore = 0UL AndAlso spinCount = 0UL)
+
         Dim lockStr = lockCount.ToString()
-        If lockCount = -1 Then
+        If looksUninitialised Then
+            lockStr &= " (never initialised)"
+        ElseIf lockCount = -1 Then
             lockStr &= " (unlocked)"
         ElseIf lockCount >= 0 Then
             lockStr &= " (locked)"
@@ -1134,7 +1145,9 @@ Public Module RpcProcessWalker
         details.Add(("LockSemaphore", $"0x{lockSemaphore:X}"))
         details.Add(("SpinCount", $"0x{spinCount:X}"))
 
-        If lockCount = -1 AndAlso recursionCount = 0 AndAlso owningThread = 0UL Then
+        If looksUninitialised Then
+            notes.Add("all fields zero — critical section has never been initialised (RtlInitializeCriticalSection hasn't run for this address)")
+        ElseIf lockCount = -1 AndAlso recursionCount = 0 AndAlso owningThread = 0UL Then
             notes.Add("looks like a fully-initialised, unlocked critical section")
         ElseIf lockCount >= 0 AndAlso owningThread > 0UL Then
             notes.Add($"locked by TID {owningThread} (recursion={recursionCount})")
