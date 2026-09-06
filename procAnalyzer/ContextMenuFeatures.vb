@@ -141,6 +141,23 @@ Public Module ThreadContextFeatures
         Public Property Index As Integer
         Public Property Value As ULong
         Public Property IsExpansion As Boolean
+
+        ' Populated by the region-classification pass in ReadTlsSlots.  All
+        ' three stay empty when the value is 0 (nothing to query) or when
+        ' VirtualQueryEx fails.
+        '
+        '   Region  — one of "image", "mapped", "private", "free", or "?"
+        '             when VirtualQueryEx returned nothing sensible.
+        '   Protect — short form of the page protection bits: three chars
+        '             {R, W, X, -} (e.g. "R-X" for PAGE_EXECUTE_READ),
+        '             plus a trailing "g" for guard, "n" for no-access
+        '             (PAGE_NOACCESS), or blank when the region is FREE.
+        '   ModuleTag — "modname.dll+0x1234" when the value falls inside
+        '             a loaded module (from the target's module list),
+        '             otherwise "".
+        Public Property Region As String = ""
+        Public Property Protect As String = ""
+        Public Property ModuleTag As String = ""
     End Class
 
     Public Class TlsSnapshot
@@ -232,11 +249,134 @@ Public Module ThreadContextFeatures
                     End If
                 End If
             End If
+
+            ' Classification pass.  For each non-zero slot, VirtualQueryEx
+            ' the address so the UI can render "image (module.dll+0x1234)"
+            ' vs "private RW-" without the operator having to eyeball raw
+            ' pointer ranges.  We only enumerate modules if there's at
+            ' least one non-zero slot — a thread with all-null TLS is the
+            ' common case (many worker threads never call TlsSetValue),
+            ' and skipping the enumeration saves a Toolhelp32 + psapi walk.
+            Dim needClassify = snap.Slots.Any(Function(s) s.Value <> 0UL)
+            If needClassify Then
+                Dim modules As List(Of ProcessModuleSnapshot.ModuleRecord) = Nothing
+                Try
+                    modules = ProcessModuleSnapshot.Enumerate(pid, hProc)
+                Catch
+                    ' Non-fatal — classification just won't add module tags.
+                End Try
+                For Each s In snap.Slots
+                    If s.Value = 0UL Then Continue For
+                    ClassifyOnePointer(hProc, s, modules)
+                Next
+            End If
         Finally
             CloseHandle(hProc)
         End Try
 
         Return snap
+    End Function
+
+    ' Populate Region / Protect / ModuleTag on `slot` from `slot.Value`.
+    ' Runs one VirtualQueryEx and, when the region is MEM_IMAGE, walks
+    ' the module list to find the containing DLL for the "modname+0x…"
+    ' tag.  Never throws — every failure route leaves the fields empty
+    ' or set to a diagnostic string ("? / err <n>").
+    Private Sub ClassifyOnePointer(hProc As IntPtr, slot As TlsSlot,
+                                   modules As List(Of ProcessModuleSnapshot.ModuleRecord))
+        ' Values above the x64 user-space boundary (0x00007FFF_FFFFFFFF)
+        ' can't be a valid user-mode VA on any Windows target: kernel
+        ' addresses never appear in a user-mode process's TLS, so a value
+        ' with the top canonical half set is either the -1 sentinel or an
+        ' opaque scalar / packed handle the owner stored via TlsSetValue.
+        ' Bail early — VirtualQueryEx would fail with ERROR_INVALID_PARAMETER
+        ' anyway, and passing the value through CLng() would overflow
+        ' (Long.MaxValue = 0x7FFFFFFFFFFFFFFF).
+        If slot.Value > &H7FFFFFFFFFFFUL Then
+            slot.Region = "scalar"
+            Return
+        End If
+
+        Dim mbi As New XExeAndXDll.MEMORY_BASIC_INFORMATION()
+        Dim mbiSize As New IntPtr(Marshal.SizeOf(Of XExeAndXDll.MEMORY_BASIC_INFORMATION)())
+        Dim q = VirtualQueryEx(hProc, New IntPtr(CLng(slot.Value)), mbi, mbiSize)
+        If q = IntPtr.Zero Then
+            slot.Region = $"? (err {Marshal.GetLastWin32Error()})"
+            Return
+        End If
+
+        ' State: MEM_COMMIT=0x1000, MEM_RESERVE=0x2000, MEM_FREE=0x10000
+        Const MEM_COMMIT As UInteger = &H1000UI
+        Const MEM_FREE As UInteger = &H10000UI
+        If mbi.State = MEM_FREE Then
+            slot.Region = "free"
+            Return
+        End If
+        If (mbi.State And MEM_COMMIT) = 0UI Then
+            slot.Region = "reserved"
+            Return
+        End If
+
+        ' Type: MEM_IMAGE=0x1000000, MEM_MAPPED=0x40000, MEM_PRIVATE=0x20000
+        Const MEM_IMAGE As UInteger = &H1000000UI
+        Const MEM_MAPPED As UInteger = &H40000UI
+        Select Case mbi.Type
+            Case MEM_IMAGE : slot.Region = "image"
+            Case MEM_MAPPED : slot.Region = "mapped"
+            Case Else : slot.Region = "private"
+        End Select
+
+        slot.Protect = FormatProtect(mbi.Protect)
+
+        ' Module tag — only when the address falls inside a real module
+        ' (image region) AND we have a module list to consult.  Manual-
+        ' mapped DLLs land in private regions and don't match here, which
+        ' is what we want — a private RW page holding JIT code is not a
+        ' module hit.
+        If slot.Region = "image" AndAlso modules IsNot Nothing Then
+            Dim va = slot.Value
+            For Each m In modules
+                Dim base = CULng(m.BaseAddress.ToInt64())
+                If base = 0UL Then Continue For
+                Dim size = CULng(m.Size)
+                If va >= base AndAlso va < base + size Then
+                    slot.ModuleTag = $"{m.Name}+0x{(va - base):X}"
+                    Exit For
+                End If
+            Next
+        End If
+    End Sub
+
+    ' Compact PAGE_* → mnemonic mapping: RWX letters plus trailing flags
+    ' for guard/no-access.  We only surface the bits an operator cares
+    ' about when classifying a pointer — writecopy vs write is not
+    ' interesting at this level.
+    Private Function FormatProtect(protect As UInteger) As String
+        Const PAGE_NOACCESS As UInteger = &H1UI
+        Const PAGE_READONLY As UInteger = &H2UI
+        Const PAGE_READWRITE As UInteger = &H4UI
+        Const PAGE_WRITECOPY As UInteger = &H8UI
+        Const PAGE_EXECUTE As UInteger = &H10UI
+        Const PAGE_EXECUTE_READ As UInteger = &H20UI
+        Const PAGE_EXECUTE_READWRITE As UInteger = &H40UI
+        Const PAGE_EXECUTE_WRITECOPY As UInteger = &H80UI
+        Const PAGE_GUARD As UInteger = &H100UI
+
+        If protect = 0UI Then Return ""
+        If (protect And PAGE_NOACCESS) <> 0UI Then Return "n"
+
+        Dim r = "-"c, w = "-"c, x = "-"c
+        Dim baseProt = protect And &HFFUI
+        Select Case baseProt
+            Case PAGE_READONLY : r = "R"c
+            Case PAGE_READWRITE, PAGE_WRITECOPY : r = "R"c : w = "W"c
+            Case PAGE_EXECUTE : x = "X"c
+            Case PAGE_EXECUTE_READ : r = "R"c : x = "X"c
+            Case PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY : r = "R"c : w = "W"c : x = "X"c
+        End Select
+        Dim s = $"{r}{w}{x}"
+        If (protect And PAGE_GUARD) <> 0UI Then s &= "g"
+        Return s
     End Function
 
     ' P/Invoke ────────────────────────────────────────────────────────────
@@ -295,6 +435,12 @@ Public Module ThreadContextFeatures
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function ReadProcessMemory(hProcess As IntPtr, lpBaseAddress As IntPtr, lpBuffer As Byte(),
                                         nSize As IntPtr, ByRef lpNumberOfBytesRead As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Function VirtualQueryEx(hProcess As IntPtr, lpAddress As IntPtr,
+                                    ByRef lpBuffer As XExeAndXDll.MEMORY_BASIC_INFORMATION,
+                                    dwLength As IntPtr) As IntPtr
     End Function
 
     <DllImport("ntdll.dll")>

@@ -85,7 +85,7 @@ Public Module SuspiciousMemoryEngine
     Private Function ReadProcessMemory(hProc As IntPtr, baseAddr As IntPtr, buffer As Byte(), size As IntPtr, ByRef bytesRead As IntPtr) As Boolean
     End Function
 
-    <DllImport("kernel32.dll")>
+    <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function VirtualQueryEx(hProcess As IntPtr, lpAddress As IntPtr, ByRef lpBuffer As XExeAndXDll.MEMORY_BASIC_INFORMATION, dwLength As IntPtr) As IntPtr
     End Function
 
@@ -313,8 +313,10 @@ Public Module SuspiciousMemoryEngine
             Return "direct-syscall stub (syscall ; ret)"
         End If
 
-        ' Short-jmp bootstrap: EB xx (with non-trivial displacement)
-        If b(0) = &HEB AndAlso b.Length >= 3 AndAlso b(2) <> 0 Then
+        ' Short-jmp bootstrap: EB xx (with non-trivial displacement).
+        ' The displacement is b(1); EB 00 is effectively a nop and gets
+        ' skipped here so the heuristic isn't triggered by benign padding.
+        If b(0) = &HEB AndAlso b.Length >= 2 AndAlso b(1) <> 0 Then
             Return "short-jmp bootstrap"
         End If
 
@@ -335,7 +337,7 @@ Public Module SuspiciousMemoryEngine
 
     Public Function SizeLabel(n As ULong) As String
         If n >= 1024UL * 1024UL Then Return $"{n / (1024.0 * 1024.0):F1} MB"
-        If n >= 1024UL Then Return $"{n \ 1024UL} KB"
+        If n >= 1024UL Then Return $"{n / 1024.0:F1} KB"
         Return $"{n} B"
     End Function
 
@@ -350,15 +352,15 @@ Public Module SuspiciousMemoryEngine
         Return sb.ToString()
     End Function
 
-    ' ── Internal: module range table ────────────────────────────────────
+    ' ── Module range table (shared) ─────────────────────────────────────
 
-    Private Structure ModuleRange
+    Public Structure ModuleRange
         Public Base As ULong
         Public [End] As ULong
         Public Name As String
     End Structure
 
-    Private Function BuildModuleRanges(modules As IEnumerable(Of ProcessModuleSnapshot.ModuleRecord)) As List(Of ModuleRange)
+    Public Function BuildModuleRanges(modules As IEnumerable(Of ProcessModuleSnapshot.ModuleRecord)) As List(Of ModuleRange)
         Dim list As New List(Of ModuleRange)
         If modules Is Nothing Then Return list
         For Each m In modules
@@ -367,14 +369,14 @@ Public Module SuspiciousMemoryEngine
             list.Add(New ModuleRange With {
                 .Base = base,
                 .End = base + m.Size,
-                .Name = m.Name
+                .Name = If(m.Name, "")
             })
         Next
         list.Sort(Function(a, b) a.Base.CompareTo(b.Base))
         Return list
     End Function
 
-    Private Function FindModuleFor(mods As List(Of ModuleRange), addr As ULong) As ModuleRange?
+    Public Function FindModuleFor(mods As List(Of ModuleRange), addr As ULong) As ModuleRange?
         For Each m In mods
             If addr >= m.Base AndAlso addr < m.End Then Return m
         Next

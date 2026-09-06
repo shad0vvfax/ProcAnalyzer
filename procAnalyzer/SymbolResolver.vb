@@ -2396,6 +2396,59 @@ Public Module SymbolResolver
         End SyncLock
     End Function
 
+    ' Reverse of LookupSymbolRva: given a module and an RVA, return the
+    ' PDB symbol name that covers that RVA plus the offset from the
+    ' symbol's start.  Returns False when the PDB is missing / didn't
+    ' download, or when the RVA doesn't fall inside a known symbol.
+    ' Uses the same one-shot session pattern as LookupSymbolRva so callers
+    ' don't disturb a persistent debugger session.
+    Public Function LookupSymbolAtRva(dllPath As String, rva As ULong,
+                                      ByRef symbolName As String,
+                                      ByRef displacement As ULong,
+                                      Optional debugAction As Action(Of String) = Nothing) As Boolean
+        symbolName = ""
+        displacement = 0UL
+        If String.IsNullOrEmpty(dllPath) OrElse Not File.Exists(dllPath) Then
+            AppUtils.DebugLog("Symbols", $"LookupSymbolAtRva:DLL not found: {dllPath}", debugAction)
+            Return False
+        End If
+
+        EnsureCaches(debugAction)
+        Dim symbolCachePath = AppSettings.SymbolCachePath
+        Try
+            If Not Directory.Exists(symbolCachePath) Then Directory.CreateDirectory(symbolCachePath)
+        Catch
+        End Try
+        Dim symPath As String = AppSettings.BuildSymPath(symbolCachePath)
+
+        ' Unique fake-process handle so parallel callers don't collide in
+        ' DbgHelp's per-hProcess state (same trick LookupSymbolRva uses).
+        Dim hProcess As IntPtr = New IntPtr(Interlocked.Increment(_sessionCounter) + 100)
+
+        SyncLock _dbgHelpLock
+            SymSetOptions(SYMOPT_UNDNAME Or SYMOPT_LOAD_LINES Or SYMOPT_FAIL_CRITICAL_ERRORS)
+            If Not SymInitializeW(hProcess, symPath, False) Then
+                AppUtils.DebugLog("Symbols", $"LookupSymbolAtRva:SymInitialize failed (err {Marshal.GetLastWin32Error()})", debugAction)
+                Return False
+            End If
+            Try
+                Dim modBase As ULong = SymLoadModuleExW(hProcess, IntPtr.Zero, dllPath, Nothing, 0, 0, IntPtr.Zero, 0)
+                If modBase = 0UL Then
+                    Dim err = Marshal.GetLastWin32Error()
+                    If err <> 0 Then
+                        AppUtils.DebugLog("Symbols", $"LookupSymbolAtRva:SymLoadModuleEx failed for '{dllPath}' (err {err})", debugAction)
+                        Return False
+                    End If
+                End If
+
+                Dim modBase2 As ULong = 0UL
+                Return SymFromAddrRaw(hProcess, modBase + rva, symbolName, displacement, modBase2)
+            Finally
+                SymCleanup(hProcess)
+            End Try
+        End SyncLock
+    End Function
+
     ' Diagnostic sibling of LookupSymbolRva: enumerate every symbol in a
     ' module's PDB whose name matches `mask` (DbgHelp wildcards — "*Dict*"
     ' etc.).  Returns (Name, Rva) pairs; empty when nothing matched or the

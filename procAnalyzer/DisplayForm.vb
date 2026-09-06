@@ -6048,17 +6048,34 @@ Public Class DisplayForm
     ' =========================================================================
 
     ' Module view: shows TLS directory callback RVAs (relative to module
-    ' base).  Malware regularly hides pre-EntryPoint execution here — a
-    ' non-empty list warrants attention.  Uses PeInspector.ParsePe against
-    ' the on-disk image; live-image TLS pointers can differ if a loader
-    ' rewrote them, but that's an edge case worth surfacing separately.
+    ' base) plus enough classification to answer "is this a real init
+    ' hook or a malware hiding-place?" without a second tool.  For each
+    ' RVA we resolve:
+    '   • The section it lands in (.text = code; .data / other = suspicious)
+    '   • The section's execute bit (X = executable, - = data page)
+    '   • The live VA in the target process (base + RVA), when the module
+    '     is loaded (base column comes from the Dgv2 row)
+    '   • The PDB symbol covering the RVA, if a PDB is available (uses
+    '     SymbolResolver.LookupSymbolAtRva → "module!Symbol+0x1234")
+    ' A non-empty TLS callback list warrants attention regardless, but
+    ' the section + symbol tags separate benign init routines from the
+    ' packer/loader stubs that plant callbacks in .data with junk names.
     Private Sub ModuleMenu_ShowTlsCallbacks(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim modulePath = If(Dgv2.CurrentRow.Cells(1)?.Value?.ToString(), "")
+        Dim baseText = If(Dgv2.CurrentRow.Cells(2)?.Value?.ToString(), "")
         If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
             AppUtils.Log("TLS", "Callbacks: module path unavailable.")
             Return
         End If
+
+        ' Optional live base — used to render the runtime VA when the
+        ' module is actually loaded in the currently-selected process.
+        ' A missing / unparseable base just leaves the VA column blank.
+        Dim baseAddr As ULong = 0UL
+        Dim baseClean = baseText.Trim()
+        If baseClean.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then baseClean = baseClean.Substring(2)
+        ULong.TryParse(baseClean, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, baseAddr)
 
         Me.Cursor = Cursors.WaitCursor
         Dim pe As PeInspector.PeFileInfo = Nothing
@@ -6069,7 +6086,11 @@ Public Class DisplayForm
         End Try
 
         Dim sb As New Text.StringBuilder()
+        Dim moduleFileName = IO.Path.GetFileName(modulePath)
         sb.AppendLine($"Module: {modulePath}")
+        If baseAddr <> 0UL Then sb.AppendLine($"Live base: 0x{baseAddr:X16}")
+        sb.AppendLine()
+
         If pe Is Nothing OrElse Not pe.IsValidPe Then
             sb.AppendLine("(Not a valid PE — nothing to report.)")
         ElseIf pe.TlsDirectory Is Nothing Then
@@ -6079,13 +6100,86 @@ Public Class DisplayForm
         Else
             sb.AppendLine($"TLS callback count: {pe.TlsDirectory.CallbackRvas.Count}")
             sb.AppendLine()
-            For Each rva In pe.TlsDirectory.CallbackRvas
-                sb.AppendLine($"  0x{rva:X8}")
-            Next
+
+            ' PDB resolution is a one-shot DbgHelp session per RVA under
+            ' the hood — cheap for the typical 1-3 callback count.  Cursor
+            ' stays a wait cursor while the batch runs so the operator
+            ' doesn't queue clicks during a cold PDB download.
+            Me.Cursor = Cursors.WaitCursor
+            Try
+                sb.AppendLine("RVA         Live VA              Section  Prot  Symbol")
+                Dim suspiciousCount = 0
+                For Each rva In pe.TlsDirectory.CallbackRvas
+                    Dim sec = FindSectionForRva(pe.Sections, rva)
+                    Dim secName = If(sec IsNot Nothing, sec.Name, "?")
+                    Dim isExecutable = sec IsNot Nothing AndAlso (sec.Characteristics And &H20000000UI) <> 0UI
+                    Dim prot = If(isExecutable, "X", "-")
+                    Dim liveVa = If(baseAddr <> 0UL, $"0x{baseAddr + rva:X16}", "")
+
+                    Dim symText As String = ""
+                    Dim symName As String = Nothing
+                    Dim disp As ULong = 0UL
+                    Try
+                        If SymbolResolver.LookupSymbolAtRva(modulePath, rva, symName, disp) AndAlso Not String.IsNullOrEmpty(symName) Then
+                            symText = If(disp = 0UL,
+                                         $"{moduleFileName}!{symName}",
+                                         $"{moduleFileName}!{symName}+0x{disp:X}")
+                        End If
+                    Catch
+                        ' Symbol lookup is best-effort — leave the column blank on failure.
+                    End Try
+
+                    sb.AppendLine($"0x{rva:X8}  {liveVa,-20}  {secName,-7}  {prot,-4}  {symText}")
+
+                    ' Suspicious pattern: TLS callback pointing outside a
+                    ' typical code section (.text / .textbss / CODE) is
+                    ' the classic packer / loader hiding-place — legitimate
+                    ' compilers plant their _tls_callback in .text.
+                    If sec Is Nothing OrElse Not isExecutable OrElse
+                       Not (secName.Equals(".text", StringComparison.OrdinalIgnoreCase) OrElse
+                            secName.StartsWith("CODE", StringComparison.OrdinalIgnoreCase) OrElse
+                            secName.StartsWith(".textbss", StringComparison.OrdinalIgnoreCase)) Then
+                        suspiciousCount += 1
+                    End If
+                Next
+                sb.AppendLine()
+                sb.AppendLine("Section legend: .text / CODE = normal init code; .data / .rdata / other")
+                sb.AppendLine("                = suspicious (packer / loader stub hiding place).")
+                sb.AppendLine("Prot legend:    X = executable page, - = non-executable (definitely")
+                sb.AppendLine("                should not be a callback).")
+                sb.AppendLine("Symbol column:  blank = PDB not available, callback is an unnamed local")
+                sb.AppendLine("                (e.g. compiler-generated __dyn_tls_init), or symbol has")
+                sb.AppendLine("                been stripped.  A stripped/unnamed callback in a")
+                sb.AppendLine("                Microsoft DLL is normal; in a third-party or unsigned")
+                sb.AppendLine("                DLL it's worth looking at the code bytes.")
+
+                If suspiciousCount > 0 Then
+                    sb.AppendLine()
+                    sb.AppendLine($"⚠ {suspiciousCount} callback(s) live outside a normal code section.")
+                    sb.AppendLine("  Compilers plant _tls_callback in .text; a callback in .data / .rdata")
+                    sb.AppendLine("  or a non-executable section is a classic packer / loader marker.")
+                End If
+            Finally
+                Me.Cursor = Cursors.Default
+            End Try
         End If
 
-        ShowValuePreviewPopup($"TLS Callbacks — {IO.Path.GetFileName(modulePath)}", sb.ToString())
+        ShowValuePreviewPopup($"TLS Callbacks — {moduleFileName}", sb.ToString())
     End Sub
+
+    ' Linear scan for the SectionHeader whose [VirtualAddress .. +VirtualSize)
+    ' range contains `rva`.  Returns Nothing when no section owns the RVA,
+    ' which either means the callback list is corrupt or points into
+    ' loader-appended (post-image) memory — both worth flagging as suspicious.
+    Private Shared Function FindSectionForRva(sections As List(Of PeInspector.SectionHeader), rva As ULong) As PeInspector.SectionHeader
+        If sections Is Nothing Then Return Nothing
+        For Each s In sections
+            Dim startRva As ULong = s.VirtualAddress
+            Dim virtualLen As ULong = If(s.VirtualSize <> 0UI, CULng(s.VirtualSize), CULng(s.SizeOfRawData))
+            If rva >= startRva AndAlso rva < startRva + virtualLen Then Return s
+        Next
+        Return Nothing
+    End Function
 
     ' Module view: dumps the module's live image bytes to a temp file
     ' and opens both sides in HexDiffViewerForm.  Highlights inline
@@ -6582,11 +6676,43 @@ Public Class DisplayForm
             If nonZero.Count = 0 Then
                 sb.AppendLine("(All TLS slots are zero — no TlsSetValue has run on this thread, or all values are null.)")
             Else
-                sb.AppendLine("Idx    Region      Value")
+                ' Two rendered columns per slot: WHERE the pointer lives
+                ' (image/mapped/private/free plus RWX protection bits) and,
+                ' when in a loaded module, WHICH module + offset.  A blank
+                ' Module column means the value falls in heap / mapped file
+                ' / free — definitely a data pointer, not code.
+                sb.AppendLine("Idx    Storage     Value                  Region        Prot  Module")
                 For Each s In nonZero
-                    Dim tag = If(s.IsExpansion, "expansion", "inline")
-                    sb.AppendLine($"{s.Index,4}   {tag,-9}   0x{s.Value:X16}")
+                    Dim storage = If(s.IsExpansion, "expansion", "inline")
+                    Dim region = If(String.IsNullOrEmpty(s.Region), "?", s.Region)
+                    Dim prot = If(String.IsNullOrEmpty(s.Protect), "-", s.Protect)
+                    Dim modTag = If(String.IsNullOrEmpty(s.ModuleTag), "", s.ModuleTag)
+                    sb.AppendLine($"{s.Index,4}   {storage,-9}   0x{s.Value:X16}     {region,-12}  {prot,-4}  {modTag}")
                 Next
+                sb.AppendLine()
+                sb.AppendLine("Region legend: image=inside a loaded module, private=heap/VirtualAlloc,")
+                sb.AppendLine("               mapped=file mapping, free/reserved=not committed,")
+                sb.AppendLine("               scalar=above user-space boundary (not a VA at all).")
+                sb.AppendLine("Prot legend:   R/W/X per bit, '-' when unset; 'g' guard, 'n' NOACCESS.")
+                sb.AppendLine("A value in an 'image' region with X in Prot is a real code pointer;")
+                sb.AppendLine("anything else is a data pointer.")
+
+                ' Opaque-handle / scalar hint.  When two or more non-zero
+                ' slots classify as either "free" or "scalar", the values
+                ' are almost certainly small numeric IDs / packed tokens
+                ' that the owning library uses as indices into its own
+                ' table (WinRT / GDI+ / RuntimeBroker etc. all do this).
+                ' Flagging it up-front saves the operator squinting at bit
+                ' patterns for the common case.
+                Dim opaqueCount = nonZero.Where(
+                    Function(s) s.Region = "free" OrElse s.Region = "scalar").Count()
+                If opaqueCount >= 2 Then
+                    sb.AppendLine()
+                    sb.AppendLine($"Hint: {opaqueCount} slot(s) classify as free/scalar — these look like opaque")
+                    sb.AppendLine("      handles or packed tokens the owning library uses as indices")
+                    sb.AppendLine("      into its own table, not memory pointers.  Common in WinRT,")
+                    sb.AppendLine("      GDI+, RuntimeBroker and similar object-table runtimes.")
+                End If
             End If
         End If
         ShowValuePreviewPopup($"TLS Slots — TID {tid}", sb.ToString())

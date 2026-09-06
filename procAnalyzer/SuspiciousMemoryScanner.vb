@@ -78,6 +78,12 @@ Public Module SuspiciousMemoryScanner
             r.TargetIsManaged = ProcessModuleSnapshot.IsManagedProcess(modules)
             r.TargetIsJitRuntime = ProcessModuleSnapshot.IsJitRuntimeProcess(modules)
 
+            ' Module range table — used for the loader-.pdata-ext
+            ' adjacency check, the RWX-loop, and by the CoreCLR JIT-heap
+            ' walker.  Built once via the shared engine helper.
+            Dim moduleRanges As List(Of SuspiciousMemoryEngine.ModuleRange) =
+                SuspiciousMemoryEngine.BuildModuleRanges(modules)
+
             ' Positively-classified CoreCLR JIT code heap ranges via the
             ' dynamic function table walker.  When a region we're about
             ' to flag as "unbacked RWX" falls inside one of these, we
@@ -87,19 +93,7 @@ Public Module SuspiciousMemoryScanner
             ' positive attribution instead of the generic "could be JIT".
             Dim jitHeapRanges As List(Of (Min As ULong, [Max] As ULong)) = Nothing
             If r.TargetIsManaged Then
-                jitHeapRanges = BuildCoreClrJitHeapRanges(pid, modules)
-            End If
-
-            ' Module range table — used both for the loader-.pdata-ext
-            ' adjacency check (see the region loop below) and to keep
-            ' the RWX-loop cost predictable regardless of how many
-            ' modules the target has loaded.
-            Dim moduleRanges As New List(Of (Base As ULong, [End] As ULong, Name As String))
-            If modules IsNot Nothing Then
-                For Each m In modules
-                    Dim b As ULong = CULng(m.BaseAddress.ToInt64())
-                    moduleRanges.Add((b, b + CULng(m.Size), If(m.Name, "")))
-                Next
+                jitHeapRanges = BuildCoreClrJitHeapRanges(pid, moduleRanges)
             End If
 
             ' Combined downgrade flag: any JIT-host runtime (CLR or V8)
@@ -108,7 +102,6 @@ Public Module SuspiciousMemoryScanner
 
             ' ── Regions ─────────────────────────────────────────────────
             Dim regions = SuspiciousMemoryEngine.EnumerateExecRegions(pid, hProc)
-            Dim unbackedIndex As New Dictionary(Of ULong, SuspiciousMemoryEngine.RegionInfo)()   ' base → info
 
             For Each rg In regions
                 If Not rg.IsPrivate OrElse rg.IsBackedByModule Then Continue For
@@ -117,11 +110,6 @@ Public Module SuspiciousMemoryScanner
                 Dim protLabel = SuspiciousMemoryEngine.ProtName(rg.Protect)
                 Dim head = SuspiciousMemoryEngine.HeadHex(rg.HeadBytes, 16)
                 Dim sizeLabel = SuspiciousMemoryEngine.SizeLabel(rg.Size)
-
-                ' Preserve the region info for the later thread-start
-                ' correlation pass — dedupes with what's already been
-                ' emitted so we don't double-count.
-                unbackedIndex(rg.BaseAddress) = rg
 
                 ' Positive CoreCLR JIT attribution: emit an informational
                 ' row and skip both the noisy heuristic classifiers
@@ -175,17 +163,31 @@ Public Module SuspiciousMemoryScanner
 
                 r.RegionsScanned += 1
 
-                Dim hasPe = signals.Any(Function(s) s.Category = SuspiciousMemoryEngine.SignalCategory.PeHeader)
-                Dim hasLoader = signals.Any(Function(s) s.Category = SuspiciousMemoryEngine.SignalCategory.LoaderPrologue)
-                Dim hasShellcode = signals.Any(Function(s) s.Category = SuspiciousMemoryEngine.SignalCategory.Shellcode)
-                Dim isRwx = rg.Protect = SuspiciousMemoryEngine.PAGE_EXECUTE_READWRITE
+                ' Single pass over signals: pick the strongest of each
+                ' category rather than re-walking the list per Any/First.
+                Dim peSig As SuspiciousMemoryEngine.Signal = Nothing
+                Dim loaderSig As SuspiciousMemoryEngine.Signal = Nothing
+                Dim scSig As SuspiciousMemoryEngine.Signal = Nothing
+                For Each s In signals
+                    Select Case s.Category
+                        Case SuspiciousMemoryEngine.SignalCategory.PeHeader
+                            If peSig Is Nothing Then peSig = s
+                        Case SuspiciousMemoryEngine.SignalCategory.LoaderPrologue
+                            If loaderSig Is Nothing Then loaderSig = s
+                        Case SuspiciousMemoryEngine.SignalCategory.Shellcode
+                            If scSig Is Nothing Then scSig = s
+                    End Select
+                Next
+
+                ' Mask off PAGE_GUARD / PAGE_NOCACHE / PAGE_WRITECOMBINE
+                ' modifier bits before comparing — RWX with PAGE_GUARD is
+                ' still an RWX region.
+                Dim isRwx = (rg.Protect And &HFFUI) = SuspiciousMemoryEngine.PAGE_EXECUTE_READWRITE
 
                 ' Emit the strongest single row per region: PE + Loader
                 ' collapses to one High row rather than two.  Weaker
                 ' signals only speak up when nothing louder fired.
-                If hasPe AndAlso hasLoader Then
-                    Dim peSig = signals.First(Function(s) s.Category = SuspiciousMemoryEngine.SignalCategory.PeHeader)
-                    Dim loaderSig = signals.First(Function(s) s.Category = SuspiciousMemoryEngine.SignalCategory.LoaderPrologue)
+                If peSig IsNot Nothing AndAlso loaderSig IsNot Nothing Then
                     r.Findings.Add(New Finding With {
                         .Severity = "High",
                         .SignalName = "PE+Loader",
@@ -196,8 +198,7 @@ Public Module SuspiciousMemoryScanner
                         .Detail = $"{loaderSig.Label} + {peSig.Label}",
                         .Note = $"{sizeLabel}   first bytes: {head}"
                     })
-                ElseIf hasPe Then
-                    Dim peSig = signals.First(Function(s) s.Category = SuspiciousMemoryEngine.SignalCategory.PeHeader)
+                ElseIf peSig IsNot Nothing Then
                     r.Findings.Add(New Finding With {
                         .Severity = "High",
                         .SignalName = "PE",
@@ -208,8 +209,7 @@ Public Module SuspiciousMemoryScanner
                         .Detail = peSig.Label,
                         .Note = $"{sizeLabel}   first bytes: {head}"
                     })
-                ElseIf hasLoader Then
-                    Dim loaderSig = signals.First(Function(s) s.Category = SuspiciousMemoryEngine.SignalCategory.LoaderPrologue)
+                ElseIf loaderSig IsNot Nothing Then
                     Dim sev = If(isJitHost, "Low", "High")
                     Dim note = $"{sizeLabel}   first bytes: {head}"
                     If isJitHost Then note &= "   " & JitHostNote(r) & " — likely JIT stub"
@@ -223,8 +223,7 @@ Public Module SuspiciousMemoryScanner
                         .Detail = loaderSig.Label,
                         .Note = note
                     })
-                ElseIf hasShellcode Then
-                    Dim scSig = signals.First(Function(s) s.Category = SuspiciousMemoryEngine.SignalCategory.Shellcode)
+                ElseIf scSig IsNot Nothing Then
                     Dim sev = If(isJitHost, "Low", "Medium")
                     Dim note = $"{sizeLabel}   first bytes: {head}"
                     If isJitHost Then note &= "   " & JitHostNote(r) & " — likely JIT stub"
@@ -272,11 +271,10 @@ Public Module SuspiciousMemoryScanner
             ' ── Threads starting in unbacked exec memory ────────────────
             ' Managed threads legitimately start inside clr!… which is
             ' module-backed, so this fires cleanly on managed targets
-            ' too — no downgrade needed.  We use VirtualQueryEx on the
-            ' start address (via our own region snapshot) so we know
-            ' the *containing* region even if it's a different base
-            ' from any unbackedIndex entry (e.g., large region we've
-            ' already flagged as PE, thread points at some offset).
+            ' too — no downgrade needed.  We look up the *containing*
+            ' region in the exec-region snapshot so the row lands even
+            ' when the thread points partway into a large region we've
+            ' already flagged (e.g., a PE hit at the region base).
             Dim threads = HandleEnumerator.EnumerateThreadsNative(pid)
             If threads IsNot Nothing Then
                 For Each t In threads
@@ -388,7 +386,13 @@ Public Module SuspiciousMemoryScanner
                      imps.Contains("AddVectoredContinueHandler") OrElse imps.Contains("RtlAddVectoredContinueHandler")
         Dim hasProt = imps.Contains("VirtualProtect") OrElse imps.Contains("VirtualProtectEx") OrElse
                       imps.Contains("NtProtectVirtualMemory") OrElse imps.Contains("ZwProtectVirtualMemory")
-        Dim hasNtContinue = imps.Contains("NtContinue") OrElse imps.Contains("RtlCaptureContext")
+        ' NtContinue is the load-bearing primitive for Foliage-shape
+        ' sleep obfuscation and is rarely imported statically by legit
+        ' code (it's usually resolved via GetProcAddress).  We used to
+        ' accept RtlCaptureContext as an alternative, but that API is
+        ' pulled in by every C++ EH runtime / crash reporter / stack
+        ' walker and drove far too many false positives.
+        Dim hasNtContinue = imps.Contains("NtContinue")
 
         If hasTimerQueue AndAlso hasVeh AndAlso hasProt Then
             Return (True, "Ekko-shape sleep-obf",
@@ -396,7 +400,7 @@ Public Module SuspiciousMemoryScanner
         End If
         If hasApc AndAlso hasProt AndAlso hasNtContinue Then
             Return (True, "Foliage-shape sleep-obf",
-                    "Imports NtQueueApcThread + memory-protect + NtContinue/RtlCaptureContext: matches Foliage pattern.")
+                    "Imports NtQueueApcThread + memory-protect + NtContinue: matches Foliage pattern.")
         End If
         Return (False, "", "")
     End Function
@@ -420,24 +424,12 @@ Public Module SuspiciousMemoryScanner
     ' region that falls inside any returned range is confirmably CLR
     ' JIT allocation, not shellcode.
     Private Function BuildCoreClrJitHeapRanges(pid As Integer,
-                                                modules As IList(Of ProcessModuleSnapshot.ModuleRecord)) _
+                                                modRanges As List(Of SuspiciousMemoryEngine.ModuleRange)) _
                                             As List(Of (Min As ULong, [Max] As ULong))
         Dim ranges As New List(Of (Min As ULong, [Max] As ULong))
         Try
             Dim sehResult = SehViewer.EnumerateDynamicFunctionTables(pid)
             If sehResult Is Nothing OrElse sehResult.Tables Is Nothing Then Return ranges
-
-            ' Module range table used for the loader-.pdata-extension
-            ' exclusion.  Adjacent-to-a-module 4 KiB RF_KERNEL_DYNAMIC
-            ' pages are the loader's own out-of-image .pdata blocks,
-            ' not CoreCLR heaps.
-            Dim modRanges As New List(Of (Base As ULong, [End] As ULong))
-            If modules IsNot Nothing Then
-                For Each m In modules
-                    Dim b As ULong = CULng(m.BaseAddress.ToInt64())
-                    modRanges.Add((b, b + CULng(m.Size)))
-                Next
-            End If
 
             For Each t In sehResult.Tables
                 Dim minA As ULong = t.MinimumAddress
@@ -449,20 +441,16 @@ Public Module SuspiciousMemoryScanner
 
                 If t.TypeCode = 2UI Then    ' RF_CALLBACK
                     ' Resolve the callback into a module name via the
-                    ' local module ranges — no reach into DisplayForm.
+                    ' shared module-range lookup.
                     If t.Callback <> 0UL Then
-                        For Each m In modules
-                            Dim mBase As ULong = CULng(m.BaseAddress.ToInt64())
-                            Dim mEnd As ULong = mBase + CULng(m.Size)
-                            If t.Callback >= mBase AndAlso t.Callback < mEnd Then
-                                Dim name = If(m.Name, "")
-                                If name.StartsWith("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
-                                   name.StartsWith("clr.dll", StringComparison.OrdinalIgnoreCase) Then
-                                    isJitHeap = True
-                                End If
-                                Exit For
+                        Dim owning = SuspiciousMemoryEngine.FindModuleFor(modRanges, t.Callback)
+                        If owning.HasValue Then
+                            Dim name = owning.Value.Name
+                            If name.StartsWith("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
+                               name.StartsWith("clr.dll", StringComparison.OrdinalIgnoreCase) Then
+                                isJitHeap = True
                             End If
-                        Next
+                        End If
                     End If
                 ElseIf t.TypeCode = 3UI AndAlso t.EntryCount = 1UI Then    ' RF_KERNEL_DYNAMIC
                     ' Exclude loader dynamic .pdata extensions (4 KiB
@@ -548,7 +536,7 @@ Public Module SuspiciousMemoryScanner
     ' JIT arena that happens to abut a module doesn't get swept up.
     Private Function ClassifyLoaderPdataExtensionRegion(minAddr As ULong,
                                                         rangeSize As ULong,
-                                                        modRanges As List(Of (Base As ULong, [End] As ULong, Name As String))) As String
+                                                        modRanges As List(Of SuspiciousMemoryEngine.ModuleRange)) As String
         If rangeSize = 0UL OrElse rangeSize > &H2000UL Then Return ""
         Const AdjacencyBytes As ULong = &H2000UL
         Dim maxAddr As ULong = minAddr + rangeSize
