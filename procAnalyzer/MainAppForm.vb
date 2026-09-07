@@ -758,6 +758,69 @@ Public Class MainAppForm
         AppUtils.Log("YARA", "rule cache dropped — the next malware scan will re-compile from disk.")
     End Sub
 
+    ' Restores files under Includes\snippets\ from the copies embedded in
+    ' this build.  A handful of files there are load-bearing for in-app
+    ' features (see SnippetRestore.vb's file header), so this exists as a
+    ' one-click recovery path when a user has deleted or clobbered one of
+    ' those without realizing it powered ApiTracer / MsgCapture / the
+    ' syscall-dispatch .lib.  Two-mode dialog (missing-only vs reset-all)
+    ' because both cases matter — an operator restoring one deleted file
+    ' expects their edits to other snippets to survive.
+    Private Sub ToolStripMenuItemRestoreSnippets_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemRestoreSnippets.Click
+        Dim destDir = SnippetRestore.GetSnippetsDirectory()
+        If String.IsNullOrEmpty(destDir) Then
+            MessageBox.Show(Me,
+                "Could not resolve the snippets directory — the running exe's location is unavailable.",
+                "Restore Snippets", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Dim embedded = SnippetRestore.GetEmbeddedFileNames().ToList()
+        Dim presentCount As Integer = 0
+        For Each fileName In embedded
+            If IO.File.Exists(IO.Path.Combine(destDir, fileName)) Then presentCount += 1
+        Next
+
+        Using dlg As New RestoreSnippetsDialog(embedded.Count, presentCount, destDir)
+            dlg.ShowDialog(Me)
+            Select Case dlg.Choice
+                Case RestoreSnippetsDialog.RestoreChoice.MissingOnly
+                    RunSnippetRestore(overwrite:=False)
+                Case RestoreSnippetsDialog.RestoreChoice.ResetAll
+                    RunSnippetRestore(overwrite:=True)
+                Case Else
+                    ' Cancel — no log line, user backed out.
+            End Select
+        End Using
+    End Sub
+
+    Private Sub RunSnippetRestore(overwrite As Boolean)
+        Dim result = SnippetRestore.Restore(overwrite, Sub(msg) AppUtils.Log("Snippets", msg))
+
+        Dim modeLabel As String = If(overwrite, "reset all", "missing only")
+        AppUtils.Log("Snippets",
+            $"Restore ({modeLabel}) complete: {result.Written.Count} written, " &
+            $"{result.Skipped.Count} skipped, {result.Failed.Count} failed.")
+
+        For Each fname In result.Written
+            AppUtils.Log("Snippets", $"    wrote {fname}")
+        Next
+        For Each entry In result.Failed
+            AppUtils.Log("Snippets", $"    FAILED {entry.FileName}: {entry.Reason}")
+        Next
+
+        Dim icon As MessageBoxIcon = If(result.Failed.Count = 0, MessageBoxIcon.Information, MessageBoxIcon.Warning)
+        Dim summary As String =
+            $"Wrote:   {result.Written.Count}" & Environment.NewLine &
+            $"Skipped: {result.Skipped.Count}" & Environment.NewLine &
+            $"Failed:  {result.Failed.Count}"
+        If result.Failed.Count > 0 Then
+            summary &= Environment.NewLine & Environment.NewLine & "See the debug log for per-file details."
+        End If
+        MessageBox.Show(Me, summary, "Restore Snippets", MessageBoxButtons.OK, icon)
+    End Sub
+
     ' Verbose per-file rule-load logging is off by default (~570 lines every
     ' reload on the public rule pack). Flip on to pinpoint which specific
     ' .yar file provokes a native libyara crash: the last add_fd line before

@@ -96,6 +96,7 @@
       <DependentUpon>SnippetCallForm.vb</DependentUpon>
     </Compile>
     <Compile Include="SnippetCallForm.vb" />
+    <Compile Include="SnippetRestore.vb" />
     <Compile Include="HandleEnumerator.vb" />
     <Compile Include="NativeMethods.vb" />
     <Compile Include="PipeAlpcEnumerator.vb" />
@@ -203,6 +204,17 @@
          when the file next to the exe has been deleted or corrupted. -->
     <EmbeddedResource Include="Includes\settings.json">
       <LogicalName>ProcAnalyzer.DefaultSettings.json</LogicalName>
+    </EmbeddedResource>
+    <!-- Ship every snippet source file inside the assembly too, so the
+         "Restore Snippets" flow (MainAppForm → More… → App Settings)
+         can rebuild the on-disk Includes\snippets folder even when the
+         user has deleted files that in-app features (ApiTracer,
+         MsgCaptureSession, SyscallViewer, and every snippet that touches
+         DirectSyscall/IndirectSyscall) depend on.  Wildcarded include
+         so new files under Includes\snippets\ auto-embed on rebuild —
+         no per-file maintenance in the .vbproj.  See SnippetRestore.vb. -->
+    <EmbeddedResource Include="Includes\snippets\*.*">
+      <LogicalName>ProcAnalyzer.Snippets.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>

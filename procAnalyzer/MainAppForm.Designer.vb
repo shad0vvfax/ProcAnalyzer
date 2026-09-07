@@ -64,6 +64,7 @@ Partial Class MainAppForm
         ToolStripMenuItemYaraDebug = New ToolStripMenuItem()
         ToolStripMenuItemClrSymbols = New ToolStripMenuItem()
         ToolStripMenuItemOpenSettings = New ToolStripMenuItem()
+        ToolStripMenuItemRestoreSnippets = New ToolStripMenuItem()
         ToolStripMenuItemAsAdmin = New ToolStripMenuItem()
         ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripMenuItemAbout = New ToolStripMenuItem()
@@ -334,7 +335,7 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemAppSettings
         ' 
-        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemAsAdmin})
+        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreSnippets, ToolStripMenuItemAsAdmin})
         ToolStripMenuItemAppSettings.Name = "ToolStripMenuItemAppSettings"
         ToolStripMenuItemAppSettings.Size = New Size(270, 34)
         ToolStripMenuItemAppSettings.Text = "App Settings"
@@ -364,7 +365,13 @@ Partial Class MainAppForm
         ToolStripMenuItemOpenSettings.Name = "ToolStripMenuItemOpenSettings"
         ToolStripMenuItemOpenSettings.Size = New Size(278, 34)
         ToolStripMenuItemOpenSettings.Text = "Open Settings File"
-        ' 
+        '
+        ' ToolStripMenuItemRestoreSnippets
+        '
+        ToolStripMenuItemRestoreSnippets.Name = "ToolStripMenuItemRestoreSnippets"
+        ToolStripMenuItemRestoreSnippets.Size = New Size(278, 34)
+        ToolStripMenuItemRestoreSnippets.Text = "Restore Snippets…"
+        '
         ' ToolStripMenuItemAsAdmin
         ' 
         ToolStripMenuItemAsAdmin.Name = "ToolStripMenuItemAsAdmin"
@@ -540,4 +547,5 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemSystemViews As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemAppSettings As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemOpenSettings As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemRestoreSnippets As ToolStripMenuItem
 End Class
