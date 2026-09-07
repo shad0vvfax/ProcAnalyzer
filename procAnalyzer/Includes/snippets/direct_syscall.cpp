@@ -27,4 +27,12 @@ SNIPPET_EXPORT void Run(void* outBuf) {
                               &oa,
                               &cid);
     r->hProc = (ULONG_PTR)hProc;
+
+    // Close through the same syscall path we opened with, so the close
+    // also bypasses IAT/inline hooks on Nt/ZwClose.  A conventional
+    // `NtClose(hProc)` here would go through the caller-visible ntdll
+    // stub — which is exactly the hook path this snippet exists to skip.
+    // The returned NTSTATUS is discarded; the analyst has all they need
+    // from r->status and r->hProc.
+    if (hProc) DirectSyscall(NtClose_SSN, hProc);
 }

@@ -26,4 +26,9 @@ SNIPPET_EXPORT void Run(void* outBuf) {
                                 &oa,
                                 &cid);
     r->hProc = (ULONG_PTR)hProc;
+
+    // Close through the same indirect path we opened with — the close
+    // itself shouldn't be visible to Nt/ZwClose hooks either.  Return
+    // NTSTATUS discarded (analyst has what they need in r->status).
+    if (hProc) IndirectSyscall(NtClose_SSN, hProc);
 }
