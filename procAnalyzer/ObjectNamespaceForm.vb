@@ -29,6 +29,21 @@ Public Class ObjectNamespaceForm
     Private ReadOnly _btnRefresh As Button
     Private ReadOnly _btnExport As Button
 
+    ' Backing store for the virtual-mode DataGridView.  The grid holds no
+    ' row objects of its own; CellValueNeeded pulls from this list on
+    ' every visible-cell repaint.  Populated by PopulateGridFor, consumed
+    ' by the double-click / export handlers.  Directories like
+    ' \BaseNamedObjects on a busy box regularly hit 5000+ entries — going
+    ' virtual keeps the ~3× cell allocations off the heap and lets the
+    ' grid render as fast as the enumeration completes.
+    Private ReadOnly _rows As New List(Of GridRow)()
+
+    Private Class GridRow
+        Public Property Name As String = ""
+        Public Property TypeName As String = ""
+        Public Property Target As String = ""
+    End Class
+
     ' Sentinel used on a lazily-populated node so TreeView shows the
     ' expand chevron before we've actually enumerated the directory.
     Private Const LazyPlaceholderTag As String = "__lazy__"
@@ -116,12 +131,14 @@ Public Class ObjectNamespaceForm
             .RowHeadersVisible = False,
             .AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
             .Font = New Font("Consolas", 9.0!),
-            .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText
+            .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText,
+            .VirtualMode = True
         }
         AppUtils.EnableDoubleBuffering(_dgv)
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Name", .Width = 320})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colType", .HeaderText = "Type", .Width = 160})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTarget", .HeaderText = "Symlink Target / Info", .Width = 500})
+        AddHandler _dgv.CellValueNeeded, AddressOf OnGridCellValueNeeded
         split.Panel2.Controls.Add(_dgv)
 
         ' ── Bottom row: status + export ────────────────────────────────
@@ -218,11 +235,11 @@ Public Class ObjectNamespaceForm
     ' just a leaf; the row's Symlink Target column already shows all we
     ' can reasonably display without opening the object.
     Private Sub OnGridDoubleClick(sender As Object, e As DataGridViewCellEventArgs)
-        If e.RowIndex < 0 Then Return
-        Dim row = _dgv.Rows(e.RowIndex)
-        Dim name = If(row.Cells("colName").Value?.ToString(), "")
-        Dim typ = If(row.Cells("colType").Value?.ToString(), "")
-        Dim target = If(row.Cells("colTarget").Value?.ToString(), "")
+        If e.RowIndex < 0 OrElse e.RowIndex >= _rows.Count Then Return
+        Dim row = _rows(e.RowIndex)
+        Dim name = row.Name
+        Dim typ = row.TypeName
+        Dim target = row.Target
 
         Dim curPath = If(_tree.SelectedNode?.Tag?.ToString(), "\")
 
@@ -247,14 +264,11 @@ Public Class ObjectNamespaceForm
 
             Dim sb As New StringBuilder()
             sb.AppendLine("Name,Type,Target")
-            For Each row As DataGridViewRow In _dgv.Rows
-                Dim n = CsvEscape(If(row.Cells("colName").Value?.ToString(), ""))
-                Dim t = CsvEscape(If(row.Cells("colType").Value?.ToString(), ""))
-                Dim g = CsvEscape(If(row.Cells("colTarget").Value?.ToString(), ""))
-                sb.AppendLine($"{n},{t},{g}")
+            For Each row In _rows
+                sb.AppendLine($"{CsvEscape(row.Name)},{CsvEscape(row.TypeName)},{CsvEscape(row.Target)}")
             Next
             IO.File.WriteAllText(sfd.FileName, sb.ToString())
-            AppUtils.Log("ObjectNamespace", $"Exported {_dgv.Rows.Count} entries → {sfd.FileName}")
+            AppUtils.Log("ObjectNamespace", $"Exported {_rows.Count} entries → {sfd.FileName}")
         End Using
     End Sub
 
@@ -391,7 +405,14 @@ Public Class ObjectNamespaceForm
     End Sub
 
     Private Sub PopulateGridFor(path As String)
-        _dgv.Rows.Clear()
+        ' Virtual-mode grid population: fill the backing list first, then
+        ' set RowCount in one step so the grid does exactly one layout
+        ' invalidation regardless of how many entries there are.  Setting
+        ' RowCount to 0 first drops the current display without touching
+        ' any per-row state (there is none — that's the point of virtual).
+        _dgv.RowCount = 0
+        _rows.Clear()
+
         Dim err As String = Nothing
         Dim entries As List(Of ObjNsEntry) = Nothing
         Try
@@ -411,10 +432,28 @@ Public Class ObjectNamespaceForm
             If String.Equals(ent.TypeName, "SymbolicLink", StringComparison.OrdinalIgnoreCase) Then
                 target = ResolveSymlink(CombinePath(path, ent.Name))
             End If
-            _dgv.Rows.Add(ent.Name, ent.TypeName, target)
+            _rows.Add(New GridRow With {.Name = ent.Name, .TypeName = ent.TypeName, .Target = target})
         Next
 
+        _dgv.RowCount = _rows.Count
+        _dgv.Invalidate()   ' repaint the visible window against the new backing list
+
         _lblStatus.Text = $"{path}   ({entries.Count:N0} entries)"
+    End Sub
+
+    ' CellValueNeeded fires on every visible cell repaint — the grid
+    ' asks us for content on demand instead of maintaining its own row
+    ' objects.  Column name → backing-list field.  A stale event whose
+    ' RowIndex outraces a repopulate (e.g. Refresh while scrolling) just
+    ' produces a blank cell instead of throwing.
+    Private Sub OnGridCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
+        If e.RowIndex < 0 OrElse e.RowIndex >= _rows.Count Then Return
+        Dim row = _rows(e.RowIndex)
+        Select Case _dgv.Columns(e.ColumnIndex).Name
+            Case "colName" : e.Value = row.Name
+            Case "colType" : e.Value = row.TypeName
+            Case "colTarget" : e.Value = row.Target
+        End Select
     End Sub
 
     ' ═════════════════════════════════════════════════════════════════════
