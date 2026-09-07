@@ -206,6 +206,7 @@ Public Class ApiTraceForm
             .Dock = DockStyle.Fill,
             .AllowUserToAddRows = False,
             .AllowUserToDeleteRows = False,
+            .AllowUserToResizeRows = False,
             .ReadOnly = True,
             .RowHeadersVisible = False,
             .SelectionMode = DataGridViewSelectionMode.FullRowSelect,
