@@ -171,18 +171,24 @@ Friend Class RestoreSnippetsDialog
         MaximizeBox = False
         StartPosition = FormStartPosition.CenterParent
         ShowInTaskbar = False
-        ClientSize = New Size(560, 220)
+        ClientSize = New Size(560, 260)
         Padding = New Padding(12)
 
         Dim missing As Integer = Math.Max(0, embeddedCount - presentCount)
 
+        ' AutoEllipsis + tooltip so a path that still wraps past two lines
+        ' truncates cleanly with "..." and shows the full path on hover
+        ' rather than silently clipping at the label's bottom edge.
         Dim header As New Label() With {
             .Text = $"Snippets folder: {destDir}",
             .AutoSize = False,
             .Dock = DockStyle.Top,
-            .Height = 24,
+            .Height = 60,
+            .AutoEllipsis = True,
             .Font = New Font(SystemFonts.MessageBoxFont.FontFamily, 8.5F, FontStyle.Regular)
         }
+        Dim tip As New ToolTip()
+        tip.SetToolTip(header, destDir)
 
         Dim status As New Label() With {
             .Text = $"{embeddedCount} snippet file(s) shipped with this build, {presentCount} currently present on disk, {missing} missing.",
