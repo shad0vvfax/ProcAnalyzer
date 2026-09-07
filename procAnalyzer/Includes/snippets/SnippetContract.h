@@ -87,8 +87,13 @@
 // all just work — MSVC handles the ABI, we just replace the last hop.
 //
 // LIMITATIONS:
-//   * x64 only.  For Wow64 (x86) snippets use HeavensGateSyscall() further
-//     down — same ergonomics, transitions to x64 mode via retf CS:0x33.
+//   * On x86/WoW64 the SYSCALL never actually lives in this DLL — the
+//     dispatcher calls through TEB.WOW64_TIB[0xC0] into wow64cpu.dll's
+//     transition thunk, which does the mode switch and the SYSCALL itself.
+//     Bypasses IAT hooks + SysWOW64\ntdll.dll Nt* stub hooks, but not
+//     hooks inside wow64cpu.dll.  (The old raw-retf Heaven's Gate path
+//     is retired — Windows 11 24H2 fast-fails threads that cross modes
+//     outside Wow64Transition, so that trick's dead as of 2024+.)
 //   * Single-threaded.  __direct_syscall_ssn is a plain global, not TLS;
 //     concurrent DirectSyscall() from multiple threads inside one snippet
 //     will race.  Snippets today run in a single injected thread so this is
@@ -104,21 +109,27 @@
 // "long f();" which MSVC treats as "any arg list, no type check") and variadic
 // in C++ (bare "(...)" requires a named leading parameter under C89/C99/C11
 // but is legal C++).  Both forms resolve to the same __direct_syscall_dispatch
-// entry in direct_syscall.obj.
+// entry.  On x64 the dispatch is direct_syscall.obj (issues the SYSCALL
+// opcode itself); on x86/WoW64 it's direct_syscall_x86.obj (routes through
+// wow64cpu.dll's transition thunk via TEB.WOW64_TIB[0xC0], so 24H2's kernel
+// hardening — which now kills the retired Heaven's Gate path — accepts it).
+// __cdecl is the declared calling convention on BOTH bitnesses; on x64 the
+// Windows calling convention is single, on x86 __cdecl matches the /Gd
+// snippet-compiler default and keeps arg-cleanup the caller's problem.
 #ifdef __cplusplus
 extern "C" {
     extern unsigned long __direct_syscall_ssn;
-    extern long __direct_syscall_dispatch(...);
+    extern long __cdecl __direct_syscall_dispatch(...);
     extern unsigned long __indirect_syscall_ssn;
     extern void*         __indirect_syscall_gadget;
-    extern long __indirect_syscall_dispatch(...);
+    extern long __cdecl __indirect_syscall_dispatch(...);
 }
 #else
     extern unsigned long __direct_syscall_ssn;
-    extern long __direct_syscall_dispatch();
+    extern long __cdecl __direct_syscall_dispatch();
     extern unsigned long __indirect_syscall_ssn;
     extern void*         __indirect_syscall_gadget;
-    extern long __indirect_syscall_dispatch();
+    extern long __cdecl __indirect_syscall_dispatch();
 #endif
 
 #define DirectSyscall(ssn, ...) \
@@ -126,36 +137,44 @@ extern "C" {
 
 // ── Indirect syscall dispatch ──────────────────────────────────────────────
 //
-// Same SSN/args ergonomics as DirectSyscall(), but the SYSCALL instruction
-// runs from inside ntdll.dll's own .text — the snippet DLL contains zero
-// 0F 05 opcodes, defeating load-time EDR scanners that fingerprint syscall
-// instructions outside ntdll.  The trick: JMP to a "syscall; ret" gadget
-// inside ntdll instead of embedding one in this DLL.
+// Same SSN/args ergonomics as DirectSyscall(), but the actual syscall
+// invocation runs from outside our DLL:
 //
-// The gadget address is a runtime VA, so the snippet must call
-// IndirectSyscallInit() once before the first IndirectSyscall().  Init walks
-// the loaded ntdll's base + a compile-time RVA emitted by the syscall viewer
-// as NTDLL_SYSCALL_GADGET_RVA.  The RVA is stable per Windows build (every
-// Nt* stub has "0F 05 C3" at the same offset within the stub, so any clean
-// stub's RVA + that offset gives you a working gadget).
+//   * On x64, the SYSCALL instruction lives inside ntdll.dll's own .text —
+//     our DLL contains zero 0F 05 opcodes, defeating load-time EDR scanners
+//     that fingerprint SYSCALL bytes outside ntdll.  IndirectSyscallInit
+//     resolves the "syscall; ret" gadget's runtime VA by walking the PEB
+//     Ldr and adding NTDLL_SYSCALL_GADGET_RVA (per-build value emitted by
+//     the Syscall Viewer).
+//   * On x86 (WoW64), the SYSCALL opcode already runs inside wow64cpu.dll's
+//     transition thunk regardless of who initiated it — a snippet DLL can't
+//     contain user-mode SYSCALL bytes here.  IndirectSyscallInit still
+//     matters: it snapshots the transition thunk's address from TEB and
+//     stashes it in __indirect_syscall_gadget, so the x86 dispatcher can
+//     "call [gadget]" instead of the fingerprintable "call fs:[0xC0]".
+//     `gadgetRva` is ignored on x86 (the TEB slot is authoritative).
 //
 // Typical use:
 //     #include "SnippetContract.h"
 //     #include "ssn_ntdll.h"                  // NtOpenProcess_SSN, etc.
-//     #include "ntdll_gadget.h"               // NTDLL_SYSCALL_GADGET_RVA
+//                                             //   (regenerate with the
+//                                             //   correct ntdll (x64 or x86)
+//                                             //   for the target bitness)
 //
 //     SNIPPET_EXPORT void Run(void* outBuf) {
-//         IndirectSyscallInit(NTDLL_SYSCALL_GADGET_RVA);
+//         IndirectSyscallInit(NTDLL_SYSCALL_GADGET_RVA);   // no-op-shaped on x86
 //         NTSTATUS s = IndirectSyscall(NtClose_SSN, hHandle);
 //         *(NTSTATUS*)outBuf = s;
 //     }
 //
 // LIMITATIONS (in addition to DirectSyscall's):
-//   * The RVA is per Windows build.  Regenerate ntdll_gadget.h from the
-//     target machine's ntdll before shipping a snippet with a baked-in RVA.
-//   * Doesn't defeat EDRs that hook SSDT entries directly, or ETW-Ti — those
-//     see the syscall at the kernel boundary regardless of who emitted the
-//     opcode.  Only defeats user-mode inline hooks + DLL-scan detection.
+//   * The RVA is per Windows build (x64 only).  Regenerate ssn_ntdll.h
+//     from the target machine's ntdll before shipping a snippet with a
+//     baked-in RVA.
+//   * Doesn't defeat EDRs that hook SSDT entries directly, or ETW-Ti —
+//     those see the syscall at the kernel boundary regardless of who
+//     emitted the opcode.  Only defeats user-mode inline hooks +
+//     DLL-scan detection.
 
 #define IndirectSyscall(ssn, ...) \
     (__indirect_syscall_ssn = (unsigned long)(ssn), __indirect_syscall_dispatch(__VA_ARGS__))
@@ -163,9 +182,7 @@ extern "C" {
 #ifdef _M_X64
 // __readgsqword is an MSVC intrinsic; declared here explicitly so this header
 // stands alone without needing <intrin.h> (which some phnt configurations
-// interact with poorly).  The intrinsic is x64-only, and the walker below
-// is written for the x64 PEB layout — both are guarded so this header can
-// still be included from a WoW64 (x86) snippet using HeavensGateSyscall.
+// interact with poorly).  The intrinsic is x64-only.
 unsigned __int64 __readgsqword(unsigned long Offset);
 #pragma intrinsic(__readgsqword)
 
@@ -216,56 +233,24 @@ static __inline void IndirectSyscallInit(unsigned long gadgetRva) {
 }
 #endif // _M_X64
 
-// ── Heaven's Gate syscall dispatch ─────────────────────────────────────────
-//
-// The WoW64 counterpart to DirectSyscall(): from a 32-bit snippet DLL loaded
-// into a WoW64 target, this raises a native x64 syscall by far-returning
-// to CS:0x33 (the 64-bit code segment), issuing SYSCALL against the
-// 64-bit ntdll's SSN table, then far-returning back to CS:0x23.
-//
-// Bypasses every hook the target's SysWOW64 ntdll / Wow64Transition
-// layer might carry, because the syscall never enters any of them.
-// The 64-bit SSN table is also a distinct index space from the 32-bit
-// one the target's own code uses — grab SSNs from the Syscall Viewer's
-// "ntdll.dll (x64)" selection to feed this macro.
-//
-// Usage — 32-bit (WoW64) snippets only:
-//
-//     #include "SnippetContract.h"
-//     #include "ssn_ntdll.h"                // per-run x64 SSN header
-//     SNIPPET_EXPORT void Run(void* outBuf) {
-//         NTSTATUS s = HeavensGateSyscall(NtClose_SSN, hHandle);
-//         *(NTSTATUS*)outBuf = s;
-//     }
-//
-// Same C ergonomics as DirectSyscall — pointer-to-struct and OBJECT_ATTRIBUTES
-// just work; the stub does the x86-__cdecl → x64-syscall marshaling.  Up to
-// 12 args are supported (widest Nt* signature, NtCreateFile); extra slots on
-// the stack are read but ignored by the kernel for syscalls that consume
-// fewer.
-//
-// LIMITATIONS (in addition to DirectSyscall's):
-//   * x86 only — a native x64 snippet has no gate to cross, use
-//     DirectSyscall() there.
-//   * Args are 32-bit values zero-extended into 64-bit slots.  Exact for
-//     everything a WoW64 process can carry (all pointers live below 4 GB,
-//     HANDLEs are 32-bit, ULONGs are 32-bit).
-//   * The .obj contains a "syscall" opcode AND a "retf" pair — load-time
-//     DLL scanners flagging either pattern will flag any DLL that keeps
-//     this .obj.  As with DirectSyscall's .obj, the pipeline only links
-//     it when the snippet actually references __heavens_gate_dispatch, so
-//     unused = not linked = clean-scan DLL.
 #ifdef _M_IX86
-    #ifdef __cplusplus
-    extern "C" {
-        extern unsigned long __heavens_gate_ssn;
-        extern long __cdecl __heavens_gate_dispatch(...);
-    }
-    #else
-        extern unsigned long __heavens_gate_ssn;
-        extern long __cdecl __heavens_gate_dispatch();
-    #endif
+// __readfsdword is an MSVC intrinsic; declared here so this header stays
+// self-contained (no <intrin.h>).  The intrinsic is x86-only.
+unsigned long __readfsdword(unsigned long Offset);
+#pragma intrinsic(__readfsdword)
 
-    #define HeavensGateSyscall(ssn, ...) \
-        (__heavens_gate_ssn = (unsigned long)(ssn), __heavens_gate_dispatch(__VA_ARGS__))
+// On WoW64, TEB.WOW64_TIB[0xC0] holds a pointer to wow64cpu.dll's
+// transition thunk — the target of the "call dword ptr fs:[0C0h]" that
+// every SysWOW64\ntdll.dll Nt* stub uses to enter x64 mode.  Snapshotting
+// that pointer into __indirect_syscall_gadget lets our indirect dispatcher
+// call through a data-driven pointer instead of the fixed FS-relative
+// instruction (which some EDRs fingerprint in non-ntdll code).
+//
+// `gadgetRva` is accepted (so snippets that #include ssn_ntdll.h work
+// unchanged on both bitnesses) but ignored — the TEB slot is authoritative
+// and there's no per-build RVA to add on WoW64.
+static __inline void IndirectSyscallInit(unsigned long gadgetRva) {
+    (void)gadgetRva;
+    __indirect_syscall_gadget = (void*)__readfsdword(0xC0);
+}
 #endif // _M_IX86

@@ -173,8 +173,14 @@ Public Module CompileAndRun
     ' command line would both be unconditionally linked; that's why we
     ' go through .lib.
     ' Bitness map:
-    '   ptrSize=8 → direct_syscall.obj + indirect_syscall.obj (ml64)
-    '   ptrSize=4 → heavens_gate.obj                          (ml)
+    '   ptrSize=8 → direct_syscall.obj     + indirect_syscall.obj     (ml64)
+    '   ptrSize=4 → direct_syscall_x86.obj + indirect_syscall_x86.obj (ml)
+    ' The old ptrSize=4 path used heavens_gate.obj — retired because Windows
+    ' 11 24H2 kernel hardening fast-fails any thread that crosses x86→x64
+    ' mode outside the sanctioned Wow64Transition path.  The x86 dispatchers
+    ' now route through wow64cpu.dll's transition thunk (via TEB.WOW64_TIB
+    ' at FS:[0xC0]) — kernel accepts it, and the caller still bypasses IAT
+    ' hooks + inline hooks on SysWOW64\ntdll.dll's Nt* stubs.
     ' Returns "" when the tooling or .asm sources are missing — snippets
     ' that don't touch the dispatchers still compile fine; snippets that
     ' do get a clean LNK2019.
@@ -190,8 +196,8 @@ Public Module CompileAndRun
 
         ' Resolve the .asm inputs + assembler name per bitness.  featureLabel
         ' shows up in the "unavailable" log lines so an analyst who lands on
-        ' a message like "HeavensGateSyscall unavailable" knows exactly which
-        ' set of macros just went silent.
+        ' a message like "Direct/IndirectSyscall (x86/WoW64) unavailable"
+        ' knows exactly which set of macros just went silent.
         Dim asmDir As String = IO.Path.Combine(AppContext.BaseDirectory, "Includes", "snippets")
         Dim asmSources As New List(Of (Tag As String, Path As String))()
         Dim asmExeName As String
@@ -200,11 +206,12 @@ Public Module CompileAndRun
             asmSources.Add(("direct", IO.Path.Combine(asmDir, "direct_syscall.asm")))
             asmSources.Add(("indirect", IO.Path.Combine(asmDir, "indirect_syscall.asm")))
             asmExeName = "ml64.exe"
-            featureLabel = "Direct/IndirectSyscall"
+            featureLabel = "Direct/IndirectSyscall (x64)"
         Else
-            asmSources.Add(("heavens_gate", IO.Path.Combine(asmDir, "heavens_gate.asm")))
+            asmSources.Add(("direct_x86", IO.Path.Combine(asmDir, "direct_syscall_x86.asm")))
+            asmSources.Add(("indirect_x86", IO.Path.Combine(asmDir, "indirect_syscall_x86.asm")))
             asmExeName = "ml.exe"
-            featureLabel = "HeavensGateSyscall"
+            featureLabel = "Direct/IndirectSyscall (x86/WoW64)"
         End If
 
         For Each src In asmSources
