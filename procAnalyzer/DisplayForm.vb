@@ -34,10 +34,10 @@ Public Class DisplayForm
     Public Property CurrentModulePath As String
 
     ' Non-zero while the Function view is showing exports of a manual-mapped
-    ' DLL — the module has no on-disk path, so BuildASnippet can't hand the
+    ' DLL — the module has no on-disk path, so FunctionMenu_BuildCallSnippet can't hand the
     ' snippet pipeline a DllName and let the loader link the target by name.
     ' Set by ViewManualMappedExportedFunctions to the DLL's remote image base,
-    ' cleared by any other view.  BuildASnippet adds the row's export RVA to
+    ' cleared by any other view.  FunctionMenu_BuildCallSnippet adds the row's export RVA to
     ' this and passes the sum as SnippetCallForm.TargetRemoteAddress, which
     ' routes the pipeline through the RunTargetPtr(void*, void*) path.
     Private _manualMapBase As ULong = 0UL
@@ -58,7 +58,7 @@ Public Class DisplayForm
 
     Private _disasmForm As DisassemblerForm = Nothing
 
-    ' Cached parsed PE — reused by both DisassembleDotText and DisassembleFunction
+    ' Cached parsed PE — reused by both DisassembleDotText and FunctionMenu_Disassemble
     ' so we don't re-parse the same file twice in quick succession.
     Private _cachedPe As PeInspector.PeFileInfo = Nothing
     Private _cachedPePath As String = ""
@@ -99,7 +99,7 @@ Public Class DisplayForm
 
     ' Cache of fully-resolved ResolvedFunction objects keyed by function name.
     ' Populated whenever SymbolResolver runs (single-resolve or resolve-all).
-    ' Lets BuildASnippet pass pre-computed out-buf sizes to Form3 without
+    ' Lets FunctionMenu_BuildCallSnippet pass pre-computed out-buf sizes to Form3 without
     ' re-running DbgHelp or re-parsing the signature string.
     Private ReadOnly _resolvedFuncCache As New Dictionary(Of String, SymbolResolver.ResolvedFunction)(StringComparer.OrdinalIgnoreCase)
 
@@ -250,7 +250,7 @@ Public Class DisplayForm
     End Sub
 
     ' Builds and shows the read-only "full value" popup. Same hand-built
-    ' Form/TableLayoutPanel approach as ViewStrings' dialog above, for
+    ' Form/TableLayoutPanel approach as SharedMenu_ViewStrings' dialog above, for
     ' consistency — no separate designer-backed form needed for something
     ' this small.
     Private Sub ShowValuePreviewPopup(fieldName As String, value As String)
@@ -347,27 +347,27 @@ Public Class DisplayForm
         Select Case CurrentViewMode
 
             Case "Module"
-                menu.Items.Add("View Exported Functions", Nothing, AddressOf ViewExportedFunctionsFromDgv)
-                menu.Items.Add("View PE Info", Nothing, AddressOf ViewPeInfoFromDgv)
-                menu.Items.Add("View Strings", Nothing, AddressOf ViewStrings)
-                menu.Items.Add("View Entropy / Sections Chart", Nothing, AddressOf ViewPeChartsFromPe)
-                menu.Items.Add("View File Access Info", Nothing, AddressOf ViewFileAccessInfo)
+                menu.Items.Add("View Exported Functions", Nothing, AddressOf ModuleMenu_ViewExportedFunctions)
+                menu.Items.Add("View PE Info", Nothing, AddressOf ModuleMenu_ViewPeInfo)
+                menu.Items.Add("View Strings", Nothing, AddressOf SharedMenu_ViewStrings)
+                menu.Items.Add("View Entropy / Sections Chart", Nothing, AddressOf SharedMenu_ViewPeCharts)
+                menu.Items.Add("View File Access Info", Nothing, AddressOf SharedMenu_ViewFileAccessInfo)
                 menu.Items.Add("Show TLS Callbacks", Nothing, AddressOf ModuleMenu_ShowTlsCallbacks)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf MenuAction_DisassembleDotText)
-                menu.Items.Add("Open in Hex Editor", Nothing, AddressOf MenuAction_ViewAsHex)
+                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf SharedMenu_DisassembleDotText)
+                menu.Items.Add("Open in Hex Editor", Nothing, AddressOf SharedMenu_OpenInHexEditor)
                 menu.Items.Add("Diff Live vs On-Disk", Nothing, AddressOf ModuleMenu_DiffLiveVsDisk)
                 menu.Items.Add("Show Hashes (MD5 / SHA1 / SHA256 / ssdeep)", Nothing, AddressOf ModuleMenu_ShowHashes)
-                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf MenuAction_ScanForMalware)
-                menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ResolveApiHashForModuleFromDgv)
+                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf SharedMenu_ScanForMalware)
+                menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ModuleMenu_ResolveApiHash)
                 menu.Items.Add("View .NET Metadata (if CLR)", Nothing, AddressOf ModuleMenu_ViewDotNetMetadata)
                 menu.Items.Add("Decompile (.NET)", Nothing, AddressOf ModuleMenu_DecompileNet)
-                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf MenuAction_ViewCertChain)
+                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf SharedMenu_ViewCertChain)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Extract Resources", Nothing, AddressOf ExResourcesFromPe)
-                menu.Items.Add("Extract Overlay", Nothing, AddressOf ExtractOverlayFromPe)
+                menu.Items.Add("Extract Resources", Nothing, AddressOf SharedMenu_ExtractResources)
+                menu.Items.Add("Extract Overlay", Nothing, AddressOf SharedMenu_ExtractOverlay)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Eject DLL", Nothing, AddressOf EjectDllFromDgv)
+                menu.Items.Add("Eject DLL", Nothing, AddressOf ModuleMenu_EjectDll)
 
             Case "Function"
                 If _manualMapBase <> 0UL Then
@@ -376,42 +376,42 @@ Public Class DisplayForm
                     ' "Resolve This Function" is a dead end here.  Offer the
                     ' local reverser instead: demangle if the name allows it,
                     ' otherwise walk the target's own prologue bytes.
-                    menu.Items.Add("Reverse Params (Manual Mapped)", Nothing, AddressOf OnReverseParamsManualMappedClick)
+                    menu.Items.Add("Reverse Params (Manual Mapped)", Nothing, AddressOf FunctionMenu_ReverseParamsManualMapped)
                     menu.Items.Add(New ToolStripSeparator())
                 Else
-                    menu.Items.Add("Resolve Params (PDB/phnt/SDK)", Nothing, AddressOf OnResolveOneClick)
-                    menu.Items.Add("Resolve All Params (PDB/phnt/SDK)", Nothing, AddressOf OnResolveAllClick)
+                    menu.Items.Add("Resolve Params (PDB/phnt/SDK)", Nothing, AddressOf FunctionMenu_ResolveParams)
+                    menu.Items.Add("Resolve All Params (PDB/phnt/SDK)", Nothing, AddressOf FunctionMenu_ResolveAllParams)
                     ' Fallback for DLLs without PDB/phnt coverage — no
                     ' network dependency, no symbol server hit, just the
                     ' name and the function's own bytes.  Same reverser
                     ' shape as the manual-mapped path, but reads the
                     ' prologue from disk instead of remote memory.
-                    menu.Items.Add("Reverse Params (Best Effort)", Nothing, AddressOf OnReverseParamsDiskClick)
+                    menu.Items.Add("Reverse Params (Best Effort)", Nothing, AddressOf FunctionMenu_ReverseParamsBestEffort)
                     menu.Items.Add(New ToolStripSeparator())
                 End If
-                menu.Items.Add("Disassemble Function", Nothing, AddressOf DisassembleFunction)
+                menu.Items.Add("Disassemble Function", Nothing, AddressOf FunctionMenu_Disassemble)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Build Call Snippet", Nothing, AddressOf BuildASnippet)
+                menu.Items.Add("Build Call Snippet", Nothing, AddressOf FunctionMenu_BuildCallSnippet)
 
             Case "PEInfo"
-                menu.Items.Add("View Strings", Nothing, AddressOf ViewStrings)
-                menu.Items.Add("View Entropy / Sections Chart", Nothing, AddressOf ViewPeChartsFromPe)
-                menu.Items.Add("View File Access Info", Nothing, AddressOf ViewFileAccessInfo)
+                menu.Items.Add("View Strings", Nothing, AddressOf SharedMenu_ViewStrings)
+                menu.Items.Add("View Entropy / Sections Chart", Nothing, AddressOf SharedMenu_ViewPeCharts)
+                menu.Items.Add("View File Access Info", Nothing, AddressOf SharedMenu_ViewFileAccessInfo)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Extract Resources", Nothing, AddressOf ExResourcesFromPe)
-                menu.Items.Add("Extract Overlay", Nothing, AddressOf ExtractOverlayFromPe)
+                menu.Items.Add("Extract Resources", Nothing, AddressOf SharedMenu_ExtractResources)
+                menu.Items.Add("Extract Overlay", Nothing, AddressOf SharedMenu_ExtractOverlay)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf MenuAction_DisassembleDotText)
-                menu.Items.Add("Open In Hex Editor", Nothing, AddressOf MenuAction_ViewAsHex)
-                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf MenuAction_ScanForMalware)
+                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf SharedMenu_DisassembleDotText)
+                menu.Items.Add("Open In Hex Editor", Nothing, AddressOf SharedMenu_OpenInHexEditor)
+                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf SharedMenu_ScanForMalware)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Diff Against Microsoft Symbol Server", Nothing, AddressOf PeInfoMenu_DiffAgainstMsSymbolServer)
-                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf MenuAction_ViewCertChain)
+                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf SharedMenu_ViewCertChain)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Open a PE File...", Nothing, AddressOf OpenPeFileFromMenu)
+                menu.Items.Add("Open a PE File...", Nothing, AddressOf PeInfoMenu_OpenPeFile)
 
             Case "Handle"
-                menu.Items.Add("Decode Access Flags", Nothing, AddressOf DecodeAccessFlagsFromDgv)
+                menu.Items.Add("Decode Access Flags", Nothing, AddressOf HandleMenu_DecodeAccessFlags)
                 Dim hRow = Dgv2.CurrentRow
                 If hRow IsNot Nothing Then
                     Dim hType = If(hRow.Cells(1)?.Value?.ToString(), "")
@@ -426,15 +426,15 @@ Public Class DisplayForm
                     End If
                 End If
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Duplicate Handle (source keeps handle)", Nothing, AddressOf DuplicateHandleFromDgv)
+                menu.Items.Add("Duplicate Handle (source keeps handle)", Nothing, AddressOf HandleMenu_Duplicate)
                 menu.Items.Add("Duplicate Handle With Custom Access…", Nothing, AddressOf HandleMenu_DuplicateWithCustomAccess)
-                menu.Items.Add("Steal Handle (close in source)", Nothing, AddressOf StealHandleFromDgv)
+                menu.Items.Add("Steal Handle (close in source)", Nothing, AddressOf HandleMenu_Steal)
                 menu.Items.Add("Show Handle Graph (all processes referencing this object)", Nothing, AddressOf HandleMenu_ShowGraph)
-                menu.Items.Add("Close Handle", Nothing, AddressOf CloseAHandle)
+                menu.Items.Add("Close Handle", Nothing, AddressOf HandleMenu_Close)
 
             Case "MemRegion"
                 menu.Items.Add("Highlight Anomalous RX Regions", Nothing, AddressOf MemRegMenu_HighlightAnomalousRx)
-                menu.Items.Add("Open Region In Hex Editor", Nothing, AddressOf ViewMemRegionAsHex)
+                menu.Items.Add("Open Region In Hex Editor", Nothing, AddressOf MemRegMenu_OpenInHexEditor)
                 menu.Items.Add("Dump Region To File", Nothing, AddressOf MemRegMenu_DumpToFile)
                 menu.Items.Add("Scan Region For Pattern…", Nothing, AddressOf MemRegMenu_ScanRegionForPattern)
                 menu.Items.Add("Scan All Executable Regions For Shellcode Prologues", Nothing, AddressOf MemRegMenu_ScanAllExecForShellcode)
@@ -463,10 +463,10 @@ Public Class DisplayForm
                 menu.Items.Add(changeProt)
 
             Case "Heap"
-                menu.Items.Add("Open Block In Hex Editor", Nothing, AddressOf ViewHeapBlockAsHex)
+                menu.Items.Add("Open Block In Hex Editor", Nothing, AddressOf HeapMenu_OpenBlockInHexEditor)
 
             Case "Thread"
-                menu.Items.Add("View Registers", Nothing, AddressOf ViewThreadRegistersFromDgv)
+                menu.Items.Add("View Registers", Nothing, AddressOf ThreadMenu_ViewRegisters)
                 menu.Items.Add("Resolve Start Address", Nothing, AddressOf ThreadMenu_ResolveStartAddr)
                 menu.Items.Add("Show Wait Chain", Nothing, AddressOf ThreadMenu_ShowWaitChain)
                 menu.Items.Add("Show SEH Chain", Nothing, AddressOf ThreadMenu_ShowSehChain)
@@ -505,13 +505,13 @@ Public Class DisplayForm
                     End If
                 End If
                 menu.Items.Add("Reverse DNS Lookup", Nothing, AddressOf NetworkMenu_ReverseDns)
-                menu.Items.Add("Lookup ISP / Location (ip-api.com)", Nothing, AddressOf LookupIpInfoFromDgv)
+                menu.Items.Add("Lookup ISP / Location (ip-api.com)", Nothing, AddressOf NetworkMenu_LookupIpInfo)
                 menu.Items.Add("Trace Route (tracert)", Nothing, AddressOf NetworkMenu_TraceRoute)
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Block Local Port (firewall)", Nothing, AddressOf NetworkMenu_BlockLocalPort)
                 menu.Items.Add("Unblock Local Port (remove rule)", Nothing, AddressOf NetworkMenu_UnblockLocalPort)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Close Connection", Nothing, AddressOf CloseAConnection)
+                menu.Items.Add("Close Connection", Nothing, AddressOf NetworkMenu_CloseConnection)
 
             Case "SystemPipes"
                 ' Row-specific actions first — only when the right-clicked
@@ -654,7 +654,7 @@ Public Class DisplayForm
 
     End Sub
 
-    Private Sub ViewFileAccessInfo(sender As Object, e As EventArgs)
+    Private Sub SharedMenu_ViewFileAccessInfo(sender As Object, e As EventArgs)
 
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
@@ -676,12 +676,12 @@ Public Class DisplayForm
         End If
     End Sub
 
-    Private Sub OpenPeFileFromMenu(sender As Object, e As EventArgs)
+    Private Sub PeInfoMenu_OpenPeFile(sender As Object, e As EventArgs)
         ' Force the file picker regardless of which process is currently loaded.
         OpenOrViewPEInfo(-1)
     End Sub
 
-    Private Sub ViewStrings(sender As Object, e As EventArgs)
+    Private Sub SharedMenu_ViewStrings(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
             AppUtils.Log("Strings", "No valid PE file available for string extraction.")
@@ -706,7 +706,7 @@ Public Class DisplayForm
         End If
 
         If result.Truncated Then
-            AppUtils.Log("Strings", $"ViewStrings: stopped at {result.Strings.Count} string(s) — the file contains more than that; results are partial.")
+            AppUtils.Log("Strings", $"SharedMenu_ViewStrings: stopped at {result.Strings.Count} string(s) — the file contains more than that; results are partial.")
         End If
 
         Dim dpiScale As Single = Me.DeviceDpi / 96.0!
@@ -950,7 +950,7 @@ Public Class DisplayForm
     ' passed either way so the scanner's process-context pass can walk the
     ' hosting process's ancestor chain (may be 0 when a PE was opened from
     ' disk without a running process behind it).
-    Private Async Sub MenuAction_ScanForMalware(sender As Object, e As EventArgs)
+    Private Async Sub SharedMenu_ScanForMalware(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
             AppUtils.Log("MalwareScanner", "No valid file path for malware scan.")
@@ -962,7 +962,7 @@ Public Class DisplayForm
     ' Opens the API hash resolver with this DLL preselected as the scope.
     ' The user pastes the hash they saw in disassembly / shellcode; the
     ' resolver walks this module's exports through the variant matrix.
-    Private Sub ResolveApiHashForModuleFromDgv(sender As Object, e As EventArgs)
+    Private Sub ModuleMenu_ResolveApiHash(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim modulePath = Dgv2.CurrentRow.Cells(1).Value?.ToString()
         If String.IsNullOrWhiteSpace(modulePath) OrElse Not IO.File.Exists(modulePath) Then
@@ -976,7 +976,7 @@ Public Class DisplayForm
     ' Sections Chart...". When called from PEInfo, GetOrParsePe returns the
     ' cached parse populated by ViewPeInfo — the chart opens without
     ' re-reading the file. From Module, it parses the module on disk.
-    Private Async Sub ViewPeChartsFromPe(sender As Object, e As EventArgs)
+    Private Async Sub SharedMenu_ViewPeCharts(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
             AppUtils.Log("PE", "Invalid PE file.")
@@ -1011,7 +1011,7 @@ Public Class DisplayForm
         End Try
     End Sub
 
-    Private Sub EjectDllFromDgv(sender As Object, e As EventArgs)
+    Private Sub ModuleMenu_EjectDll(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         ' Manual-mapped rows carry no on-disk FileName — the eject path is
@@ -1080,7 +1080,7 @@ Public Class DisplayForm
     End Sub
 
     ' Shared hex-view for Module and PEInfo views.
-    Public Sub MenuAction_ViewAsHex(sender As Object, e As EventArgs)
+    Public Sub SharedMenu_OpenInHexEditor(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) Then
             AppUtils.Log("HexEditor", "No file path available for hex view.")
@@ -1098,7 +1098,7 @@ Public Class DisplayForm
     ' Works from Module and PEInfo views: resolves the target path, parses
     ' (or re-uses the cached parse), and only proceeds when an overlay is
     ' actually present.
-    Private Sub ExtractOverlayFromPe(sender As Object, e As EventArgs)
+    Private Sub SharedMenu_ExtractOverlay(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
             AppUtils.Log("PE", "Extract Overlay: no valid PE file selected.")
@@ -1143,7 +1143,7 @@ Public Class DisplayForm
     ' Context-menu handler for MemRegion view.
     ' Reads the full selected memory region live from the target process,
     ' then hands the raw bytes to Form4's LoadBytes entry-point.
-    Private Async Sub ViewMemRegionAsHex(sender As Object, e As EventArgs)
+    Private Async Sub MemRegMenu_OpenInHexEditor(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         ' Col 0 = "0x<hex address>", Col 1 = "0x<size> (N KB)" or "0x<size> (N B)"
@@ -1220,7 +1220,7 @@ Public Class DisplayForm
 
     ' Context-menu handler for Heap view.
     ' Col 1 = "0x<hex address>", Col 2 = decimal block size.
-    Private Async Sub ViewHeapBlockAsHex(sender As Object, e As EventArgs)
+    Private Async Sub HeapMenu_OpenBlockInHexEditor(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Dim addrStr As String = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "").Trim()
@@ -1421,7 +1421,7 @@ Public Class DisplayForm
 
     End Function
 
-    Private Async Sub MenuAction_DisassembleDotText(sender As Object, e As EventArgs)
+    Private Async Sub SharedMenu_DisassembleDotText(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) Then
             AppUtils.Log("Disassemble", "No file path available to disassemble.")
@@ -1445,7 +1445,7 @@ Public Class DisplayForm
         ShowDisassemblyForm(res.Instrs, res.Title, res.Graph)
     End Function
 
-    Private Async Sub DisassembleFunction(sender As Object, e As EventArgs)
+    Private Async Sub FunctionMenu_Disassemble(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then
             AppUtils.Log("Disassemble", "No function row is selected.")
             Return
@@ -1507,7 +1507,7 @@ Public Class DisplayForm
                            End Sub)
 
         Catch ex As Exception
-            AppUtils.Log("Disassemble", $"DisassembleFunction: {ex.Message}")
+            AppUtils.Log("Disassemble", $"FunctionMenu_Disassemble: {ex.Message}")
             Return
 
         Finally
@@ -1552,7 +1552,7 @@ Public Class DisplayForm
         End If
     End Sub
 
-    Private Async Sub ExResourcesFromPe(sender As Object, e As EventArgs)
+    Private Async Sub SharedMenu_ExtractResources(sender As Object, e As EventArgs)
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
             AppUtils.Log("PE", "Invalid PE file.")
@@ -1591,7 +1591,7 @@ Public Class DisplayForm
         End Using
     End Sub
 
-    Private Async Sub ViewPeInfoFromDgv(sender As Object, e As EventArgs)
+    Private Async Sub ModuleMenu_ViewPeInfo(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Dim filePath As String = Dgv2.CurrentRow.Cells(1).Value?.ToString()
@@ -1985,9 +1985,9 @@ Public Class DisplayForm
     ' HandleEnumerator._stolenHandles for the rest of the session.  Nothing
     ' is written to any other target process by this action — planting is
     ' the separate "Stolen Handles..." dialog.  Non-destructive: source
-    ' keeps its own handle.  Parses the same Handle-column value CloseAHandle
+    ' keeps its own handle.  Parses the same Handle-column value HandleMenu_Close
     ' does; delegates the actual DuplicateHandle to DuplicateHandleFromProc.
-    Private Sub DuplicateHandleFromDgv(sender As Object, e As EventArgs)
+    Private Sub HandleMenu_Duplicate(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Try
@@ -2022,17 +2022,17 @@ Public Class DisplayForm
             End If
 
         Catch ex As Exception
-            AppUtils.Log("Duplicate", $"Unexpected error in DuplicateHandleFromDgv: {ex.Message}")
+            AppUtils.Log("Duplicate", $"Unexpected error in HandleMenu_Duplicate: {ex.Message}")
         End Try
     End Sub
 
-    ' "Steal Handle" — destructive counterpart to DuplicateHandleFromDgv.
+    ' "Steal Handle" — destructive counterpart to HandleMenu_Duplicate.
     ' Uses DuplicateHandle with DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
     ' so the source's handle is closed atomically as part of the same call.
     ' We keep the resulting local duplicate in the stolen-handles registry
     ' exactly like Duplicate does.  Confirmation dialog first — this is
     ' destructive to the source process's handle table.
-    Private Sub StealHandleFromDgv(sender As Object, e As EventArgs)
+    Private Sub HandleMenu_Steal(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Try
@@ -2090,11 +2090,11 @@ Public Class DisplayForm
             End If
 
         Catch ex As Exception
-            AppUtils.Log("Steal", $"Unexpected error in StealHandleFromDgv: {ex.Message}")
+            AppUtils.Log("Steal", $"Unexpected error in HandleMenu_Steal: {ex.Message}")
         End Try
     End Sub
 
-    Private Sub CloseAHandle(sender As Object, e As EventArgs)
+    Private Sub HandleMenu_Close(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Try
@@ -2144,11 +2144,11 @@ Public Class DisplayForm
             End If
 
         Catch ex As Exception
-            AppUtils.Log("Handles", $"Unexpected error in CloseAHandle: {ex.Message}")
+            AppUtils.Log("Handles", $"Unexpected error in HandleMenu_Close: {ex.Message}")
         End Try
     End Sub
 
-    Private Sub DecodeAccessFlagsFromDgv(sender As Object, e As EventArgs)
+    Private Sub HandleMenu_DecodeAccessFlags(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Try
@@ -2195,11 +2195,11 @@ Public Class DisplayForm
             ShowValuePreviewPopup($"Access Flags — {handleText}", sb.ToString())
 
         Catch ex As Exception
-            AppUtils.Log("Handles", $"Unexpected error in DecodeAccessFlagsFromDgv: {ex.Message}")
+            AppUtils.Log("Handles", $"Unexpected error in HandleMenu_DecodeAccessFlags: {ex.Message}")
         End Try
     End Sub
 
-    Private Sub CloseAConnection(sender As Object, e As EventArgs)
+    Private Sub NetworkMenu_CloseConnection(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Try
@@ -2236,11 +2236,11 @@ Public Class DisplayForm
             End If
 
         Catch ex As Exception
-            AppUtils.Log("Network", $"Unexpected error in CloseAConnection: {ex.Message}")
+            AppUtils.Log("Network", $"Unexpected error in NetworkMenu_CloseConnection: {ex.Message}")
         End Try
     End Sub
 
-    Private Async Sub LookupIpInfoFromDgv(sender As Object, e As EventArgs)
+    Private Async Sub NetworkMenu_LookupIpInfo(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Try
@@ -2275,7 +2275,7 @@ Public Class DisplayForm
             MessageBox.Show(Me, msg, "IP Lookup (ip-api.com)", MessageBoxButtons.OK, MessageBoxIcon.Information)
 
         Catch ex As Exception
-            AppUtils.Log("IPLookup", $"Unexpected error in LookupIpInfoFromDgv: {ex.Message}")
+            AppUtils.Log("IPLookup", $"Unexpected error in NetworkMenu_LookupIpInfo: {ex.Message}")
         End Try
     End Sub
 
@@ -2577,7 +2577,7 @@ Public Class DisplayForm
         End Try
     End Function
 
-    Private Async Sub ViewExportedFunctionsFromDgv(sender As Object, e As EventArgs)
+    Private Async Sub ModuleMenu_ViewExportedFunctions(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         ' Manual-mapped DLLs have no on-disk path — route them through the
@@ -2601,7 +2601,7 @@ Public Class DisplayForm
     ' Manual-mapped counterpart to ViewExportedFunctions.  Same grid layout,
     ' but the export table comes from process memory instead of disk — there
     ' is no on-disk anchor for a manual map, so file-based parsing is not an
-    ' option.  CurrentModulePath is cleared so BuildASnippet refuses gracefully
+    ' option.  CurrentModulePath is cleared so FunctionMenu_BuildCallSnippet refuses gracefully
     ' with its existing "No module path set." message rather than attempting
     ' to compile a snippet against a path that doesn't exist.
     Private Async Function ViewManualMappedExportedFunctions(pid As Integer,
@@ -2679,7 +2679,7 @@ Public Class DisplayForm
         End Try
     End Function
 
-    Private Sub BuildASnippet(sender As Object, e As EventArgs)
+    Private Sub FunctionMenu_BuildCallSnippet(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         ' Two modes: manual-mapped (no on-disk path, target resolved via
@@ -2699,7 +2699,7 @@ Public Class DisplayForm
             ' Canonical function name comes from the row's tag (set at
             ' population time and never mutated), with a regex/verbatim
             ' fallback for rows that somehow arrived without one.  Sourcing
-            ' the name from tag instead of cell 0 means BuildASnippet keeps
+            ' the name from tag instead of cell 0 means FunctionMenu_BuildCallSnippet keeps
             ' working after Resolve or Reverse has rewritten cell 0 into a
             ' formatted signature.
             Dim functionName As String = ResolveRowFunctionName(row)
@@ -2916,7 +2916,7 @@ Public Class DisplayForm
 
                          Me.BeginInvoke(Sub()
                                             Try
-                                                ' Cache the full ResolvedFunction so BuildASnippet can pass
+                                                ' Cache the full ResolvedFunction so FunctionMenu_BuildCallSnippet can pass
                                                 ' pre-computed out-buf sizes to Form3 without re-running DbgHelp.
                                                 If resolvedFunc IsNot Nothing Then
                                                     _resolvedFuncCache(functionName) = resolvedFunc
@@ -3027,7 +3027,7 @@ Public Class DisplayForm
                  End Sub)
     End Sub
 
-    Private Sub OnResolveOneClick(sender As Object, e As EventArgs)
+    Private Sub FunctionMenu_ResolveParams(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Dim row = Dgv2.CurrentRow
@@ -3046,7 +3046,7 @@ Public Class DisplayForm
     '   1. row.Tag.RawName (set at population time in both view modes; never
     '      mutated by Reverse/Resolve).
     '   2. Cell 0 text after stripping a resolved-signature wrapper —
-    '      "TYPE __cc name(args)" → "name" via the same regex BuildASnippet
+    '      "TYPE __cc name(args)" → "name" via the same regex FunctionMenu_BuildCallSnippet
     '      uses.
     '   3. Cell 0 verbatim as a last resort.
     Private Shared Function ResolveRowFunctionName(row As DataGridViewRow) As String
@@ -3072,7 +3072,7 @@ Public Class DisplayForm
     ' signal.  The recovered ResolvedFunction is cached and folded into
     ' the row's display cell so a subsequent Build Call Snippet picks it
     ' up like any other resolved row.
-    Private Sub OnReverseParamsManualMappedClick(sender As Object, e As EventArgs)
+    Private Sub FunctionMenu_ReverseParamsManualMapped(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
         If _manualMapBase = 0UL Then
             AppUtils.Log("ExportReverser", "current view is not showing a manually-mapped image.")
@@ -3125,7 +3125,7 @@ Public Class DisplayForm
                          Me.BeginInvoke(Sub()
                                             Try
                                                 _resolvedFuncCache(rawName) = result.Function
-                                                ' Also cache under the demangled/display name so BuildASnippet's
+                                                ' Also cache under the demangled/display name so FunctionMenu_BuildCallSnippet's
                                                 ' cache lookup (which uses whatever ends up in cell 0) hits.
                                                 If displayName IsNot Nothing AndAlso displayName <> rawName Then
                                                     _resolvedFuncCache(displayName) = result.Function
@@ -3156,7 +3156,7 @@ Public Class DisplayForm
     ' export name when possible, otherwise walk the prologue bytes read
     ' from the FILE on disk (not the loaded module in memory — disk gives
     ' original, unhooked bytes).
-    Private Sub OnReverseParamsDiskClick(sender As Object, e As EventArgs)
+    Private Sub FunctionMenu_ReverseParamsBestEffort(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
         If String.IsNullOrEmpty(CurrentModulePath) Then
             AppUtils.Log("ExportReverser", "no module path — use Resolve on a manual-mapped view.")
@@ -3227,7 +3227,7 @@ Public Class DisplayForm
     End Sub
 
     ' Resolve parameters for every function in the grid
-    Private Sub OnResolveAllClick(sender As Object, e As EventArgs)
+    Private Sub FunctionMenu_ResolveAllParams(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
 
         Dim confirm = MessageBox.Show(
@@ -3356,7 +3356,7 @@ Public Class DisplayForm
     ' =========================================================================
     ' Thread register popup — reads TID from selected Thread-view row (#8)
     ' =========================================================================
-    Private Sub ViewThreadRegistersFromDgv(sender As Object, e As EventArgs)
+    Private Sub ThreadMenu_ViewRegisters(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
         Dim tidStr = Dgv2.CurrentRow.Cells("colTID").Value?.ToString()
         Dim tid As UInteger
@@ -7117,7 +7117,7 @@ Public Class DisplayForm
         ShowValuePreviewPopup($"MS Symbol Server Diff — {IO.Path.GetFileName(_peInfoPath)}", sb.ToString())
     End Sub
 
-    Private Sub MenuAction_ViewCertChain(sender As Object, e As EventArgs)
+    Private Sub SharedMenu_ViewCertChain(sender As Object, e As EventArgs)
         ShowCertChainForPath(ResolveTargetPath())
     End Sub
 

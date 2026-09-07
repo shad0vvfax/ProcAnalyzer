@@ -6684,7 +6684,7 @@ Public Module PeInspector
             ' used everywhere else in this module. Without this check,
             ' graph.Nodes.Count (starting at 0) is always >= -1, so the loop
             ' exited before processing a single node — every call graph built
-            ' with maxNodes:=-1 (e.g. DisassembleFunction's single-function
+            ' with maxNodes:=-1 (e.g. FunctionMenu_Disassemble's single-function
             ' view) came back completely empty.
             If maxNodes <> -1 AndAlso graph.Nodes.Count >= maxNodes Then Exit While
 
