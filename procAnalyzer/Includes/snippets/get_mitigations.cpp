@@ -42,16 +42,6 @@ typedef struct {
     ULONG flags;
 } MitigationEntry;
 
-typedef struct {
-    ULONG           count;
-    ULONG           _pad;
-    MitigationEntry entries[20];
-} Result;
-SNIPPET_ASSERT_FITS(Result);
-
-typedef BOOL (WINAPI *pfnGetProcessMitigationPolicy)(
-    HANDLE, PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
-
 /* Per-policy struct sizes.  Most policies are a single DWORD Flags field
  * (size 4).  DEP has an additional BOOLEAN Permanent (size 8 with padding).
  * PayloadRestriction carries three extra DWORDs (size 16).  Passing the
@@ -64,6 +54,38 @@ typedef struct {
     ULONG size;
 } PolicyDef;
 
+/* File-scope so the Result struct's entries[] can be sized from it —
+ * adding or removing a policy only requires editing this one array. */
+static const PolicyDef kPolicies[] = {
+    { 0,  8  },  /* ProcessDEPPolicy                     */
+    { 1,  4  },  /* ProcessASLRPolicy                    */
+    { 2,  4  },  /* ProcessDynamicCodePolicy       (ACG) */
+    { 3,  4  },  /* ProcessStrictHandleCheckPolicy       */
+    { 4,  4  },  /* ProcessSystemCallDisablePolicy       */
+    { 6,  4  },  /* ProcessExtensionPointDisablePolicy   */
+    { 7,  4  },  /* ProcessControlFlowGuardPolicy  (CFG) */
+    { 8,  4  },  /* ProcessSignaturePolicy         (CIG) */
+    { 9,  4  },  /* ProcessFontDisablePolicy             */
+    { 10, 4  },  /* ProcessImageLoadPolicy               */
+    { 11, 4  },  /* ProcessSystemCallFilterPolicy        */
+    { 12, 16 },  /* ProcessPayloadRestrictionPolicy      */
+    { 13, 4  },  /* ProcessChildProcessPolicy            */
+    { 14, 4  },  /* ProcessSideChannelIsolationPolicy    */
+    { 15, 4  },  /* ProcessUserShadowStackPolicy   (CET) */
+    { 16, 4  },  /* ProcessRedirectionTrustPolicy        */
+};
+#define POLICY_COUNT (sizeof(kPolicies) / sizeof(kPolicies[0]))
+
+typedef struct {
+    ULONG           count;
+    ULONG           _pad;
+    MitigationEntry entries[POLICY_COUNT];   /* auto-sized from kPolicies */
+} Result;
+SNIPPET_ASSERT_FITS(Result);
+
+typedef BOOL (WINAPI *pfnGetProcessMitigationPolicy)(
+    HANDLE, PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
+
 SNIPPET_EXPORT void Run(void* outBuf) {
     Result* r = (Result*)outBuf;
     r->count = 0;
@@ -75,25 +97,7 @@ SNIPPET_EXPORT void Run(void* outBuf) {
         (pfnGetProcessMitigationPolicy)GetProcAddress(hk32, "GetProcessMitigationPolicy");
     if (!pGetPMP) return;
 
-    static const PolicyDef kPolicies[] = {
-        { 0,  8  },  /* ProcessDEPPolicy                     */
-        { 1,  4  },  /* ProcessASLRPolicy                    */
-        { 2,  4  },  /* ProcessDynamicCodePolicy       (ACG) */
-        { 3,  4  },  /* ProcessStrictHandleCheckPolicy       */
-        { 4,  4  },  /* ProcessSystemCallDisablePolicy       */
-        { 6,  4  },  /* ProcessExtensionPointDisablePolicy   */
-        { 7,  4  },  /* ProcessControlFlowGuardPolicy  (CFG) */
-        { 8,  4  },  /* ProcessSignaturePolicy         (CIG) */
-        { 9,  4  },  /* ProcessFontDisablePolicy             */
-        { 10, 4  },  /* ProcessImageLoadPolicy               */
-        { 11, 4  },  /* ProcessSystemCallFilterPolicy        */
-        { 12, 16 },  /* ProcessPayloadRestrictionPolicy      */
-        { 13, 4  },  /* ProcessChildProcessPolicy            */
-        { 14, 4  },  /* ProcessSideChannelIsolationPolicy    */
-        { 15, 4  },  /* ProcessUserShadowStackPolicy   (CET) */
-        { 16, 4  },  /* ProcessRedirectionTrustPolicy        */
-    };
-    const ULONG nPolicies = sizeof(kPolicies) / sizeof(kPolicies[0]);
+    const ULONG nPolicies = (ULONG)POLICY_COUNT;
 
     HANDLE hProc = GetCurrentProcess();
 

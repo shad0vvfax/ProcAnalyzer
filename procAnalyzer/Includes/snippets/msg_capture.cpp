@@ -40,6 +40,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdint.h>
+#include <strsafe.h>      // StringCbPrintfW — length-checked replacement for wsprintfW
 
 #ifdef __cplusplus
   #define SNIPPET_EXPORT extern "C" __declspec(dllexport)
@@ -109,11 +110,11 @@ static void ensure_ring(void) {
     if (g_ring) return;
     WCHAR name[128];
     DWORD pid = GetCurrentProcessId();
-    wsprintfW(name, L"Global\\ProcAnalyzer_MsgCapture_%u_Buf", pid);
+    StringCbPrintfW(name, sizeof(name), L"Global\\ProcAnalyzer_MsgCapture_%u_Buf", pid);
     g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
                                0, sizeof(MsgRing), name);
     if (!g_map) {
-        wsprintfW(name, L"Local\\ProcAnalyzer_MsgCapture_%u_Buf", pid);
+        StringCbPrintfW(name, sizeof(name), L"Local\\ProcAnalyzer_MsgCapture_%u_Buf", pid);
         g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
                                    0, sizeof(MsgRing), name);
     }
@@ -257,10 +258,22 @@ SNIPPET_EXPORT ULONG Install(uint32_t target_thread_id) {
     g_owner_target_tid = target_thread_id;
     g_owner_ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_owner_stop_evt  = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!g_owner_ready_evt || !g_owner_stop_evt) return 0x10;
+    // Clean up whichever succeeded if the other failed — otherwise the
+    // survivor leaks and a subsequent Install can't reset state (the
+    // "already installed" gate would still trip on a re-entry, but the
+    // ring mapping stays wired to a stale event pair).
+    if (!g_owner_ready_evt || !g_owner_stop_evt) {
+        if (g_owner_ready_evt) { CloseHandle(g_owner_ready_evt); g_owner_ready_evt = NULL; }
+        if (g_owner_stop_evt)  { CloseHandle(g_owner_stop_evt);  g_owner_stop_evt  = NULL; }
+        return 0x10;
+    }
 
     g_owner_thread = CreateThread(NULL, 0, HookOwnerThread, NULL, 0, NULL);
-    if (!g_owner_thread) return 0x10;
+    if (!g_owner_thread) {
+        CloseHandle(g_owner_ready_evt); g_owner_ready_evt = NULL;
+        CloseHandle(g_owner_stop_evt);  g_owner_stop_evt  = NULL;
+        return 0x10;
+    }
 
     // Block until the owner has installed everything and populated the
     // ring header — otherwise Install returns to the host with counts

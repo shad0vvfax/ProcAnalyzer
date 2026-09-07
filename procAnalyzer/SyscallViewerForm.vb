@@ -551,13 +551,45 @@ Public Class SyscallViewerForm
         End Try
     End Sub
 
+    ' The Nt/Zw dedupe merges display names as "NtFoo / ZwFoo" so the grid
+    ' shows both aliases in one row.  That form is fine for the UI but not
+    ' for C code: `#define NtFoo / ZwFoo_SSN 0x5` gets parsed as a
+    ' macro whose replacement text is `/ ZwFoo_SSN 0x5`, then any later
+    ' use of `NtFoo` in the compilation unit expands to that gibberish —
+    ' which is exactly why every phnt Nt* function declaration blew up
+    ' with `syntax error: '/'`.  SplitNames returns the individual
+    ' identifiers so #define emission can produce one valid line per alias
+    ' (both point at the same SSN in ntdll's table).
+    Private Shared Function SplitNames(mergedName As String) As String()
+        If String.IsNullOrEmpty(mergedName) Then Return New String() {}
+        Return mergedName.Split({" / "}, StringSplitOptions.RemoveEmptyEntries)
+    End Function
+
+    ' Primary identifier from a merged display name — the Nt* alias when
+    ' present (that's the phnt-canonical spelling), otherwise the first
+    ' identifier in the list.
+    Private Shared Function PrimaryName(mergedName As String) As String
+        Dim parts = SplitNames(mergedName)
+        If parts.Length = 0 Then Return mergedName
+        For Each p In parts
+            If p.StartsWith("Nt", StringComparison.Ordinal) Then Return p
+        Next
+        Return parts(0)
+    End Function
+
     Private Sub CtxCopySsnDefine(sender As Object, e As EventArgs)
         Dim entry = SelectedEntry()
         If entry Is Nothing OrElse entry.Ssn < 0 Then Return
-        Dim line As String = $"#define {entry.Name}_SSN 0x{entry.Ssn:X4}"
+        ' Emit one #define per alias so both NtFoo_SSN and ZwFoo_SSN are
+        ' usable; the clipboard status shows the primary for brevity.
+        Dim sb As New System.Text.StringBuilder()
+        For Each n In SplitNames(entry.Name)
+            sb.AppendLine($"#define {n}_SSN 0x{entry.Ssn:X4}")
+        Next
+        If sb.Length = 0 Then sb.AppendLine($"#define {entry.Name}_SSN 0x{entry.Ssn:X4}")
         Try
-            Clipboard.SetText(line)
-            SetStatus($"Copied: {line}", Drawing.Color.ForestGreen)
+            Clipboard.SetText(sb.ToString().TrimEnd())
+            SetStatus($"Copied: #define {PrimaryName(entry.Name)}_SSN 0x{entry.Ssn:X4}", Drawing.Color.ForestGreen)
         Catch ex As Exception
             SetStatus($"Clipboard error: {ex.Message}", Drawing.Color.Firebrick)
         End Try
@@ -607,11 +639,15 @@ Public Class SyscallViewerForm
         ' The template is written around NtOpenProcess as the example call.
         ' Swap the _SSN name and prepend a note so the user knows the arg
         ' shape below still needs to be adapted for their chosen syscall.
-        Dim ssnName As String = $"{entry.Name}_SSN"
+        ' Use PrimaryName so the emitted symbol is a single identifier —
+        ' a merged "NtFoo / ZwFoo" display name would otherwise produce
+        ' "NtFoo / ZwFoo_SSN", which isn't a valid C identifier.
+        Dim primaryName As String = PrimaryName(entry.Name)
+        Dim ssnName As String = $"{primaryName}_SSN"
         Dim rewritten As String = templateText.Replace("NtOpenProcess_SSN", ssnName)
         Dim header As String =
             $"// {kindLabel} template preloaded for {entry.Name} (SSN 0x{entry.Ssn:X4}) via the syscall viewer." & vbCrLf &
-            $"// The arg list below reflects NtOpenProcess's signature — adapt it for {entry.Name}." & vbCrLf & vbCrLf
+            $"// The arg list below reflects NtOpenProcess's signature — adapt it for {primaryName}." & vbCrLf & vbCrLf
         rewritten = header & rewritten
 
         Dim form = New SnippetCallForm With {
@@ -675,11 +711,25 @@ Public Class SyscallViewerForm
                         w.WriteLine()
                     End If
 
+                    ' Merged "NtFoo / ZwFoo" display names must be split into
+                    ' one #define per alias — a single "#define NtFoo / ZwFoo_SSN"
+                    ' would parse as a macro whose body starts with `/`, and
+                    ' every subsequent NtFoo reference in phnt would expand
+                    ' to garbage.  Emitting both aliases pointing at the same
+                    ' SSN matches how they alias in ntdll's export table.
                     Dim written As Integer = 0
                     For Each r In _fullTable
                         If r.Ssn < 0 Then Continue For
-                        w.WriteLine($"#define {r.Name}_SSN 0x{r.Ssn:X4}")
-                        written += 1
+                        Dim aliases = SplitNames(r.Name)
+                        If aliases.Length = 0 Then
+                            w.WriteLine($"#define {r.Name}_SSN 0x{r.Ssn:X4}")
+                            written += 1
+                        Else
+                            For Each n In aliases
+                                w.WriteLine($"#define {n}_SSN 0x{r.Ssn:X4}")
+                                written += 1
+                            Next
+                        End If
                     Next
                     Dim gadgetNote = If(gadgetRva >= 0, $"; NTDLL_SYSCALL_GADGET_RVA=0x{gadgetRva:X8}", "; no gadget found")
                     SetStatus($"Wrote {written} SSN #define(s) to {IO.Path.GetFileName(dlg.FileName)}{gadgetNote}", Drawing.Color.ForestGreen)

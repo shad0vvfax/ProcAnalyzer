@@ -32,28 +32,37 @@ SNIPPET_EXPORT void Run(void* outBuf) {
     ULONG     maxEntries = (SNIPPET_OUTBUF_SIZE - 8) / (ULONG)sizeof(ModEntry);
     *pPad = 0;
 
+    // Walk PEB.Ldr under __try — an unloaded module tearing down mid-walk,
+    // or a hostile Ldr edit (unlink-from-list evasion), can leave a stale
+    // Flink pointing at freed memory.  A step counter caps a hypothetical
+    // cycle at 4096 iterations regardless.
     PEB* peb = NtCurrentPeb();
     PEB_LDR_DATA* ldr = peb->Ldr;
+    if (!ldr) return;
     LIST_ENTRY* head = &ldr->InLoadOrderModuleList;
-    LIST_ENTRY* cur  = head->Flink;
+    __try {
+        LIST_ENTRY* cur = head->Flink;
+        ULONG steps = 0;
+        while (cur != head && *pCount < maxEntries && steps++ < 4096) {
+            LDR_DATA_TABLE_ENTRY* entry =
+                CONTAINING_RECORD(cur, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
 
-    while (cur != head && *pCount < maxEntries) {
-        LDR_DATA_TABLE_ENTRY* entry =
-            CONTAINING_RECORD(cur, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+            ModEntry* e = &pEntries[*pCount];
+            e->baseAddr  = (ULONGLONG)(ULONG_PTR)entry->DllBase;
+            e->imageSize = entry->SizeOfImage;
+            e->_pad      = 0;
 
-        ModEntry* e = &pEntries[*pCount];
-        e->baseAddr  = (ULONGLONG)(ULONG_PTR)entry->DllBase;
-        e->imageSize = entry->SizeOfImage;
-        e->_pad      = 0;
+            ULONG nameChars = entry->BaseDllName.Length / sizeof(WCHAR);
+            if (nameChars > 63) nameChars = 63;
+            if (nameChars > 0 && entry->BaseDllName.Buffer) {
+                memcpy(e->name, entry->BaseDllName.Buffer, nameChars * sizeof(WCHAR));
+            }
+            e->name[nameChars] = L'\0';
 
-        ULONG nameChars = entry->BaseDllName.Length / sizeof(WCHAR);
-        if (nameChars > 63) nameChars = 63;
-        if (nameChars > 0 && entry->BaseDllName.Buffer) {
-            memcpy(e->name, entry->BaseDllName.Buffer, nameChars * sizeof(WCHAR));
+            (*pCount)++;
+            cur = cur->Flink;
         }
-        e->name[nameChars] = L'\0';
-
-        (*pCount)++;
-        cur = cur->Flink;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        /* stop the walk; whatever we captured before the fault stays valid */
     }
 }

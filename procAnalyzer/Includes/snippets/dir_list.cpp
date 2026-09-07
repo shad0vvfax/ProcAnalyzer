@@ -57,20 +57,31 @@ SNIPPET_EXPORT void Run(void* outBuf) {
         if (*pStatus == STATUS_NO_MORE_FILES) { *pStatus = STATUS_SUCCESS; break; }
         if (!NT_SUCCESS(*pStatus)) break;
 
-        FILE_DIRECTORY_INFORMATION* info = (FILE_DIRECTORY_INFORMATION*)dirBuf;
-        for (;;) {
-            if (*pCount >= maxEntries) break;
-            Entry* e = &pEntries[*pCount];
-            ULONG nameChars = info->FileNameLength / sizeof(WCHAR);
-            if (nameChars > 63) nameChars = 63;
-            e->fileSize.QuadPart = info->EndOfFile.QuadPart;
-            e->attribs           = info->FileAttributes;
-            e->_pad              = 0;
-            memcpy(e->name, info->FileName, nameChars * sizeof(WCHAR));
-            e->name[nameChars]   = L'\0';
-            (*pCount)++;
-            if (info->NextEntryOffset == 0) break;
-            info = (FILE_DIRECTORY_INFORMATION*)((BYTE*)info + info->NextEntryOffset);
+        // Walk the API-supplied linked list under __try so a corrupt
+        // NextEntryOffset can't loop us into unmapped memory.  A cap on
+        // per-step advance keeps the walker inside dirBuf even when the
+        // offset is legal-looking but stitches a cycle.
+        __try {
+            FILE_DIRECTORY_INFORMATION* info = (FILE_DIRECTORY_INFORMATION*)dirBuf;
+            for (;;) {
+                if (*pCount >= maxEntries) break;
+                Entry* e = &pEntries[*pCount];
+                ULONG nameChars = info->FileNameLength / sizeof(WCHAR);
+                if (nameChars > 63) nameChars = 63;
+                e->fileSize.QuadPart = info->EndOfFile.QuadPart;
+                e->attribs           = info->FileAttributes;
+                e->_pad              = 0;
+                memcpy(e->name, info->FileName, nameChars * sizeof(WCHAR));
+                e->name[nameChars]   = L'\0';
+                (*pCount)++;
+                if (info->NextEntryOffset == 0) break;
+                BYTE* next = (BYTE*)info + info->NextEntryOffset;
+                if (next <= (BYTE*)info || next >= dirBuf + sizeof(dirBuf)) break;
+                info = (FILE_DIRECTORY_INFORMATION*)next;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            *pStatus = STATUS_ACCESS_VIOLATION;
+            break;
         }
     }
 

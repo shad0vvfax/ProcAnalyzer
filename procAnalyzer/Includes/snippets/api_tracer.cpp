@@ -68,6 +68,7 @@
 #include <psapi.h>
 #include <intrin.h>       // _ReturnAddress with correct extern "C" linkage
 #include <stdint.h>
+#include <strsafe.h>      // StringCbPrintfW — length-checked replacement for wsprintfW
 
 #include "inline_hook.h"
 
@@ -1205,13 +1206,17 @@ static void patch_module(HMODULE hMod) {
                 void* current = *slot;
                 if (current == g_hooks[i].hook_fn) break;   // already hooked
 
+                // Skip if we can't record the reversal — otherwise the
+                // patch would leak past Uninstall (which only walks
+                // g_patches[0..g_patch_count]) and leave a live hook
+                // pointer in the module's IAT after teardown.
+                if (g_patch_count >= API_TRACER_MAX_PATCHES) break;
+
                 DWORD oldProt;
                 if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
-                    if (g_patch_count < API_TRACER_MAX_PATCHES) {
-                        g_patches[g_patch_count].iat_slot        = slot;
-                        g_patches[g_patch_count].original_value  = current;
-                        g_patch_count++;
-                    }
+                    g_patches[g_patch_count].iat_slot        = slot;
+                    g_patches[g_patch_count].original_value  = current;
+                    g_patch_count++;
                     *slot = g_hooks[i].hook_fn;
                     VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
                 }
@@ -1228,13 +1233,13 @@ static void ensure_ring(void) {
     WCHAR name[128];
     DWORD pid = GetCurrentProcessId();
     // "Global\ProcAnalyzer_ApiTrace_<pid>_Buf"
-    wsprintfW(name, L"Global\\ProcAnalyzer_ApiTrace_%u_Buf", pid);
+    StringCbPrintfW(name, sizeof(name), L"Global\\ProcAnalyzer_ApiTrace_%u_Buf", pid);
 
     g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
                                0, sizeof(TraceRing), name);
     if (!g_map) {
         // Fall back to session-local namespace if we don't have SeCreateGlobalPrivilege.
-        wsprintfW(name, L"Local\\ProcAnalyzer_ApiTrace_%u_Buf", pid);
+        StringCbPrintfW(name, sizeof(name), L"Local\\ProcAnalyzer_ApiTrace_%u_Buf", pid);
         g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
                                    0, sizeof(TraceRing), name);
     }
@@ -1264,13 +1269,18 @@ SNIPPET_EXPORT ULONG Install(uint32_t api_bitmap) {
     }
 
     // Resolve originals up-front so hooks can tail-call them without doing
-    // a GetProcAddress on every hit.
+    // a GetProcAddress on every hit.  A missing resolve — export renamed
+    // by a Windows update, unavailable on this SKU, misspelled entry in
+    // g_hooks — leaves .original = NULL, and the enabled bit is stripped
+    // so neither IAT patching nor inline install will fire the hook stub.
+    // (The stub would tail-call a NULL orig() and crash the target.)
     for (uint32_t i = 0; i < API_TRACER_NUM_APIS; i++) {
         if (!g_hooks[i].original) {
             HMODULE m = GetModuleHandleA(g_hooks[i].module_name);
             if (!m) m = LoadLibraryA(g_hooks[i].module_name);
             if (m) g_hooks[i].original = (void*)GetProcAddress(m, g_hooks[i].func_name);
         }
+        if (!g_hooks[i].original) api_bitmap &= ~(1u << i);
     }
 
     g_enabled_bitmap = api_bitmap;
@@ -1295,13 +1305,22 @@ SNIPPET_EXPORT ULONG Install(uint32_t api_bitmap) {
     }
 
     // Enumerate every loaded module and patch its IAT (kernel32/advapi32 hooks).
-    HMODULE mods[512];
-    DWORD needed = 0;
+    // Two-call idiom on EnumProcessModules: probe for needed byte size, then
+    // allocate exactly that so heavy plugin-hosting processes (Chromium,
+    // Office) don't get their tail modules silently skipped from a fixed cap.
     HANDLE self = GetCurrentProcess();
-    if (EnumProcessModules(self, mods, sizeof(mods), &needed)) {
-        DWORD count = needed / sizeof(HMODULE);
-        if (count > 512) count = 512;
-        for (DWORD i = 0; i < count; i++) patch_module(mods[i]);
+    HANDLE heap = GetProcessHeap();
+    DWORD  probe = 0;
+    if (EnumProcessModules(self, NULL, 0, &probe) && probe > 0) {
+        HMODULE* mods = (HMODULE*)HeapAlloc(heap, 0, probe);
+        if (mods) {
+            DWORD got = 0;
+            if (EnumProcessModules(self, mods, probe, &got)) {
+                DWORD count = got / sizeof(HMODULE);
+                for (DWORD i = 0; i < count; i++) patch_module(mods[i]);
+            }
+            HeapFree(heap, 0, mods);
+        }
     }
 
     LeaveCriticalSection(&g_patch_lock);

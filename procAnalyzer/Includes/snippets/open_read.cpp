@@ -26,6 +26,10 @@ SNIPPET_EXPORT void Run(void* outBuf) {
 
     r->readStatus = NtReadFile(hFile, NULL, NULL, NULL, &iosb,
                                r->data, sizeof(r->data), NULL, NULL);
-    r->bytesRead = (ULONG)iosb.Information;
+    // iosb.Information is only defined on success (incl. STATUS_END_OF_FILE);
+    // reading it on failure would surface stack garbage as "bytes read".
+    if (NT_SUCCESS(r->readStatus)) {
+        r->bytesRead = (ULONG)iosb.Information;
+    }
     NtClose(hFile);
 }

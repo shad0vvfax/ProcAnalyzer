@@ -50,25 +50,37 @@ SNIPPET_EXPORT void Run(void* outBuf) {
 
     if (!NT_SUCCESS(*pStatus)) { RtlFreeHeap(heap, 0, sysBuf); return; }
 
-    SYSTEM_PROCESS_INFORMATION* spi = (SYSTEM_PROCESS_INFORMATION*)sysBuf;
-    for (;;) {
-        if (*pCount >= maxEntries) break;
-        ProcEntry* e = &pEntries[*pCount];
-        e->pid         = (ULONG)(ULONG_PTR)spi->UniqueProcessId;
-        e->parentPid   = (ULONG)(ULONG_PTR)spi->InheritedFromUniqueProcessId;
-        e->threadCount = spi->NumberOfThreads;
-        e->_pad        = 0;
-        if (spi->ImageName.Buffer && spi->ImageName.Length > 0) {
-            ULONG nameChars = spi->ImageName.Length / sizeof(WCHAR);
-            if (nameChars > 63) nameChars = 63;
-            memcpy(e->name, spi->ImageName.Buffer, nameChars * sizeof(WCHAR));
-            e->name[nameChars] = L'\0';
-        } else {
-            e->name[0] = L'\0';
+    // Walk the API-supplied linked list under __try so a corrupt
+    // NextEntryOffset — or an ImageName.Buffer that points to an unmapped
+    // page in an exiting process — can't crash the walker.  Bounded per-
+    // step advance keeps us inside sysBuf even if the offset is legal-
+    // looking but stitches a cycle.
+    __try {
+        SYSTEM_PROCESS_INFORMATION* spi = (SYSTEM_PROCESS_INFORMATION*)sysBuf;
+        BYTE* spiEnd = (BYTE*)sysBuf + bufSize;
+        for (;;) {
+            if (*pCount >= maxEntries) break;
+            ProcEntry* e = &pEntries[*pCount];
+            e->pid         = (ULONG)(ULONG_PTR)spi->UniqueProcessId;
+            e->parentPid   = (ULONG)(ULONG_PTR)spi->InheritedFromUniqueProcessId;
+            e->threadCount = spi->NumberOfThreads;
+            e->_pad        = 0;
+            if (spi->ImageName.Buffer && spi->ImageName.Length > 0) {
+                ULONG nameChars = spi->ImageName.Length / sizeof(WCHAR);
+                if (nameChars > 63) nameChars = 63;
+                memcpy(e->name, spi->ImageName.Buffer, nameChars * sizeof(WCHAR));
+                e->name[nameChars] = L'\0';
+            } else {
+                e->name[0] = L'\0';
+            }
+            (*pCount)++;
+            if (spi->NextEntryOffset == 0) break;
+            BYTE* next = (BYTE*)spi + spi->NextEntryOffset;
+            if (next <= (BYTE*)spi || next >= spiEnd) break;
+            spi = (SYSTEM_PROCESS_INFORMATION*)next;
         }
-        (*pCount)++;
-        if (spi->NextEntryOffset == 0) break;
-        spi = (SYSTEM_PROCESS_INFORMATION*)((BYTE*)spi + spi->NextEntryOffset);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *pStatus = STATUS_ACCESS_VIOLATION;
     }
 
     RtlFreeHeap(heap, 0, sysBuf);

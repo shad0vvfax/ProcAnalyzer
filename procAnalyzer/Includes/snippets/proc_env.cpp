@@ -28,14 +28,24 @@ SNIPPET_EXPORT void Run(void* outBuf) {
         return;
     }
 
-    // Walk to the double-null terminator to find the block's byte length
+    // Walk to the double-null terminator to find the block's byte length.
+    // Wrapped in __try so a corrupted or truncated environment block (rare
+    // but observed in processes touched by unpackers/protectors) fails the
+    // snippet cleanly instead of crashing the target on a #PF past the end.
+    // params->EnvironmentSize is not always populated by older loaders, so
+    // we still walk — the guard just contains the damage.
     WCHAR* env = (WCHAR*)params->Environment;
-    WCHAR* p   = env;
-    while (*p) { while (*p) p++; p++; }  // skip each "NAME=VALUE\0"
-    ULONG envBytes = (ULONG)((BYTE*)(p + 1) - (BYTE*)env);  // include final null
+    __try {
+        WCHAR* p = env;
+        while (*p) { while (*p) p++; p++; }  // skip each "NAME=VALUE\0"
+        ULONG envBytes = (ULONG)((BYTE*)(p + 1) - (BYTE*)env);  // include final null
 
-    ULONG copyLen = envBytes < maxOut ? envBytes : maxOut;
-    memcpy(pBlock, env, copyLen);
-    *pBytes  = copyLen;
-    *pStatus = STATUS_SUCCESS;
+        ULONG copyLen = envBytes < maxOut ? envBytes : maxOut;
+        memcpy(pBlock, env, copyLen);
+        *pBytes  = copyLen;
+        *pStatus = STATUS_SUCCESS;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *pBytes  = 0;
+        *pStatus = STATUS_ACCESS_VIOLATION;
+    }
 }

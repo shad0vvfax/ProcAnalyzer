@@ -50,8 +50,10 @@ SNIPPET_EXPORT void Run(void* outBuf) {
     if (NT_SUCCESS(*pStatus)) {
         PROCESS_HANDLE_SNAPSHOT_INFORMATION* snap =
             (PROCESS_HANDLE_SNAPSHOT_INFORMATION*)buf;
-        ULONG n = (ULONG)snap->NumberOfHandles;
-        if (n > maxEntries) n = maxEntries;
+        // Clamp BEFORE casting so a huge NumberOfHandles (ULONG_PTR is 64-bit
+        // on x64) can't wrap to a small ULONG and silently truncate the loop.
+        ULONG n = (snap->NumberOfHandles > (ULONG_PTR)maxEntries)
+                  ? maxEntries : (ULONG)snap->NumberOfHandles;
         for (ULONG i = 0; i < n; i++) {
             pEntries[i].handle     = (ULONGLONG)(ULONG_PTR)snap->Handles[i].HandleValue;
             pEntries[i].access     = snap->Handles[i].GrantedAccess;
