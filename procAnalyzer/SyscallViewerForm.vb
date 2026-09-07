@@ -694,8 +694,13 @@ Public Class SyscallViewerForm
                     ' Look for a clean row whose disk stub contains a "0F 05 C3" triplet
                     ' and emit its RVA + offset as NTDLL_SYSCALL_GADGET_RVA so this one
                     ' header serves both DirectSyscall (needs SSNs) and IndirectSyscall
-                    ' (needs SSNs + gadget RVA).  If no such row exists we skip silently
-                    ' — snippets that don't use IndirectSyscall don't need the define.
+                    ' (needs SSNs + gadget RVA).  On x86 stubs the triplet won't be
+                    ' present (SysWOW64\ntdll.dll uses `call fs:[0xC0]` instead of a
+                    ' native `syscall` opcode), so the search returns -1 for every
+                    ' row.  Emit the define anyway with value 0 in that case — the
+                    ' x86 IndirectSyscallInit ignores the RVA and snapshots the
+                    ' Wow64Transition thunk from the TEB instead — but the C
+                    ' identifier must exist or snippets fail C2065 at compile time.
                     Dim gadgetRva As Integer = -1
                     Dim gadgetSource As String = ""
                     For Each r In _fullTable
@@ -708,8 +713,10 @@ Public Class SyscallViewerForm
                     Next
                     If gadgetRva >= 0 Then
                         w.WriteLine($"#define NTDLL_SYSCALL_GADGET_RVA 0x{gadgetRva:X8}   // via {gadgetSource}")
-                        w.WriteLine()
+                    Else
+                        w.WriteLine("#define NTDLL_SYSCALL_GADGET_RVA 0   // no `syscall; ret` gadget in this module — expected on WoW64 (x86) ntdll; the x86 IndirectSyscallInit reads the transition thunk from TEB.WOW64_TIB[0xC0] and ignores this value")
                     End If
+                    w.WriteLine()
 
                     ' Merged "NtFoo / ZwFoo" display names must be split into
                     ' one #define per alias — a single "#define NtFoo / ZwFoo_SSN"

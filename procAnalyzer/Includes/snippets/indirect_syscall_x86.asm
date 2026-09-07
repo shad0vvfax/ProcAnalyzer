@@ -34,33 +34,36 @@
 .model flat, C
 
 .DATA
-    PUBLIC ___indirect_syscall_ssn
-___indirect_syscall_ssn     DWORD 0
+    PUBLIC __indirect_syscall_ssn
+__indirect_syscall_ssn     DWORD 0
 
-    PUBLIC ___indirect_syscall_gadget
-___indirect_syscall_gadget  DWORD 0     ; set by IndirectSyscallInit()
+    PUBLIC __indirect_syscall_gadget
+__indirect_syscall_gadget  DWORD 0     ; set by IndirectSyscallInit()
 
 .CODE
 
-PUBLIC ___indirect_syscall_dispatch
-___indirect_syscall_dispatch PROC
-    push ebx
-    push esi
-    push edi
+; No FS-relative addressing in this dispatcher, but keep the assume
+; directive for symmetry with direct_syscall_x86.asm (and in case the
+; gadget resolution ever moves inline here).
+assume fs:nothing
 
-    mov  eax, ___indirect_syscall_ssn
+PUBLIC __indirect_syscall_dispatch
+__indirect_syscall_dispatch PROC
+    ; See direct_syscall_x86.asm for the ESP-layout rationale — the
+    ; transition thunk reads arg pointers off the caller's stack based
+    ; on a specific offset from ESP at the moment of the call, so we
+    ; must not push anything on our side before the call.  ECX=0 /
+    ; EDX=&args mirror what a real ntdll32 Nt* stub does.
+    mov  eax, __indirect_syscall_ssn
     xor  ecx, ecx
-    lea  edx, [esp + 16]                ; skip our 3 pushes + return addr
+    lea  edx, [esp + 4]
 
-    ; Call the resolved wow64cpu.dll transition thunk directly.  If the
-    ; gadget was never resolved (IndirectSyscallInit not called), this
-    ; jumps to NULL and #GPs — a loud and diagnostic failure mode.
-    call dword ptr [___indirect_syscall_gadget]
-
-    pop  edi
-    pop  esi
-    pop  ebx
+    ; Call through the resolved wow64cpu.dll transition thunk instead of
+    ; the fixed fs:[0xC0] fetch, sidestepping EDR fingerprints on that
+    ; exact byte pattern.  If IndirectSyscallInit wasn't called, this
+    ; calls NULL and #GPs — a loud, obvious failure mode.
+    call dword ptr [__indirect_syscall_gadget]
     ret
-___indirect_syscall_dispatch ENDP
+__indirect_syscall_dispatch ENDP
 
 END

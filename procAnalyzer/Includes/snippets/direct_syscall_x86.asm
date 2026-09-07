@@ -41,42 +41,45 @@
 .model flat, C
 
 .DATA
-    PUBLIC ___direct_syscall_ssn
-___direct_syscall_ssn DWORD 0
+    PUBLIC __direct_syscall_ssn
+__direct_syscall_ssn DWORD 0
 
 .CODE
 
-PUBLIC ___direct_syscall_dispatch
-___direct_syscall_dispatch PROC
-    ; Preserve the caller's ebx/esi/edi (non-volatile per __cdecl).
-    ; Wow64Transition is documented to save its own non-volatiles, but
-    ; some Windows builds have been observed to briefly touch EBX inside
-    ; the transition thunk — cheap insurance against that.
-    push ebx
-    push esi
-    push edi
+; ml.exe defaults FS to no assumption; without this directive the raw
+; "fs:[0C0h]" operand syntax fails with A2108 ("use of register assumed
+; to ERROR").  `assume fs:nothing` explicitly says "trust me, I know
+; what I'm doing" and lets the segment override through.
+assume fs:nothing
 
-    ; Load the WoW64 syscall convention:
-    ;   EAX = SSN
-    ;   ECX = syscall table selector (0 = ntdll SSN table)
-    ;   EDX = ptr to the caller's first arg on the stack
+PUBLIC __direct_syscall_dispatch
+__direct_syscall_dispatch PROC
+    ; MUST match the exact stack layout an ntdll32 Nt* stub presents to
+    ; Wow64Transition at the moment of the `call fs:[0xC0]`:
     ;
-    ; The +16 offset on the LEA compensates for our own three pushes plus
-    ; our return address, so EDX points at the CALLER's first pushed arg.
-    mov  eax, ___direct_syscall_ssn
+    ;   [esp+0] = return address into the stub itself
+    ;   [esp+4] = caller's first arg
+    ;   [esp+8] = caller's second arg
+    ;   ...
+    ;
+    ; Any pre-pushes on our side would shift every arg offset the
+    ; transition thunk computes, and the syscall would see garbage for
+    ; anything past register-passed slots — STATUS_INVALID_PARAMETER on
+    ; the OA/CID pointers, exactly the symptom we hit before this fix.
+    ; We don't preserve ebx/esi/edi ourselves because the transition
+    ; thunk is called by stdcall-convention ntdll stubs upstream, so it
+    ; preserves them on Windows's own dime.
+    ;
+    ; ECX/EDX are set to what actual ntdll32 stubs pass on this build:
+    ;   ECX = 0 (standard Nt* syscall table selector)
+    ;   EDX = &caller's first arg (i.e. [esp+4] from OUR PROC entry)
+    ;
+    ; Returns with EAX = NTSTATUS.
+    mov  eax, __direct_syscall_ssn
     xor  ecx, ecx
-    lea  edx, [esp + 16]
-
-    ; Call the WoW64 transition thunk in wow64cpu.dll.  This performs the
-    ; retf-to-CS:0x33, executes SYSCALL against the 64-bit ntdll SSN table,
-    ; and retfs back to CS:0x23 — all in vetted MS code, so 24H2 hardening
-    ; accepts it.  Returns with EAX = NTSTATUS.
+    lea  edx, [esp + 4]
     call dword ptr fs:[0C0h]
-
-    pop  edi
-    pop  esi
-    pop  ebx
     ret                                 ; __cdecl: caller cleans args
-___direct_syscall_dispatch ENDP
+__direct_syscall_dispatch ENDP
 
 END

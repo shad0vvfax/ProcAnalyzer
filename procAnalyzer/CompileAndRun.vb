@@ -189,11 +189,6 @@ Public Module CompileAndRun
                                               Optional debugAction As Action(Of String) = Nothing) As String
         If ptrSize <> 4 AndAlso ptrSize <> 8 Then Return String.Empty
 
-        Dim cached As String = Nothing
-        If _syscallDispatchLibByPtrSize.TryGetValue(ptrSize, cached) AndAlso IO.File.Exists(cached) Then
-            Return cached
-        End If
-
         ' Resolve the .asm inputs + assembler name per bitness.  featureLabel
         ' shows up in the "unavailable" log lines so an analyst who lands on
         ' a message like "Direct/IndirectSyscall (x86/WoW64) unavailable"
@@ -212,6 +207,29 @@ Public Module CompileAndRun
             asmSources.Add(("indirect_x86", IO.Path.Combine(asmDir, "indirect_syscall_x86.asm")))
             asmExeName = "ml.exe"
             featureLabel = "Direct/IndirectSyscall (x86/WoW64)"
+        End If
+
+        ' Cache check — accept the cached .lib only when it exists AND is
+        ' newer than every .asm source.  Prevents the "edited an .asm but
+        ' the app is still linking the old .lib" trap: an in-memory cache
+        ' entry is otherwise sticky for the entire process lifetime, so
+        ' hot-edits to the dispatchers silently no-op until restart.
+        Dim cached As String = Nothing
+        If _syscallDispatchLibByPtrSize.TryGetValue(ptrSize, cached) AndAlso IO.File.Exists(cached) Then
+            Dim libMtime As DateTime = IO.File.GetLastWriteTimeUtc(cached)
+            Dim stale As Boolean = False
+            For Each src In asmSources
+                If IO.File.Exists(src.Path) AndAlso IO.File.GetLastWriteTimeUtc(src.Path) > libMtime Then
+                    stale = True
+                    AppUtils.DebugLog("Compile",
+                        $"Syscall-dispatch .lib is older than {IO.Path.GetFileName(src.Path)} — rebuilding.",
+                        debugAction)
+                    Exit For
+                End If
+            Next
+            If Not stale Then Return cached
+            _syscallDispatchLibByPtrSize.Remove(ptrSize)
+            Try : IO.File.Delete(cached) : Catch : End Try
         End If
 
         For Each src In asmSources
