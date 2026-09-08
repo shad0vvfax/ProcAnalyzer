@@ -658,7 +658,13 @@ Public Class HexEditDialog
     ' Layout constants
     Private Const DlgWidth As Integer = 700
     Private Const TxtBoxHeight As Integer = 90
-    Private Const AsciiBoxHeight As Integer = 44
+    Private Const AsciiBoxHeight As Integer = TxtBoxHeight
+
+    ' Set while one textbox is being programmatically updated from the other,
+    ' so the TextChanged handler we just triggered doesn't bounce the value
+    ' back and re-normalize what the user actually typed (e.g. round-tripping
+    ' any non-printable ASCII char through '.').
+    Private _suppressSync As Boolean = False
 
     Public Sub New(offset As Long, currentBytes() As Byte,
                    Optional maxTotalBytes As Long = Long.MaxValue)
@@ -699,14 +705,16 @@ Public Class HexEditDialog
         }
         AddHandler _txtBytes.TextChanged, AddressOf Txt_TextChanged
 
-        ' ── ASCII preview (read-only) ────────────────────────────────────────
+        ' ── ASCII pane (editable, two-way synced with the hex box) ──────────
         ' Mirrors the parsed bytes as printable ASCII so the user can eyeball
         ' what a string edit is producing without decoding hex in their head.
-        ' Non-printable bytes render as '.' to match the main grid's ASCII
-        ' pane (HexEditorForm.CellValueNeeded, same 0x20-0x7E filter).
+        ' Editing here rewrites the hex box: each typed character becomes one
+        ' byte (chars > 0xFF are clamped to '.'). Non-printable bytes coming
+        ' *from* the hex side still render as '.' to match the main grid's
+        ' ASCII pane (HexEditorForm.CellValueNeeded, same 0x20-0x7E filter).
         Dim asciiHeaderTop As Integer = 38 + TxtBoxHeight + 6
         Dim lblAsciiHeader As New Label() With {
-            .Text = "ASCII preview:",
+            .Text = "ASCII:",
             .AutoSize = False,
             .Size = New Size(DlgWidth - 24, 16),
             .Location = New Point(12, asciiHeaderTop)
@@ -718,10 +726,9 @@ Public Class HexEditDialog
             .Size = New Size(DlgWidth - 24, AsciiBoxHeight),
             .Multiline = True,
             .ScrollBars = ScrollBars.Vertical,
-            .ReadOnly = True,
-            .WordWrap = True,
-            .BackColor = SystemColors.Control
+            .WordWrap = True
         }
+        AddHandler _txtAscii.TextChanged, AddressOf TxtAscii_TextChanged
 
         ' ── status label ──────────────────────────────────────────────────────
         Dim statusTop As Integer = asciiBoxTop + AsciiBoxHeight + 8
@@ -779,26 +786,63 @@ Public Class HexEditDialog
     ' ── live validation ───────────────────────────────────────────────────────
 
     Private Sub Txt_TextChanged(sender As Object, e As EventArgs)
-        RefreshStatus()
+        If _suppressSync Then Return
+        RefreshStatus(syncAscii:=True)
     End Sub
 
-    Private Sub RefreshStatus()
+    Private Sub TxtAscii_TextChanged(sender As Object, e As EventArgs)
+        If _suppressSync Then Return
+
+        ' ASCII → bytes: one char per byte, verbatim. Anything beyond 0xFF
+        ' (e.g. a pasted em-dash) gets clamped to '.' so the byte count still
+        ' matches the character count the user sees.
+        Dim s As String = _txtAscii.Text
+        Dim bytes(s.Length - 1) As Byte
+        For i As Integer = 0 To s.Length - 1
+            Dim c As Integer = AscW(s(i))
+            bytes(i) = If(c >= 0 AndAlso c <= 255, CByte(c), CByte(AscW("."c)))
+        Next
+
+        _suppressSync = True
+        Try
+            _txtBytes.Text = String.Join(" ", bytes.Select(Function(b) b.ToString("X2")))
+        Finally
+            _suppressSync = False
+        End Try
+
+        UpdateStatusForBytes(bytes)
+    End Sub
+
+    Private Sub RefreshStatus(Optional syncAscii As Boolean = True)
         Dim parsed() As Byte = Nothing
         Dim parseOk As Boolean = TryParseHex(_txtBytes.Text, parsed)
 
         If Not parseOk Then
             _lblStatus.Text = "Invalid hex — use space-separated pairs (e.g. 4D 5A 90)"
             _lblStatus.ForeColor = Color.Firebrick
-        ElseIf parsed.Length > _maxTotalBytes Then
-            _lblStatus.Text = $"{parsed.Length} byte(s) entered, but only {_maxTotalBytes} byte(s) are available from this offset"
-            _lblStatus.ForeColor = Color.Firebrick
         Else
-            Dim note As String = If(parsed.Length <> _originalByteCount, $" (selection was {_originalByteCount})", "")
-            _lblStatus.Text = $"{parsed.Length} byte(s) — valid{note}"
-            _lblStatus.ForeColor = Color.Green
+            UpdateStatusForBytes(parsed)
         End If
 
-        _txtAscii.Text = If(parseOk, BytesToPreviewAscii(parsed), "")
+        If syncAscii Then
+            _suppressSync = True
+            Try
+                _txtAscii.Text = If(parseOk, BytesToPreviewAscii(parsed), "")
+            Finally
+                _suppressSync = False
+            End Try
+        End If
+    End Sub
+
+    Private Sub UpdateStatusForBytes(bytes() As Byte)
+        If bytes.Length > _maxTotalBytes Then
+            _lblStatus.Text = $"{bytes.Length} byte(s) entered, but only {_maxTotalBytes} byte(s) are available from this offset"
+            _lblStatus.ForeColor = Color.Firebrick
+        Else
+            Dim note As String = If(bytes.Length <> _originalByteCount, $" (selection was {_originalByteCount})", "")
+            _lblStatus.Text = $"{bytes.Length} byte(s) — valid{note}"
+            _lblStatus.ForeColor = Color.Green
+        End If
     End Sub
 
     ' Same printable-ASCII filter as the main grid's ASCII pane

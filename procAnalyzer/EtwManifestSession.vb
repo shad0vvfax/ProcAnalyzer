@@ -560,6 +560,25 @@ Public Module EtwManifestSession
         Return s
     End Function
 
+    ' Re-enable a provider on an already-running session with a new mask.
+    ' EnableTraceEx2 for a provider that's already been enabled on this
+    ' session replaces its (level, keyword) filter without re-registering,
+    ' so callers can start the session with a union mask and then narrow
+    ' each provider individually.  Throws a Win32Exception on failure.
+    Public Sub EnableProvider(s As TraceSession, providerGuid As Guid, level As Byte, matchAnyKeyword As ULong)
+        If s Is Nothing Then Throw New ArgumentNullException(NameOf(s))
+        Dim guid As Guid = providerGuid
+        Dim rc = EnableTraceEx2(s._sessionHandle, guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                 level, matchAnyKeyword, 0UL, 0UI, IntPtr.Zero)
+        If rc <> ERROR_SUCCESS Then
+            Throw New System.ComponentModel.Win32Exception(rc,
+                $"EnableTraceEx2({providerGuid:B}) failed (Win32 err 0x{rc:X8}).")
+        End If
+        If Not s._enabledProviders.Contains(providerGuid) Then
+            s._enabledProviders.Add(providerGuid)
+        End If
+    End Sub
+
     Public Sub StopSession(s As TraceSession)
         If s Is Nothing Then Return
         If Interlocked.Exchange(s._running, 0) = 0 Then Return
