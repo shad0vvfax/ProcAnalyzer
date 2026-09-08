@@ -1,4 +1,5 @@
 Option Explicit On
+Imports System.Collections.Concurrent
 Imports System.Threading.Tasks
 
 Public Class ProcessMonitorForm
@@ -17,6 +18,27 @@ Public Class ProcessMonitorForm
     End Structure
     Private ReadOnly _lastIo As New Dictionary(Of Integer, IoSample)
 
+    ' Network bytes are accumulated off-thread by the ETW kernel network
+    ' consumer. Totals are monotonic per PID; the refresh tick reads them
+    ' and turns delta / elapsed into a KB/s rate, mirroring the disk-I/O
+    ' pattern above. Written from the ETW consumer thread, read from the
+    ' UI thread — Interlocked keeps the 64-bit reads atomic on x86.
+    Private Class NetTotals
+        Public Sent As Long
+        Public Recv As Long
+    End Class
+    Private ReadOnly _netTotals As New ConcurrentDictionary(Of Integer, NetTotals)
+    Private Structure NetSample
+        Public Sent As Long
+        Public Recv As Long
+        Public TickMs As Long
+    End Structure
+    Private ReadOnly _lastNet As New Dictionary(Of Integer, NetSample)
+    Private _netSession As EtwPacketCapture.CaptureSession
+    ' False when the kernel logger couldn't start (usually non-elevated) —
+    ' the two network columns then show "n/a" instead of a misleading 0.0.
+    Private _netAvailable As Boolean = False
+
     Private ReadOnly _timer As New Timer() With {.Interval = 1000}
     Private _refreshing As Boolean = False
 
@@ -34,11 +56,40 @@ Public Class ProcessMonitorForm
         Me.Text = "Process Monitor"
         Me.Width = 900
         Me.Height = 420
-        Me.MinimumSize = New Size(620, 200)
+        Me.MinimumSize = New Size(640, 200)
         Me.TopMost = True
         _btnTopMost.Checked = True
         AddHandler _timer.Tick, AddressOf OnTimerTick
         _timer.Start()
+        StartNetCapture()
+    End Sub
+
+    ' One kernel logger, pidFilter:=0 so we tally every process's traffic and
+    ' pick out the pinned PIDs at UI refresh time. Failure to start (usually
+    ' non-elevated, or another form already owns the kernel logger) leaves
+    ' _netAvailable = False and the two network columns display "n/a".
+    Private Sub StartNetCapture()
+        Try
+            _netSession = EtwPacketCapture.StartCapture(
+                pidFilter:=0,
+                onEvent:=AddressOf OnNetPacket,
+                log:=Sub(msg) AppUtils.Log("ProcessMonitor.Net", msg))
+            _netAvailable = _netSession IsNot Nothing AndAlso _netSession.IsRunning
+        Catch ex As Exception
+            AppUtils.Log("ProcessMonitor", $"net capture start failed: {ex.GetType.Name}: {ex.Message}")
+            _netAvailable = False
+        End Try
+    End Sub
+
+    ' MOF PID = 0xFFFFFFFF marks kernel/unattributable traffic — drop it
+    ' rather than fold it into a fake PID. Runs on the ETW consumer thread.
+    Private Sub OnNetPacket(ev As EtwPacketCapture.PacketEvent)
+        If ev.Pid <= 0 Then Return
+        Dim t = _netTotals.GetOrAdd(ev.Pid, Function(k) New NetTotals())
+        Select Case ev.Direction
+            Case "Send" : Threading.Interlocked.Add(t.Sent, CLng(ev.SizeBytes))
+            Case "Recv" : Threading.Interlocked.Add(t.Recv, CLng(ev.SizeBytes))
+        End Select
     End Sub
 
     ' Reuse a single monitor window across "Monitor Selected" invocations
@@ -136,6 +187,9 @@ Public Class ProcessMonitorForm
         AddNumericCol("Mem (MB)", 85)
         AddNumericCol("Read/s (KB)", 95)
         AddNumericCol("Write/s (KB)", 95)
+        ' Net rates from the ETW kernel logger — IP-layer only, no loopback.
+        AddNumericCol("Net In (KB/s)", 95)
+        AddNumericCol("Net Out (KB/s)", 95)
         AddNumericCol("Threads", 65)
         AddNumericCol("Handles", 65)
         AddTextCol("Status", 70)
@@ -194,6 +248,9 @@ Public Class ProcessMonitorForm
             If Integer.TryParse(Convert.ToString(row.Cells(0).Value), pid) Then
                 _pids.Remove(pid)
                 _lastIo.Remove(pid)
+                _lastNet.Remove(pid)
+                Dim dropped As NetTotals = Nothing
+                _netTotals.TryRemove(pid, dropped)
                 removed.Add(pid)
             End If
         Next
@@ -210,6 +267,8 @@ Public Class ProcessMonitorForm
     Private Sub OnClearClick(sender As Object, e As EventArgs)
         _pids.Clear()
         _lastIo.Clear()
+        _lastNet.Clear()
+        _netTotals.Clear()
         _grid.Rows.Clear()
         UpdateStatus()
     End Sub
@@ -260,7 +319,7 @@ Public Class ProcessMonitorForm
 
                     If Not existed Then
                         row = New DataGridViewRow()
-                        row.CreateCells(_grid, pid, "", "", "", "", "", "", "", "", "")
+                        row.CreateCells(_grid, pid, "", "", "", "", "", "", "", "", "", "", "")
                         _grid.Rows.Add(row)
                     End If
 
@@ -283,20 +342,59 @@ Public Class ProcessMonitorForm
                             .TickMs = nowMs
                         }
 
+                        Dim netInText As String = "n/a"
+                        Dim netOutText As String = "n/a"
+                        If _netAvailable Then
+                            Dim netIn As Double = 0
+                            Dim netOut As Double = 0
+                            Dim tot As NetTotals = Nothing
+                            If _netTotals.TryGetValue(pid, tot) Then
+                                Dim curSent As Long = Threading.Interlocked.Read(tot.Sent)
+                                Dim curRecv As Long = Threading.Interlocked.Read(tot.Recv)
+                                Dim prevN As NetSample
+                                If _lastNet.TryGetValue(pid, prevN) Then
+                                    Dim dtSec As Double = (nowMs - prevN.TickMs) / CDbl(Stopwatch.Frequency)
+                                    If dtSec > 0 Then
+                                        Dim ds As Long = curSent - prevN.Sent
+                                        Dim dr As Long = curRecv - prevN.Recv
+                                        If ds >= 0 Then netOut = (ds / 1024.0) / dtSec
+                                        If dr >= 0 Then netIn = (dr / 1024.0) / dtSec
+                                    End If
+                                End If
+                                _lastNet(pid) = New NetSample With {
+                                    .Sent = curSent, .Recv = curRecv, .TickMs = nowMs
+                                }
+                            Else
+                                ' No traffic yet for this PID — anchor the baseline so
+                                ' the first observed packet isn't attributed to the
+                                ' whole elapsed sample window.
+                                _lastNet(pid) = New NetSample With {
+                                    .Sent = 0, .Recv = 0, .TickMs = nowMs
+                                }
+                            End If
+                            netInText = netIn.ToString("F1")
+                            netOutText = netOut.ToString("F1")
+                        End If
+
                         row.Cells(1).Value = info.ParentProcessId
                         row.Cells(2).Value = info.ImageName
                         row.Cells(3).Value = info.CpuPercent.ToString("F1")
                         row.Cells(4).Value = info.WorkingSetMB.ToString("F1")
                         row.Cells(5).Value = readRate.ToString("F1")
                         row.Cells(6).Value = writeRate.ToString("F1")
-                        row.Cells(7).Value = info.ThreadCount
-                        row.Cells(8).Value = info.HandleCount
-                        row.Cells(9).Value = "alive"
+                        row.Cells(7).Value = netInText
+                        row.Cells(8).Value = netOutText
+                        row.Cells(9).Value = info.ThreadCount
+                        row.Cells(10).Value = info.HandleCount
+                        row.Cells(11).Value = "alive"
                         row.DefaultCellStyle.ForeColor = Color.Empty
                     Else
-                        row.Cells(9).Value = "exited"
+                        row.Cells(11).Value = "exited"
                         row.DefaultCellStyle.ForeColor = Color.Gray
                         _lastIo.Remove(pid)
+                        _lastNet.Remove(pid)
+                        Dim dropped As NetTotals = Nothing
+                        _netTotals.TryRemove(pid, dropped)
                     End If
                 Next
             Finally
@@ -314,15 +412,21 @@ Public Class ProcessMonitorForm
     Private Sub UpdateStatus()
         Dim aliveCount As Integer = 0
         For Each row As DataGridViewRow In _grid.Rows
-            If Convert.ToString(row.Cells(9).Value) = "alive" Then aliveCount += 1
+            If Convert.ToString(row.Cells(11).Value) = "alive" Then aliveCount += 1
         Next
-        _lblStatus.Text = $"{_pids.Count} pinned, {aliveCount} alive"
+        Dim netSuffix = If(_netAvailable, "", "  (net: unavailable)")
+        _lblStatus.Text = $"{_pids.Count} pinned, {aliveCount} alive{netSuffix}"
     End Sub
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
         _timer.Stop()
         RemoveHandler _timer.Tick, AddressOf OnTimerTick
         _timer.Dispose()
+        Try
+            _netSession?.Stop()
+        Catch
+        End Try
+        _netSession = Nothing
         MyBase.OnFormClosed(e)
     End Sub
 
