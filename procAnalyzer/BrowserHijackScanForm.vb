@@ -29,6 +29,9 @@ Public Class BrowserHijackScanForm
     Private ReadOnly _btnOpen As Button
     Private ReadOnly _txtDetail As TextBox
     Private ReadOnly _txtRemed As TextBox
+    Private ReadOnly _tip As New ToolTip() With {.AutoPopDelay = 30000, .InitialDelay = 400, .ReshowDelay = 200}
+
+    Private Const BaseTitle As String = "Browser Hijack Scanner"
 
     Private _result As BrowserHijackScanner.ScanResult
 
@@ -41,7 +44,7 @@ Public Class BrowserHijackScanForm
     Private Const AllCategories As String = "All categories"
 
     Public Sub New()
-        Me.Text = "Browser Hijack Scanner"
+        Me.Text = BaseTitle
         Me.Size = New Drawing.Size(1200, 780)
         Me.MinimumSize = New Drawing.Size(900, 500)
         Me.StartPosition = FormStartPosition.CenterParent
@@ -184,7 +187,8 @@ Public Class BrowserHijackScanForm
     Private Async Function ScanAsync() As Task
         _btnScan.Enabled = False
         _btnExport.Enabled = False
-        _lblStatus.Text = "Scanning…"
+        Me.Text = BaseTitle & " — Scanning…"
+        SetStatus("Scanning…")
         _lblManaged.Text = ""
         _dgv.Rows.Clear()
         _txtDetail.Text = ""
@@ -194,7 +198,8 @@ Public Class BrowserHijackScanForm
         Try
             r = Await Task.Run(Function() BrowserHijackScanner.Scan(AddressOf StatusLog))
         Catch ex As Exception
-            _lblStatus.Text = $"Scan failed: {ex.Message}"
+            Me.Text = BaseTitle & " — scan failed"
+            SetStatus($"Scan failed: {ex.Message}")
             _btnScan.Enabled = True
             Return
         End Try
@@ -219,11 +224,12 @@ Public Class BrowserHijackScanForm
         Dim actionable = crit + high + med + low
         Dim summarySuffix = If(info > 0 AndAlso _cboSev.SelectedIndex > 0,
             $"   ({info} info row(s) — pick 'All (incl. Info)' to see the scan summary)", "")
-        _lblStatus.Text = $"Scan complete — {actionable} actionable finding(s):  " &
-                          $"{crit} critical, {high} high, {med} medium, {low} low.  " &
-                          $"({r.InspectedProfiles.Count} browser profile(s) inspected, " &
-                          $"{r.Errors.Count} probe error(s)).  " &
-                          $"Elapsed {(r.CompletedUtc - r.StartedUtc).TotalSeconds:F1}s" & summarySuffix
+        SetStatus($"Scan complete — {actionable} actionable finding(s):  " &
+                  $"{crit} critical, {high} high, {med} medium, {low} low.  " &
+                  $"({r.InspectedProfiles.Count} browser profile(s) inspected, " &
+                  $"{r.Errors.Count} probe error(s)).  " &
+                  $"Elapsed {(r.CompletedUtc - r.StartedUtc).TotalSeconds:F1}s" & summarySuffix)
+        Me.Text = $"{BaseTitle} — {crit}C / {high}H / {med}M / {low}L"
         If r.IsManagedDevice Then
             _lblManaged.Text = $"⚠ Managed device: {r.ManagedReason} — policy/CA findings downgraded."
             _lblManaged.Visible = True
@@ -236,11 +242,19 @@ Public Class BrowserHijackScanForm
 
     Private Sub StatusLog(msg As String)
         If Me.InvokeRequired Then
-            Me.BeginInvoke(Sub() _lblStatus.Text = msg)
+            Me.BeginInvoke(Sub() SetStatus(msg))
         Else
-            _lblStatus.Text = msg
+            SetStatus(msg)
         End If
         AppUtils.Log("BrowserHijack", msg)
+    End Sub
+
+    ' The status label uses AutoEllipsis, so its full text is invisible once the
+    ' form is narrow enough to clip it. Mirror every write into a ToolTip so
+    ' hovering the label always shows the whole line.
+    Private Sub SetStatus(text As String)
+        _lblStatus.Text = text
+        _tip.SetToolTip(_lblStatus, text)
     End Sub
 
     ' ── Grid population ────────────────────────────────────────────────────
