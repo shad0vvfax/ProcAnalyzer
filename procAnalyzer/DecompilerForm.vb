@@ -113,7 +113,7 @@ Public Class DecompilerForm
     Public Sub New()
         Me.Text = "Decompiler"
         Me.Size = New Size(1200, 780)
-        Me.MinimumSize = New Size(700, 400)
+        Me.MinimumSize = New Size(920, 600)
 
         ' ── Toolbar ────────────────────────────────────────────────────
         Dim ts As New ToolStrip() With {.GripStyle = ToolStripGripStyle.Hidden}

@@ -34,7 +34,7 @@ Public Class ProcessMonitorForm
         Me.Text = "Process Monitor"
         Me.Width = 900
         Me.Height = 420
-        Me.MinimumSize = New Size(520, 200)
+        Me.MinimumSize = New Size(620, 200)
         Me.TopMost = True
         _btnTopMost.Checked = True
         AddHandler _timer.Tick, AddressOf OnTimerTick
