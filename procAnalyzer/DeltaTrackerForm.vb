@@ -2,7 +2,9 @@ Option Strict Off
 Option Infer On
 
 Imports System.IO
+Imports System.Runtime.InteropServices
 Imports System.Text
+Imports System.Threading.Tasks
 
 ' Polls a target process at a fixed interval and logs additions /
 ' removals for three axes:  handles, threads, and loaded modules.
@@ -19,6 +21,11 @@ Imports System.Text
 ' (would log every existing handle / thread / module and flood the
 ' grid).  Instead we log a single "baseline captured: N handles, M
 ' threads, K modules" row so the operator knows the tracker is armed.
+'
+' Enumeration runs off-thread via Task.Run so heavy targets (Chrome
+' with thousands of handles, big JVMs) don't freeze the UI on every
+' tick, and a per-tick _ticking gate prevents a slow enumeration
+' from stacking a queue of overlapping ticks.
 Public Class DeltaTrackerForm
     Inherits Form
 
@@ -35,22 +42,48 @@ Public Class DeltaTrackerForm
     Private _chkThreads As CheckBox
     Private _chkModules As CheckBox
     Private _lblStatus As Label
+    Private _tip As ToolTip
 
-    ' Previous snapshot keyed by a per-axis fingerprint.  Only holds
-    ' the label we render in the grid; we don't need the full object
-    ' state across ticks.
+    ' Previous snapshot keyed by a per-axis fingerprint.  The handle
+    ' key is composite ({HandleValue}:{ObjectType}:{Name}) — the
+    ' kernel recycles handle values aggressively, so keying on
+    ' HandleValue alone silently deduplicates "handle 0x100 was a
+    ' File, now it's an Event" into a no-op.  Composite keys turn
+    ' that into an honest −/+ pair.
     Private _prevHandles As Dictionary(Of String, String)
     Private _prevThreads As Dictionary(Of UInteger, String)
     Private _prevModules As Dictionary(Of ULong, String)
 
     Private _running As Boolean = False
+    ' Held for the duration of one async tick.  The next timer fire
+    ' checks it and bails immediately rather than stacking behind a
+    ' slow enumeration.
+    Private _ticking As Boolean = False
 
-    ' Backing store for the virtual-mode grid.  Each entry maps 1:1 to
-    ' a rendered row; appending is O(1) and rendering is done lazily on
-    ' CellValueNeeded.  With ~50 KB of allocated event structs we can
-    ' hold tens of thousands of events without touching the grid's
-    ' per-row style dictionaries (which are the expensive part when
-    ' using Rows.Add on every tick).
+    ' Opened once in StartTracker with PROCESS_QUERY_LIMITED_INFORMATION.
+    ' Two wins over per-tick Process.GetProcessById:
+    '  1) the handle pins the kernel process object, so PID reuse
+    '     can't silently retarget us at a different program;
+    '  2) GetExitCodeProcess on it is much cheaper than the full
+    '     NtQuerySystemInformation walk Process.GetProcessById does.
+    Private _hProc As IntPtr = IntPtr.Zero
+
+    ' Consecutive-failure counter per axis.  When one hits the cap
+    ' the axis is auto-disabled with one explanatory row — otherwise
+    ' a PPL/Protected target spams "enumerate failed" every interval
+    ' forever and drowns out real events on the other axes.
+    Private _handleFailStreak As Integer = 0
+    Private _threadFailStreak As Integer = 0
+    Private _moduleFailStreak As Integer = 0
+    Private Const AxisFailCap As Integer = 3
+
+    ' Held as a field so OnFormClosed can Dispose it — inline fonts
+    ' otherwise only get released by the finalizer thread.
+    Private _gridFont As Font
+
+    ' Backing store for the virtual-mode grid.  Each entry maps 1:1
+    ' to a rendered row; appending is O(1) and rendering is done
+    ' lazily on CellValueNeeded.
     Private ReadOnly _events As New List(Of EventRecord)()
 
     Private Structure EventRecord
@@ -60,9 +93,24 @@ Public Class DeltaTrackerForm
         Public Detail As String
     End Structure
 
+    Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
+    Private Const STILL_ACTIVE As UInteger = 259UI
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function OpenProcess(access As UInteger, inherit As Boolean, pid As UInteger) As IntPtr
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function GetExitCodeProcess(hProc As IntPtr, ByRef exitCode As UInteger) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function CloseHandle(h As IntPtr) As Boolean
+    End Function
+
     Public Sub New(pid As Integer, procName As String)
         _pid = pid
-        _procName = If(procName, "?")
+        _procName = If(String.IsNullOrWhiteSpace(procName), "Unknown", procName)
         InitializeUi()
     End Sub
 
@@ -120,7 +168,13 @@ Public Class DeltaTrackerForm
         top.Controls.Add(_btnExport)
         tbl.Controls.Add(top, 0, 0)
 
+        _tip = New ToolTip()
+        _tip.SetToolTip(_btnClear,
+            "Clears the log view. Diffs continue from the last snapshot — " &
+            "restart the tracker to re-baseline.")
+
         ' Grid
+        _gridFont = New Font("Consolas", 9.0!)
         _grid = New DataGridView() With {
             .Dock = DockStyle.Fill,
             .ReadOnly = True,
@@ -131,7 +185,7 @@ Public Class DeltaTrackerForm
             .SelectionMode = DataGridViewSelectionMode.FullRowSelect,
             .RowHeadersVisible = False,
             .AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
-            .Font = New Font("Consolas", 9.0!),
+            .Font = _gridFont,
             .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText,
             .VirtualMode = True
         }
@@ -151,8 +205,17 @@ Public Class DeltaTrackerForm
         AddHandler _btnStartStop.Click, AddressOf OnStartStop
         AddHandler _btnClear.Click, AddressOf OnClear
         AddHandler _btnExport.Click, AddressOf OnExport
-        AddHandler _cbInterval.SelectedIndexChanged, Sub(s, e) If _running Then _timer.Interval = ParseInterval()
-        AddHandler Me.FormClosed, Sub(s, e) StopTracker()
+        ' Force an immediate reschedule so a large-to-small interval
+        ' change (5 s → 250 ms) takes effect right away instead of
+        ' having to wait out the current 5 s tick.
+        AddHandler _cbInterval.SelectedIndexChanged,
+            Sub(s, e)
+                If _running Then
+                    _timer.Stop()
+                    _timer.Interval = ParseInterval()
+                    _timer.Start()
+                End If
+            End Sub
     End Sub
 
     Private Function ParseInterval() As Integer
@@ -174,151 +237,267 @@ Public Class DeltaTrackerForm
         End If
     End Sub
 
-    Private Sub StartTracker()
+    Private Async Sub StartTracker()
+        ' Open the process handle FIRST so we fail fast (with a
+        ' human-readable message) on protected / gone targets instead
+        ' of arming a timer that would immediately exit-detect.
+        _hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(_pid))
+        If _hProc = IntPtr.Zero Then
+            _lblStatus.Text = $"Cannot open PID {_pid} (err {Marshal.GetLastWin32Error()}) — target may be protected or has exited."
+            Return
+        End If
         _prevHandles = Nothing
         _prevThreads = Nothing
         _prevModules = Nothing
+        _handleFailStreak = 0
+        _threadFailStreak = 0
+        _moduleFailStreak = 0
         _timer.Interval = ParseInterval()
         _timer.Start()
         _running = True
         _btnStartStop.Text = "Stop"
         _lblStatus.Text = $"Tracking every {_timer.Interval} ms…"
-        ' Take the baseline immediately so the operator doesn't have to
-        ' wait for the first tick to see the tracker is armed.
-        TickOnce(baseline:=True)
+        Await TickOnceAsync(baseline:=True)
     End Sub
 
     Private Sub StopTracker()
-        If Not _running Then Return
+        ' Always release the handle even if we bailed out of a partial
+        ' Start (opened handle, then failed elsewhere).
+        If Not _running Then
+            If _hProc <> IntPtr.Zero Then
+                CloseHandle(_hProc)
+                _hProc = IntPtr.Zero
+            End If
+            Return
+        End If
         _timer.Stop()
         _running = False
         _btnStartStop.Text = "Start"
         _lblStatus.Text = $"Stopped.   {_events.Count} events logged."
+        If _hProc <> IntPtr.Zero Then
+            CloseHandle(_hProc)
+            _hProc = IntPtr.Zero
+        End If
     End Sub
 
     Private Sub OnClear(sender As Object, e As EventArgs)
         _events.Clear()
-        ' RowCount drives VirtualMode; setting it to 0 empties the view
-        ' without disturbing the columns / handlers.
+        ' RowCount drives VirtualMode; setting it to 0 empties the
+        ' view without disturbing the columns / handlers.  We do NOT
+        ' clear the _prev* snapshots — the tooltip documents this so
+        ' users know Clear affects the view only.
         _grid.RowCount = 0
         _lblStatus.Text = If(_running, $"Tracking every {_timer.Interval} ms…", "Stopped.")
     End Sub
 
-    Private Sub _timer_Tick(sender As Object, e As EventArgs) Handles _timer.Tick
-        TickOnce(baseline:=False)
+    Private Async Sub _timer_Tick(sender As Object, e As EventArgs) Handles _timer.Tick
+        ' A queued Tick can deliver after the form starts tearing down
+        ' — bail before touching any control.
+        If Me.IsDisposed Then Return
+        Await TickOnceAsync(baseline:=False)
     End Sub
 
-    ' Take a snapshot for every enabled axis; on the first call
-    ' (baseline=True) just cache and log the counts.  On subsequent
-    ' calls, diff and emit +/- rows.
-    Private Sub TickOnce(baseline As Boolean)
-        Dim log As New List(Of (Cat As String, Chg As String, Detail As String))
-
-        If _chkHandles.Checked Then
-            Try
-                Dim cur As New Dictionary(Of String, String)
-                For Each h In HandleEnumerator.EnumerateHandles(_pid)
-                    ' HandleValue is guaranteed unique per-process at a
-                    ' given instant, so it makes a stable key even when
-                    ' the same object gets reopened with a different
-                    ' handle value later.
-                    Dim key = h.HandleValue
-                    If String.IsNullOrEmpty(key) Then Continue For
-                    Dim label = $"{h.ObjectType}   {If(String.IsNullOrEmpty(h.Name), "", h.Name)}   [handle {h.HandleValue}]"
-                    cur(key) = label
-                Next
-                If baseline Then
-                    _prevHandles = cur
-                Else
-                    DiffMap(_prevHandles, cur, "Handle", log)
-                    _prevHandles = cur
-                End If
-            Catch ex As Exception
-                log.Add(("Handle", "!", $"enumerate failed: {ex.Message}"))
-            End Try
-        Else
-            _prevHandles = Nothing
-        End If
-
-        If _chkThreads.Checked Then
-            Try
-                Dim cur As New Dictionary(Of UInteger, String)
-                Dim threads = HandleEnumerator.EnumerateThreadsNative(_pid)
-                If threads IsNot Nothing Then
-                    For Each t In threads
-                        cur(t.ThreadId) = $"TID {t.ThreadId,-6}   start={t.StartAddress}   wait={t.WaitReasonName}"
-                    Next
-                End If
-                If baseline Then
-                    _prevThreads = cur
-                Else
-                    DiffMap(_prevThreads, cur, "Thread", log)
-                    _prevThreads = cur
-                End If
-            Catch ex As Exception
-                log.Add(("Thread", "!", $"enumerate failed: {ex.Message}"))
-            End Try
-        Else
-            _prevThreads = Nothing
-        End If
-
-        If _chkModules.Checked Then
-            Try
-                Dim cur As New Dictionary(Of ULong, String)
-                Dim mods = ProcessModuleSnapshot.Enumerate(_pid)
-                For Each m In mods
-                    Dim baseAddr = CULng(m.BaseAddress.ToInt64())
-                    If baseAddr = 0UL Then Continue For
-                    cur(baseAddr) = $"0x{baseAddr:X}   {m.Name}   ({m.FullPath})"
-                Next
-                If baseline Then
-                    _prevModules = cur
-                Else
-                    DiffMap(_prevModules, cur, "Module", log)
-                    _prevModules = cur
-                End If
-            Catch ex As Exception
-                log.Add(("Module", "!", $"enumerate failed: {ex.Message}"))
-            End Try
-        Else
-            _prevModules = Nothing
-        End If
-
-        ' Verify the target still exists — if not, stop cleanly.
+    ' Take a snapshot for every enabled axis off-thread; fold the
+    ' results back on the UI thread — diff, append rows, update
+    ' status.  On the first call after Start (baseline=True) just
+    ' cache and log one summary row.  On subsequent calls, emit +/-
+    ' rows for the differences.
+    Private Async Function TickOnceAsync(baseline As Boolean) As Task
+        If _ticking Then Return
+        _ticking = True
         Try
-            Using p = Process.GetProcessById(_pid)
-                If p.HasExited Then
-                    log.Add(("Process", "!", "target has exited"))
-                    StopTracker()
+            ' Snapshot which axes are on at the start of the tick.
+            ' A checkbox toggled mid-await shouldn't force us to try
+            ' to emit results for something we didn't enumerate.
+            Dim wantHandles = _chkHandles.Checked
+            Dim wantThreads = _chkThreads.Checked
+            Dim wantModules = _chkModules.Checked
+
+            Dim pid = _pid
+            Dim handleSnap As Dictionary(Of String, String) = Nothing
+            Dim threadSnap As Dictionary(Of UInteger, String) = Nothing
+            Dim moduleSnap As Dictionary(Of ULong, String) = Nothing
+            Dim handleErr As String = Nothing
+            Dim threadErr As String = Nothing
+            Dim moduleErr As String = Nothing
+
+            Await Task.Run(
+                Sub()
+                    If wantHandles Then
+                        Try
+                            Dim snap As New Dictionary(Of String, String)
+                            Dim hs = HandleEnumerator.EnumerateHandles(pid)
+                            If hs IsNot Nothing Then
+                                For Each h In hs
+                                    Dim hv = h.HandleValue
+                                    If String.IsNullOrEmpty(hv) Then Continue For
+                                    ' Composite key defeats handle-value recycling:
+                                    ' same hv rebound to a different object shows
+                                    ' as a −/+ pair rather than being deduplicated.
+                                    Dim key As String = $"{hv}:{h.ObjectType}:{If(h.Name, "")}"
+                                    snap(key) = $"{h.ObjectType}   {If(String.IsNullOrEmpty(h.Name), "", h.Name)}   [handle {hv}]"
+                                Next
+                            End If
+                            handleSnap = snap
+                        Catch ex As Exception
+                            handleErr = ex.Message
+                        End Try
+                    End If
+                    If wantThreads Then
+                        Try
+                            Dim snap As New Dictionary(Of UInteger, String)
+                            Dim threads = HandleEnumerator.EnumerateThreadsNative(pid)
+                            If threads IsNot Nothing Then
+                                For Each t In threads
+                                    snap(t.ThreadId) = $"TID {t.ThreadId,-6}   start={t.StartAddress}   wait={t.WaitReasonName}"
+                                Next
+                            End If
+                            threadSnap = snap
+                        Catch ex As Exception
+                            threadErr = ex.Message
+                        End Try
+                    End If
+                    If wantModules Then
+                        Try
+                            Dim snap As New Dictionary(Of ULong, String)
+                            Dim mods = ProcessModuleSnapshot.Enumerate(pid)
+                            If mods IsNot Nothing Then
+                                For Each m In mods
+                                    Dim baseAddr = CULng(m.BaseAddress.ToInt64())
+                                    If baseAddr = 0UL Then Continue For
+                                    snap(baseAddr) = $"0x{baseAddr:X}   {m.Name}   ({m.FullPath})"
+                                Next
+                            End If
+                            moduleSnap = snap
+                        Catch ex As Exception
+                            moduleErr = ex.Message
+                        End Try
+                    End If
+                End Sub)
+
+            If Me.IsDisposed Then Return
+
+            Dim log As New List(Of (Cat As String, Chg As String, Detail As String))
+
+            ' ── Handles ────────────────────────────────────────────
+            If wantHandles Then
+                If handleErr IsNot Nothing Then
+                    ApplyFailure("Handle", handleErr, _handleFailStreak, _chkHandles, log)
+                Else
+                    _handleFailStreak = 0
+                    If baseline OrElse _prevHandles Is Nothing Then
+                        _prevHandles = handleSnap
+                    Else
+                        DiffMap(_prevHandles, handleSnap, "Handle", log)
+                        _prevHandles = handleSnap
+                    End If
                 End If
-            End Using
-        Catch
-            log.Add(("Process", "!", "target has exited"))
-            StopTracker()
+            Else
+                _prevHandles = Nothing
+                _handleFailStreak = 0
+            End If
+
+            ' ── Threads ────────────────────────────────────────────
+            If wantThreads Then
+                If threadErr IsNot Nothing Then
+                    ApplyFailure("Thread", threadErr, _threadFailStreak, _chkThreads, log)
+                Else
+                    _threadFailStreak = 0
+                    If baseline OrElse _prevThreads Is Nothing Then
+                        _prevThreads = threadSnap
+                    Else
+                        DiffMap(_prevThreads, threadSnap, "Thread", log)
+                        _prevThreads = threadSnap
+                    End If
+                End If
+            Else
+                _prevThreads = Nothing
+                _threadFailStreak = 0
+            End If
+
+            ' ── Modules ────────────────────────────────────────────
+            If wantModules Then
+                If moduleErr IsNot Nothing Then
+                    ApplyFailure("Module", moduleErr, _moduleFailStreak, _chkModules, log)
+                Else
+                    _moduleFailStreak = 0
+                    If baseline OrElse _prevModules Is Nothing Then
+                        _prevModules = moduleSnap
+                    Else
+                        DiffMap(_prevModules, moduleSnap, "Module", log)
+                        _prevModules = moduleSnap
+                    End If
+                End If
+            Else
+                _prevModules = Nothing
+                _moduleFailStreak = 0
+            End If
+
+            ' Cheap target-alive check via the held process handle —
+            ' immune to PID reuse (the handle pins the kernel object)
+            ' and orders of magnitude cheaper than Process.GetProcessById.
+            If Not IsTargetAlive() Then
+                log.Add(("Process", "!", "target has exited"))
+                StopTracker()
+            End If
+
+            Dim ts = DateTime.Now.ToString("HH:mm:ss.fff")
+            If baseline Then
+                Dim hLabel = If(Not wantHandles, "handles: off",
+                                If(_prevHandles Is Nothing, "handles: n/a", $"{_prevHandles.Count} handles"))
+                Dim tLabel = If(Not wantThreads, "threads: off",
+                                If(_prevThreads Is Nothing, "threads: n/a", $"{_prevThreads.Count} threads"))
+                Dim mLabel = If(Not wantModules, "modules: off",
+                                If(_prevModules Is Nothing, "modules: n/a", $"{_prevModules.Count} modules"))
+                AppendRow(ts, "Baseline", "=", $"{hLabel}, {tLabel}, {mLabel} — watching for changes")
+            End If
+            ' The `log` list can carry rows from the baseline path
+            ' too (e.g. an axis whose first enumeration threw), so
+            ' flush unconditionally.
+            For Each ev In log
+                AppendRow(ts, ev.Cat, ev.Chg, ev.Detail)
+            Next
+        Finally
+            _ticking = False
         End Try
+    End Function
 
-        Dim ts = DateTime.Now.ToString("HH:mm:ss.fff")
-        If baseline Then
-            Dim h = If(_prevHandles Is Nothing, 0, _prevHandles.Count)
-            Dim t = If(_prevThreads Is Nothing, 0, _prevThreads.Count)
-            Dim m = If(_prevModules Is Nothing, 0, _prevModules.Count)
-            AppendRow(ts, "Baseline", "=", $"{h} handles, {t} threads, {m} modules — watching for changes")
-            Return
+    ' Streak-aware failure logger.  Emits one "enumerate failed" per
+    ' tick up to AxisFailCap, then a single "disabled" row that also
+    ' unchecks the axis.  Streak resets when the axis is re-enabled
+    ' or the next successful enumeration comes in.
+    Private Sub ApplyFailure(category As String, msg As String,
+                              ByRef streak As Integer,
+                              axisCheck As CheckBox,
+                              log As List(Of (Cat As String, Chg As String, Detail As String)))
+        streak += 1
+        If streak < AxisFailCap Then
+            log.Add((category, "!", $"enumerate failed: {msg}"))
+        ElseIf streak = AxisFailCap Then
+            log.Add((category, "!",
+                     $"{category.ToLower()} enumeration disabled after {AxisFailCap} consecutive failures — last: {msg}"))
+            axisCheck.Checked = False
+            ' Reset so a manual re-enable starts with a clean slate.
+            streak = 0
         End If
-
-        For Each ev In log
-            AppendRow(ts, ev.Cat, ev.Chg, ev.Detail)
-        Next
     End Sub
+
+    Private Function IsTargetAlive() As Boolean
+        If _hProc = IntPtr.Zero Then Return False
+        Dim code As UInteger = 0
+        If Not GetExitCodeProcess(_hProc, code) Then Return False
+        Return code = STILL_ACTIVE
+    End Function
 
     ' Symmetric diff: emits "+" for keys in `cur` but not `prev`, and
-    ' "-" for keys in `prev` but not `cur`.  Generic on TKey so all
-    ' three axes share it.
+    ' "−" for keys in `prev` but not `cur`.  Generic on TKey so all
+    ' three axes share it.  Null-safe on both sides in case an axis
+    ' snapshot comes back Nothing.
     Private Sub DiffMap(Of TKey)(prev As Dictionary(Of TKey, String),
                                   cur As Dictionary(Of TKey, String),
                                   category As String,
                                   log As List(Of (Cat As String, Chg As String, Detail As String)))
-        If prev Is Nothing Then Return
+        If prev Is Nothing OrElse cur Is Nothing Then Return
         For Each kv In cur
             If Not prev.ContainsKey(kv.Key) Then log.Add((category, "+", kv.Value))
         Next
@@ -328,6 +507,10 @@ Public Class DeltaTrackerForm
     End Sub
 
     Private Sub AppendRow(ts As String, cat As String, chg As String, detail As String)
+        ' Sticky auto-scroll: only follow the tail when the user is
+        ' already parked at the bottom.  If they scrolled up to look
+        ' at an older event, the next tick won't yank them back.
+        Dim wasAtBottom = IsGridAtBottom()
         _events.Add(New EventRecord With {
             .Time = ts,
             .Category = cat,
@@ -335,10 +518,24 @@ Public Class DeltaTrackerForm
             .Detail = detail
         })
         _grid.RowCount = _events.Count
-        ' Auto-scroll to the newest row so the user sees live activity.
-        _grid.FirstDisplayedScrollingRowIndex = _grid.RowCount - 1
-        _lblStatus.Text = If(_running, $"Tracking every {_timer.Interval} ms…   {_events.Count} events", $"Stopped.   {_events.Count} events")
+        If wasAtBottom AndAlso _grid.RowCount > 0 Then
+            _grid.FirstDisplayedScrollingRowIndex = _grid.RowCount - 1
+        End If
+        _lblStatus.Text = If(_running,
+            $"Tracking every {_timer.Interval} ms…   {_events.Count} events",
+            $"Stopped.   {_events.Count} events")
     End Sub
+
+    ' "At bottom" for our purposes = the last row is either visible
+    ' or would be after one more append.  A grid before its first
+    ' layout returns -1 for FirstDisplayedScrollingRowIndex — treat
+    ' that as bottom so the very first rows follow.
+    Private Function IsGridAtBottom() As Boolean
+        If _grid.RowCount = 0 Then Return True
+        Dim first = _grid.FirstDisplayedScrollingRowIndex
+        If first < 0 Then Return True
+        Return first + _grid.DisplayedRowCount(False) >= _grid.RowCount
+    End Function
 
     ' VirtualMode: the grid asks us for each cell's value as it renders.
     ' Bounds check because rapid Clear-during-scroll can transiently
@@ -355,8 +552,8 @@ Public Class DeltaTrackerForm
     End Sub
 
     ' Per-row color from the Change token.  RowPrePaint sets the whole
-    ' row's ForeColor once per repaint — cheaper than the old
-    ' row.DefaultCellStyle assignment because there's no per-row style
+    ' row's ForeColor once per repaint — cheaper than a per-row
+    ' DefaultCellStyle assignment because there's no per-row style
     ' object to allocate.
     Private Sub OnRowPrePaint(sender As Object, e As DataGridViewRowPrePaintEventArgs)
         If e.RowIndex < 0 OrElse e.RowIndex >= _events.Count Then Return
@@ -369,27 +566,45 @@ Public Class DeltaTrackerForm
         End Select
     End Sub
 
-    Private Sub OnExport(sender As Object, e As EventArgs)
+    Private Async Sub OnExport(sender As Object, e As EventArgs)
+        Dim path As String = Nothing
         Using sfd As New SaveFileDialog()
             sfd.Title = "Export Delta Log"
             sfd.Filter = "CSV (*.csv)|*.csv|Text (*.txt)|*.txt"
             sfd.FileName = $"delta_pid{_pid}_{DateTime.Now:yyyyMMdd_HHmmss}.csv"
             If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
-            Dim sb As New StringBuilder()
-            sb.AppendLine("Time,Category,Change,Detail")
-            ' Iterate the backing store directly — the grid only holds
-            ' virtual rows and would round-trip through CellValueNeeded
-            ' if we asked it.
-            For Each r In _events
-                sb.AppendLine(String.Join(",",
-                    CsvEscape(r.Time),
-                    CsvEscape(r.Category),
-                    CsvEscape(r.Change),
-                    CsvEscape(r.Detail)))
-            Next
-            File.WriteAllText(sfd.FileName, sb.ToString())
-            AppUtils.Log("DeltaTracker", $"Exported {_events.Count} delta events → {sfd.FileName}")
+            path = sfd.FileName
         End Using
+
+        ' Snapshot the log before the Await so a concurrent tick can't
+        ' grow _events while we're iterating.  Also stream to disk
+        ' with StreamWriter — a StringBuilder for 100k events is
+        ' megabytes of transient allocation for no gain.
+        Dim snapshot = _events.ToArray()
+        _btnExport.Enabled = False
+        Try
+            Await Task.Run(
+                Sub()
+                    Using sw As New StreamWriter(path, False, Encoding.UTF8)
+                        sw.WriteLine("Time,Category,Change,Detail")
+                        For Each r In snapshot
+                            sw.WriteLine(String.Join(",",
+                                CsvEscape(r.Time),
+                                CsvEscape(r.Category),
+                                CsvEscape(r.Change),
+                                CsvEscape(r.Detail)))
+                        Next
+                    End Using
+                End Sub)
+            AppUtils.Log("DeltaTracker", $"Exported {snapshot.Length} delta events → {path}")
+        Catch ex As Exception
+            If Not Me.IsDisposed Then
+                MessageBox.Show(Me, $"Export failed: {ex.Message}", "Export",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            End If
+        Finally
+            If Not Me.IsDisposed Then _btnExport.Enabled = True
+        End Try
     End Sub
 
     Private Shared Function CsvEscape(s As String) As String
@@ -397,5 +612,27 @@ Public Class DeltaTrackerForm
         If s.IndexOfAny({","c, """"c, ControlChars.Lf, ControlChars.Cr}) < 0 Then Return s
         Return """" & s.Replace("""", """""") & """"
     End Function
+
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        StopTracker()
+        Try
+            _timer.Stop()
+            _timer.Dispose()
+        Catch
+        End Try
+        If _hProc <> IntPtr.Zero Then
+            CloseHandle(_hProc)
+            _hProc = IntPtr.Zero
+        End If
+        If _gridFont IsNot Nothing Then
+            _gridFont.Dispose()
+            _gridFont = Nothing
+        End If
+        If _tip IsNot Nothing Then
+            _tip.Dispose()
+            _tip = Nothing
+        End If
+        MyBase.OnFormClosed(e)
+    End Sub
 
 End Class
