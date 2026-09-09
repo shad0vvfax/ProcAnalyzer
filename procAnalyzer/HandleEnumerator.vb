@@ -2548,6 +2548,258 @@ Public Module HandleEnumerator
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────────
+    ' Fast per-process handle enumeration for pollers (DeltaTracker etc.).
+    '
+    ' Walks NtQueryInformationProcess(ProcessHandleInformation) — Windows 8+
+    ' — which returns only the target process's handle table.  Massive win
+    ' over the EnumerateHandlesEx path on busy machines:
+    '
+    '   * ~8-16 KB buffer instead of 8+ MB (no need to receive the whole
+    '     system table just to filter one PID out of it),
+    '   * no linear scan of hundreds of thousands of foreign entries,
+    '   * no DuplicateHandle / NtQueryObject / per-handle Thread pool for
+    '     the name query pass — names are NOT resolved, that's the tradeoff.
+    '
+    ' On a Chrome-scale target (~600 handles) this drops from ~30-70 ms per
+    ' call to well under 1 ms — enough that a 250 ms delta tracker with
+    ' Handles enabled stops being visibly expensive.
+    '
+    ' Callers that need names (the DisplayForm handles view) should stay on
+    ' EnumerateHandles.  Callers that key on handle identity for change
+    ' detection are fine with what this returns.
+    ' ─────────────────────────────────────────────────────────────────────────
+    Private Const ProcessHandleInformation As Integer = 51
+
+    ' PROCESS_HANDLE_TABLE_ENTRY_INFO (x64): 40 bytes.
+    '   +0   HANDLE      HandleValue
+    '   +8   ULONG_PTR   HandleCount
+    '   +16  ULONG_PTR   PointerCount
+    '   +24  ULONG       GrantedAccess
+    '   +28  ULONG       ObjectTypeIndex
+    '   +32  ULONG       HandleAttributes
+    '   +36  ULONG       Reserved
+    Private Const ProcHandleEntrySize As Integer = 40
+    Private Const PhEntryOffHandle As Integer = 0
+    Private Const PhEntryOffGrantedAccess As Integer = 24
+    Private Const PhEntryOffObjectTypeIdx As Integer = 28
+    ' PROCESS_HANDLE_SNAPSHOT_INFORMATION header (x64): NumberOfHandles
+    ' (ULONG_PTR) + Reserved (ULONG_PTR) = 16 bytes before the entry array.
+    Private Const ProcHandleHeaderSize As Integer = 16
+
+    Public Function EnumerateHandlesForProcess(pid As Integer,
+                                                Optional debugAction As Action(Of String) = Nothing) As List(Of HandleInfo)
+        Dim result As New List(Of HandleInfo)
+        If pid <= 0 Then Return result
+        If IntPtr.Size <> 8 Then
+            AppUtils.Log("Handles", "ERROR: EnumerateHandlesForProcess currently supports x64 only.")
+            Return result
+        End If
+
+        ' PROCESS_QUERY_INFORMATION as well as _LIMITED_ — a handful of Windows
+        ' versions require the fuller right for ProcessHandleInformation.
+        ' OpenProcess ignores extra bits the target doesn't grant so this
+        ' doesn't cost us anything on the common path.
+        Dim hProcess As IntPtr = OpenProcess(
+            PROCESS_QUERY_INFORMATION Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        If hProcess = IntPtr.Zero Then
+            Dim gle = Marshal.GetLastWin32Error()
+            AppUtils.Log("Handles",
+                $"EnumerateHandlesForProcess: OpenProcess failed for PID {pid} (err {gle}).")
+            AppUtils.DebugLog("Handles",
+                $"EnumerateHandlesForProcess: OpenProcess failed for PID {pid} (err {gle}).",
+                debugAction)
+            Return result
+        End If
+
+        Dim buffer As IntPtr = IntPtr.Zero
+        Try
+            ' 8 KB covers ~200 handles.  ProcessHandleInformation tells us
+            ' exactly how much it needs on STATUS_INFO_LENGTH_MISMATCH, so
+            ' we're done in ≤ 2 calls plus one safety retry for the case
+            ' where the target's handle table grew between them.
+            Dim bufSize As Integer = 8 * 1024
+            Dim retLen As Integer = 0
+            Dim status As Integer
+            Dim retries As Integer = 0
+
+            Do
+                If buffer <> IntPtr.Zero Then
+                    Marshal.FreeHGlobal(buffer)
+                    buffer = IntPtr.Zero
+                End If
+                buffer = Marshal.AllocHGlobal(bufSize)
+                status = NtQueryInformationProcess(hProcess, ProcessHandleInformation, buffer, bufSize, retLen)
+                If status = 0 Then Exit Do
+                If status <> STATUS_INFO_LENGTH_MISMATCH Then
+                    AppUtils.Log("Handles",
+                        $"EnumerateHandlesForProcess: NtQueryInformationProcess failed NTSTATUS=0x{status:X8} for PID {pid} (bufSize={bufSize}, retLen={retLen})")
+                    Return result
+                End If
+                Dim newSize As Long = CLng(retLen) + 16384L
+                ' 128 MB is far above anything a real process's handle
+                ' table needs; treat it as a runaway-alloc guard.
+                If newSize > 128L * 1024L * 1024L Then
+                    AppUtils.Log("Handles",
+                        $"EnumerateHandlesForProcess: buffer request {newSize} exceeds 128 MB cap for PID {pid}.")
+                    Return result
+                End If
+                bufSize = CInt(newSize)
+                retries += 1
+                If retries > 3 Then
+                    AppUtils.Log("Handles",
+                        $"EnumerateHandlesForProcess: too many buffer-growth retries for PID {pid} (last retLen={retLen}).")
+                    Return result
+                End If
+            Loop
+
+            Dim numHandles As Long = Marshal.ReadInt64(buffer)
+            Dim maxByBuffer As Long = (CLng(bufSize) - ProcHandleHeaderSize) \ ProcHandleEntrySize
+            If numHandles < 0L OrElse numHandles > maxByBuffer Then
+                AppUtils.Log("Handles",
+                    $"EnumerateHandlesForProcess: implausible NumberOfHandles={numHandles} for PID {pid} (max by buffer={maxByBuffer}, bufSize={bufSize}, retLen={retLen}).")
+                Return result
+            End If
+
+            ' Empty result on a real process is suspicious enough to surface —
+            ' Notepad, cmd, our own PID, etc. all have well over zero handles.
+            If numHandles = 0L Then
+                AppUtils.Log("Handles",
+                    $"EnumerateHandlesForProcess: NtQueryInformationProcess succeeded but NumberOfHandles=0 for PID {pid}. bufSize={bufSize}, retLen={retLen}.")
+            End If
+
+            Dim entryBase As IntPtr = New IntPtr(buffer.ToInt64() + ProcHandleHeaderSize)
+            For i As Long = 0L To numHandles - 1L
+                Dim entry As IntPtr = New IntPtr(entryBase.ToInt64() + i * ProcHandleEntrySize)
+                Dim handleVal As Long = Marshal.ReadInt64(entry, PhEntryOffHandle)
+                ' High bit legitimately set for GENERIC_READ etc. — read as
+                ' UInteger to avoid sign extension (same reason the
+                ' extended-info parser does the CUInt(Marshal.ReadInt32(...)) dance).
+                Dim grantedAccess As UInteger = CUInt(Marshal.ReadInt32(entry, PhEntryOffGrantedAccess))
+                ' ObjectTypeIndex here is a ULONG (32-bit) rather than the
+                ' 16-bit field on SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX — mask
+                ' to a UShort before looking up in KnownTypeNames.
+                Dim typeIdx As UShort = CUShort(Marshal.ReadInt32(entry, PhEntryOffObjectTypeIdx) And &HFFFF)
+                result.Add(New HandleInfo With {
+                    .HandleValue = "0x" & handleVal.ToString("X"),
+                    .ObjectType = GetKnownTypeName(typeIdx),
+                    .Name = "",
+                    .AccessMask = grantedAccess,
+                    .AccessMaskHex = $"0x{grantedAccess:X}"
+                })
+            Next
+
+            AppUtils.DebugLog("Handles",
+                $"EnumerateHandlesForProcess: PID {pid} → {result.Count} handles (fast path, no names).",
+                debugAction)
+        Catch ex As Exception
+            AppUtils.DebugLog("Handles",
+                $"EnumerateHandlesForProcess: unhandled {ex.GetType().Name}: {ex.Message}",
+                debugAction)
+        Finally
+            If buffer <> IntPtr.Zero Then Marshal.FreeHGlobal(buffer)
+            CloseHandle(hProcess)
+        End Try
+
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
+    ' Lazy name lookup for a small set of handles a poller has already
+    ' identified as interesting (e.g. the "+" set from DeltaTracker's diff).
+    ' Opens the process once, resolves each requested handle serially, and
+    ' returns HandleValue → resolved-name.  Serial rather than pooled
+    ' because the batch is expected to be tiny — usually 0-10 handles per
+    ' tick.  Each per-handle query still runs on a throwaway Thread with a
+    ' Join(timeout) hang-guard because NtQueryObject(ObjectNameInformation)
+    ' can genuinely block forever on half-open pipes and wedged network
+    ' mounts (the same reason the big enumerator does it that way).
+    ' ─────────────────────────────────────────────────────────────────────────
+    Public Structure HandleResolveRequest
+        Public Handle As Long
+        Public TypeHint As String   ' "File" gets GetFinalPathNameByHandle; anything else NtQueryObject
+    End Structure
+
+    Public Function TryResolveHandleNamesBatch(pid As Integer,
+                                                requests As IEnumerable(Of HandleResolveRequest),
+                                                Optional perHandleTimeoutMs As Integer = 100,
+                                                Optional debugAction As Action(Of String) = Nothing) As Dictionary(Of Long, String)
+        Dim result As New Dictionary(Of Long, String)
+        If pid <= 0 OrElse requests Is Nothing Then Return result
+
+        Dim reqList As List(Of HandleResolveRequest) = requests.ToList()
+        If reqList.Count = 0 Then Return result
+
+        Dim hProcess As IntPtr = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_DUP_HANDLE, False, CUInt(pid))
+        If hProcess = IntPtr.Zero Then
+            AppUtils.DebugLog("Handles",
+                $"TryResolveHandleNamesBatch: OpenProcess failed for PID {pid} (err {Marshal.GetLastWin32Error()})",
+                debugAction)
+            Return result
+        End If
+
+        Try
+            Dim stuck As Integer = 0
+            For Each req In reqList
+                If stuck >= MaxStuckHandleQueries Then
+                    AppUtils.DebugLog("Handles",
+                        $"TryResolveHandleNamesBatch: aborting after {stuck} hung queries for PID {pid}",
+                        debugAction)
+                    Exit For
+                End If
+
+                Dim dupHandle As IntPtr = IntPtr.Zero
+                Dim dupOk As Boolean = DuplicateHandle(
+                    hProcess, New IntPtr(req.Handle),
+                    GetCurrentProcess(),
+                    dupHandle, 0UI, False, DUPLICATE_SAME_ACCESS)
+                If Not dupOk OrElse dupHandle = IntPtr.Zero Then
+                    dupHandle = IntPtr.Zero
+                    dupOk = DuplicateHandle(
+                        hProcess, New IntPtr(req.Handle),
+                        GetCurrentProcess(),
+                        dupHandle, &H80000000UI,   ' GENERIC_READ
+                        False, 0UI)
+                End If
+                If Not dupOk OrElse dupHandle = IntPtr.Zero Then Continue For
+
+                Dim capturedHandle As IntPtr = dupHandle
+                Dim capturedType As String = req.TypeHint
+                Dim nameResult As String = Nothing
+
+                Dim queryThread As New Thread(
+                    Sub()
+                        Try
+                            If String.Equals(capturedType, "File", StringComparison.OrdinalIgnoreCase) Then
+                                nameResult = GetFilePathNonOwning(capturedHandle)
+                            Else
+                                nameResult = NtQueryObjectStringNonOwning(capturedHandle, CUInt(ObjectNameInformation))
+                            End If
+                        Catch
+                        End Try
+                    End Sub)
+                queryThread.IsBackground = True
+                queryThread.Start()
+                Dim finishedInTime As Boolean = queryThread.Join(perHandleTimeoutMs)
+                CloseHandleOwned(dupHandle)
+
+                If Not finishedInTime Then
+                    stuck += 1
+                    Continue For
+                End If
+
+                If Not String.IsNullOrEmpty(nameResult) Then
+                    result(req.Handle) = nameResult
+                End If
+            Next
+        Finally
+            CloseHandle(hProcess)
+        End Try
+
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────────
     ' Helper: close a handle exactly once and zero the local copy
     ' ─────────────────────────────────────────────────────────────────────────
     Private Sub CloseHandleOwned(ByRef h As IntPtr)

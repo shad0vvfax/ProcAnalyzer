@@ -326,16 +326,25 @@ Public Class DeltaTrackerForm
                     If wantHandles Then
                         Try
                             Dim snap As New Dictionary(Of String, String)
-                            Dim hs = HandleEnumerator.EnumerateHandles(pid)
+                            ' Fast path: EnumerateHandlesForProcess walks the
+                            ' target's own handle table via ProcessHandleInformation
+                            ' (no system-wide scan, no name-query pass) — a
+                            ' Chrome-scale target drops from tens of ms per tick
+                            ' to under 1 ms. Names are then resolved lazily
+                            ' below, only for the "+" set of a diff.
+                            Dim hs = HandleEnumerator.EnumerateHandlesForProcess(pid)
                             If hs IsNot Nothing Then
                                 For Each h In hs
                                     Dim hv = h.HandleValue
                                     If String.IsNullOrEmpty(hv) Then Continue For
-                                    ' Composite key defeats handle-value recycling:
-                                    ' same hv rebound to a different object shows
-                                    ' as a −/+ pair rather than being deduplicated.
-                                    Dim key As String = $"{hv}:{h.ObjectType}:{If(h.Name, "")}"
-                                    snap(key) = $"{h.ObjectType}   {If(String.IsNullOrEmpty(h.Name), "", h.Name)}   [handle {hv}]"
+                                    ' Key is {handleHex}:{objectType}. Name is
+                                    ' filled in later for the +'s only.
+                                    ' Same-type recycling on the same handle
+                                    ' value (File 0x100 → another File 0x100)
+                                    ' goes undetected — the accepted cost of
+                                    ' the fast path.
+                                    Dim key As String = $"{hv}:{h.ObjectType}"
+                                    snap(key) = $"{h.ObjectType}   [handle {hv}]"
                                 Next
                             End If
                             handleSnap = snap
@@ -388,7 +397,7 @@ Public Class DeltaTrackerForm
                     If baseline OrElse _prevHandles Is Nothing Then
                         _prevHandles = handleSnap
                     Else
-                        DiffMap(_prevHandles, handleSnap, "Handle", log)
+                        Await DiffAndEnrichHandlesAsync(pid, _prevHandles, handleSnap, log)
                         _prevHandles = handleSnap
                     End If
                 End If
@@ -505,6 +514,85 @@ Public Class DeltaTrackerForm
             If Not cur.ContainsKey(kv.Key) Then log.Add((category, "−", kv.Value))
         Next
     End Sub
+
+    ' Handle-axis specialisation of DiffMap that lazily resolves names for
+    ' the "+" set only.  Keeps quiet ticks (no additions) at zero name-query
+    ' cost while giving ticks that added handles a proper "File …path…
+    ' [handle 0x1B4]" label instead of the type-only fallback. The resolved
+    ' label is also written back into `cur` so a later tick's "−" for the
+    ' same handle can print its name from cache with no extra work.
+    Private Async Function DiffAndEnrichHandlesAsync(
+            pid As Integer,
+            prev As Dictionary(Of String, String),
+            cur As Dictionary(Of String, String),
+            log As List(Of (Cat As String, Chg As String, Detail As String))) As Task
+        If prev Is Nothing OrElse cur Is Nothing Then Return
+
+        ' Collect additions with parsed handle + type from the key. Key
+        ' shape is `{handleHex}:{objectType}`. IndexOf(":") over Split so
+        ' a future type name containing a colon still parses correctly.
+        Dim additions As New List(Of (Key As String, HandleHex As String, HandleVal As Long, TypeName As String))
+        For Each kv In cur
+            If prev.ContainsKey(kv.Key) Then Continue For
+            Dim colonIdx = kv.Key.IndexOf(":"c)
+            If colonIdx <= 0 OrElse colonIdx >= kv.Key.Length - 1 Then Continue For
+            Dim handleHex = kv.Key.Substring(0, colonIdx)
+            Dim typeName = kv.Key.Substring(colonIdx + 1)
+            Dim handleVal As Long
+            If Not Long.TryParse(
+                If(handleHex.StartsWith("0x", StringComparison.OrdinalIgnoreCase), handleHex.Substring(2), handleHex),
+                Globalization.NumberStyles.HexNumber,
+                Globalization.CultureInfo.InvariantCulture,
+                handleVal) Then Continue For
+            additions.Add((kv.Key, handleHex, handleVal, typeName))
+        Next
+
+        ' Removals use the label that was cached in prev — if that handle's
+        ' name was resolved back when it was a "+", the "−" row prints the
+        ' name too, for free.
+        Dim removals As New List(Of String)
+        For Each kv In prev
+            If Not cur.ContainsKey(kv.Key) Then removals.Add(kv.Value)
+        Next
+
+        ' Resolve names off-thread only when there's something to resolve —
+        ' zero requests means zero cost on quiet ticks.
+        Dim names As Dictionary(Of Long, String) = Nothing
+        If additions.Count > 0 Then
+            Dim requests As New List(Of HandleEnumerator.HandleResolveRequest)(additions.Count)
+            For Each a In additions
+                requests.Add(New HandleEnumerator.HandleResolveRequest With {
+                    .Handle = a.HandleVal, .TypeHint = a.TypeName
+                })
+            Next
+            Try
+                Await Task.Run(
+                    Sub()
+                        names = HandleEnumerator.TryResolveHandleNamesBatch(pid, requests)
+                    End Sub)
+            Catch
+                ' Resolver failed — fall through and emit type-only labels.
+            End Try
+        End If
+
+        For Each a In additions
+            Dim label As String
+            Dim resolved As String = Nothing
+            If names IsNot Nothing AndAlso names.TryGetValue(a.HandleVal, resolved) AndAlso
+               Not String.IsNullOrEmpty(resolved) Then
+                label = $"{a.TypeName}   {resolved}   [handle {a.HandleHex}]"
+            Else
+                label = $"{a.TypeName}   [handle {a.HandleHex}]"
+            End If
+            log.Add(("Handle", "+", label))
+            ' Cache the enriched label so a future "−" for this handle
+            ' shows the name too without another resolver call.
+            cur(a.Key) = label
+        Next
+        For Each rem_ In removals
+            log.Add(("Handle", "−", rem_))
+        Next
+    End Function
 
     Private Sub AppendRow(ts As String, cat As String, chg As String, detail As String)
         ' Sticky auto-scroll: only follow the tail when the user is
