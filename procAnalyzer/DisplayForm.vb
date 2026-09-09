@@ -120,6 +120,13 @@ Public Class DisplayForm
     ' object on every callback would churn GDI handles.
     Private _integrityBoldFont As Drawing.Font = Nothing
 
+    ' Guards SystemPipesMenu_Peek against re-entrant clicks. Only matters
+    ' now that the peek itself is offloaded to Task.Run — the confirmation
+    ' MessageBox alone no longer blocks the message pump while the peek
+    ' runs, so a fast right-click → Yes on a second row could otherwise
+    ' start a concurrent peek.
+    Private _pipePeekInProgress As Boolean = False
+
     Private dgvContextMenu As New ContextMenuStrip()
 
     ' Returns the cached PeFileInfo for path, parsing it only when the path differs
@@ -524,8 +531,15 @@ Public Class DisplayForm
                 If pipeInfo IsNot Nothing Then
                     menu.Items.Add("View Pipe Security (DACL)", Nothing, AddressOf SystemPipesMenu_ViewSecurity)
                     ' Peek is the only intrusive probe (opens a client
-                    ' handle) — label it so the operator knows before clicking.
-                    menu.Items.Add("Peek Pipe Contents (connects to pipe)…", Nothing, AddressOf SystemPipesMenu_Peek)
+                    ' handle) — expose it as a submenu so the operator
+                    ' picks a preview size explicitly. Each size item
+                    ' carries its byte count in Tag; the handler reads it
+                    ' back rather than parsing the label.
+                    Dim peekItem As New ToolStripMenuItem("Peek Pipe Contents (connects to pipe)")
+                    peekItem.DropDownItems.Add(New ToolStripMenuItem("Preview 512 B…", Nothing, AddressOf SystemPipesMenu_Peek) With {.Tag = 512})
+                    peekItem.DropDownItems.Add(New ToolStripMenuItem("Preview 4 KB…", Nothing, AddressOf SystemPipesMenu_Peek) With {.Tag = 4096})
+                    peekItem.DropDownItems.Add(New ToolStripMenuItem("Preview 32 KB…", Nothing, AddressOf SystemPipesMenu_Peek) With {.Tag = 32768})
+                    menu.Items.Add(peekItem)
                     If pipeInfo.OwnerPid > 0 Then
                         menu.Items.Add($"Open Owner Process Handles (PID {pipeInfo.OwnerPid})", Nothing, AddressOf SystemPipesMenu_OpenOwnerHandles)
                     End If
@@ -4903,36 +4917,103 @@ Public Class DisplayForm
         End Try
     End Sub
 
-    Private Sub SystemPipesMenu_Peek(sender As Object, e As EventArgs)
+    Private Async Sub SystemPipesMenu_Peek(sender As Object, e As EventArgs)
         Dim info = CurrentPipeInfo()
         If info Is Nothing Then Return
 
-        ' Peek is intrusive: unlike enumeration it opens a real client handle,
-        ' consuming a pipe instance and letting the server observe a connect.
-        ' Confirm before doing it.
-        Dim resp = MessageBox.Show(
+        If _pipePeekInProgress Then
+            MessageBox.Show(Me,
+                "A peek is already in progress — wait for it to finish before starting another.",
+                "Peek Named Pipe", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        ' Preview size comes from the clicked size-item's Tag (512 / 4 KB /
+        ' 32 KB). Fall back to 4 KB if the handler was somehow invoked
+        ' without one — matches the middle-of-the-road default.
+        Dim maxPreview As Integer = 4096
+        Dim mi = TryCast(sender, ToolStripMenuItem)
+        If mi IsNot Nothing AndAlso TypeOf mi.Tag Is Integer Then
+            maxPreview = CInt(mi.Tag)
+        End If
+
+        ' Short-circuit when the enumeration already told us every instance
+        ' is claimed — CreateFileW would fail with ERROR_PIPE_BUSY, and even
+        ' if it didn't we'd be stealing an accept from the intended client.
+        ' Only trust the numbers when both were queried (they're -1 when
+        ' unknown, e.g. NPFS directory walk failed for this row).
+        If info.MaxInstances > 0 AndAlso info.CurrentInstances > 0 AndAlso
+           info.CurrentInstances >= info.MaxInstances Then
+            MessageBox.Show(Me,
+                $"All {info.MaxInstances} instance(s) of \\.\pipe\{info.Name} are in use." & vbCrLf & vbCrLf &
+                "Opening a peek handle would fail (ERROR_PIPE_BUSY) or displace the " &
+                "intended client. Peek aborted.",
+                "Peek Named Pipe", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        ' Extra-strong warning for single-instance pipes: our peek WILL be
+        ' the next accept, so the intended client can fail to attach. Common
+        ' with dotnet-diagnostic, custom RPC endpoints, some crashpad handlers.
+        Dim extraLine As String = ""
+        If info.MaxInstances = 1 Then
+            extraLine = vbCrLf & vbCrLf &
+                "This pipe accepts a single client at a time. Your peek will consume " &
+                "the next available slot and the intended client may fail to connect."
+        End If
+
+        Dim resp = MessageBox.Show(Me,
             $"Peeking opens a client connection to \\.\pipe\{info.Name}." & vbCrLf & vbCrLf &
             "This consumes a pipe instance and the server may observe the " &
-            "connection. Buffered data is previewed only, not removed. Continue?",
+            "connection. Buffered data is previewed only, not removed. Continue?" & extraLine,
             "Peek Named Pipe", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
         If resp <> DialogResult.Yes Then Return
 
+        _pipePeekInProgress = True
+        Dim previousTitle = Me.Text
+        Me.Text = $"{previousTitle}  [peeking \\.\pipe\{info.Name}…]"
         Me.Cursor = Cursors.WaitCursor
         Try
-            Dim res = PipeAlpcEnumerator.PeekPipe(info.Name, 512)
+            ' Capture into locals so the background lambda doesn't touch
+            ' shared UI state, and offload the whole open/peek/close so
+            ' filter drivers or a slow NPFS lookup can't freeze the pump.
+            Dim pipeName = info.Name
+            Dim size = maxPreview
+            Dim res = Await Task.Run(Function() PipeAlpcEnumerator.PeekPipe(pipeName, size))
+
             Dim sb As New Text.StringBuilder()
             sb.AppendLine($"Pipe : \\.\pipe\{info.Name}")
+            Dim isMessagePipe As Boolean = (info.RawInfoFlags <> -1) AndAlso
+                                            ((info.RawInfoFlags And 4) <> 0)
+            sb.AppendLine($"Type : {If(isMessagePipe, "Message", "Byte-stream")}")
             sb.AppendLine()
 
             If Not res.Success Then
                 sb.AppendLine($"Peek failed: {res.Error}")
             Else
                 sb.AppendLine($"Bytes available in pipe : {res.TotalBytesAvailable}")
+                If isMessagePipe Then
+                    sb.AppendLine($"Left in current message : {res.BytesLeftThisMessage}")
+                End If
                 Dim shownLen = If(res.Preview Is Nothing, 0, res.Preview.Length)
                 sb.AppendLine($"Previewed               : {shownLen} bytes")
                 sb.AppendLine()
                 If shownLen > 0 Then
+                    Dim decoded = TryDecodeAsText(res.Preview)
+                    If decoded IsNot Nothing Then
+                        sb.AppendLine("Decoded text:")
+                        sb.AppendLine(decoded)
+                        sb.AppendLine()
+                    End If
                     sb.Append(FormatHexDump(res.Preview))
+                ElseIf res.TotalBytesAvailable > 0 Then
+                    ' Message-mode pipes can honestly report avail > 0 but hand back
+                    ' zero bytes when the peek buffer straddles a message boundary
+                    ' the kernel won't split. Say so explicitly rather than lying
+                    ' with "(pipe empty)".
+                    sb.AppendLine("(pipe has " & res.TotalBytesAvailable &
+                                  " byte(s) buffered but the peek returned nothing — " &
+                                  "message-mode boundary or transient state)")
                 Else
                     sb.AppendLine("(pipe empty — no buffered data to preview)")
                 End If
@@ -4941,8 +5022,40 @@ Public Class DisplayForm
             ShowValuePreviewPopup($"Peek — {info.Name}", sb.ToString())
         Finally
             Me.Cursor = Cursors.Default
+            Me.Text = previousTitle
+            _pipePeekInProgress = False
         End Try
     End Sub
+
+    ' Cheap heuristic used by SystemPipesMenu_Peek to add a decoded-text
+    ' section above the hex dump when the preview obviously isn't binary.
+    ' UTF-16 BOM decides first; otherwise if ≥ 90% of bytes are printable
+    ' ASCII / common whitespace, treat as UTF-8 (which handles plain ASCII
+    ' too). Anything else returns Nothing and the caller falls back to the
+    ' hex dump alone.
+    Private Function TryDecodeAsText(bytes As Byte()) As String
+        If bytes Is Nothing OrElse bytes.Length = 0 Then Return Nothing
+        Try
+            If bytes.Length >= 2 AndAlso bytes(0) = &HFF AndAlso bytes(1) = &HFE Then
+                Return System.Text.Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2)
+            End If
+            If bytes.Length >= 2 AndAlso bytes(0) = &HFE AndAlso bytes(1) = &HFF Then
+                Return System.Text.Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2)
+            End If
+            Dim printable As Integer = 0
+            For Each b In bytes
+                If b = 9 OrElse b = 10 OrElse b = 13 OrElse (b >= 32 AndAlso b <= 126) Then
+                    printable += 1
+                End If
+            Next
+            If printable * 10 >= bytes.Length * 9 Then
+                Return System.Text.Encoding.UTF8.GetString(bytes)
+            End If
+        Catch
+            ' Decoding failure — fall through, caller shows hex only.
+        End Try
+        Return Nothing
+    End Function
 
     ' Canonical 16-bytes-per-line hex + ASCII dump, built on the shared
     ' AppUtils byte formatters.

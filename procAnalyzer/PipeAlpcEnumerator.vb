@@ -602,19 +602,31 @@ Public Module PipeAlpcEnumerator
         Public Property Success As Boolean
         Public Property [Error] As String = ""
         Public Property TotalBytesAvailable As Integer
+        ' Only meaningful for message-mode pipes: bytes remaining in the
+        ' current message beyond what PeekNamedPipe was willing to copy
+        ' into our preview buffer.
+        Public Property BytesLeftThisMessage As Integer
         Public Property Preview As Byte() = Nothing
     End Class
 
     Public Function PeekPipe(name As String, maxPreview As Integer) As PipePeekResult
         Dim r As New PipePeekResult
         If maxPreview <= 0 Then maxPreview = 512
+        ' NPFS pipe names never contain path separators. Reject them here
+        ' rather than concatenating into "\\.\pipe\<name>" — a hypothetical
+        ' enumeration bug that returned a name with backslashes would
+        ' otherwise compose into an unrelated CreateFileW path.
+        If String.IsNullOrEmpty(name) OrElse name.IndexOfAny(New Char() {"\"c, "/"c}) >= 0 Then
+            r.Error = "invalid pipe name"
+            Return r
+        End If
         Dim full As String = "\\.\pipe\" & name
 
         Dim h As IntPtr = CreateFileW(full, GENERIC_READ,
                                       FILE_SHARE_READ Or FILE_SHARE_WRITE, IntPtr.Zero,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero)
         If h = INVALID_HANDLE_VALUE Then
-            r.Error = $"open failed (err {Marshal.GetLastWin32Error()})"
+            r.Error = $"open failed ({DescribePipeWin32Error(Marshal.GetLastWin32Error())})"
             Return r
         End If
 
@@ -624,14 +636,15 @@ Public Module PipeAlpcEnumerator
             Dim bytesRead As UInteger, avail As UInteger, leftThisMsg As UInteger
             If Not PeekNamedPipe(h, gc.AddrOfPinnedObject(), CUInt(maxPreview),
                                  bytesRead, avail, leftThisMsg) Then
-                r.Error = $"PeekNamedPipe failed (err {Marshal.GetLastWin32Error()})"
+                r.Error = $"PeekNamedPipe failed ({DescribePipeWin32Error(Marshal.GetLastWin32Error())})"
                 Return r
             End If
-            r.TotalBytesAvailable = CInt(avail)
+            r.TotalBytesAvailable = CInt(Math.Min(avail, CUInt(Integer.MaxValue)))
+            r.BytesLeftThisMessage = CInt(Math.Min(leftThisMsg, CUInt(Integer.MaxValue)))
             Dim n As Integer = CInt(Math.Min(bytesRead, CUInt(maxPreview)))
-            Dim outBytes(Math.Max(n - 1, -1)) As Byte
-            If n > 0 Then Array.Copy(buf, outBytes, n)
-            r.Preview = If(n > 0, outBytes, Array.Empty(Of Byte)())
+            Dim outBytes(n - 1) As Byte   ' n = 0 → zero-length array (VB allows UBound = -1)
+            Array.Copy(buf, outBytes, n)  ' zero-count copy is a legal no-op
+            r.Preview = outBytes
             r.Success = True
             Return r
         Catch ex As Exception
@@ -641,6 +654,19 @@ Public Module PipeAlpcEnumerator
             gc.Free()
             CloseHandle(h)
         End Try
+    End Function
+
+    ' Pipe-specific spelling of the common Win32 errors seen when opening or
+    ' peeking a pipe. Anything else falls through to the raw code — no need
+    ' to duplicate DescribeWin32Error's full table for uses that never see
+    ' those codes here.
+    Private Function DescribePipeWin32Error(err As Integer) As String
+        Select Case err
+            Case 2 : Return "ERROR_FILE_NOT_FOUND — pipe server closed since enumeration"
+            Case 5 : Return "ERROR_ACCESS_DENIED — DACL denies read to your token; try elevated"
+            Case 231 : Return "ERROR_PIPE_BUSY — all pipe instances in use; peek would starve the intended client"
+            Case Else : Return $"err {err}"
+        End Select
     End Function
 
 End Module
