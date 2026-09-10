@@ -1389,9 +1389,13 @@ Public Class DisplayForm
 
         Me.Cursor = Cursors.WaitCursor
         Try
-            'EnumerateHandles can take seconds (parallel name-query threads) — run off UI thread.
+            ' EnumerateHandlesForProcess(includeNames:=True) walks
+            ' NtQueryInformationProcess(ProcessHandleInformation) rather than
+            ' the system-wide handle table, and drives the name-query pass
+            ' through the shared worker pool with a wall-clock cap.  Can still
+            ' take seconds on wide targets — off the UI thread.
             Dim handleList As List(Of HandleInfo) = Await Task.Run(Function()
-                                                                       Return HandleEnumerator.EnumerateHandles(pid, _log)
+                                                                       Return HandleEnumerator.EnumerateHandlesForProcess(pid, includeNames:=True, debugAction:=_log)
                                                                    End Function)
 
             If handleList.Count = 0 Then
