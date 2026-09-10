@@ -117,12 +117,12 @@ Public Class DeltaTrackerForm
 
     Private Sub InitializeUi()
         Me.Text = $"Delta Tracker — PID {_pid} ({_procName})"
-        Me.Size = New Size(1200, 620)
+        Me.Size = New Size(1020, 620)
         ' Wide enough to keep every top-strip control visible: Interval combo +
         ' three category toggles + Resolve Names + Start/Clear/Export.  Below
         ' this and controls start clipping at the right edge (Export disappears
         ' first, then Clear).
-        Me.MinimumSize = New Size(1080, 360)
+        Me.MinimumSize = New Size(820, 360)
 
         Dim tbl As New TableLayoutPanel() With {
             .Dock = DockStyle.Fill,
