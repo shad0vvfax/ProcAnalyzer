@@ -2587,6 +2587,7 @@ Public Module HandleEnumerator
     Private Const ProcHandleHeaderSize As Integer = 16
 
     Public Function EnumerateHandlesForProcess(pid As Integer,
+                                                Optional includeNames As Boolean = False,
                                                 Optional debugAction As Action(Of String) = Nothing) As List(Of HandleInfo)
         Dim result As New List(Of HandleInfo)
         If pid <= 0 Then Return result
@@ -2598,9 +2599,13 @@ Public Module HandleEnumerator
         ' PROCESS_QUERY_INFORMATION as well as _LIMITED_ — a handful of Windows
         ' versions require the fuller right for ProcessHandleInformation.
         ' OpenProcess ignores extra bits the target doesn't grant so this
-        ' doesn't cost us anything on the common path.
-        Dim hProcess As IntPtr = OpenProcess(
-            PROCESS_QUERY_INFORMATION Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        ' doesn't cost us anything on the common path.  PROCESS_DUP_HANDLE
+        ' is added when the caller asked for names — the one-shot handle is
+        ' reused across the enumeration AND the DuplicateHandle-per-entry
+        ' name query, saving a second OpenProcess/CloseHandle cycle.
+        Dim access As UInteger = PROCESS_QUERY_INFORMATION Or PROCESS_QUERY_LIMITED_INFORMATION
+        If includeNames Then access = access Or PROCESS_DUP_HANDLE
+        Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(pid))
         If hProcess = IntPtr.Zero Then
             Dim gle = Marshal.GetLastWin32Error()
             AppUtils.Log("Handles",
@@ -2667,6 +2672,10 @@ Public Module HandleEnumerator
                     $"EnumerateHandlesForProcess: NtQueryInformationProcess succeeded but NumberOfHandles=0 for PID {pid}. bufSize={bufSize}, retLen={retLen}.")
             End If
 
+            ' Parsed Long values kept in a parallel list so the optional
+            ' name-query pass below doesn't have to re-parse the hex we
+            ' just formatted for HandleInfo.HandleValue.
+            Dim handleVals As New List(Of Long)(CInt(Math.Min(numHandles, 65536L)))
             Dim entryBase As IntPtr = New IntPtr(buffer.ToInt64() + ProcHandleHeaderSize)
             For i As Long = 0L To numHandles - 1L
                 Dim entry As IntPtr = New IntPtr(entryBase.ToInt64() + i * ProcHandleEntrySize)
@@ -2686,10 +2695,34 @@ Public Module HandleEnumerator
                     .AccessMask = grantedAccess,
                     .AccessMaskHex = $"0x{grantedAccess:X}"
                 })
+                handleVals.Add(handleVal)
             Next
 
+            ' Optional name-query pass — reuses the process handle we
+            ' already have open.  Cost scales with N (DuplicateHandle +
+            ' NtQueryObject per entry), gated behind a per-handle timeout
+            ' to bound the pain when a target holds hung objects.
+            If includeNames AndAlso result.Count > 0 Then
+                Dim reqList As New List(Of HandleResolveRequest)(result.Count)
+                For i As Integer = 0 To result.Count - 1
+                    reqList.Add(New HandleResolveRequest With {
+                        .Handle = handleVals(i),
+                        .TypeHint = result(i).ObjectType
+                    })
+                Next
+                Dim names = ResolveHandleNamesUsingProcess(hProcess, reqList, PerHandleTimeoutMs, debugAction)
+                If names IsNot Nothing AndAlso names.Count > 0 Then
+                    For i As Integer = 0 To result.Count - 1
+                        Dim n As String = Nothing
+                        If names.TryGetValue(handleVals(i), n) AndAlso Not String.IsNullOrEmpty(n) Then
+                            result(i).Name = n
+                        End If
+                    Next
+                End If
+            End If
+
             AppUtils.DebugLog("Handles",
-                $"EnumerateHandlesForProcess: PID {pid} → {result.Count} handles (fast path, no names).",
+                $"EnumerateHandlesForProcess: PID {pid} → {result.Count} handles (fast path, includeNames={includeNames}).",
                 debugAction)
         Catch ex As Exception
             AppUtils.DebugLog("Handles",
@@ -2739,63 +2772,80 @@ Public Module HandleEnumerator
         End If
 
         Try
-            Dim stuck As Integer = 0
-            For Each req In reqList
-                If stuck >= MaxStuckHandleQueries Then
-                    AppUtils.DebugLog("Handles",
-                        $"TryResolveHandleNamesBatch: aborting after {stuck} hung queries for PID {pid}",
-                        debugAction)
-                    Exit For
-                End If
-
-                Dim dupHandle As IntPtr = IntPtr.Zero
-                Dim dupOk As Boolean = DuplicateHandle(
-                    hProcess, New IntPtr(req.Handle),
-                    GetCurrentProcess(),
-                    dupHandle, 0UI, False, DUPLICATE_SAME_ACCESS)
-                If Not dupOk OrElse dupHandle = IntPtr.Zero Then
-                    dupHandle = IntPtr.Zero
-                    dupOk = DuplicateHandle(
-                        hProcess, New IntPtr(req.Handle),
-                        GetCurrentProcess(),
-                        dupHandle, &H80000000UI,   ' GENERIC_READ
-                        False, 0UI)
-                End If
-                If Not dupOk OrElse dupHandle = IntPtr.Zero Then Continue For
-
-                Dim capturedHandle As IntPtr = dupHandle
-                Dim capturedType As String = req.TypeHint
-                Dim nameResult As String = Nothing
-
-                Dim queryThread As New Thread(
-                    Sub()
-                        Try
-                            If String.Equals(capturedType, "File", StringComparison.OrdinalIgnoreCase) Then
-                                nameResult = GetFilePathNonOwning(capturedHandle)
-                            Else
-                                nameResult = NtQueryObjectStringNonOwning(capturedHandle, CUInt(ObjectNameInformation))
-                            End If
-                        Catch
-                        End Try
-                    End Sub)
-                queryThread.IsBackground = True
-                queryThread.Start()
-                Dim finishedInTime As Boolean = queryThread.Join(perHandleTimeoutMs)
-                CloseHandleOwned(dupHandle)
-
-                If Not finishedInTime Then
-                    stuck += 1
-                    Continue For
-                End If
-
-                If Not String.IsNullOrEmpty(nameResult) Then
-                    result(req.Handle) = nameResult
-                End If
-            Next
+            Return ResolveHandleNamesUsingProcess(hProcess, reqList, perHandleTimeoutMs, debugAction)
         Finally
             CloseHandle(hProcess)
         End Try
+    End Function
 
+    ' Inner name-query loop shared with EnumerateHandlesForProcess(includeNames:=True).
+    ' Caller owns hProcess (must have been opened with PROCESS_DUP_HANDLE at least;
+    ' _QUERY_LIMITED_INFORMATION is fine for the rest).  Serial iteration — the
+    ' batches this is used for are small (DeltaTracker's "+" set) or moderate
+    ' (one full process's handle list), and Windows has no per-handle sync
+    ' primitive we can pool cleanly around.
+    Private Function ResolveHandleNamesUsingProcess(hProcess As IntPtr,
+                                                     reqList As IList(Of HandleResolveRequest),
+                                                     perHandleTimeoutMs As Integer,
+                                                     debugAction As Action(Of String)) As Dictionary(Of Long, String)
+        Dim result As New Dictionary(Of Long, String)
+        Dim stuck As Integer = 0
+        For Each req In reqList
+            If stuck >= MaxStuckHandleQueries Then
+                AppUtils.DebugLog("Handles",
+                    $"ResolveHandleNamesUsingProcess: aborting after {stuck} hung queries",
+                    debugAction)
+                Exit For
+            End If
+
+            Dim dupHandle As IntPtr = IntPtr.Zero
+            Dim dupOk As Boolean = DuplicateHandle(
+                hProcess, New IntPtr(req.Handle),
+                GetCurrentProcess(),
+                dupHandle, 0UI, False, DUPLICATE_SAME_ACCESS)
+            If Not dupOk OrElse dupHandle = IntPtr.Zero Then
+                dupHandle = IntPtr.Zero
+                dupOk = DuplicateHandle(
+                    hProcess, New IntPtr(req.Handle),
+                    GetCurrentProcess(),
+                    dupHandle, &H80000000UI,   ' GENERIC_READ
+                    False, 0UI)
+            End If
+            If Not dupOk OrElse dupHandle = IntPtr.Zero Then Continue For
+
+            Dim capturedHandle As IntPtr = dupHandle
+            Dim capturedType As String = req.TypeHint
+            Dim nameResult As String = Nothing
+
+            ' NtQueryObject(ObjectNameInformation) can genuinely block forever on
+            ' half-open synchronous pipes and wedged network mounts — throwaway
+            ' Thread + Join(timeout) is the only way to abandon that call without
+            ' losing a shared worker.
+            Dim queryThread As New Thread(
+                Sub()
+                    Try
+                        If String.Equals(capturedType, "File", StringComparison.OrdinalIgnoreCase) Then
+                            nameResult = GetFilePathNonOwning(capturedHandle)
+                        Else
+                            nameResult = NtQueryObjectStringNonOwning(capturedHandle, CUInt(ObjectNameInformation))
+                        End If
+                    Catch
+                    End Try
+                End Sub)
+            queryThread.IsBackground = True
+            queryThread.Start()
+            Dim finishedInTime As Boolean = queryThread.Join(perHandleTimeoutMs)
+            CloseHandleOwned(dupHandle)
+
+            If Not finishedInTime Then
+                stuck += 1
+                Continue For
+            End If
+
+            If Not String.IsNullOrEmpty(nameResult) Then
+                result(req.Handle) = nameResult
+            End If
+        Next
         Return result
     End Function
 

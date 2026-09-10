@@ -39,6 +39,7 @@ Public Class DeltaTrackerForm
     Private _btnExport As Button
     Private _cbInterval As ComboBox
     Private _chkHandles As CheckBox
+    Private _chkHandleNames As CheckBox
     Private _chkThreads As CheckBox
     Private _chkModules As CheckBox
     Private _lblStatus As Label
@@ -116,8 +117,12 @@ Public Class DeltaTrackerForm
 
     Private Sub InitializeUi()
         Me.Text = $"Delta Tracker — PID {_pid} ({_procName})"
-        Me.Size = New Size(1000, 620)
-        Me.MinimumSize = New Size(720, 360)
+        Me.Size = New Size(1200, 620)
+        ' Wide enough to keep every top-strip control visible: Interval combo +
+        ' three category toggles + Resolve Names + Start/Clear/Export.  Below
+        ' this and controls start clipping at the right edge (Export disappears
+        ' first, then Clear).
+        Me.MinimumSize = New Size(1080, 360)
 
         Dim tbl As New TableLayoutPanel() With {
             .Dock = DockStyle.Fill,
@@ -149,6 +154,20 @@ Public Class DeltaTrackerForm
         _cbInterval.SelectedIndex = 2
 
         _chkHandles = New CheckBox() With {.Text = "Handles (noisy)", .AutoSize = True, .Margin = New Padding(0, 4, 8, 0)}
+        ' Names are ON by default so + rows say "File \Device\HarddiskVolume4\…"
+        ' instead of "File [handle 0x1B4]".  Cost scales with the target's
+        ' handle count on every tick — flip off for fastest ticks on busy
+        ' targets, at the cost of losing per-handle detail.  Gated on the
+        ' Handles checkbox: pointless (and confusing) to leave enabled when
+        ' the axis it applies to is off — CheckedChanged below keeps it in
+        ' sync.
+        _chkHandleNames = New CheckBox() With {
+            .Text = "  Resolve Names", .AutoSize = True,
+            .Checked = True, .Enabled = False,
+            .Margin = New Padding(0, 4, 8, 0)
+        }
+        AddHandler _chkHandles.CheckedChanged,
+            Sub(s, e) _chkHandleNames.Enabled = _chkHandles.Checked
         _chkThreads = New CheckBox() With {.Text = "Threads", .AutoSize = True, .Checked = True, .Margin = New Padding(0, 4, 8, 0)}
         _chkModules = New CheckBox() With {.Text = "Modules", .AutoSize = True, .Checked = True, .Margin = New Padding(0, 4, 12, 0)}
 
@@ -161,6 +180,7 @@ Public Class DeltaTrackerForm
 
         top.Controls.Add(_cbInterval)
         top.Controls.Add(_chkHandles)
+        top.Controls.Add(_chkHandleNames)
         top.Controls.Add(_chkThreads)
         top.Controls.Add(_chkModules)
         top.Controls.Add(_btnStartStop)
@@ -172,6 +192,9 @@ Public Class DeltaTrackerForm
         _tip.SetToolTip(_btnClear,
             "Clears the log view. Diffs continue from the last snapshot — " &
             "restart the tracker to re-baseline.")
+        _tip.SetToolTip(_chkHandleNames,
+            "Resolve handle names (File paths, Registry keys, pipe names, etc.) " &
+            "on every tick. Off = fastest ticks (type + handle value only).")
 
         ' Grid
         _gridFont = New Font("Consolas", 9.0!)
@@ -310,6 +333,7 @@ Public Class DeltaTrackerForm
             ' A checkbox toggled mid-await shouldn't force us to try
             ' to emit results for something we didn't enumerate.
             Dim wantHandles = _chkHandles.Checked
+            Dim wantHandleNames = _chkHandleNames.Checked
             Dim wantThreads = _chkThreads.Checked
             Dim wantModules = _chkModules.Checked
 
@@ -326,25 +350,31 @@ Public Class DeltaTrackerForm
                     If wantHandles Then
                         Try
                             Dim snap As New Dictionary(Of String, String)
-                            ' Fast path: EnumerateHandlesForProcess walks the
-                            ' target's own handle table via ProcessHandleInformation
-                            ' (no system-wide scan, no name-query pass) — a
-                            ' Chrome-scale target drops from tens of ms per tick
-                            ' to under 1 ms. Names are then resolved lazily
-                            ' below, only for the "+" set of a diff.
-                            Dim hs = HandleEnumerator.EnumerateHandlesForProcess(pid)
+                            ' Fast path: EnumerateHandlesForProcess uses
+                            ' NtQueryInformationProcess(ProcessHandleInformation)
+                            ' — no system-wide scan.  includeNames is driven by
+                            ' the checkbox: off = sub-millisecond ticks with
+                            ' type-only labels; on = full DuplicateHandle +
+                            ' NtQueryObject pass this tick, so + rows show
+                            ' file paths / registry keys / pipe names.
+                            Dim hs = HandleEnumerator.EnumerateHandlesForProcess(pid, wantHandleNames)
                             If hs IsNot Nothing Then
                                 For Each h In hs
                                     Dim hv = h.HandleValue
                                     If String.IsNullOrEmpty(hv) Then Continue For
-                                    ' Key is {handleHex}:{objectType}. Name is
-                                    ' filled in later for the +'s only.
-                                    ' Same-type recycling on the same handle
-                                    ' value (File 0x100 → another File 0x100)
-                                    ' goes undetected — the accepted cost of
-                                    ' the fast path.
-                                    Dim key As String = $"{hv}:{h.ObjectType}"
-                                    snap(key) = $"{h.ObjectType}   [handle {hv}]"
+                                    ' Composite key ({hv}:{type}:{name}) defeats
+                                    ' handle-value recycling — when a handle is
+                                    ' closed and its slot is rebound to a
+                                    ' different object, the key differs and the
+                                    ' diff emits a proper − / + pair.  With
+                                    ' names off, the :name segment is empty so
+                                    ' File→File recycling on the same slot
+                                    ' goes undetected — accepted cost.
+                                    Dim nm = If(h.Name, "")
+                                    Dim key As String = $"{hv}:{h.ObjectType}:{nm}"
+                                    snap(key) = If(String.IsNullOrEmpty(nm),
+                                                    $"{h.ObjectType}   [handle {hv}]",
+                                                    $"{h.ObjectType}   {nm}   [handle {hv}]")
                                 Next
                             End If
                             handleSnap = snap
@@ -397,7 +427,7 @@ Public Class DeltaTrackerForm
                     If baseline OrElse _prevHandles Is Nothing Then
                         _prevHandles = handleSnap
                     Else
-                        Await DiffAndEnrichHandlesAsync(pid, _prevHandles, handleSnap, log)
+                        DiffMap(_prevHandles, handleSnap, "Handle", log)
                         _prevHandles = handleSnap
                     End If
                 End If
@@ -515,84 +545,6 @@ Public Class DeltaTrackerForm
         Next
     End Sub
 
-    ' Handle-axis specialisation of DiffMap that lazily resolves names for
-    ' the "+" set only.  Keeps quiet ticks (no additions) at zero name-query
-    ' cost while giving ticks that added handles a proper "File …path…
-    ' [handle 0x1B4]" label instead of the type-only fallback. The resolved
-    ' label is also written back into `cur` so a later tick's "−" for the
-    ' same handle can print its name from cache with no extra work.
-    Private Async Function DiffAndEnrichHandlesAsync(
-            pid As Integer,
-            prev As Dictionary(Of String, String),
-            cur As Dictionary(Of String, String),
-            log As List(Of (Cat As String, Chg As String, Detail As String))) As Task
-        If prev Is Nothing OrElse cur Is Nothing Then Return
-
-        ' Collect additions with parsed handle + type from the key. Key
-        ' shape is `{handleHex}:{objectType}`. IndexOf(":") over Split so
-        ' a future type name containing a colon still parses correctly.
-        Dim additions As New List(Of (Key As String, HandleHex As String, HandleVal As Long, TypeName As String))
-        For Each kv In cur
-            If prev.ContainsKey(kv.Key) Then Continue For
-            Dim colonIdx = kv.Key.IndexOf(":"c)
-            If colonIdx <= 0 OrElse colonIdx >= kv.Key.Length - 1 Then Continue For
-            Dim handleHex = kv.Key.Substring(0, colonIdx)
-            Dim typeName = kv.Key.Substring(colonIdx + 1)
-            Dim handleVal As Long
-            If Not Long.TryParse(
-                If(handleHex.StartsWith("0x", StringComparison.OrdinalIgnoreCase), handleHex.Substring(2), handleHex),
-                Globalization.NumberStyles.HexNumber,
-                Globalization.CultureInfo.InvariantCulture,
-                handleVal) Then Continue For
-            additions.Add((kv.Key, handleHex, handleVal, typeName))
-        Next
-
-        ' Removals use the label that was cached in prev — if that handle's
-        ' name was resolved back when it was a "+", the "−" row prints the
-        ' name too, for free.
-        Dim removals As New List(Of String)
-        For Each kv In prev
-            If Not cur.ContainsKey(kv.Key) Then removals.Add(kv.Value)
-        Next
-
-        ' Resolve names off-thread only when there's something to resolve —
-        ' zero requests means zero cost on quiet ticks.
-        Dim names As Dictionary(Of Long, String) = Nothing
-        If additions.Count > 0 Then
-            Dim requests As New List(Of HandleEnumerator.HandleResolveRequest)(additions.Count)
-            For Each a In additions
-                requests.Add(New HandleEnumerator.HandleResolveRequest With {
-                    .Handle = a.HandleVal, .TypeHint = a.TypeName
-                })
-            Next
-            Try
-                Await Task.Run(
-                    Sub()
-                        names = HandleEnumerator.TryResolveHandleNamesBatch(pid, requests)
-                    End Sub)
-            Catch
-                ' Resolver failed — fall through and emit type-only labels.
-            End Try
-        End If
-
-        For Each a In additions
-            Dim label As String
-            Dim resolved As String = Nothing
-            If names IsNot Nothing AndAlso names.TryGetValue(a.HandleVal, resolved) AndAlso
-               Not String.IsNullOrEmpty(resolved) Then
-                label = $"{a.TypeName}   {resolved}   [handle {a.HandleHex}]"
-            Else
-                label = $"{a.TypeName}   [handle {a.HandleHex}]"
-            End If
-            log.Add(("Handle", "+", label))
-            ' Cache the enriched label so a future "−" for this handle
-            ' shows the name too without another resolver call.
-            cur(a.Key) = label
-        Next
-        For Each rem_ In removals
-            log.Add(("Handle", "−", rem_))
-        Next
-    End Function
 
     Private Sub AppendRow(ts As String, cat As String, chg As String, detail As String)
         ' Sticky auto-scroll: only follow the tail when the user is
