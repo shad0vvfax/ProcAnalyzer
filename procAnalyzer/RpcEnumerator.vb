@@ -2,7 +2,6 @@ Option Strict On
 Option Infer On
 
 Imports System.Runtime.InteropServices
-Imports System.Text
 
 ' Phase-1 RPC introspection: a thin wrapper around the documented rpcrt4
 ' management APIs — RpcMgmtEpEltInq{Begin|Next|Done}, RpcMgmtInqIfIds,
@@ -62,7 +61,10 @@ Public Module RpcEnumerator
 
     ' EpBinding=NULL → local host (ncalrpc:[epmapper]).  IfId / ObjectUuid
     ' both NULL with InquiryType=ALL_ELTS returns every registered entry.
-    <DllImport("rpcrt4.dll")>
+    ' ExactSpelling:=True on every non-string function so the marshaller
+    ' resolves to the exact export we named rather than probing for an "A"
+    ' suffix first (rpcrt4 ships both variants for many of these).
+    <DllImport("rpcrt4.dll", ExactSpelling:=True)>
     Private Function RpcMgmtEpEltInqBegin(EpBinding As IntPtr,
                                           InquiryType As UInteger,
                                           IfId As IntPtr,
@@ -71,7 +73,7 @@ Public Module RpcEnumerator
                                           ByRef InquiryContext As IntPtr) As Integer
     End Function
 
-    <DllImport("rpcrt4.dll", CharSet:=CharSet.Unicode)>
+    <DllImport("rpcrt4.dll", CharSet:=CharSet.Unicode, ExactSpelling:=True)>
     Private Function RpcMgmtEpEltInqNextW(InquiryContext As IntPtr,
                                           ByRef IfId As RPC_IF_ID,
                                           ByRef Binding As IntPtr,
@@ -79,7 +81,7 @@ Public Module RpcEnumerator
                                           ByRef Annotation As IntPtr) As Integer
     End Function
 
-    <DllImport("rpcrt4.dll")>
+    <DllImport("rpcrt4.dll", ExactSpelling:=True)>
     Private Function RpcMgmtEpEltInqDone(ByRef InquiryContext As IntPtr) As Integer
     End Function
 
@@ -115,11 +117,11 @@ Public Module RpcEnumerator
                                                   ByRef Binding As IntPtr) As Integer
     End Function
 
-    <DllImport("rpcrt4.dll")>
+    <DllImport("rpcrt4.dll", ExactSpelling:=True)>
     Private Function RpcBindingFree(ByRef Binding As IntPtr) As Integer
     End Function
 
-    <DllImport("rpcrt4.dll", EntryPoint:="RpcStringFreeW")>
+    <DllImport("rpcrt4.dll", EntryPoint:="RpcStringFreeW", ExactSpelling:=True)>
     Private Function RpcStringFreeW(ByRef String_ As IntPtr) As Integer
     End Function
 
@@ -128,7 +130,7 @@ Public Module RpcEnumerator
     ' UI when the server has crashed or is unresponsive.  RPC uses call
     ' timeout MIN(0)..MAX(9); 3 is documented as "reasonable" and matches
     ' RpcView.
-    <DllImport("rpcrt4.dll")>
+    <DllImport("rpcrt4.dll", ExactSpelling:=True)>
     Private Function RpcMgmtSetComTimeout(Binding As IntPtr, Timeout As UInteger) As Integer
     End Function
 
@@ -136,25 +138,25 @@ Public Module RpcEnumerator
     ' P/Invoke — per-binding management
     ' ─────────────────────────────────────────────────────────────────────
 
-    <DllImport("rpcrt4.dll")>
+    <DllImport("rpcrt4.dll", ExactSpelling:=True)>
     Private Function RpcMgmtInqIfIds(Binding As IntPtr, ByRef IfIdVector As IntPtr) As Integer
     End Function
 
-    <DllImport("rpcrt4.dll")>
+    <DllImport("rpcrt4.dll", ExactSpelling:=True)>
     Private Function RpcIfIdVectorFree(ByRef IfIdVector As IntPtr) As Integer
     End Function
 
-    <DllImport("rpcrt4.dll", EntryPoint:="RpcMgmtInqServerPrincNameW", CharSet:=CharSet.Unicode)>
+    <DllImport("rpcrt4.dll", EntryPoint:="RpcMgmtInqServerPrincNameW", CharSet:=CharSet.Unicode, ExactSpelling:=True)>
     Private Function RpcMgmtInqServerPrincNameW(Binding As IntPtr,
                                                 AuthnSvc As UInteger,
                                                 ByRef ServerPrincName As IntPtr) As Integer
     End Function
 
-    <DllImport("rpcrt4.dll")>
+    <DllImport("rpcrt4.dll", ExactSpelling:=True)>
     Private Function RpcMgmtInqStats(Binding As IntPtr, ByRef Statistics As IntPtr) As Integer
     End Function
 
-    <DllImport("rpcrt4.dll")>
+    <DllImport("rpcrt4.dll", ExactSpelling:=True)>
     Private Function RpcMgmtStatsVectorFree(ByRef Statistics As IntPtr) As Integer
     End Function
 
@@ -216,38 +218,106 @@ Public Module RpcEnumerator
     End Class
 
     ' ─────────────────────────────────────────────────────────────────────
+    ' Internal helpers used by the public API
+    ' ─────────────────────────────────────────────────────────────────────
+
+    ' Best-effort raise of the RPC call timeout.  Silently drops the return
+    ' value in Release builds but logs a diagnostic when it fails so a wedge
+    ' on a dead endpoint can be told apart from "just slow".
+    Private Sub TrySetComTimeout(binding As IntPtr, timeout As UInteger)
+        If binding = IntPtr.Zero Then Return
+        Dim s = RpcMgmtSetComTimeout(binding, timeout)
+        If s <> RPC_S_OK Then
+            AppUtils.Log("RpcEnumerator", $"RpcMgmtSetComTimeout({timeout}) → {s} [{RpcStatusLabel(s)}]")
+        End If
+    End Sub
+
+    ' Compose an ncacn_ip_tcp binding for a REMOTE endpoint mapper.  The
+    ' local mapper is queried by passing NULL to RpcMgmtEpEltInqBegin — an
+    ' explicit ncalrpc:[epmapper] binding gets rejected with
+    ' EPT_S_CANT_PERFORM_OP (1752) on modern Windows, because the local
+    ' endpoint mapper isn't advertised at that ALPC port name to unbound
+    ' callers.  So local skips the compose step entirely.
+    Private Function ComposeRemoteEpMapperBinding(host As String, ByRef binding As IntPtr, ByRef err As String) As Boolean
+        binding = IntPtr.Zero
+        err = Nothing
+        Dim sbPtr As IntPtr = IntPtr.Zero
+        Dim s = RpcStringBindingComposeW(Nothing, "ncacn_ip_tcp", host.Trim(), Nothing, Nothing, sbPtr)
+        If s <> RPC_S_OK OrElse sbPtr = IntPtr.Zero Then
+            err = FormatRpcStatus("RpcStringBindingComposeW", s)
+            Return False
+        End If
+        Try
+            Dim composed = Marshal.PtrToStringUni(sbPtr)
+            s = RpcBindingFromStringBindingW(composed, binding)
+            If s <> RPC_S_OK Then
+                err = FormatRpcStatus("RpcBindingFromStringBindingW", s)
+                Return False
+            End If
+            TrySetComTimeout(binding, 3UI)
+            Return True
+        Finally
+            FreeRpcStr(sbPtr)
+        End Try
+    End Function
+
+    ' Bind → set timeout → run body → free.  Consolidates the boilerplate
+    ' shared by QueryInterfacesForStringBinding, QueryServerPrincName, and
+    ' QueryStats.  `body` receives the live binding; whatever it returns
+    ' bubbles up.  On bind failure, err is set and the fallback value is
+    ' returned.
+    Private Function WithBinding(Of T)(stringBinding As String,
+                                        body As Func(Of IntPtr, T),
+                                        ByRef err As String,
+                                        Optional fallback As T = Nothing,
+                                        Optional ByRef statusOut As Integer = 0) As T
+        err = Nothing
+        statusOut = RPC_S_OK
+        If String.IsNullOrWhiteSpace(stringBinding) Then
+            err = "empty string binding"
+            Return fallback
+        End If
+        Dim binding As IntPtr = IntPtr.Zero
+        Dim status = RpcBindingFromStringBindingW(stringBinding, binding)
+        If status <> RPC_S_OK Then
+            statusOut = status
+            err = FormatRpcStatus("RpcBindingFromStringBindingW", status)
+            Return fallback
+        End If
+        Try
+            TrySetComTimeout(binding, 3UI)
+            Return body(binding)
+        Finally
+            If binding <> IntPtr.Zero Then RpcBindingFree(binding)
+        End Try
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
     ' Public API
     ' ─────────────────────────────────────────────────────────────────────
 
     ' Enumerate every entry registered with an endpoint mapper.  Host=Nothing
-    ' or empty asks the local mapper (rpcss over ncalrpc); any other value
-    ' composes an ncacn_ip_tcp binding to that host — RPC will use the well-
-    ' known epmapper port 135, so no endpoint needs to be supplied.
-    ' Returns Nothing on hard failure with `err` set.
+    ' or empty asks the local mapper via a NULL binding (RPC's documented way
+    ' to reach local rpcss); any other value composes an ncacn_ip_tcp binding
+    ' to that host — RPC will use the well-known epmapper port 135, so no
+    ' endpoint needs to be supplied.
+    '
+    ' On setup failure (compose/bind/InqBegin) returns Nothing and sets err.
+    ' If enumeration begins successfully but a later RpcMgmtEpEltInqNextW
+    ' call fails, returns the entries collected so far AND sets err — the
+    ' partial list is still useful for the UI, and the caller can surface
+    ' err as a warning banner alongside it.
     Public Function EnumerateEndpointMapper(host As String, ByRef err As String) As List(Of RpcEndpointEntry)
         err = Nothing
         Dim results As New List(Of RpcEndpointEntry)()
         Dim inquiryCtx As IntPtr = IntPtr.Zero
         Dim epBinding As IntPtr = IntPtr.Zero
 
+        ' Remote hosts get an explicit binding so we can set a timeout on it.
+        ' Local uses NULL — Windows resolves it internally.  Local calls
+        ' therefore have no bounded wait; if rpcss is wedged this can hang.
         If Not String.IsNullOrWhiteSpace(host) Then
-            Dim sbPtr As IntPtr = IntPtr.Zero
-            Dim s = RpcStringBindingComposeW(Nothing, "ncacn_ip_tcp", host.Trim(), Nothing, Nothing, sbPtr)
-            If s <> RPC_S_OK OrElse sbPtr = IntPtr.Zero Then
-                err = FormatRpcStatus("RpcStringBindingComposeW", s)
-                Return Nothing
-            End If
-            Try
-                Dim composed = Marshal.PtrToStringUni(sbPtr)
-                s = RpcBindingFromStringBindingW(composed, epBinding)
-                If s <> RPC_S_OK Then
-                    err = FormatRpcStatus("RpcBindingFromStringBindingW", s)
-                    Return Nothing
-                End If
-                RpcMgmtSetComTimeout(epBinding, 3UI)
-            Finally
-                FreeRpcStr(sbPtr)
-            End Try
+            If Not ComposeRemoteEpMapperBinding(host, epBinding, err) Then Return Nothing
         End If
 
         Dim status = RpcMgmtEpEltInqBegin(epBinding,
@@ -281,7 +351,7 @@ Public Module RpcEnumerator
                         .InterfaceVersMajor = ifId.VersMajor,
                         .InterfaceVersMinor = ifId.VersMinor,
                         .ObjectUuid = objUuid,
-                        .Annotation = If(annotationPtr <> IntPtr.Zero, Marshal.PtrToStringUni(annotationPtr), String.Empty)
+                        .Annotation = SafeStr(annotationPtr)
                     }
 
                     ' Convert the binding handle back to a string and parse
@@ -338,90 +408,80 @@ Public Module RpcEnumerator
     ' services disable it and will return RPC_S_ACCESS_DENIED).
     Public Function QueryInterfacesForStringBinding(stringBinding As String,
                                                     ByRef err As String) As List(Of RpcInterfaceId)
-        err = Nothing
-        If String.IsNullOrWhiteSpace(stringBinding) Then
-            err = "empty string binding"
-            Return Nothing
-        End If
+        Dim localErr As String = Nothing
+        Dim result = WithBinding(Of List(Of RpcInterfaceId))(
+            stringBinding,
+            Function(binding)
+                Dim vec As IntPtr = IntPtr.Zero
+                Dim status = RpcMgmtInqIfIds(binding, vec)
+                If status <> RPC_S_OK Then
+                    localErr = FormatRpcStatus("RpcMgmtInqIfIds", status)
+                    Return Nothing
+                End If
+                ' A server with zero registered interfaces returns success
+                ' with a NULL vector — that's a legitimate empty result, not
+                ' an error, so distinguish it from the failure above.
+                If vec = IntPtr.Zero Then Return New List(Of RpcInterfaceId)()
 
-        Dim binding As IntPtr = IntPtr.Zero
-        Dim status = RpcBindingFromStringBindingW(stringBinding, binding)
-        If status <> RPC_S_OK Then
-            err = FormatRpcStatus("RpcBindingFromStringBindingW", status)
-            Return Nothing
-        End If
+                Try
+                    ' RPC_IF_ID_VECTOR: DWORD Count then RPC_IF_ID*[Count].
+                    ' The pointer array is aligned to IntPtr.Size, so on x64
+                    ' there's 4 bytes of padding after Count → first pointer
+                    ' at offset 8; on x86 it lands right at offset 4.
+                    Dim count = Marshal.ReadInt32(vec, 0)
+                    If count <= 0 Then Return New List(Of RpcInterfaceId)()
 
-        Try
-            RpcMgmtSetComTimeout(binding, 3UI)   ' RPC_C_BINDING_DEFAULT_TIMEOUT is 5; 3 is snappier
-
-            Dim vec As IntPtr = IntPtr.Zero
-            status = RpcMgmtInqIfIds(binding, vec)
-            If status <> RPC_S_OK OrElse vec = IntPtr.Zero Then
-                err = FormatRpcStatus("RpcMgmtInqIfIds", status)
-                Return Nothing
-            End If
-
-            Try
-                ' RPC_IF_ID_VECTOR: DWORD Count then RPC_IF_ID*[Count].
-                ' The pointer array is aligned to IntPtr.Size, so on x64
-                ' there's 4 bytes of padding after Count → first pointer at
-                ' offset 8; on x86 it lands right at offset 4.
-                Dim count = Marshal.ReadInt32(vec, 0)
-                If count <= 0 Then Return New List(Of RpcInterfaceId)()
-
-                Dim firstPtrOffset = IntPtr.Size
-                Dim result As New List(Of RpcInterfaceId)(count)
-                For i As Integer = 0 To count - 1
-                    Dim slot = IntPtr.Add(vec, firstPtrOffset + i * IntPtr.Size)
-                    Dim ifIdPtr = Marshal.ReadIntPtr(slot)
-                    If ifIdPtr = IntPtr.Zero Then Continue For
-                    Dim ifId = Marshal.PtrToStructure(Of RPC_IF_ID)(ifIdPtr)
-                    result.Add(New RpcInterfaceId With {
-                        .Uuid = ifId.Uuid,
-                        .VersMajor = ifId.VersMajor,
-                        .VersMinor = ifId.VersMinor
-                    })
-                Next
-                Return result
-            Finally
-                RpcIfIdVectorFree(vec)
-            End Try
-        Finally
-            If binding <> IntPtr.Zero Then RpcBindingFree(binding)
-        End Try
+                    Dim firstPtrOffset = IntPtr.Size
+                    Dim list As New List(Of RpcInterfaceId)(count)
+                    For i As Integer = 0 To count - 1
+                        Dim slot = IntPtr.Add(vec, firstPtrOffset + i * IntPtr.Size)
+                        Dim ifIdPtr = Marshal.ReadIntPtr(slot)
+                        If ifIdPtr = IntPtr.Zero Then Continue For
+                        Dim ifId = Marshal.PtrToStructure(Of RPC_IF_ID)(ifIdPtr)
+                        list.Add(New RpcInterfaceId With {
+                            .Uuid = ifId.Uuid,
+                            .VersMajor = ifId.VersMajor,
+                            .VersMinor = ifId.VersMinor
+                        })
+                    Next
+                    Return list
+                Finally
+                    RpcIfIdVectorFree(vec)
+                End Try
+            End Function,
+            localErr)
+        err = localErr
+        Return result
     End Function
 
     Public Function QueryServerPrincName(stringBinding As String,
                                          authnSvc As UInteger,
                                          ByRef err As String,
                                          ByRef statusOut As Integer) As String
-        err = Nothing
-        statusOut = RPC_S_OK
-        Dim binding As IntPtr = IntPtr.Zero
-        Dim status = RpcBindingFromStringBindingW(stringBinding, binding)
-        If status <> RPC_S_OK Then
-            statusOut = status
-            err = FormatRpcStatus("RpcBindingFromStringBindingW", status)
-            Return Nothing
-        End If
-
-        Try
-            RpcMgmtSetComTimeout(binding, 3UI)
-            Dim pName As IntPtr = IntPtr.Zero
-            status = RpcMgmtInqServerPrincNameW(binding, authnSvc, pName)
-            statusOut = status
-            If status <> RPC_S_OK Then
-                err = FormatRpcStatus("RpcMgmtInqServerPrincNameW", status)
-                Return Nothing
-            End If
-            Try
-                Return If(pName <> IntPtr.Zero, Marshal.PtrToStringUni(pName), String.Empty)
-            Finally
-                FreeRpcStr(pName)
-            End Try
-        Finally
-            If binding <> IntPtr.Zero Then RpcBindingFree(binding)
-        End Try
+        Dim localErr As String = Nothing
+        Dim localStatus As Integer = RPC_S_OK
+        Dim result = WithBinding(Of String)(
+            stringBinding,
+            Function(binding)
+                Dim pName As IntPtr = IntPtr.Zero
+                Dim status = RpcMgmtInqServerPrincNameW(binding, authnSvc, pName)
+                localStatus = status
+                If status <> RPC_S_OK Then
+                    localErr = FormatRpcStatus("RpcMgmtInqServerPrincNameW", status)
+                    Return Nothing
+                End If
+                Try
+                    Return SafeStr(pName)
+                Finally
+                    FreeRpcStr(pName)
+                End Try
+            End Function,
+            localErr,
+            Nothing,
+            localStatus)
+        err = localErr
+        statusOut = localStatus
+        Return result
     End Function
 
     ' Older overload — kept so any caller that doesn't care about the status
@@ -434,45 +494,47 @@ Public Module RpcEnumerator
     End Function
 
     Public Function QueryStats(stringBinding As String, ByRef err As String) As RpcServerStats
-        err = Nothing
-        Dim binding As IntPtr = IntPtr.Zero
-        Dim status = RpcBindingFromStringBindingW(stringBinding, binding)
-        If status <> RPC_S_OK Then
-            err = FormatRpcStatus("RpcBindingFromStringBindingW", status)
-            Return Nothing
-        End If
-
-        Try
-            RpcMgmtSetComTimeout(binding, 3UI)
-            Dim vec As IntPtr = IntPtr.Zero
-            status = RpcMgmtInqStats(binding, vec)
-            If status <> RPC_S_OK OrElse vec = IntPtr.Zero Then
-                err = FormatRpcStatus("RpcMgmtInqStats", status)
-                Return Nothing
-            End If
-            Try
-                ' RPC_STATS_VECTOR: DWORD Count, DWORD Stats[Count].  Both
-                ' fields align to 4 bytes on every architecture rpc runs on,
-                ' so there is no padding between them.  Windows always
-                ' reports exactly four counters here — anything else is a
-                ' runtime bug we shouldn't paper over silently.
-                Dim count = Marshal.ReadInt32(vec, 0)
-                If count < 4 Then
-                    err = $"RpcMgmtInqStats returned only {count} counters"
+        Dim localErr As String = Nothing
+        Dim result = WithBinding(Of RpcServerStats)(
+            stringBinding,
+            Function(binding)
+                Dim vec As IntPtr = IntPtr.Zero
+                Dim status = RpcMgmtInqStats(binding, vec)
+                If status <> RPC_S_OK OrElse vec = IntPtr.Zero Then
+                    localErr = FormatRpcStatus("RpcMgmtInqStats", status)
                     Return Nothing
                 End If
-                Return New RpcServerStats With {
-                    .CallsIn = CUInt(Marshal.ReadInt32(vec, 4)),
-                    .CallsOut = CUInt(Marshal.ReadInt32(vec, 8)),
-                    .PacketsIn = CUInt(Marshal.ReadInt32(vec, 12)),
-                    .PacketsOut = CUInt(Marshal.ReadInt32(vec, 16))
-                }
-            Finally
-                RpcMgmtStatsVectorFree(vec)
-            End Try
-        Finally
-            If binding <> IntPtr.Zero Then RpcBindingFree(binding)
-        End Try
+                Try
+                    ' RPC_STATS_VECTOR: DWORD Count, DWORD Stats[Count].  Both
+                    ' fields align to 4 bytes on every architecture rpc runs
+                    ' on, so there is no padding between them.  Windows has
+                    ' historically returned exactly 4 counters but the vector
+                    ' format allows more — read Count and take the first 4.
+                    Dim count = Marshal.ReadInt32(vec, 0)
+                    If count < 4 Then
+                        localErr = $"RpcMgmtInqStats returned only {count} counters"
+                        Return Nothing
+                    End If
+                    Return New RpcServerStats With {
+                        .CallsIn = ReadDwordAsUInt(vec, 4),
+                        .CallsOut = ReadDwordAsUInt(vec, 8),
+                        .PacketsIn = ReadDwordAsUInt(vec, 12),
+                        .PacketsOut = ReadDwordAsUInt(vec, 16)
+                    }
+                Finally
+                    RpcMgmtStatsVectorFree(vec)
+                End Try
+            End Function,
+            localErr)
+        err = localErr
+        Return result
+    End Function
+
+    ' Reinterpret a 32-bit little-endian value at (base + offset) as UInteger,
+    ' widening through Long+mask so a high-bit-set counter (>= 2^31) doesn't
+    ' trip VB's checked CUInt overflow.
+    Private Function ReadDwordAsUInt(base As IntPtr, offset As Integer) As UInteger
+        Return CUInt(CLng(Marshal.ReadInt32(base, offset)) And &HFFFFFFFFL)
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────
