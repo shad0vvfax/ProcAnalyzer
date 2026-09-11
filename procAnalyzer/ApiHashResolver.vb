@@ -1,5 +1,8 @@
+Imports System.Collections.Concurrent
+Imports System.Collections.ObjectModel
 Imports System.IO
 Imports System.Text
+Imports System.Threading
 Imports System.Threading.Tasks
 
 ' API hash resolver.  Malware routinely stores API names as 32-bit hashes to
@@ -17,14 +20,15 @@ Public Module ApiHashResolver
 
     ' ── Algorithms ────────────────────────────────────────────────────────────
 
+    ' Explicit numeric values so persisted settings survive future reorderings.
     Public Enum HashAlgo
-        Djb2Shift            ' h = h*33 + c   (shift-add form: h = (h<<5)+h+c)
-        Djb2Xor              ' h = h*33 XOR c (common metasploit-style variant)
-        Ror13Add             ' hashing-by-ROR13-then-ADD, the classic MSF
-        Crc32Bzip            ' reflected 0xEDB88320 CRC-32, standard zlib/bzip variant
-        Fnv1a32              ' FNV-1a 32-bit
-        Adler32              ' straightforward, sometimes seen in loaders
-        Custom               ' user-driven; see CustomHashSpec
+        Djb2Shift = 1        ' h = h*33 + c   (shift-add form: h = (h<<5)+h+c)
+        Djb2Xor = 2          ' h = h*33 XOR c (common metasploit-style variant)
+        Ror13Add = 3         ' hashing-by-ROR13-then-ADD, the classic MSF
+        Crc32Bzip = 4        ' reflected 0xEDB88320 CRC-32, standard zlib/bzip variant
+        Fnv1a32 = 5          ' FNV-1a 32-bit
+        Adler32 = 6          ' straightforward, sometimes seen in loaders
+        Custom = 100         ' user-driven; see CustomHashSpec
     End Enum
 
     ' Small "shape" spec for the Custom algorithm.  Enough to cover the
@@ -74,10 +78,22 @@ Public Module ApiHashResolver
         Public Property Hash As UInteger
     End Class
 
+    ' One parsed export entry.  Ordinal is preserved so callers that resolve
+    ' by-ordinal (rather than by-name) can be shown the matching ordinal too.
+    Public NotInheritable Class ExportEntry
+        Public Property Name As String
+        Public Property Ordinal As UShort
+    End Class
+
     ' Runtime cache: parsed export lists per DLL path.  Keyed by the full path
     ' (canonicalized), so a repeat resolve against the same universe reuses
     ' the parsed exports rather than re-parsing every PE from disk.
-    Private ReadOnly _exportCache As New Dictionary(Of String, IReadOnlyList(Of String))(
+    Private ReadOnly _exportCache As New Dictionary(Of String, IReadOnlyList(Of ExportEntry))(
+        StringComparer.OrdinalIgnoreCase)
+    ' In-flight parses.  Concurrent misses for the same path share one Lazy,
+    ' so only one thread actually parses the PE while the rest await its
+    ' value — no wasted duplicate parses under load.
+    Private ReadOnly _pendingParses As New Dictionary(Of String, Lazy(Of IReadOnlyList(Of ExportEntry)))(
         StringComparer.OrdinalIgnoreCase)
     Private ReadOnly _cacheLock As New Object()
 
@@ -85,7 +101,7 @@ Public Module ApiHashResolver
     ' hash" — kernel32/ntdll cover most loaders; the rest cover networking,
     ' registry, COM, and shell paths seen in real samples.  If a file doesn't
     ' exist it is silently skipped (SysWow64 vs System32 on x86, etc.).
-    Public ReadOnly DefaultSystemDllNames As String() = {
+    Private ReadOnly _defaultSystemDllNames As String() = {
         "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll",
         "advapi32.dll", "ws2_32.dll", "wininet.dll", "urlmon.dll",
         "ole32.dll", "oleaut32.dll", "shell32.dll", "shlwapi.dll",
@@ -93,6 +109,11 @@ Public Module ApiHashResolver
         "dnsapi.dll", "userenv.dll", "netapi32.dll", "wtsapi32.dll",
         "gdi32.dll", "msvcrt.dll"
     }
+
+    ' Immutable view of the default DLL name list.  Backed by a private
+    ' mutable array so callers can't rewrite entries out from under us.
+    Public ReadOnly DefaultSystemDllNames As IReadOnlyList(Of String) =
+        New ReadOnlyCollection(Of String)(_defaultSystemDllNames)
 
     ' Returns absolute paths for the default DLL set that actually exist on
     ' this system.  Uses System32 (matches the loader's search order for the
@@ -136,8 +157,13 @@ Public Module ApiHashResolver
     ' Load-and-cache one DLL's export names.  Runs the PE parser once per
     ' path per app session, then reuses.  Forwarders are kept (the forwarder
     ' string is not hashed; the exported name is what the target hashes).
-    Public Function GetExportsFor(dllPath As String) As IReadOnlyList(Of String)
-        If String.IsNullOrWhiteSpace(dllPath) Then Return Array.Empty(Of String)()
+    '
+    ' Concurrency: concurrent callers for the same uncached path share one
+    ' Lazy(Of ...), so only one thread parses the PE.  Failed or empty parses
+    ' are NOT cached — a transient IO / permissions error won't stick for the
+    ' rest of the session.
+    Public Function GetExportsFor(dllPath As String) As IReadOnlyList(Of ExportEntry)
+        If String.IsNullOrWhiteSpace(dllPath) Then Return Array.Empty(Of ExportEntry)()
 
         Dim canon As String
         Try
@@ -147,37 +173,66 @@ Public Module ApiHashResolver
         End Try
 
         SyncLock _cacheLock
-            Dim cached As IReadOnlyList(Of String) = Nothing
+            Dim cached As IReadOnlyList(Of ExportEntry) = Nothing
             If _exportCache.TryGetValue(canon, cached) Then Return cached
         End SyncLock
 
-        Dim names As New List(Of String)()
-        Try
-            Dim pe = PeInspector.ParsePe(canon)
-            If pe IsNot Nothing AndAlso pe.ExportDirectory IsNot Nothing Then
-                For Each fn In pe.ExportDirectory.Functions
-                    If Not String.IsNullOrEmpty(fn.Name) Then names.Add(fn.Name)
-                Next
+        Dim lazy As Lazy(Of IReadOnlyList(Of ExportEntry)) = Nothing
+        SyncLock _cacheLock
+            Dim cached As IReadOnlyList(Of ExportEntry) = Nothing
+            If _exportCache.TryGetValue(canon, cached) Then Return cached
+            If Not _pendingParses.TryGetValue(canon, lazy) Then
+                lazy = New Lazy(Of IReadOnlyList(Of ExportEntry))(
+                    Function() ParseExportsFromDisk(canon),
+                    LazyThreadSafetyMode.ExecutionAndPublication)
+                _pendingParses(canon) = lazy
             End If
+        End SyncLock
+
+        Dim result As IReadOnlyList(Of ExportEntry)
+        Try
+            result = lazy.Value
         Catch ex As Exception
             AppUtils.Log("ApiHashResolver", $"failed to parse '{canon}': {ex.Message}")
+            result = Array.Empty(Of ExportEntry)()
         End Try
 
         SyncLock _cacheLock
-            _exportCache(canon) = names
+            _pendingParses.Remove(canon)
+            ' Only cache successful, non-empty parses.  Failures stay retryable.
+            If result IsNot Nothing AndAlso result.Count > 0 Then
+                _exportCache(canon) = result
+            End If
         End SyncLock
-        Return names
+        Return If(result, DirectCast(Array.Empty(Of ExportEntry)(), IReadOnlyList(Of ExportEntry)))
+    End Function
+
+    Private Function ParseExportsFromDisk(canonPath As String) As IReadOnlyList(Of ExportEntry)
+        Dim list As New List(Of ExportEntry)()
+        Dim pe = PeInspector.ParsePe(canonPath)
+        If pe IsNot Nothing AndAlso pe.ExportDirectory IsNot Nothing Then
+            For Each fn In pe.ExportDirectory.Functions
+                If Not String.IsNullOrEmpty(fn.Name) Then
+                    list.Add(New ExportEntry With {.Name = fn.Name, .Ordinal = fn.Ordinal})
+                End If
+            Next
+        End If
+        Return list
     End Function
 
     Public Sub ClearCache()
         SyncLock _cacheLock
             _exportCache.Clear()
+            _pendingParses.Clear()
         End SyncLock
     End Sub
 
     ' The core.  Given a target hash, an algorithm, a variant mask, and a set
     ' of DLL paths, hash every export in every allowed name variant and
-    ' collect exact hits.  Returns a de-duplicated, DLL-sorted list.
+    ' collect exact hits.  Returned list is sorted by DLL then function name.
+    '
+    ' Parallelized across DLLs — the hashing primitives are pure and the
+    ' export cache's fast path is a lock-only-during-lookup read.
     '
     ' Runs synchronously; callers wrap in Task.Run for UI-thread responsiveness.
     Public Function Resolve(target As UInteger,
@@ -190,31 +245,39 @@ Public Module ApiHashResolver
         If dllPaths Is Nothing Then Return results
         If variants = NameVariant.None Then variants = NameVariant.AsIs
 
-        For Each dllPath In dllPaths
-            Dim exports = GetExportsFor(dllPath)
-            If exports Is Nothing OrElse exports.Count = 0 Then Continue For
+        Dim paths = dllPaths.ToList()
+        Dim bag As New ConcurrentBag(Of Match)()
 
-            Dim shortName As String = Path.GetFileNameWithoutExtension(dllPath)
+        Parallel.ForEach(paths,
+            Sub(dllPath)
+                Dim exports = GetExportsFor(dllPath)
+                If exports Is Nothing OrElse exports.Count = 0 Then Return
 
-            For Each name In exports
-                For Each variantPair In EnumerateVariants(name, variants)
-                    Dim variantLabel As String = variantPair.Item1
-                    Dim data As Byte() = variantPair.Item2
+                Dim shortName As String = Path.GetFileNameWithoutExtension(dllPath)
 
-                    Dim h As UInteger = HashBytes(data, algo, customSpec)
-                    If h = target Then
-                        results.Add(New Match With {
-                            .Dll = shortName,
-                            .FunctionName = name,
-                            .Algorithm = algo,
-                            .VariantLabel = variantLabel,
-                            .Hash = h
-                        })
-                    End If
+                For Each entry In exports
+                    Dim name = entry.Name
+                    Dim ordinal = entry.Ordinal
+                    For Each variantPair In EnumerateVariants(name, variants)
+                        Dim variantLabel As String = variantPair.Item1
+                        Dim data As Byte() = variantPair.Item2
+
+                        Dim h As UInteger = HashBytes(data, algo, customSpec)
+                        If h = target Then
+                            bag.Add(New Match With {
+                                .Dll = shortName,
+                                .FunctionName = name,
+                                .Ordinal = ordinal,
+                                .Algorithm = algo,
+                                .VariantLabel = variantLabel,
+                                .Hash = h
+                            })
+                        End If
+                    Next
                 Next
-            Next
-        Next
+            End Sub)
 
+        results.AddRange(bag)
         results.Sort(Function(a, b)
                          Dim c As Integer = String.Compare(a.Dll, b.Dll, StringComparison.OrdinalIgnoreCase)
                          If c <> 0 Then Return c
@@ -233,9 +296,10 @@ Public Module ApiHashResolver
                                           dllPaths As IEnumerable(Of String),
                                           Optional customSpec As CustomHashSpec = Nothing) As List(Of Match)
         Dim all As New List(Of Match)()
-        For Each a In New HashAlgo() {
-                HashAlgo.Djb2Shift, HashAlgo.Djb2Xor, HashAlgo.Ror13Add,
-                HashAlgo.Crc32Bzip, HashAlgo.Fnv1a32, HashAlgo.Adler32}
+        ' Enumerate every declared algorithm so new HashAlgo values are picked
+        ' up automatically.  Custom is skipped unless the caller supplied a spec.
+        For Each a As HashAlgo In [Enum].GetValues(GetType(HashAlgo))
+            If a = HashAlgo.Custom Then Continue For
             all.AddRange(Resolve(target, a, variants, dllPaths, customSpec))
         Next
         If customSpec IsNot Nothing Then
@@ -248,7 +312,12 @@ Public Module ApiHashResolver
 
     Public Function HashBytes(data As Byte(), algo As HashAlgo,
                               Optional customSpec As CustomHashSpec = Nothing) As UInteger
-        If data Is Nothing OrElse data.Length = 0 Then Return 0UI
+        ' Empty/Nothing is treated as a zero-length buffer.  Each primitive
+        ' returns the algorithm-correct empty value naturally (5381 for djb2,
+        ' 0x811C9DC5 for FNV-1a, 1 for Adler-32, 0 for CRC-32 / Ror13Add,
+        ' spec.Seed for Custom).  Do NOT short-circuit to 0 — that lies about
+        ' every algorithm except CRC-32 and Ror13Add.
+        If data Is Nothing Then data = Array.Empty(Of Byte)()
         Select Case algo
             Case HashAlgo.Djb2Shift : Return Djb2Shift(data)
             Case HashAlgo.Djb2Xor : Return Djb2Xor(data)
@@ -398,6 +467,17 @@ Public Module ApiHashResolver
         If (mask And NameVariant.UpperCase) <> 0 Then caseForms.Add(Tuple.Create("upper", name.ToUpperInvariant()))
         If (mask And NameVariant.LowerCase) <> 0 Then caseForms.Add(Tuple.Create("lower", name.ToLowerInvariant()))
         If caseForms.Count = 0 Then caseForms.Add(Tuple.Create("as-is", name))
+
+        ' Drop case forms that produce the exact same bytes as an earlier one
+        ' (e.g. "KERNEL32" upper == as-is).  Keeps the first label — "as-is"
+        ' wins when it's the duplicate — so the reported VariantLabel matches
+        ' the user's mental model of "what did the target actually hash".
+        Dim seen As New HashSet(Of String)(StringComparer.Ordinal)
+        Dim deduped As New List(Of Tuple(Of String, String))(caseForms.Count)
+        For Each cf In caseForms
+            If seen.Add(cf.Item2) Then deduped.Add(cf)
+        Next
+        caseForms = deduped
 
         Dim withNull As Boolean = (mask And NameVariant.WithNullTerminator) <> 0
         Dim asUtf16 As Boolean = (mask And NameVariant.AsUtf16Le) <> 0
