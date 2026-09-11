@@ -54,7 +54,7 @@ Public NotInheritable Class SandboxLauncher
         RemovableStorage = 128
     End Enum
 
-    Public Class LaunchOptions
+    Public NotInheritable Class LaunchOptions
         Public Property Level As SandboxLevel = SandboxLevel.None
         ' KillOnClose keeps the child bound to ProcAnalyzer's lifetime via a
         ' JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE job.  Costs one HANDLE per launch.
@@ -65,7 +65,7 @@ Public NotInheritable Class SandboxLauncher
         Public Property Capabilities As AcCapabilities = AcCapabilities.None
     End Class
 
-    Public Class LaunchResult
+    Public NotInheritable Class LaunchResult
         Public Property Pid As Integer
         Public Property Message As String = ""
         Public ReadOnly Property Success As Boolean
@@ -346,6 +346,11 @@ Public NotInheritable Class SandboxLauncher
     Private Shared Sub LaunchInAppContainer(exePath As String, cmdLine As String, workDir As String,
                                       options As LaunchOptions, r As LaunchResult)
         Dim pAcSid As IntPtr = IntPtr.Zero
+        Dim capSids As SID_AND_ATTRIBUTES() = Nothing
+        Dim pCapArray As IntPtr = IntPtr.Zero
+        Dim pCaps As IntPtr = IntPtr.Zero
+        Dim pAttrList As IntPtr = IntPtr.Zero
+        Dim attrListInitialized As Boolean = False
         Try
             Dim hr = CreateAppContainerProfile(AppContainerProfileName,
                                                 AppContainerProfileName,
@@ -369,8 +374,8 @@ Public NotInheritable Class SandboxLauncher
             ' Each SID is allocated by ConvertStringSidToSid and must be
             ' released with LocalFree once CreateProcess has consumed
             ' the SECURITY_CAPABILITIES pointer.
-            Dim capSids As SID_AND_ATTRIBUTES() = BuildCapabilitySids(options.Capabilities)
-            Dim pCapArray As IntPtr = MarshalSidArray(capSids)
+            capSids = BuildCapabilitySids(options.Capabilities)
+            pCapArray = MarshalSidArray(capSids)
 
             Dim caps As New SECURITY_CAPABILITIES()
             caps.AppContainerSid = pAcSid
@@ -378,63 +383,65 @@ Public NotInheritable Class SandboxLauncher
             caps.CapabilityCount = CUInt(capSids.Length)
             caps.Reserved = 0
 
-            Dim pCaps = Marshal.AllocHGlobal(Marshal.SizeOf(caps))
+            pCaps = Marshal.AllocHGlobal(Marshal.SizeOf(caps))
             Marshal.StructureToPtr(caps, pCaps, False)
 
             Dim attrListSize As IntPtr = IntPtr.Zero
             InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, attrListSize)
-            Dim pAttrList = Marshal.AllocHGlobal(attrListSize.ToInt32())
-            Try
-                If Not InitializeProcThreadAttributeList(pAttrList, 1, 0, attrListSize) Then
-                    r.Message = $"InitializeProcThreadAttributeList failed (err {Marshal.GetLastWin32Error()})"
-                    Return
-                End If
-                If Not UpdateProcThreadAttribute(pAttrList, 0,
-                                                 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                                                 pCaps, New IntPtr(Marshal.SizeOf(caps)),
-                                                 IntPtr.Zero, IntPtr.Zero) Then
-                    r.Message = $"UpdateProcThreadAttribute failed (err {Marshal.GetLastWin32Error()})"
-                    Return
-                End If
+            pAttrList = Marshal.AllocHGlobal(attrListSize.ToInt32())
 
-                Dim siex As New STARTUPINFOEXW()
-                siex.StartupInfo.cb = CUInt(Marshal.SizeOf(GetType(STARTUPINFOEXW)))
-                siex.lpAttributeList = pAttrList
-                Dim pi As PROCESS_INFORMATION = Nothing
+            If Not InitializeProcThreadAttributeList(pAttrList, 1, 0, attrListSize) Then
+                r.Message = $"InitializeProcThreadAttributeList failed (err {Marshal.GetLastWin32Error()})"
+                Return
+            End If
+            attrListInitialized = True
 
-                Dim flags As UInteger = EXTENDED_STARTUPINFO_PRESENT
-                If options.KillOnClose OrElse options.MaxProcesses > 0 Then flags = flags Or CREATE_SUSPENDED
+            If Not UpdateProcThreadAttribute(pAttrList, 0,
+                                             PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                                             pCaps, New IntPtr(Marshal.SizeOf(caps)),
+                                             IntPtr.Zero, IntPtr.Zero) Then
+                r.Message = $"UpdateProcThreadAttribute failed (err {Marshal.GetLastWin32Error()})"
+                Return
+            End If
 
-                Dim cmdBuf As New StringBuilder(cmdLine)
-                If Not CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, False,
-                                       flags, IntPtr.Zero, workDir, siex, pi) Then
-                    Dim err = Marshal.GetLastWin32Error()
-                    Dim hint As String = ""
-                    Select Case err
-                        Case 5   ' ERROR_ACCESS_DENIED
-                            hint = " — grant ALL APPLICATION PACKAGES read/execute on the exe folder."
-                        Case 740 ' ERROR_ELEVATION_REQUIRED
-                            hint = " — target requires elevation; incompatible with AppContainer."
-                        Case 623 ' seen with binaries whose manifest requests admin-only execution
-                            hint = " — target's manifest is likely incompatible with AppContainer " &
-                                   "(requestedExecutionLevel=highestAvailable / requireAdministrator, " &
-                                   "or an IL/policy annotation that blocks LowBox activation)."
-                    End Select
-                    r.Message = $"CreateProcess(AppContainer) failed (err {err}){hint}"
-                    Return
-                End If
+            Dim siex As New STARTUPINFOEXW()
+            siex.StartupInfo.cb = CUInt(Marshal.SizeOf(GetType(STARTUPINFOEXW)))
+            siex.lpAttributeList = pAttrList
+            Dim pi As PROCESS_INFORMATION = Nothing
 
-                AttachJobAndFinish(pi, options, flags, r)
-            Finally
-                DeleteProcThreadAttributeList(pAttrList)
-                Marshal.FreeHGlobal(pAttrList)
-                Marshal.FreeHGlobal(pCaps)
-                If pCapArray <> IntPtr.Zero Then Marshal.FreeHGlobal(pCapArray)
+            Dim flags As UInteger = EXTENDED_STARTUPINFO_PRESENT
+            If options.KillOnClose OrElse options.MaxProcesses > 0 Then flags = flags Or CREATE_SUSPENDED
+
+            Dim cmdBuf As New StringBuilder(cmdLine)
+            If Not CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, False,
+                                   flags, IntPtr.Zero, workDir, siex, pi) Then
+                Dim err = Marshal.GetLastWin32Error()
+                Dim hint As String = ""
+                Select Case err
+                    Case 5   ' ERROR_ACCESS_DENIED
+                        hint = " — grant ALL APPLICATION PACKAGES read/execute on the exe folder."
+                    Case 740 ' ERROR_ELEVATION_REQUIRED
+                        hint = " — target requires elevation; incompatible with AppContainer."
+                    Case 623 ' seen with binaries whose manifest requests admin-only execution
+                        hint = " — target's manifest is likely incompatible with AppContainer " &
+                               "(requestedExecutionLevel=highestAvailable / requireAdministrator, " &
+                               "or an IL/policy annotation that blocks LowBox activation)."
+                End Select
+                r.Message = $"CreateProcess(AppContainer) failed (err {err}){hint}"
+                Return
+            End If
+
+            AttachJobAndFinish(pi, options, flags, r)
+        Finally
+            If attrListInitialized Then DeleteProcThreadAttributeList(pAttrList)
+            If pAttrList <> IntPtr.Zero Then Marshal.FreeHGlobal(pAttrList)
+            If pCaps <> IntPtr.Zero Then Marshal.FreeHGlobal(pCaps)
+            If pCapArray <> IntPtr.Zero Then Marshal.FreeHGlobal(pCapArray)
+            If capSids IsNot Nothing Then
                 For Each c In capSids
                     If c.Sid <> IntPtr.Zero Then LocalFree(c.Sid)
                 Next
-            End Try
-        Finally
+            End If
             If pAcSid <> IntPtr.Zero Then FreeSid(pAcSid)
         End Try
     End Sub
@@ -469,6 +476,7 @@ Public NotInheritable Class SandboxLauncher
                 hJob = CreateJobObjectW(IntPtr.Zero, Nothing)
                 If hJob = IntPtr.Zero Then
                     r.Message = $"CreateJobObject failed (err {Marshal.GetLastWin32Error()})"
+                    TerminateProcess(pi.hProcess, 1)
                     Return
                 End If
                 Dim info As New JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
@@ -488,6 +496,7 @@ Public NotInheritable Class SandboxLauncher
                                                     pInfo, CUInt(Marshal.SizeOf(info))) Then
                         r.Message = $"SetInformationJobObject failed (err {Marshal.GetLastWin32Error()})"
                         CloseHandle(hJob) : hJob = IntPtr.Zero
+                        TerminateProcess(pi.hProcess, 1)
                         Return
                     End If
                 Finally
@@ -496,6 +505,7 @@ Public NotInheritable Class SandboxLauncher
                 If Not AssignProcessToJobObject(hJob, pi.hProcess) Then
                     r.Message = $"AssignProcessToJobObject failed (err {Marshal.GetLastWin32Error()})"
                     CloseHandle(hJob) : hJob = IntPtr.Zero
+                    TerminateProcess(pi.hProcess, 1)
                     Return
                 End If
             End If
@@ -510,14 +520,18 @@ Public NotInheritable Class SandboxLauncher
             ' restricted tokens — often survive CreateProcess but die
             ' during ntdll init or CSRSS registration before running any
             ' user code.  A short wait catches those cases so we don't
-            ' report a "successful" PID that vanished 5 ms later.
-            Dim waitResult = WaitForSingleObject(pi.hProcess, 250)
-            If waitResult = WAIT_OBJECT_0 Then
-                Dim exitCode As UInteger = 0
-                GetExitCodeProcess(pi.hProcess, exitCode)
-                r.Pid = 0
-                r.Message = $"Started but exited immediately (code 0x{exitCode:X8}) — sandbox likely too restrictive for this binary"
-                Return  ' Finally closes hJob and pi handles
+            ' report a "successful" PID that vanished 5 ms later.  Skip
+            ' for plain launches — nothing about a non-sandboxed process
+            ' warrants the 250 ms of latency.
+            If options.Level <> SandboxLevel.None Then
+                Dim waitResult = WaitForSingleObject(pi.hProcess, 250)
+                If waitResult = WAIT_OBJECT_0 Then
+                    Dim exitCode As UInteger = 0
+                    GetExitCodeProcess(pi.hProcess, exitCode)
+                    r.Pid = 0
+                    r.Message = $"Started but exited immediately (code 0x{exitCode:X8}) — sandbox likely too restrictive for this binary"
+                    Return  ' Finally closes hJob and pi handles
+                End If
             End If
 
             ' Child survived init — hand hJob + hProcess to a wait-callback
@@ -539,9 +553,11 @@ Public NotInheritable Class SandboxLauncher
 
     ' Takes ownership of hJob and hProcess unconditionally.  Registers a
     ' thread-pool wait on the process handle; when the child exits the
-    ' callback closes both handles and drops the binding.  If the wait
-    ' registration itself fails, the binding is retained so nothing is
-    ' leaked mid-session (handles get reclaimed at ProcAnalyzer exit).
+    ' callback closes both handles and drops the binding.  jb.WaitHandle is
+    ' populated by RegisterWaitForSingleObject before it returns, so a
+    ' callback that fires immediately (target already signaled) still sees
+    ' a valid handle.  On registration failure we release the binding so
+    ' failed launches don't grow the list forever.
     Private Shared Sub RegisterJobBinding(hJob As IntPtr, hProcess As IntPtr)
         Dim jb As New JobBinding With {
             .JobHandle = hJob,
@@ -551,11 +567,17 @@ Public NotInheritable Class SandboxLauncher
         SyncLock _jobBindings
             _jobBindings.Add(jb)
         End SyncLock
-        Dim hWait As IntPtr = IntPtr.Zero
-        Dim ok = RegisterWaitForSingleObject(hWait, hProcess, _waitCallback,
+        Dim ok = RegisterWaitForSingleObject(jb.WaitHandle, hProcess, _waitCallback,
                                               GCHandle.ToIntPtr(jb.GcPin),
                                               INFINITE, WT_EXECUTEONLYONCE)
-        If ok Then jb.WaitHandle = hWait
+        If Not ok Then
+            SyncLock _jobBindings
+                _jobBindings.Remove(jb)
+            End SyncLock
+            If jb.ProcessHandle <> IntPtr.Zero Then CloseHandle(jb.ProcessHandle)
+            If jb.JobHandle <> IntPtr.Zero Then CloseHandle(jb.JobHandle)
+            Try : jb.GcPin.Free() : Catch : End Try
+        End If
     End Sub
 
     ' Fires on the thread pool when the target process exits.  Calling
@@ -734,6 +756,10 @@ Public NotInheritable Class SandboxLauncher
     Private Shared Function GetExitCodeProcess(hProcess As IntPtr, ByRef lpExitCode As UInteger) As Boolean
     End Function
 
+    <DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function TerminateProcess(hProcess As IntPtr, uExitCode As UInteger) As Boolean
+    End Function
+
     <UnmanagedFunctionPointer(CallingConvention.StdCall)>
     Private Delegate Sub WaitOrTimerCallback(context As IntPtr,
                                               <MarshalAs(UnmanagedType.U1)> timerOrWaitFired As Boolean)
@@ -751,7 +777,6 @@ Public NotInheritable Class SandboxLauncher
     Private Shared Function UnregisterWaitEx(hWaitHandle As IntPtr, hCompletionEvent As IntPtr) As Boolean
     End Function
 
-    Private Const STILL_ACTIVE As UInteger = 259UI
     Private Const WAIT_OBJECT_0 As UInteger = 0UI
     Private Const INFINITE As UInteger = &HFFFFFFFFUI
     Private Const WT_EXECUTEONLYONCE As UInteger = &H8UI
