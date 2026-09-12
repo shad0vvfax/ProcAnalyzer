@@ -67,60 +67,63 @@ Public Class PortScannerForm
         Me.Controls.Add(tbl)
 
         ' ── Toolbar ────────────────────────────────────────────────────
-        Dim toolbar As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 15,
-            .RowCount = 1,
+        ' FlowLayoutPanel over TableLayoutPanel here: with this many
+        ' mixed-width knobs, table columns fight AutoSize and the Percent-
+        ' stretch column collapses.  A wrapping flow reads left-to-right at
+        ' natural widths and wraps to a second row only if the user shrinks
+        ' the window past the row's natural width.
+        Dim toolbar As New FlowLayoutPanel() With {
+            .Dock = DockStyle.Top,
+            .FlowDirection = FlowDirection.LeftToRight,
+            .WrapContents = True,
             .AutoSize = True,
-            .Margin = New Padding(0, 0, 0, 4)
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            .Margin = New Padding(0, 0, 0, 4),
+            .Padding = New Padding(0)
         }
-        For i = 0 To 14
-            toolbar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        Next
-        ' Ports column should stretch.
-        toolbar.ColumnStyles(4) = New ColumnStyle(SizeType.Percent, 100.0!)
 
-        Dim lblTarget As New Label() With {.Text = "Target:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(0, 4, 6, 0)}
+        Dim lblTarget As New Label() With {.Text = "Target:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(0, 7, 4, 0)}
         _txtTarget = New TextBox() With {
-            .Anchor = AnchorStyles.Left Or AnchorStyles.Right,
             .Font = New Font("Consolas", 9.0!),
-            .Width = 200,
+            .Width = 220,
+            .Margin = New Padding(0, 3, 0, 3),
             .PlaceholderText = "host or IP"
         }
-        Dim lblPorts As New Label() With {.Text = "Ports:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 4, 6, 0)}
+        Dim lblPorts As New Label() With {.Text = "Ports:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
         _txtPorts = New TextBox() With {
-            .Anchor = AnchorStyles.Left Or AnchorStyles.Right,
             .Font = New Font("Consolas", 9.0!),
+            .Width = 240,
             .Text = "1-1024",
+            .Margin = New Padding(0, 3, 0, 3),
             .PlaceholderText = "1-1024, 3389, 8080-8090"
         }
-        Dim lblConc As New Label() With {.Text = "Threads:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 4, 6, 0)}
-        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 4096, .Value = 128, .Width = 70}
-        Dim lblTo As New Label() With {.Text = "Timeout ms:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 4, 6, 0)}
-        _numTimeout = New NumericUpDown() With {.Minimum = 50, .Maximum = 30000, .Value = 800, .Increment = 100, .Width = 80}
-        Dim lblRate As New Label() With {.Text = "Max r/s:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 4, 6, 0)}
-        _numRate = New NumericUpDown() With {.Minimum = 0, .Maximum = 20000, .Value = 0, .Increment = 10, .Width = 80}
-        _chkBanner = New CheckBox() With {.Text = "Grab banner", .AutoSize = True, .Checked = True, .Anchor = AnchorStyles.Left, .Margin = New Padding(12, 6, 0, 0)}
-        _chkOpenOnly = New CheckBox() With {.Text = "Open only", .AutoSize = True, .Checked = True, .Anchor = AnchorStyles.Left, .Margin = New Padding(12, 6, 0, 0)}
-        _btnStart = New Button() With {.Text = "Start", .AutoSize = True, .Anchor = AnchorStyles.Left, .Margin = New Padding(12, 0, 4, 0)}
-        _btnStop = New Button() With {.Text = "Stop", .AutoSize = True, .Anchor = AnchorStyles.Left, .Enabled = False, .Margin = New Padding(0, 0, 4, 0)}
-        _btnCopy = New Button() With {.Text = "Copy", .AutoSize = True, .Anchor = AnchorStyles.Left, .Margin = New Padding(6, 0, 0, 0)}
+        Dim lblConc As New Label() With {.Text = "Threads:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 4096, .Value = 128, .Width = 72, .Margin = New Padding(0, 3, 0, 3)}
+        Dim lblTo As New Label() With {.Text = "Timeout ms:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        _numTimeout = New NumericUpDown() With {.Minimum = 50, .Maximum = 30000, .Value = 800, .Increment = 100, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
+        Dim lblRate As New Label() With {.Text = "Max r/s:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        _numRate = New NumericUpDown() With {.Minimum = 0, .Maximum = 20000, .Value = 0, .Increment = 10, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
+        _chkBanner = New CheckBox() With {.Text = "Grab banner", .AutoSize = True, .Checked = True, .Margin = New Padding(12, 6, 0, 0)}
+        _chkOpenOnly = New CheckBox() With {.Text = "Open only", .AutoSize = True, .Checked = True, .Margin = New Padding(12, 6, 0, 0)}
+        _btnStart = New Button() With {.Text = "Start", .AutoSize = True, .Margin = New Padding(12, 2, 4, 0)}
+        _btnStop = New Button() With {.Text = "Stop", .AutoSize = True, .Enabled = False, .Margin = New Padding(0, 2, 4, 0)}
+        _btnCopy = New Button() With {.Text = "Copy", .AutoSize = True, .Margin = New Padding(12, 2, 0, 0)}
 
-        toolbar.Controls.Add(lblTarget, 0, 0)
-        toolbar.Controls.Add(_txtTarget, 1, 0)
-        toolbar.Controls.Add(lblPorts, 2, 0)
-        toolbar.Controls.Add(_btnCopy, 3, 0)
-        toolbar.Controls.Add(_txtPorts, 4, 0)
-        toolbar.Controls.Add(lblConc, 5, 0)
-        toolbar.Controls.Add(_numConcurrency, 6, 0)
-        toolbar.Controls.Add(lblTo, 7, 0)
-        toolbar.Controls.Add(_numTimeout, 8, 0)
-        toolbar.Controls.Add(lblRate, 9, 0)
-        toolbar.Controls.Add(_numRate, 10, 0)
-        toolbar.Controls.Add(_chkBanner, 11, 0)
-        toolbar.Controls.Add(_chkOpenOnly, 12, 0)
-        toolbar.Controls.Add(_btnStart, 13, 0)
-        toolbar.Controls.Add(_btnStop, 14, 0)
+        toolbar.Controls.Add(lblTarget)
+        toolbar.Controls.Add(_txtTarget)
+        toolbar.Controls.Add(lblPorts)
+        toolbar.Controls.Add(_txtPorts)
+        toolbar.Controls.Add(lblConc)
+        toolbar.Controls.Add(_numConcurrency)
+        toolbar.Controls.Add(lblTo)
+        toolbar.Controls.Add(_numTimeout)
+        toolbar.Controls.Add(lblRate)
+        toolbar.Controls.Add(_numRate)
+        toolbar.Controls.Add(_chkBanner)
+        toolbar.Controls.Add(_chkOpenOnly)
+        toolbar.Controls.Add(_btnStart)
+        toolbar.Controls.Add(_btnStop)
+        toolbar.Controls.Add(_btnCopy)
 
         tbl.Controls.Add(toolbar, 0, 0)
 

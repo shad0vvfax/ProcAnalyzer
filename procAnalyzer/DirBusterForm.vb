@@ -48,8 +48,8 @@ Public Class DirBusterForm
 
     Public Sub New()
         Me.Text = "Directory Buster"
-        Me.Size = New Size(1100, 680)
-        Me.MinimumSize = New Size(760, 460)
+        Me.Size = New Size(1020, 700)
+        Me.MinimumSize = New Size(900, 460)
         Me.StartPosition = FormStartPosition.Manual
 
         Dim tbl As New TableLayoutPanel() With {
@@ -64,108 +64,107 @@ Public Class DirBusterForm
         tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
         Me.Controls.Add(tbl)
 
-        ' ── Two-row toolbar so all the knobs fit ───────────────────────
-        Dim toolbar As New TableLayoutPanel() With {
+        ' ── Two-row toolbar (nested FlowLayoutPanels) ──────────────────
+        ' toolbarHost stacks the two rows top-down; each row flows its own
+        ' groups left-to-right and wraps to more lines if the form is
+        ' narrowed.  TableLayoutPanel-as-host was tried first but its
+        ' cells don't autosize correctly around AutoSize + Dock.Top
+        ' children — the row reserved way more height than the flow
+        ' actually needed, leaving a big empty band above the results grid.
+        Dim toolbarHost As New FlowLayoutPanel() With {
             .Dock = DockStyle.Fill,
-            .ColumnCount = 8,
-            .RowCount = 2,
+            .FlowDirection = FlowDirection.TopDown,
+            .WrapContents = False,
             .AutoSize = True,
-            .Margin = New Padding(0, 0, 0, 4)
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            .Margin = New Padding(0, 0, 0, 4),
+            .Padding = New Padding(0)
         }
-        For i = 0 To 7
-            toolbar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        Next
-        toolbar.ColumnStyles(1) = New ColumnStyle(SizeType.Percent, 100.0!)
-        toolbar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-        toolbar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
 
-        ' Row 0
-        Dim lblUrl As New Label() With {.Text = "Base URL:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(0, 6, 6, 0)}
-        _txtBaseUrl = New TextBox() With {
-            .Anchor = AnchorStyles.Left Or AnchorStyles.Right,
-            .Font = New Font("Consolas", 9.0!),
-            .PlaceholderText = "https://example.com/"
+        Dim row0 As New FlowLayoutPanel() With {
+            .FlowDirection = FlowDirection.LeftToRight,
+            .WrapContents = True,
+            .AutoSize = True,
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            .Margin = New Padding(0)
         }
-        Dim lblWl As New Label() With {.Text = "Wordlist:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 6, 6, 0)}
-        _txtWordlist = New TextBox() With {
-            .Anchor = AnchorStyles.Left,
+        Dim row1 As New FlowLayoutPanel() With {
+            .FlowDirection = FlowDirection.LeftToRight,
+            .WrapContents = True,
+            .AutoSize = True,
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            .Margin = New Padding(0, 2, 0, 0)
+        }
+
+        ' Row 0: Base URL, wordlist picker, extensions
+        Dim lblUrl As New Label() With {.Text = "Base URL:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(0, 7, 4, 0)}
+        _txtBaseUrl = New TextBox() With {
             .Font = New Font("Consolas", 9.0!),
             .Width = 320,
+            .Margin = New Padding(0, 3, 0, 3),
+            .PlaceholderText = "https://example.com/"
+        }
+        Dim lblWl As New Label() With {.Text = "Wordlist:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        _txtWordlist = New TextBox() With {
+            .Font = New Font("Consolas", 9.0!),
+            .Width = 320,
+            .Margin = New Padding(0, 3, 0, 3),
             .PlaceholderText = "path to newline-separated wordlist"
         }
-        _btnPickWordlist = New Button() With {.Text = "…", .AutoSize = True, .Anchor = AnchorStyles.Left, .Margin = New Padding(4, 0, 12, 0)}
-        Dim lblExt As New Label() With {.Text = "Extensions:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(0, 6, 6, 0)}
+        _btnPickWordlist = New Button() With {.Text = "…", .AutoSize = True, .Margin = New Padding(4, 2, 0, 0)}
+        Dim lblExt As New Label() With {.Text = "Extensions:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
         _txtExtensions = New TextBox() With {
-            .Anchor = AnchorStyles.Left,
             .Font = New Font("Consolas", 9.0!),
             .Width = 200,
+            .Margin = New Padding(0, 3, 0, 3),
             .PlaceholderText = "php,html,txt (blank = none)"
         }
 
-        toolbar.Controls.Add(lblUrl, 0, 0)
-        toolbar.Controls.Add(_txtBaseUrl, 1, 0)
-        toolbar.Controls.Add(lblWl, 2, 0)
-        toolbar.Controls.Add(_txtWordlist, 3, 0)
-        toolbar.Controls.Add(_btnPickWordlist, 4, 0)
-        toolbar.Controls.Add(lblExt, 5, 0)
-        toolbar.Controls.Add(_txtExtensions, 6, 0)
+        ' Group each label + input into an inline FlowLayoutPanel so wrapping
+        ' happens BETWEEN pairs, not between a label and its own textbox.
+        row0.Controls.Add(MakeGroup(lblUrl, _txtBaseUrl))
+        row0.Controls.Add(MakeGroup(lblWl, _txtWordlist, _btnPickWordlist))
+        row0.Controls.Add(MakeGroup(lblExt, _txtExtensions))
 
-        ' Row 1 — the second row of controls
-        Dim row1 As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 14,
-            .RowCount = 1,
-            .AutoSize = True,
-            .Margin = New Padding(0)
-        }
-        For i = 0 To 13
-            row1.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        Next
-        row1.ColumnStyles(3) = New ColumnStyle(SizeType.Percent, 100.0!)
-
-        Dim lblStatus As New Label() With {.Text = "Show codes:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(0, 6, 6, 0)}
+        ' Row 1: status codes, UA, threads/timeout/rate, action buttons
+        Dim lblStatus As New Label() With {.Text = "Show codes:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(0, 7, 4, 0)}
         _txtStatusCodes = New TextBox() With {
             .Font = New Font("Consolas", 9.0!),
             .Text = "200,204,301,302,307,401,403",
-            .Width = 220,
-            .Anchor = AnchorStyles.Left
+            .Width = 240,
+            .Margin = New Padding(0, 3, 0, 3)
         }
-        Dim lblUa As New Label() With {.Text = "User-Agent:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 6, 6, 0)}
+        Dim lblUa As New Label() With {.Text = "User-Agent:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
         _txtUserAgent = New TextBox() With {
-            .Anchor = AnchorStyles.Left Or AnchorStyles.Right,
             .Font = New Font("Consolas", 9.0!),
+            .Width = 340,
+            .Margin = New Padding(0, 3, 0, 3),
             .Text = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ProcAnalyzer/DirBuster"
         }
-        Dim lblConc As New Label() With {.Text = "Threads:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 6, 6, 0)}
-        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 512, .Value = 32, .Width = 70}
-        Dim lblTo As New Label() With {.Text = "Timeout ms:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 6, 6, 0)}
-        _numTimeout = New NumericUpDown() With {.Minimum = 200, .Maximum = 60000, .Value = 5000, .Increment = 500, .Width = 80}
-        Dim lblRate As New Label() With {.Text = "Max r/s:", .AutoSize = True, .Anchor = AnchorStyles.Left, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 6, 6, 0)}
-        _numRate = New NumericUpDown() With {.Minimum = 0, .Maximum = 5000, .Value = 0, .Increment = 5, .Width = 80}
-        _chkFollowRedirects = New CheckBox() With {.Text = "Follow redirects", .AutoSize = True, .Anchor = AnchorStyles.Left, .Margin = New Padding(12, 6, 0, 0)}
-        _btnStart = New Button() With {.Text = "Start", .AutoSize = True, .Anchor = AnchorStyles.Left, .Margin = New Padding(12, 0, 4, 0)}
-        _btnStop = New Button() With {.Text = "Stop", .AutoSize = True, .Anchor = AnchorStyles.Left, .Enabled = False, .Margin = New Padding(0, 0, 4, 0)}
-        _btnCopy = New Button() With {.Text = "Copy", .AutoSize = True, .Anchor = AnchorStyles.Left, .Margin = New Padding(6, 0, 0, 0)}
+        Dim lblConc As New Label() With {.Text = "Threads:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 512, .Value = 32, .Width = 72, .Margin = New Padding(0, 3, 0, 3)}
+        Dim lblTo As New Label() With {.Text = "Timeout ms:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        _numTimeout = New NumericUpDown() With {.Minimum = 200, .Maximum = 60000, .Value = 5000, .Increment = 500, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
+        Dim lblRate As New Label() With {.Text = "Max r/s:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        _numRate = New NumericUpDown() With {.Minimum = 0, .Maximum = 5000, .Value = 0, .Increment = 5, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
+        _chkFollowRedirects = New CheckBox() With {.Text = "Follow redirects", .AutoSize = True, .Margin = New Padding(12, 6, 0, 0)}
+        _btnStart = New Button() With {.Text = "Start", .AutoSize = True, .Margin = New Padding(12, 2, 4, 0)}
+        _btnStop = New Button() With {.Text = "Stop", .AutoSize = True, .Enabled = False, .Margin = New Padding(0, 2, 4, 0)}
+        _btnCopy = New Button() With {.Text = "Copy", .AutoSize = True, .Margin = New Padding(12, 2, 0, 0)}
 
-        row1.Controls.Add(lblStatus, 0, 0)
-        row1.Controls.Add(_txtStatusCodes, 1, 0)
-        row1.Controls.Add(lblUa, 2, 0)
-        row1.Controls.Add(_txtUserAgent, 3, 0)
-        row1.Controls.Add(lblConc, 4, 0)
-        row1.Controls.Add(_numConcurrency, 5, 0)
-        row1.Controls.Add(lblTo, 6, 0)
-        row1.Controls.Add(_numTimeout, 7, 0)
-        row1.Controls.Add(lblRate, 8, 0)
-        row1.Controls.Add(_numRate, 9, 0)
-        row1.Controls.Add(_chkFollowRedirects, 10, 0)
-        row1.Controls.Add(_btnStart, 11, 0)
-        row1.Controls.Add(_btnStop, 12, 0)
-        row1.Controls.Add(_btnCopy, 13, 0)
+        row1.Controls.Add(MakeGroup(lblStatus, _txtStatusCodes))
+        row1.Controls.Add(MakeGroup(lblUa, _txtUserAgent))
+        row1.Controls.Add(MakeGroup(lblConc, _numConcurrency))
+        row1.Controls.Add(MakeGroup(lblTo, _numTimeout))
+        row1.Controls.Add(MakeGroup(lblRate, _numRate))
+        row1.Controls.Add(_chkFollowRedirects)
+        row1.Controls.Add(_btnStart)
+        row1.Controls.Add(_btnStop)
+        row1.Controls.Add(_btnCopy)
 
-        toolbar.SetColumnSpan(row1, 8)
-        toolbar.Controls.Add(row1, 0, 1)
-
-        tbl.Controls.Add(toolbar, 0, 0)
+        toolbarHost.Controls.Add(row0)
+        toolbarHost.Controls.Add(row1)
+        tbl.Controls.Add(toolbarHost, 0, 0)
 
         ' ── Results grid ───────────────────────────────────────────────
         _dgv = New DataGridView() With {
@@ -615,6 +614,25 @@ Public Class DirBusterForm
             End If
         Next
         Return set_
+    End Function
+
+    ' Packs one label + input (+ optional trailing button) into an atomic
+    ' inline flow so the outer row-flow can wrap only BETWEEN groups.
+    ' Without this the wrap can land in the middle of a "Timeout ms:" +
+    ' [5000] pair, orphaning the label from its own input.
+    Private Shared Function MakeGroup(ParamArray items As Control()) As FlowLayoutPanel
+        Dim g As New FlowLayoutPanel() With {
+            .FlowDirection = FlowDirection.LeftToRight,
+            .WrapContents = False,
+            .AutoSize = True,
+            .AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            .Margin = New Padding(0, 0, 8, 0),
+            .Padding = New Padding(0)
+        }
+        For Each c In items
+            g.Controls.Add(c)
+        Next
+        Return g
     End Function
 
     Private Shared Function ParseExtensions(spec As String) As List(Of String)
