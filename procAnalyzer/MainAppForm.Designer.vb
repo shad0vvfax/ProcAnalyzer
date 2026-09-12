@@ -49,6 +49,8 @@ Partial Class MainAppForm
         ToolStripMenuItemApiHash = New ToolStripMenuItem()
         ToolStripMenuItemObjectNamespace = New ToolStripMenuItem()
         ToolStripMenuItemRpcViewer = New ToolStripMenuItem()
+        ToolStripMenuItemPortScanner = New ToolStripMenuItem()
+        ToolStripMenuItemDirBuster = New ToolStripMenuItem()
         ToolStripMenuItemBulkReports = New ToolStripMenuItem()
         ToolStripMenuItemBatchScan = New ToolStripMenuItem()
         ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
@@ -248,7 +250,7 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemUtilities
         ' 
-        ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace, ToolStripMenuItemRpcViewer})
+        ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace, ToolStripMenuItemRpcViewer, ToolStripMenuItemPortScanner, ToolStripMenuItemDirBuster})
         ToolStripMenuItemUtilities.Name = "ToolStripMenuItemUtilities"
         ToolStripMenuItemUtilities.Size = New Size(270, 34)
         ToolStripMenuItemUtilities.Text = "Utilities"
@@ -270,6 +272,18 @@ Partial Class MainAppForm
         ToolStripMenuItemRpcViewer.Name = "ToolStripMenuItemRpcViewer"
         ToolStripMenuItemRpcViewer.Size = New Size(331, 34)
         ToolStripMenuItemRpcViewer.Text = "RPC Endpoint Mapper Viewer"
+        '
+        ' ToolStripMenuItemPortScanner
+        '
+        ToolStripMenuItemPortScanner.Name = "ToolStripMenuItemPortScanner"
+        ToolStripMenuItemPortScanner.Size = New Size(331, 34)
+        ToolStripMenuItemPortScanner.Text = "Port Scanner"
+        '
+        ' ToolStripMenuItemDirBuster
+        '
+        ToolStripMenuItemDirBuster.Name = "ToolStripMenuItemDirBuster"
+        ToolStripMenuItemDirBuster.Size = New Size(331, 34)
+        ToolStripMenuItemDirBuster.Text = "Directory Buster (Wordlist)"
         ' 
         ' ToolStripMenuItemBulkReports
         ' 
@@ -523,6 +537,8 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemJsonToHtml As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemObjectNamespace As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemRpcViewer As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemPortScanner As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemDirBuster As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemReloadYaraRules As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemYaraDebug As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemAbout As ToolStripMenuItem
