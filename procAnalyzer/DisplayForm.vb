@@ -304,11 +304,12 @@ Public Class DisplayForm
 
         Dim bottomPanel As New TableLayoutPanel() With {
             .Dock = DockStyle.Fill,
-            .ColumnCount = 3,
+            .ColumnCount = 4,
             .RowCount = 1,
             .AutoSize = True,
             .Margin = New Padding(0)
         }
+        bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
         bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
         bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
         bottomPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
@@ -317,12 +318,21 @@ Public Class DisplayForm
         Dim btnW As Integer = CInt(Math.Round(88 * dpiScale))
         Dim btnH As Integer = CInt(Math.Round(30 * dpiScale))
 
+        Dim chkWrap As New CheckBox() With {
+            .Text = "Word wrap",
+            .Checked = True,
+            .AutoSize = True,
+            .Anchor = AnchorStyles.Left Or AnchorStyles.Right,
+            .Margin = New Padding(0, 0, 12, 0)
+        }
+        bottomPanel.Controls.Add(chkWrap, 0, 0)
+
         Dim btnCopy As New Button() With {
             .Text = "Copy",
             .Size = New Drawing.Size(btnW, btnH),
             .Margin = New Padding(0, 0, 6, 0)
         }
-        bottomPanel.Controls.Add(btnCopy, 1, 0)
+        bottomPanel.Controls.Add(btnCopy, 2, 0)
 
         Dim btnClose As New Button() With {
             .Text = "Close",
@@ -330,7 +340,7 @@ Public Class DisplayForm
             .Margin = New Padding(0, 0, 0, 0),
             .DialogResult = DialogResult.Cancel
         }
-        bottomPanel.Controls.Add(btnClose, 2, 0)
+        bottomPanel.Controls.Add(btnClose, 3, 0)
         tbl.Controls.Add(bottomPanel, 0, 1)
 
         dlg.CancelButton = btnClose
@@ -341,6 +351,14 @@ Public Class DisplayForm
                                           Clipboard.SetText(txtValue.Text)
                                       End If
                                   End Sub
+
+        ' Toggling WordWrap on a TextBox needs a ScrollBars swap too — Vertical
+        ' when wrapping (no horizontal scroll is possible), Both when not, so
+        ' long unbroken lines are reachable via the horizontal scrollbar.
+        AddHandler chkWrap.CheckedChanged, Sub(cs As Object, ce As EventArgs)
+                                               txtValue.WordWrap = chkWrap.Checked
+                                               txtValue.ScrollBars = If(chkWrap.Checked, ScrollBars.Vertical, ScrollBars.Both)
+                                           End Sub
 
         dlg.ShowDialog(Me)
     End Sub
