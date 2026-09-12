@@ -290,6 +290,10 @@ Public Class DisplayForm
 
         ' Multiline + WordWrap means the user never has to scroll sideways
         ' to read a single long joined/decoded value — it just wraps.
+        ' Normalize newlines to CRLF: a multiline TextBox only breaks on CRLF,
+        ' so bare-LF payloads (e.g. whois responses read straight off TCP/43)
+        ' would otherwise collapse to one glob even though Copy → Notepad looks fine.
+        Dim normalized As String = If(value, "").Replace(vbCrLf, vbLf).Replace(ControlChars.Cr, ControlChars.Lf).Replace(vbLf, vbCrLf)
         Dim txtValue As New TextBox() With {
             .Dock = DockStyle.Fill,
             .Multiline = True,
@@ -297,7 +301,7 @@ Public Class DisplayForm
             .WordWrap = True,
             .ScrollBars = ScrollBars.Vertical,
             .Font = New Drawing.Font("Consolas", 9.0!),
-            .Text = value,
+            .Text = normalized,
             .Margin = New Padding(0, 0, 0, 6)
         }
         tbl.Controls.Add(txtValue, 0, 0)
