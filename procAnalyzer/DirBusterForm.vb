@@ -31,7 +31,7 @@ Public Class DirBusterForm
     Private ReadOnly _chkFollowRedirects As CheckBox
     Private ReadOnly _btnStart As Button
     Private ReadOnly _btnStop As Button
-    Private ReadOnly _btnCopy As Button
+    Private ReadOnly _btnExport As Button
     Private ReadOnly _dgv As DataGridView
     Private ReadOnly _lblStatus As ToolStripStatusLabel
     Private ReadOnly _progress As ToolStripProgressBar
@@ -44,11 +44,14 @@ Public Class DirBusterForm
     ' second saturates the message pump and Start-button clicks (plus
     ' the "Cancelling…" repaint) feel frozen.
     Private ReadOnly _pendingRows As New ConcurrentQueue(Of ProbeResult)()
+    ' Backing store for the virtual-mode DataGridView.  Only mutated from
+    ' the UI thread inside _flushTimer_Tick and OnStart, so no lock needed.
+    Private ReadOnly _results As New List(Of ProbeResult)()
     Private _doneCount As Integer = 0
     Private _foundCount As Integer = 0
     Private _statusText As String = "Idle."
     Private _statusDirty As Integer = 0
-    Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 33}
+    Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 16}
     Private _scanDone As Boolean = True
 
     Private _cts As CancellationTokenSource
@@ -165,7 +168,7 @@ Public Class DirBusterForm
         _chkFollowRedirects = New CheckBox() With {.Text = "Follow redirects", .AutoSize = True, .Margin = New Padding(12, 6, 0, 0)}
         _btnStart = New Button() With {.Text = "Start", .AutoSize = True, .Margin = New Padding(12, 2, 4, 0)}
         _btnStop = New Button() With {.Text = "Stop", .AutoSize = True, .Enabled = False, .Margin = New Padding(0, 2, 4, 0)}
-        _btnCopy = New Button() With {.Text = "Copy", .AutoSize = True, .Margin = New Padding(12, 2, 0, 0)}
+        _btnExport = New Button() With {.Text = "Export…", .AutoSize = True, .Margin = New Padding(12, 2, 0, 0)}
 
         row1.Controls.Add(MakeGroup(lblStatus, _txtStatusCodes))
         row1.Controls.Add(MakeGroup(lblUa, _txtUserAgent))
@@ -175,7 +178,7 @@ Public Class DirBusterForm
         row1.Controls.Add(_chkFollowRedirects)
         row1.Controls.Add(_btnStart)
         row1.Controls.Add(_btnStop)
-        row1.Controls.Add(_btnCopy)
+        row1.Controls.Add(_btnExport)
 
         toolbarHost.Controls.Add(row0)
         toolbarHost.Controls.Add(row1)
@@ -193,9 +196,11 @@ Public Class DirBusterForm
             .RowHeadersVisible = False,
             .AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
             .Font = New Font("Consolas", 9.0!),
-            .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText
+            .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText,
+            .VirtualMode = True
         }
         AppUtils.EnableDoubleBuffering(_dgv)
+        AddHandler _dgv.CellValueNeeded, AddressOf DgvCellValueNeeded
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 70})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLen", .HeaderText = "Length", .Width = 90})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colUrl", .HeaderText = "URL", .Width = 400})
@@ -219,7 +224,14 @@ Public Class DirBusterForm
             .Spring = True,
             .TextAlign = ContentAlignment.MiddleLeft
         }
-        _progress = New ToolStripProgressBar() With {.Minimum = 0, .Maximum = 100, .Value = 0, .Size = New Size(220, 16)}
+        ' Style = Continuous disables the Windows 11 smooth-interpolation
+        ' animation that lags visible progress ~200ms behind Value updates
+        ' and repaints a chunk of the status strip on every tick.
+        _progress = New ToolStripProgressBar() With {
+            .Minimum = 0, .Maximum = 100, .Value = 0,
+            .Size = New Size(220, 16),
+            .Style = ProgressBarStyle.Continuous
+        }
         _statusStrip = New StatusStrip() With {.SizingGrip = False, .Dock = DockStyle.Bottom}
         _statusStrip.Items.Add(_lblStatus)
         _statusStrip.Items.Add(_progress)
@@ -228,7 +240,7 @@ Public Class DirBusterForm
         ' ── Wiring ─────────────────────────────────────────────────────
         AddHandler _btnStart.Click, AddressOf OnStart
         AddHandler _btnStop.Click, AddressOf OnStop
-        AddHandler _btnCopy.Click, AddressOf OnCopy
+        AddHandler _btnExport.Click, AddressOf OnExport
         AddHandler _btnPickWordlist.Click, AddressOf OnPickWordlist
         AddHandler _dgv.CellDoubleClick, Sub(s, e)
                                              If e.RowIndex >= 0 Then
@@ -276,14 +288,39 @@ Public Class DirBusterForm
         Try : Clipboard.SetText(url) : Catch : End Try
     End Sub
 
-    Private Sub OnCopy(sender As Object, e As EventArgs)
-        If _dgv.Rows.Count = 0 Then Return
-        Dim sb As New StringBuilder()
-        sb.AppendLine("Status" & vbTab & "Length" & vbTab & "URL" & vbTab & "Redirect")
-        For Each row As DataGridViewRow In _dgv.Rows
-            sb.AppendLine(String.Join(vbTab, row.Cells.Cast(Of DataGridViewCell).Select(Function(c) If(c.Value?.ToString(), ""))))
-        Next
-        Try : Clipboard.SetText(sb.ToString()) : Catch : End Try
+    Private Sub OnExport(sender As Object, e As EventArgs)
+        If _results.Count = 0 Then
+            MessageBox.Show(Me, "Nothing to export yet.", "Directory Buster", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        ' Derive a hostname stub for the filename from the base URL — no
+        ' scheme, no path, no unsafe chars.
+        Dim stub As String = "scan"
+        Try
+            Dim u = _txtBaseUrl.Text?.Trim()
+            If Not String.IsNullOrEmpty(u) Then
+                If Not u.Contains("://") Then u = "http://" & u
+                stub = New Uri(u).Host
+            End If
+        Catch
+        End Try
+        Dim safe = New String(stub.Select(Function(c) If("\/:*?""<>| ".IndexOf(c) >= 0, "_"c, c)).ToArray())
+        Using sfd As New SaveFileDialog() With {
+            .Title = "Export Directory Buster Results",
+            .Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*",
+            .DefaultExt = "json",
+            .FileName = $"dirbuster_{safe}_{DateTime.Now:yyyyMMdd_HHmmss}.json",
+            .OverwritePrompt = True,
+            .AddExtension = True
+        }
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            Me.Cursor = Cursors.WaitCursor
+            Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
+            Me.Cursor = Cursors.Default
+            AppUtils.Log("DirBuster", If(ok,
+                $"Exported {_results.Count} row(s) to {sfd.FileName}",
+                $"Export FAILED to {sfd.FileName}"))
+        End Using
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -346,7 +383,8 @@ Public Class DirBusterForm
             Next
         Next
 
-        _dgv.Rows.Clear()
+        _results.Clear()
+        _dgv.RowCount = 0
         _progress.Maximum = candidates.Count
         _progress.Value = 0
         _lblStatus.Text = $"Preparing {candidates.Count} requests against {baseUrl}…"
@@ -495,23 +533,18 @@ Public Class DirBusterForm
         If Me.IsDisposed Then Return
 
         If Not _pendingRows.IsEmpty Then
-            _dgv.SuspendLayout()
-            Try
-                Dim r As ProbeResult = Nothing
-                Dim drained As Integer = 0
-                While _pendingRows.TryDequeue(r)
-                    _dgv.Rows.Add(r.Status.ToString(),
-                                  If(r.Length >= 0, r.Length.ToString(), ""),
-                                  r.Url,
-                                  If(String.IsNullOrEmpty(r.Location), "", "→ " & r.Location))
-                    drained += 1
-                    ' Cap per-tick work so the UI stays smooth even if a
-                    ' huge burst arrives at once.
-                    If drained >= 500 Then Exit While
-                End While
-            Finally
-                _dgv.ResumeLayout()
-            End Try
+            ' VirtualMode: append to backing list, then bump RowCount once.
+            ' See PortScannerForm for the reasoning.
+            Dim r As ProbeResult = Nothing
+            Dim drained As Integer = 0
+            While _pendingRows.TryDequeue(r)
+                _results.Add(r)
+                drained += 1
+                If drained >= 500 Then Exit While
+            End While
+            If drained > 0 Then
+                _dgv.RowCount = _results.Count
+            End If
         End If
 
         If Interlocked.Exchange(_statusDirty, 0) = 1 Then
@@ -535,6 +568,18 @@ Public Class DirBusterForm
             _numRate.Enabled = True
             _chkFollowRedirects.Enabled = True
         End If
+    End Sub
+
+    ' VirtualMode reads: DGV asks us for the value of each visible cell.
+    Private Sub DgvCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
+        If e.RowIndex < 0 OrElse e.RowIndex >= _results.Count Then Return
+        Dim r = _results(e.RowIndex)
+        Select Case e.ColumnIndex
+            Case 0 : e.Value = r.Status.ToString()
+            Case 1 : e.Value = If(r.Length >= 0, r.Length.ToString(), "")
+            Case 2 : e.Value = r.Url
+            Case 3 : e.Value = If(String.IsNullOrEmpty(r.Location), "", "→ " & r.Location)
+        End Select
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────

@@ -26,7 +26,7 @@ Public Class PortScannerForm
     Private ReadOnly _chkOpenOnly As CheckBox
     Private ReadOnly _btnStart As Button
     Private ReadOnly _btnStop As Button
-    Private ReadOnly _btnCopy As Button
+    Private ReadOnly _btnExport As Button
     Private ReadOnly _dgv As DataGridView
     Private ReadOnly _lblStatus As ToolStripStatusLabel
     Private ReadOnly _progress As ToolStripProgressBar
@@ -39,10 +39,15 @@ Public Class PortScannerForm
     ' UI thread at ~30 Hz inside a single SuspendLayout/ResumeLayout so
     ' the DGV re-lays out once per tick instead of once per row.
     Private ReadOnly _pendingRows As New ConcurrentQueue(Of PortResult)()
+    ' Backing store for the virtual-mode DataGridView.  Only ever mutated
+    ' from the UI thread inside _flushTimer_Tick (appends) and OnStart
+    ' (clear), so no lock is needed.  CellValueNeeded also runs on the
+    ' UI thread and reads by index.
+    Private ReadOnly _results As New List(Of PortResult)()
     Private _doneCount As Integer = 0
     Private _statusText As String = "Idle."
     Private _statusDirty As Integer = 0
-    Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 33}
+    Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 16}
     Private _scanDone As Boolean = True
 
     Private _cts As CancellationTokenSource
@@ -120,7 +125,7 @@ Public Class PortScannerForm
         _chkOpenOnly = New CheckBox() With {.Text = "Open only", .AutoSize = True, .Checked = True, .Margin = New Padding(12, 6, 0, 0)}
         _btnStart = New Button() With {.Text = "Start", .AutoSize = True, .Margin = New Padding(12, 2, 4, 0)}
         _btnStop = New Button() With {.Text = "Stop", .AutoSize = True, .Enabled = False, .Margin = New Padding(0, 2, 4, 0)}
-        _btnCopy = New Button() With {.Text = "Copy", .AutoSize = True, .Margin = New Padding(12, 2, 0, 0)}
+        _btnExport = New Button() With {.Text = "Export…", .AutoSize = True, .Margin = New Padding(12, 2, 0, 0)}
 
         toolbar.Controls.Add(lblTarget)
         toolbar.Controls.Add(_txtTarget)
@@ -136,7 +141,7 @@ Public Class PortScannerForm
         toolbar.Controls.Add(_chkOpenOnly)
         toolbar.Controls.Add(_btnStart)
         toolbar.Controls.Add(_btnStop)
-        toolbar.Controls.Add(_btnCopy)
+        toolbar.Controls.Add(_btnExport)
 
         tbl.Controls.Add(toolbar, 0, 0)
 
@@ -152,14 +157,19 @@ Public Class PortScannerForm
             .RowHeadersVisible = False,
             .AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
             .Font = New Font("Consolas", 9.0!),
-            .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText
+            .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText,
+            .VirtualMode = True
         }
         AppUtils.EnableDoubleBuffering(_dgv)
+        AddHandler _dgv.CellValueNeeded, AddressOf DgvCellValueNeeded
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPort", .HeaderText = "Port", .Width = 80})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colState", .HeaderText = "State", .Width = 100})
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colService", .HeaderText = "Service", .Width = 160})
-        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLatency", .HeaderText = "Latency (ms)", .Width = 100})
-        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBanner", .HeaderText = "Banner", .AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill})
+        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {
+            .Name = "colLatency", .HeaderText = "Latency (ms)", .Width = 100,
+            .ToolTipText = "Wall-clock time from probe start to socket-connected. A '~' prefix means the value likely includes thread-pool scheduling delay under heavy concurrency (real RTT is lower). Drop Threads to get cleaner numbers."
+        })
+        _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBanner", .HeaderText = "Banner", .Width = 600})
         tbl.Controls.Add(_dgv, 0, 1)
 
         ' ── Status strip ───────────────────────────────────────────────
@@ -171,7 +181,14 @@ Public Class PortScannerForm
             .Spring = True,
             .TextAlign = ContentAlignment.MiddleLeft
         }
-        _progress = New ToolStripProgressBar() With {.Minimum = 0, .Maximum = 100, .Value = 0, .Size = New Size(220, 16)}
+        ' Style = Continuous disables the Windows 11 smooth-interpolation
+        ' animation that lags visible progress ~200ms behind Value updates
+        ' and repaints a chunk of the status strip on every tick.
+        _progress = New ToolStripProgressBar() With {
+            .Minimum = 0, .Maximum = 100, .Value = 0,
+            .Size = New Size(220, 16),
+            .Style = ProgressBarStyle.Continuous
+        }
         _statusStrip = New StatusStrip() With {.SizingGrip = False, .Dock = DockStyle.Bottom}
         _statusStrip.Items.Add(_lblStatus)
         _statusStrip.Items.Add(_progress)
@@ -180,11 +197,21 @@ Public Class PortScannerForm
         ' ── Wiring ─────────────────────────────────────────────────────
         AddHandler _btnStart.Click, AddressOf OnStart
         AddHandler _btnStop.Click, AddressOf OnStop
-        AddHandler _btnCopy.Click, AddressOf OnCopy
+        AddHandler _btnExport.Click, AddressOf OnExport
         AddHandler Me.FormClosing, Sub(s, e)
-                                       If _cts IsNot Nothing Then _cts.Cancel()
+                                       If _cts IsNot Nothing Then
+                                           Try : _cts.Cancel() : Catch : End Try
+                                       End If
                                        _flushTimer.Stop()
                                    End Sub
+        AddHandler Me.FormClosed, Sub(s, e)
+                                      _flushTimer.Dispose()
+                                      If _cts IsNot Nothing Then
+                                          Try : _cts.Dispose() : Catch : End Try
+                                          _cts = Nothing
+                                      End If
+                                      Try : _rateGate.Dispose() : Catch : End Try
+                                  End Sub
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -212,7 +239,8 @@ Public Class PortScannerForm
             Return
         End If
 
-        _dgv.Rows.Clear()
+        _results.Clear()
+        _dgv.RowCount = 0
         _progress.Maximum = ports.Count
         _progress.Value = 0
         _lblStatus.Text = $"Resolving {target}…"
@@ -234,6 +262,11 @@ Public Class PortScannerForm
         _numTimeout.Enabled = False
         _numRate.Enabled = False
 
+        ' Dispose the previous scan's CTS so we don't orphan native resources
+        ' across successive Start clicks.  Safe here because Start is only
+        ' re-enabled after the old scan's PostFinished ran, so no worker is
+        ' still consulting the old token.
+        If _cts IsNot Nothing Then _cts.Dispose()
         _cts = New CancellationTokenSource()
         Dim ct = _cts.Token
         Dim concurrency = CInt(_numConcurrency.Value)
@@ -256,9 +289,17 @@ Public Class PortScannerForm
                                          PostStatus($"Could not resolve {target}.")
                                          Return
                                      End If
-                                     Dim ip = ips(0)
+                                     ' Prefer IPv4 when the target resolves to
+                                     ' both families.  Windows dual-stack often
+                                     ' returns AAAA first, and if the machine
+                                     ' has no working IPv6 route every probe
+                                     ' would fail as "refused" — technically
+                                     ' correct but useless.  If only v6 is
+                                     ' available, use it.
+                                     Dim ip = ips.FirstOrDefault(Function(a) a.AddressFamily = AddressFamily.InterNetwork)
+                                     If ip Is Nothing Then ip = ips(0)
                                      PostStatus($"Scanning {target} ({ip}) — {ports.Count} port(s), {concurrency} threads, {timeoutMs}ms timeout.")
-                                     AppUtils.Log("PortScan", $"Start {target} ({ip}) ports={ports.Count} conc={concurrency} to={timeoutMs}ms")
+                                     AppUtils.Log("PortScan", $"Start {target} ({ip}) family={ip.AddressFamily} resolved={ips.Length} ports={ports.Count} conc={concurrency} to={timeoutMs}ms")
 
                                      Dim sem As New SemaphoreSlim(concurrency)
                                      Dim tasks As New List(Of Task)()
@@ -315,17 +356,30 @@ Public Class PortScannerForm
         PostStatus("Cancelling…")
     End Sub
 
-    Private Sub OnCopy(sender As Object, e As EventArgs)
-        If _dgv.Rows.Count = 0 Then Return
-        Dim sb As New StringBuilder()
-        sb.AppendLine("Port" & vbTab & "State" & vbTab & "Service" & vbTab & "Latency(ms)" & vbTab & "Banner")
-        For Each row As DataGridViewRow In _dgv.Rows
-            sb.AppendLine(String.Join(vbTab, row.Cells.Cast(Of DataGridViewCell).Select(Function(c) If(c.Value?.ToString(), ""))))
-        Next
-        Try
-            Clipboard.SetText(sb.ToString())
-        Catch
-        End Try
+    Private Sub OnExport(sender As Object, e As EventArgs)
+        If _results.Count = 0 Then
+            MessageBox.Show(Me, "Nothing to export yet.", "Port Scanner", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Dim target = _txtTarget.Text?.Trim()
+        Dim safeTarget = If(String.IsNullOrEmpty(target), "scan",
+                            New String(target.Select(Function(c) If("\/:*?""<>| ".IndexOf(c) >= 0, "_"c, c)).ToArray()))
+        Using sfd As New SaveFileDialog() With {
+            .Title = "Export Port Scan",
+            .Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*",
+            .DefaultExt = "json",
+            .FileName = $"portscan_{safeTarget}_{DateTime.Now:yyyyMMdd_HHmmss}.json",
+            .OverwritePrompt = True,
+            .AddExtension = True
+        }
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            Me.Cursor = Cursors.WaitCursor
+            Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
+            Me.Cursor = Cursors.Default
+            AppUtils.Log("PortScan", If(ok,
+                $"Exported {_results.Count} row(s) to {sfd.FileName}",
+                $"Export FAILED to {sfd.FileName}"))
+        End Using
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -361,24 +415,21 @@ Public Class PortScannerForm
         If Me.IsDisposed Then Return
 
         If Not _pendingRows.IsEmpty Then
-            _dgv.SuspendLayout()
-            Try
-                Dim r As PortResult = Nothing
-                Dim drained As Integer = 0
-                While _pendingRows.TryDequeue(r)
-                    _dgv.Rows.Add(r.Port.ToString(),
-                                  If(r.Open, "open", If(String.IsNullOrEmpty(r.Error), "closed", r.Error)),
-                                  r.Service,
-                                  r.LatencyMs.ToString(),
-                                  r.Banner)
-                    drained += 1
-                    ' Cap per-tick work so the UI never freezes even if a
-                    ' huge queue built up (say, on target with 65k open ports).
-                    If drained >= 500 Then Exit While
-                End While
-            Finally
-                _dgv.ResumeLayout()
-            End Try
+            ' VirtualMode: just append to the backing list, then bump
+            ' RowCount once.  DGV allocates no DataGridViewRow objects,
+            ' the scroll-bar recomputes once per batch, and CellValueNeeded
+            ' only fires for the ~30 visible rows on each paint.  This is
+            ' what makes scroll stay smooth during a live scan.
+            Dim r As PortResult = Nothing
+            Dim drained As Integer = 0
+            While _pendingRows.TryDequeue(r)
+                _results.Add(r)
+                drained += 1
+                If drained >= 500 Then Exit While
+            End While
+            If drained > 0 Then
+                _dgv.RowCount = _results.Count
+            End If
         End If
 
         If Interlocked.Exchange(_statusDirty, 0) = 1 Then
@@ -399,8 +450,40 @@ Public Class PortScannerForm
         End If
     End Sub
 
+    ' VirtualMode reads: DGV asks us for the value of each visible cell
+    ' on paint / on Cells(name).Value access, indexed into _results.
+    Private Sub DgvCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
+        If e.RowIndex < 0 OrElse e.RowIndex >= _results.Count Then Return
+        Dim r = _results(e.RowIndex)
+        Select Case e.ColumnIndex
+            Case 0 : e.Value = r.Port.ToString()
+            Case 1 : e.Value = If(r.Open, "open", If(String.IsNullOrEmpty(r.Error), "closed", r.Error))
+            Case 2 : e.Value = r.Service
+            Case 3
+                ' Latency only means something for ports we actually connected
+                ' to; leaving the "0 ms" from a closed/timed-out port would
+                ' read as "connected in 0 ms" and mislead.
+                If r.Open Then
+                    e.Value = If(r.LatencyInflated, "~" & r.LatencyMs.ToString(), r.LatencyMs.ToString())
+                Else
+                    e.Value = ""
+                End If
+            Case 4 : e.Value = r.Banner
+        End Select
+    End Sub
+
     ' ─────────────────────────────────────────────────────────────────────
-    ' TCP probe — ConnectAsync bounded by Task.Delay, then optional banner read.
+    ' TCP probe — ConnectAsync bounded by a linked cancellation source
+    ' (CancelAfter), then optional banner read with a tight cap.
+    '
+    ' Earlier revisions used `Task.WhenAny(connectTask, Task.Delay(timeout))`
+    ' but that pattern leaks a live Timer per probe (the delay isn't
+    ' cancelled when connect wins) and doesn't actually abort the pending
+    ' SYN when the delay wins — so at 65k ports you had tens of thousands
+    ' of orphan timers on the queue and every "timeout" still held a
+    ' socket in half-open state until the OS retry budget expired.
+    ' CancelAfter cleans up on completion AND aborts the socket, and the
+    ' cancel path throws OperationCanceledException we catch as "timeout".
     ' ─────────────────────────────────────────────────────────────────────
 
     Private Structure PortResult
@@ -409,6 +492,7 @@ Public Class PortScannerForm
         Public Service As String
         Public Banner As String
         Public LatencyMs As Integer
+        Public LatencyInflated As Boolean   ' true when stopwatch value likely includes thread-pool scheduling delay, not pure RTT
         Public [Error] As String
     End Structure
 
@@ -418,34 +502,52 @@ Public Class PortScannerForm
         Dim r As New PortResult() With {.Port = port, .Service = LookupService(port)}
         Await RateLimitAsync(ct)
         Dim sw = Stopwatch.StartNew()
-        Dim client As New TcpClient() With {.NoDelay = True}
+        ' TcpClient(address-family) is required — the parameterless ctor
+        ' defaults to AddressFamily.InterNetwork (v4), and ConnectAsync
+        ' with an IPv6 address on a v4 socket throws "family mismatch"
+        ' which we'd surface as "refused" for every port.
+        Dim client As New TcpClient(ip.AddressFamily)
         Try
-            Dim connectTask = client.ConnectAsync(ip, port)
-            Dim delayTask = Task.Delay(timeoutMs, ct)
-            Dim finished = Await Task.WhenAny(connectTask, delayTask)
-            If finished IsNot connectTask OrElse Not client.Connected Then
-                r.Error = "timeout"
-                Return r
-            End If
+            Using connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                connectCts.CancelAfter(timeoutMs)
+                Try
+                    Await client.ConnectAsync(ip, port, connectCts.Token)
+                Catch oce As OperationCanceledException When Not ct.IsCancellationRequested
+                    r.Error = "timeout"
+                    Return r
+                End Try
+            End Using
             sw.Stop()
             r.Open = True
             r.LatencyMs = CInt(sw.ElapsedMilliseconds)
+            ' Flag values that clearly include thread-pool scheduling
+            ' delay rather than pure network RTT.  Real RTTs for open
+            ' ports almost never exceed half the user-set timeout; the
+            ' inflation is caused by 128 continuations all resuming at
+            ' once under heavy concurrency.  See the Latency column
+            ' renderer for the '~' prefix these end up wearing.
+            r.LatencyInflated = r.LatencyMs > (timeoutMs \ 2) AndAlso r.LatencyMs > 200
 
+            ' Banner-grab wait: keep it tight.  Services that greet (SSH,
+            ' SMTP, FTP, IMAP, POP3, IRC…) do so in under ~50ms; services
+            ' that don't (HTTP, HTTPS, RDP, SMB) will never respond.  The
+            ' old ~timeout/2 cap wasted hundreds of ms per open HTTPS port
+            ' waiting for a greeting that was never coming.
             If wantBanner Then
+                Dim bannerMs = Math.Min(300, Math.Max(150, timeoutMs \ 4))
                 Try
-                    client.ReceiveTimeout = Math.Max(200, timeoutMs \ 2)
-                    Dim ns = client.GetStream()
-                    Dim buf(_bannerCap - 1) As Byte
-                    Dim readTask = ns.ReadAsync(buf, 0, buf.Length)
-                    Dim readDelay = Task.Delay(Math.Max(200, timeoutMs \ 2), ct)
-                    Dim first = Await Task.WhenAny(readTask, readDelay)
-                    If first Is readTask AndAlso readTask.Result > 0 Then
-                        r.Banner = SanitizeBanner(buf, readTask.Result)
-                    End If
+                    Using bannerCts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                        bannerCts.CancelAfter(bannerMs)
+                        Dim ns = client.GetStream()
+                        Dim buf(_bannerCap - 1) As Byte
+                        Dim n = Await ns.ReadAsync(buf.AsMemory(0, buf.Length), bannerCts.Token)
+                        If n > 0 Then r.Banner = SanitizeBanner(buf, n)
+                    End Using
                 Catch
+                    ' silent — non-greeting service or short read
                 End Try
             End If
-        Catch ex As OperationCanceledException
+        Catch oce As OperationCanceledException
             r.Error = "cancelled"
         Catch ex As SocketException
             r.Error = $"refused ({ex.SocketErrorCode})"
