@@ -1,6 +1,7 @@
 Option Strict Off
 Option Infer On
 
+Imports System.Collections.Concurrent
 Imports System.IO
 Imports System.Net
 Imports System.Net.Http
@@ -32,9 +33,23 @@ Public Class DirBusterForm
     Private ReadOnly _btnStop As Button
     Private ReadOnly _btnCopy As Button
     Private ReadOnly _dgv As DataGridView
-    Private ReadOnly _lblStatus As Label
+    Private ReadOnly _lblStatus As ToolStripStatusLabel
     Private ReadOnly _progress As ToolStripProgressBar
     Private ReadOnly _statusStrip As StatusStrip
+
+    ' Batched UI plumbing.  Workers enqueue results here; a 30 Hz timer
+    ' on the UI thread drains the queue inside a single SuspendLayout so
+    ' the DGV re-lays out once per tick instead of once per row.  Without
+    ' this, a permissive server with hundreds of matching paths per
+    ' second saturates the message pump and Start-button clicks (plus
+    ' the "Cancelling…" repaint) feel frozen.
+    Private ReadOnly _pendingRows As New ConcurrentQueue(Of ProbeResult)()
+    Private _doneCount As Integer = 0
+    Private _foundCount As Integer = 0
+    Private _statusText As String = "Idle."
+    Private _statusDirty As Integer = 0
+    Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 33}
+    Private _scanDone As Boolean = True
 
     Private _cts As CancellationTokenSource
     Private _scanTask As Task
@@ -196,30 +211,19 @@ Public Class DirBusterForm
         _dgv.ContextMenuStrip = ctx
 
         ' ── Status strip ───────────────────────────────────────────────
-        _lblStatus = New Label() With {
-            .Dock = DockStyle.Fill,
-            .AutoEllipsis = True,
+        ' Single StatusStrip with a springing label — Windows sizes the
+        ' label to fill remaining width automatically, no fragile TLP-
+        ' with-Percent-column dance needed.
+        _lblStatus = New ToolStripStatusLabel() With {
             .Text = "Idle.",
-            .TextAlign = ContentAlignment.MiddleLeft,
-            .Margin = New Padding(0, 4, 0, 0)
+            .Spring = True,
+            .TextAlign = ContentAlignment.MiddleLeft
         }
-        Dim statusPanel As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 2,
-            .RowCount = 1,
-            .AutoSize = True,
-            .Margin = New Padding(0)
-        }
-        statusPanel.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        statusPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-
-        _statusStrip = New StatusStrip() With {.SizingGrip = False, .Dock = DockStyle.None, .AutoSize = True, .Anchor = AnchorStyles.Right}
         _progress = New ToolStripProgressBar() With {.Minimum = 0, .Maximum = 100, .Value = 0, .Size = New Size(220, 16)}
+        _statusStrip = New StatusStrip() With {.SizingGrip = False, .Dock = DockStyle.Bottom}
+        _statusStrip.Items.Add(_lblStatus)
         _statusStrip.Items.Add(_progress)
-
-        statusPanel.Controls.Add(_lblStatus, 0, 0)
-        statusPanel.Controls.Add(_statusStrip, 1, 0)
-        tbl.Controls.Add(statusPanel, 0, 2)
+        tbl.Controls.Add(_statusStrip, 0, 2)
 
         ' ── Wiring ─────────────────────────────────────────────────────
         AddHandler _btnStart.Click, AddressOf OnStart
@@ -234,6 +238,7 @@ Public Class DirBusterForm
                                          End Sub
         AddHandler Me.FormClosing, Sub(s, e)
                                        If _cts IsNot Nothing Then _cts.Cancel()
+                                       _flushTimer.Stop()
                                    End Sub
     End Sub
 
@@ -346,6 +351,16 @@ Public Class DirBusterForm
         _progress.Value = 0
         _lblStatus.Text = $"Preparing {candidates.Count} requests against {baseUrl}…"
 
+        ' Reset batching state and start the flush timer for this run.
+        Dim tmp As ProbeResult = Nothing
+        While _pendingRows.TryDequeue(tmp) : End While
+        _doneCount = 0
+        _foundCount = 0
+        _statusText = $"Preparing {candidates.Count} requests against {baseUrl}…"
+        _statusDirty = 0
+        _scanDone = False
+        _flushTimer.Start()
+
         _btnStart.Enabled = False
         _btnStop.Enabled = True
         _txtBaseUrl.Enabled = False
@@ -375,59 +390,78 @@ Public Class DirBusterForm
         _nextTickMs = 0
 
         _scanTask = Task.Run(Async Function()
-                                 Dim handler As New HttpClientHandler() With {
-                                     .AllowAutoRedirect = follow,
-                                     .AutomaticDecompression = DecompressionMethods.All,
-                                     .ServerCertificateCustomValidationCallback = Function(m, c, ch, sp) True
-                                 }
-                                 Using client As New HttpClient(handler) With {
-                                     .Timeout = TimeSpan.FromMilliseconds(timeoutMs)
-                                 }
-                                     If Not String.IsNullOrWhiteSpace(ua) Then
-                                         Try : client.DefaultRequestHeaders.UserAgent.ParseAdd(ua) : Catch : End Try
-                                     End If
+                                 Try
+                                     Dim handler As New HttpClientHandler() With {
+                                         .AllowAutoRedirect = follow,
+                                         .AutomaticDecompression = DecompressionMethods.All,
+                                         .ServerCertificateCustomValidationCallback = Function(m, c, ch, sp) True
+                                     }
+                                     Using client As New HttpClient(handler) With {
+                                         .Timeout = TimeSpan.FromMilliseconds(timeoutMs)
+                                     }
+                                         If Not String.IsNullOrWhiteSpace(ua) Then
+                                             Try : client.DefaultRequestHeaders.UserAgent.ParseAdd(ua) : Catch : End Try
+                                         End If
 
-                                     Dim sem As New SemaphoreSlim(concurrency)
-                                     Dim tasks As New List(Of Task)()
-                                     Dim done As Integer = 0
-                                     Dim found As Integer = 0
+                                         Dim sem As New SemaphoreSlim(concurrency)
+                                         Dim tasks As New List(Of Task)()
+                                         Dim done As Integer = 0
+                                         Dim found As Integer = 0
 
-                                     AppUtils.Log("DirBuster", $"Start {baseUrl} words={words.Count} exts={exts.Count} candidates={candidates.Count} conc={concurrency}")
+                                         AppUtils.Log("DirBuster", $"Start {baseUrl} words={words.Count} exts={exts.Count} candidates={candidates.Count} conc={concurrency}")
 
-                                     For Each c In candidates
-                                         If ct.IsCancellationRequested Then Exit For
-                                         Await sem.WaitAsync(ct)
-                                         Dim path = c
-                                         Dim url = baseUrl & path
-                                         tasks.Add(Task.Run(Async Function()
-                                                                Try
-                                                                    Dim r = Await Probe(client, url, ct)
-                                                                    If r.HasResult AndAlso codes.Contains(r.Status) Then
-                                                                        Interlocked.Increment(found)
-                                                                        PostRow(r)
-                                                                    End If
-                                                                Finally
-                                                                    sem.Release()
-                                                                    Dim d = Interlocked.Increment(done)
-                                                                    PostProgress(d, found)
-                                                                End Try
-                                                            End Function))
-                                     Next
+                                         ' Wrap the dispatch loop in its own try: an OCE from
+                                         ' Await sem.WaitAsync(ct) must NOT escape the Using
+                                         ' block while spawned workers are still using the
+                                         ' HttpClient, or they'd hit ObjectDisposedException.
+                                         Try
+                                             For Each c In candidates
+                                                 If ct.IsCancellationRequested Then Exit For
+                                                 Await sem.WaitAsync(ct)
+                                                 Dim path = c
+                                                 Dim url = baseUrl & path
+                                                 tasks.Add(Task.Run(Async Function()
+                                                                        Try
+                                                                            Dim r = Await Probe(client, url, ct)
+                                                                            If r.HasResult AndAlso codes.Contains(r.Status) Then
+                                                                                Interlocked.Increment(found)
+                                                                                PostRow(r)
+                                                                            End If
+                                                                        Finally
+                                                                            sem.Release()
+                                                                            Dim d = Interlocked.Increment(done)
+                                                                            PostProgress(d, found)
+                                                                        End Try
+                                                                    End Function))
+                                             Next
+                                         Catch tce As OperationCanceledException
+                                             ' expected on cancel — fall through and drain
+                                         End Try
 
-                                     Try
-                                         Await Task.WhenAll(tasks)
-                                     Catch tce As OperationCanceledException
-                                     End Try
-                                 End Using
+                                         Try
+                                             Await Task.WhenAll(tasks)
+                                         Catch tce As OperationCanceledException
+                                         End Try
+                                     End Using
 
-                                 PostStatus(If(ct.IsCancellationRequested, "Cancelled.", "Done."))
-                                 PostFinished()
+                                     PostStatus(If(ct.IsCancellationRequested, "Cancelled.", "Done."))
+                                 Catch tce As OperationCanceledException
+                                     PostStatus("Cancelled.")
+                                 Catch ex As Exception
+                                     PostStatus($"Scan error: {ex.Message}")
+                                     AppUtils.Log("DirBuster", $"Scan error: {ex.Message}")
+                                 Finally
+                                     PostFinished()
+                                 End Try
                              End Function, ct)
     End Sub
 
     Private Sub OnStop(sender As Object, e As EventArgs)
         If _cts IsNot Nothing Then _cts.Cancel()
-        _lblStatus.Text = "Cancelling…"
+        ' Route through PostStatus so this doesn't get clobbered by the
+        ' next flush tick — workers unwinding will still be enqueuing
+        ' progress updates and would otherwise overwrite the label.
+        PostStatus("Cancelling…")
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -435,62 +469,72 @@ Public Class DirBusterForm
     ' ─────────────────────────────────────────────────────────────────────
 
     Private Sub PostRow(r As ProbeResult)
-        If Me.IsDisposed Then Return
-        Try
-            Me.BeginInvoke(Sub()
-                               If Me.IsDisposed Then Return
-                               _dgv.Rows.Add(r.Status.ToString(),
-                                             If(r.Length >= 0, r.Length.ToString(), ""),
-                                             r.Url,
-                                             If(String.IsNullOrEmpty(r.Location), "", "→ " & r.Location))
-                           End Sub)
-        Catch
-        End Try
+        _pendingRows.Enqueue(r)
     End Sub
 
     Private Sub PostProgress(done As Integer, found As Integer)
-        If Me.IsDisposed Then Return
-        Try
-            Me.BeginInvoke(Sub()
-                               If Me.IsDisposed Then Return
-                               If done <= _progress.Maximum Then _progress.Value = done
-                               _lblStatus.Text = $"Requests: {done}/{_progress.Maximum}   Matches: {found}"
-                           End Sub)
-        Catch
-        End Try
+        _doneCount = done
+        _foundCount = found
+        _statusText = $"Requests: {done}/{_progress.Maximum}   Matches: {found}"
+        Interlocked.Exchange(_statusDirty, 1)
     End Sub
 
     Private Sub PostStatus(text As String)
-        If Me.IsDisposed Then Return
-        Try
-            Me.BeginInvoke(Sub()
-                               If Me.IsDisposed Then Return
-                               _lblStatus.Text = text
-                           End Sub)
-        Catch
-        End Try
+        _statusText = text
+        Interlocked.Exchange(_statusDirty, 1)
     End Sub
 
     Private Sub PostFinished()
+        _scanDone = True
+        Interlocked.Exchange(_statusDirty, 1)
+    End Sub
+
+    ' Drain queued rows in one SuspendLayout batch, then update the
+    ' status label / progress bar / button states in a single pass.
+    Private Sub _flushTimer_Tick(sender As Object, e As EventArgs) Handles _flushTimer.Tick
         If Me.IsDisposed Then Return
-        Try
-            Me.BeginInvoke(Sub()
-                               If Me.IsDisposed Then Return
-                               _btnStart.Enabled = True
-                               _btnStop.Enabled = False
-                               _txtBaseUrl.Enabled = True
-                               _txtWordlist.Enabled = True
-                               _btnPickWordlist.Enabled = True
-                               _txtExtensions.Enabled = True
-                               _txtStatusCodes.Enabled = True
-                               _txtUserAgent.Enabled = True
-                               _numConcurrency.Enabled = True
-                               _numTimeout.Enabled = True
-                               _numRate.Enabled = True
-                               _chkFollowRedirects.Enabled = True
-                           End Sub)
-        Catch
-        End Try
+
+        If Not _pendingRows.IsEmpty Then
+            _dgv.SuspendLayout()
+            Try
+                Dim r As ProbeResult = Nothing
+                Dim drained As Integer = 0
+                While _pendingRows.TryDequeue(r)
+                    _dgv.Rows.Add(r.Status.ToString(),
+                                  If(r.Length >= 0, r.Length.ToString(), ""),
+                                  r.Url,
+                                  If(String.IsNullOrEmpty(r.Location), "", "→ " & r.Location))
+                    drained += 1
+                    ' Cap per-tick work so the UI stays smooth even if a
+                    ' huge burst arrives at once.
+                    If drained >= 500 Then Exit While
+                End While
+            Finally
+                _dgv.ResumeLayout()
+            End Try
+        End If
+
+        If Interlocked.Exchange(_statusDirty, 0) = 1 Then
+            _lblStatus.Text = _statusText
+            Dim d = _doneCount
+            If d <= _progress.Maximum Then _progress.Value = d
+        End If
+
+        If _scanDone AndAlso _pendingRows.IsEmpty Then
+            _flushTimer.Stop()
+            _btnStart.Enabled = True
+            _btnStop.Enabled = False
+            _txtBaseUrl.Enabled = True
+            _txtWordlist.Enabled = True
+            _btnPickWordlist.Enabled = True
+            _txtExtensions.Enabled = True
+            _txtStatusCodes.Enabled = True
+            _txtUserAgent.Enabled = True
+            _numConcurrency.Enabled = True
+            _numTimeout.Enabled = True
+            _numRate.Enabled = True
+            _chkFollowRedirects.Enabled = True
+        End If
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────

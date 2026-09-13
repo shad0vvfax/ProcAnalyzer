@@ -28,9 +28,22 @@ Public Class PortScannerForm
     Private ReadOnly _btnStop As Button
     Private ReadOnly _btnCopy As Button
     Private ReadOnly _dgv As DataGridView
-    Private ReadOnly _lblStatus As Label
+    Private ReadOnly _lblStatus As ToolStripStatusLabel
     Private ReadOnly _progress As ToolStripProgressBar
     Private ReadOnly _statusStrip As StatusStrip
+
+    ' Batched UI plumbing.  Every completed probe used to fire two
+    ' BeginInvokes (row + progress); at ~1000 probes/sec that saturates
+    ' the message pump and Start-button clicks feel frozen.  Workers now
+    ' just enqueue their results and this timer drains the queue on the
+    ' UI thread at ~30 Hz inside a single SuspendLayout/ResumeLayout so
+    ' the DGV re-lays out once per tick instead of once per row.
+    Private ReadOnly _pendingRows As New ConcurrentQueue(Of PortResult)()
+    Private _doneCount As Integer = 0
+    Private _statusText As String = "Idle."
+    Private _statusDirty As Integer = 0
+    Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 33}
+    Private _scanDone As Boolean = True
 
     Private _cts As CancellationTokenSource
     Private _scanTask As Task
@@ -150,30 +163,19 @@ Public Class PortScannerForm
         tbl.Controls.Add(_dgv, 0, 1)
 
         ' ── Status strip ───────────────────────────────────────────────
-        _lblStatus = New Label() With {
-            .Dock = DockStyle.Fill,
-            .AutoEllipsis = True,
+        ' Single StatusStrip with a springing label — Windows sizes the
+        ' label to fill remaining width automatically, no fragile TLP-
+        ' with-Percent-column dance needed.
+        _lblStatus = New ToolStripStatusLabel() With {
             .Text = "Idle.",
-            .TextAlign = ContentAlignment.MiddleLeft,
-            .Margin = New Padding(0, 4, 0, 0)
+            .Spring = True,
+            .TextAlign = ContentAlignment.MiddleLeft
         }
-        Dim statusPanel As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 2,
-            .RowCount = 1,
-            .AutoSize = True,
-            .Margin = New Padding(0)
-        }
-        statusPanel.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        statusPanel.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-
-        _statusStrip = New StatusStrip() With {.SizingGrip = False, .Dock = DockStyle.None, .AutoSize = True, .Anchor = AnchorStyles.Right}
         _progress = New ToolStripProgressBar() With {.Minimum = 0, .Maximum = 100, .Value = 0, .Size = New Size(220, 16)}
+        _statusStrip = New StatusStrip() With {.SizingGrip = False, .Dock = DockStyle.Bottom}
+        _statusStrip.Items.Add(_lblStatus)
         _statusStrip.Items.Add(_progress)
-
-        statusPanel.Controls.Add(_lblStatus, 0, 0)
-        statusPanel.Controls.Add(_statusStrip, 1, 0)
-        tbl.Controls.Add(statusPanel, 0, 2)
+        tbl.Controls.Add(_statusStrip, 0, 2)
 
         ' ── Wiring ─────────────────────────────────────────────────────
         AddHandler _btnStart.Click, AddressOf OnStart
@@ -181,6 +183,7 @@ Public Class PortScannerForm
         AddHandler _btnCopy.Click, AddressOf OnCopy
         AddHandler Me.FormClosing, Sub(s, e)
                                        If _cts IsNot Nothing Then _cts.Cancel()
+                                       _flushTimer.Stop()
                                    End Sub
     End Sub
 
@@ -213,6 +216,15 @@ Public Class PortScannerForm
         _progress.Maximum = ports.Count
         _progress.Value = 0
         _lblStatus.Text = $"Resolving {target}…"
+
+        ' Reset batching state and start the flush timer for this run.
+        Dim tmp As PortResult = Nothing
+        While _pendingRows.TryDequeue(tmp) : End While
+        _doneCount = 0
+        _statusText = $"Resolving {target}…"
+        _statusDirty = 0
+        _scanDone = False
+        _flushTimer.Start()
 
         _btnStart.Enabled = False
         _btnStop.Enabled = True
@@ -252,23 +264,31 @@ Public Class PortScannerForm
                                      Dim tasks As New List(Of Task)()
                                      Dim done As Integer = 0
 
-                                     For Each p In ports
-                                         If ct.IsCancellationRequested Then Exit For
-                                         Await sem.WaitAsync(ct)
-                                         Dim port = p
-                                         tasks.Add(Task.Run(Async Function()
-                                                                Try
-                                                                    Dim r = Await ProbePort(ip, port, timeoutMs, wantBanner, ct)
-                                                                    If Not openOnly OrElse r.Open Then
-                                                                        PostRow(r)
-                                                                    End If
-                                                                Finally
-                                                                    sem.Release()
-                                                                    Dim d = Interlocked.Increment(done)
-                                                                    PostProgress(d)
-                                                                End Try
-                                                            End Function))
-                                     Next
+                                     ' Wrap the dispatch loop in its own try so that an OCE
+                                     ' from Await sem.WaitAsync(ct) does NOT skip past the
+                                     ' Await Task.WhenAll below — we always want to wait
+                                     ' for already-spawned workers to unwind cleanly.
+                                     Try
+                                         For Each p In ports
+                                             If ct.IsCancellationRequested Then Exit For
+                                             Await sem.WaitAsync(ct)
+                                             Dim port = p
+                                             tasks.Add(Task.Run(Async Function()
+                                                                    Try
+                                                                        Dim r = Await ProbePort(ip, port, timeoutMs, wantBanner, ct)
+                                                                        If Not openOnly OrElse r.Open Then
+                                                                            PostRow(r)
+                                                                        End If
+                                                                    Finally
+                                                                        sem.Release()
+                                                                        Dim d = Interlocked.Increment(done)
+                                                                        PostProgress(d)
+                                                                    End Try
+                                                                End Function))
+                                         Next
+                                     Catch tce As OperationCanceledException
+                                         ' expected on cancel — fall through and drain
+                                     End Try
 
                                      Try
                                          Await Task.WhenAll(tasks)
@@ -276,6 +296,8 @@ Public Class PortScannerForm
                                      End Try
 
                                      PostStatus(If(ct.IsCancellationRequested, "Cancelled.", "Done."))
+                                 Catch tce As OperationCanceledException
+                                     PostStatus("Cancelled.")
                                  Catch ex As Exception
                                      PostStatus($"Scan error: {ex.Message}")
                                      AppUtils.Log("PortScan", $"Scan error: {ex.Message}")
@@ -287,7 +309,10 @@ Public Class PortScannerForm
 
     Private Sub OnStop(sender As Object, e As EventArgs)
         If _cts IsNot Nothing Then _cts.Cancel()
-        _lblStatus.Text = "Cancelling…"
+        ' Route through PostStatus so this doesn't get clobbered by the
+        ' next flush tick — workers unwinding will still be enqueuing
+        ' progress updates and would otherwise overwrite the label.
+        PostStatus("Cancelling…")
     End Sub
 
     Private Sub OnCopy(sender As Object, e As EventArgs)
@@ -304,63 +329,74 @@ Public Class PortScannerForm
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────
-    ' UI marshalling helpers — every worker-task callback funnels through
-    ' BeginInvoke so DataGridView / label mutations happen on the UI thread.
+    ' UI marshalling — worker threads only enqueue / write shared counters
+    ' (all thread-safe).  A single 30 Hz timer on the UI thread drains
+    ' the queue and repaints the status strip.  This is much cheaper than
+    ' one BeginInvoke per probe when the scan runs fast.
     ' ─────────────────────────────────────────────────────────────────────
 
     Private Sub PostRow(r As PortResult)
-        If Me.IsDisposed Then Return
-        Try
-            Me.BeginInvoke(Sub()
-                               If Me.IsDisposed Then Return
-                               _dgv.Rows.Add(r.Port.ToString(),
-                                             If(r.Open, "open", If(String.IsNullOrEmpty(r.Error), "closed", r.Error)),
-                                             r.Service,
-                                             r.LatencyMs.ToString(),
-                                             r.Banner)
-                           End Sub)
-        Catch
-        End Try
+        _pendingRows.Enqueue(r)
     End Sub
 
     Private Sub PostProgress(done As Integer)
-        If Me.IsDisposed Then Return
-        Try
-            Me.BeginInvoke(Sub()
-                               If Me.IsDisposed Then Return
-                               If done <= _progress.Maximum Then _progress.Value = done
-                               _lblStatus.Text = $"Scanned {done}/{_progress.Maximum}."
-                           End Sub)
-        Catch
-        End Try
+        _doneCount = done
+        _statusText = $"Scanned {done}/{_progress.Maximum}."
+        Interlocked.Exchange(_statusDirty, 1)
     End Sub
 
     Private Sub PostStatus(text As String)
-        If Me.IsDisposed Then Return
-        Try
-            Me.BeginInvoke(Sub()
-                               If Me.IsDisposed Then Return
-                               _lblStatus.Text = text
-                           End Sub)
-        Catch
-        End Try
+        _statusText = text
+        Interlocked.Exchange(_statusDirty, 1)
     End Sub
 
     Private Sub PostFinished()
+        _scanDone = True
+        Interlocked.Exchange(_statusDirty, 1)
+    End Sub
+
+    ' Drain queued rows in one SuspendLayout batch, then update the
+    ' status label / progress bar / button states in a single pass.
+    Private Sub _flushTimer_Tick(sender As Object, e As EventArgs) Handles _flushTimer.Tick
         If Me.IsDisposed Then Return
-        Try
-            Me.BeginInvoke(Sub()
-                               If Me.IsDisposed Then Return
-                               _btnStart.Enabled = True
-                               _btnStop.Enabled = False
-                               _txtTarget.Enabled = True
-                               _txtPorts.Enabled = True
-                               _numConcurrency.Enabled = True
-                               _numTimeout.Enabled = True
-                               _numRate.Enabled = True
-                           End Sub)
-        Catch
-        End Try
+
+        If Not _pendingRows.IsEmpty Then
+            _dgv.SuspendLayout()
+            Try
+                Dim r As PortResult = Nothing
+                Dim drained As Integer = 0
+                While _pendingRows.TryDequeue(r)
+                    _dgv.Rows.Add(r.Port.ToString(),
+                                  If(r.Open, "open", If(String.IsNullOrEmpty(r.Error), "closed", r.Error)),
+                                  r.Service,
+                                  r.LatencyMs.ToString(),
+                                  r.Banner)
+                    drained += 1
+                    ' Cap per-tick work so the UI never freezes even if a
+                    ' huge queue built up (say, on target with 65k open ports).
+                    If drained >= 500 Then Exit While
+                End While
+            Finally
+                _dgv.ResumeLayout()
+            End Try
+        End If
+
+        If Interlocked.Exchange(_statusDirty, 0) = 1 Then
+            _lblStatus.Text = _statusText
+            Dim d = _doneCount
+            If d <= _progress.Maximum Then _progress.Value = d
+        End If
+
+        If _scanDone AndAlso _pendingRows.IsEmpty Then
+            _flushTimer.Stop()
+            _btnStart.Enabled = True
+            _btnStop.Enabled = False
+            _txtTarget.Enabled = True
+            _txtPorts.Enabled = True
+            _numConcurrency.Enabled = True
+            _numTimeout.Enabled = True
+            _numRate.Enabled = True
+        End If
     End Sub
 
     ' ─────────────────────────────────────────────────────────────────────

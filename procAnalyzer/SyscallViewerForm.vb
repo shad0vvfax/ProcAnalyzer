@@ -642,12 +642,15 @@ Public Class SyscallViewerForm
         ' Use PrimaryName so the emitted symbol is a single identifier —
         ' a merged "NtFoo / ZwFoo" display name would otherwise produce
         ' "NtFoo / ZwFoo_SSN", which isn't a valid C identifier.
-        Dim primaryName As String = PrimaryName(entry.Name)
-        Dim ssnName As String = $"{primaryName}_SSN"
+        ' Local is deliberately NOT called "primaryName" — VB is case-
+        ' insensitive, so shadowing the Shared function of the same name
+        ' inside its own initializer trips BC42108.
+        Dim primary As String = PrimaryName(entry.Name)
+        Dim ssnName As String = $"{primary}_SSN"
         Dim rewritten As String = templateText.Replace("NtOpenProcess_SSN", ssnName)
         Dim header As String =
             $"// {kindLabel} template preloaded for {entry.Name} (SSN 0x{entry.Ssn:X4}) via the syscall viewer." & vbCrLf &
-            $"// The arg list below reflects NtOpenProcess's signature — adapt it for {primaryName}." & vbCrLf & vbCrLf
+            $"// The arg list below reflects NtOpenProcess's signature — adapt it for {primary}." & vbCrLf & vbCrLf
         rewritten = header & rewritten
 
         Dim form = New SnippetCallForm With {
