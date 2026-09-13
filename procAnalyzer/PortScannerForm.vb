@@ -501,22 +501,23 @@ Public Class PortScannerForm
         End If
 
         If Interlocked.Exchange(_statusDirty, 0) = 1 Then
-            ' Build the auto-formatted line here on the UI thread so
-            ' worker threads don't allocate strings 200+ times/sec.
-            If Not _statusOverridden Then
-                Dim d = _doneCount
-                Dim total = _totalPorts
-                Dim pct = If(total > 0, (d * 100L) \ total, 0L)
-                _statusText = $"Scanned {d}/{total} ({pct}%)"
-            End If
             ' Throttle the actual label write to ~10Hz — set_Text on a
             ' ToolStripItem invalidates the label and re-layouts the
             ' StatusStrip, and doing that 60x/sec was ~6% CPU. Explicit
             ' overrides bypass the throttle so state transitions render
-            ' immediately.  Skip the write entirely if the visible text
-            ' hasn't actually changed.
+            ' immediately.  Also gate the *string formatting* on the same
+            ' throttle: allocating "Scanned N/M (P%)" 60x/sec just to
+            ' write it 10x/sec is a lot of transient GC pressure we can
+            ' skip.  Finally, if the formatted line matches what the
+            ' label already shows, skip the actual set_Text call.
             Dim nowMs = Environment.TickCount64
             If _statusOverridden OrElse (nowMs - _lastLabelTickMs) >= _labelUpdateGapMs Then
+                If Not _statusOverridden Then
+                    Dim d = _doneCount
+                    Dim total = _totalPorts
+                    Dim pct = If(total > 0, (d * 100L) \ total, 0L)
+                    _statusText = $"Scanned {d}/{total} ({pct}%)"
+                End If
                 If _lblStatus.Text <> _statusText Then
                     _lblStatus.Text = _statusText
                 End If

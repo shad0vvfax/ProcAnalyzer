@@ -657,18 +657,22 @@ Public Class DirBusterForm
         End If
 
         If Interlocked.Exchange(_statusDirty, 0) = 1 Then
-            If Not _statusOverridden Then
-                Dim d = _doneCount
-                Dim f = _foundCount
-                Dim total = _totalCandidates
-                Dim pct = If(total > 0, (d * 100L) \ total, 0L)
-                _statusText = $"Requests: {d}/{total} ({pct}%)   Matches: {f}"
-            End If
-            ' Throttle the actual label write to ~10Hz — see comment on
-            ' _labelUpdateGapMs.  Explicit overrides bypass the throttle
-            ' so Cancelling…/Done./Cancelled render immediately.
+            ' Throttle the actual label write to ~10Hz AND gate string
+            ' formatting on the same throttle — allocating a fresh
+            ' "Requests: N/M (P%) Matches: F" 60x/sec just to write it
+            ' 10x/sec is wasted GC pressure.  Explicit overrides
+            ' bypass the throttle so Cancelling…/Done./Cancelled render
+            ' immediately.  Skip the actual set_Text if the visible text
+            ' already matches.
             Dim nowMs = Environment.TickCount64
             If _statusOverridden OrElse (nowMs - _lastLabelTickMs) >= _labelUpdateGapMs Then
+                If Not _statusOverridden Then
+                    Dim d = _doneCount
+                    Dim f = _foundCount
+                    Dim total = _totalCandidates
+                    Dim pct = If(total > 0, (d * 100L) \ total, 0L)
+                    _statusText = $"Requests: {d}/{total} ({pct}%)   Matches: {f}"
+                End If
                 If _lblStatus.Text <> _statusText Then
                     _lblStatus.Text = _statusText
                 End If
