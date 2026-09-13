@@ -48,9 +48,18 @@ Public Class PortScannerForm
     Private _statusText As String = "Idle."
     ' True when PostStatus was called with an explicit message (Cancelling…,
     ' Done., etc.) — the tick then leaves _statusText alone instead of
-    ' overwriting it with the auto-formatted "Scanned N/M" line.
+    ' overwriting it with the auto-formatted "Scanned N/M" line.  Also
+    ' bypasses the label-write throttle so state transitions render
+    ' immediately.
     Private _statusOverridden As Boolean = True
     Private _statusDirty As Integer = 0
+    ' Label-write throttle.  ToolStripItem.set_Text is surprisingly
+    ' expensive (~6% CPU at 60Hz — measured by profiler) because every
+    ' write triggers ToolStripStatusLabel invalidation + StatusStrip
+    ' layout.  Row flushes still fire at the full 16ms cadence so the
+    ' grid grows smoothly; only the label write is throttled to ~10Hz.
+    Private _lastLabelTickMs As Long = 0
+    Private Const _labelUpdateGapMs As Long = 100
     Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 16}
     Private _scanDone As Boolean = True
 
@@ -500,7 +509,19 @@ Public Class PortScannerForm
                 Dim pct = If(total > 0, (d * 100L) \ total, 0L)
                 _statusText = $"Scanned {d}/{total} ({pct}%)"
             End If
-            _lblStatus.Text = _statusText
+            ' Throttle the actual label write to ~10Hz — set_Text on a
+            ' ToolStripItem invalidates the label and re-layouts the
+            ' StatusStrip, and doing that 60x/sec was ~6% CPU. Explicit
+            ' overrides bypass the throttle so state transitions render
+            ' immediately.  Skip the write entirely if the visible text
+            ' hasn't actually changed.
+            Dim nowMs = Environment.TickCount64
+            If _statusOverridden OrElse (nowMs - _lastLabelTickMs) >= _labelUpdateGapMs Then
+                If _lblStatus.Text <> _statusText Then
+                    _lblStatus.Text = _statusText
+                End If
+                _lastLabelTickMs = nowMs
+            End If
         End If
 
         If _scanDone AndAlso _pendingRows.IsEmpty Then

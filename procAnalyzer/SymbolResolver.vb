@@ -1,7 +1,9 @@
-﻿Imports System.Diagnostics
+﻿Imports System.Collections.Concurrent
+Imports System.Diagnostics
 Imports System.IO
 Imports System.Runtime.InteropServices
 Imports System.Threading
+Imports System.Threading.Tasks
 
 ' Resolves function parameter information from PDB symbols via DbgHelp.dll and the Microsoft symbol server.
 ' Requires DbgHelp.dll and symsrv.dll - copy from Debugging Tools for Windows (WinDbg) or Visual Studio.
@@ -279,7 +281,11 @@ Public Module SymbolResolver
     ' ── Module-level caches ────────────────────────────────────────────────────
     ' All three are populated once and reused for the process lifetime.
 
-    Private _sdkHeaderCache As Dictionary(Of String, ResolvedFunction) = Nothing
+    ' ConcurrentDictionary because ParseSdkHeaders populates it in parallel
+    ' across cores.  Read-only after EnsureCaches returns; all lookup APIs
+    ' (Count, Keys, TryGetValue, indexer) match Dictionary's, so callers
+    ' don't care.
+    Private _sdkHeaderCache As ConcurrentDictionary(Of String, ResolvedFunction) = Nothing
     Private _sdkPath As String = Nothing           ' "" means "not found"
     Private _ucrtPath As String = Nothing          ' "" means "not found" — ucrt\ sub-dir of SDK
     Private _phntPath As String = Nothing          ' "" means "not found"
@@ -1560,9 +1566,15 @@ Public Module SymbolResolver
                                      ucrtIncludePath As String,
                                      phntPath As String,
                                      extraDirs As List(Of String),
-                                     debugAction As Action(Of String)) As Dictionary(Of String, ResolvedFunction)
+                                     debugAction As Action(Of String)) As ConcurrentDictionary(Of String, ResolvedFunction)
 
-        Dim cache As New Dictionary(Of String, ResolvedFunction)(StringComparer.OrdinalIgnoreCase)
+        ' ConcurrentDictionary so parseFile can run in parallel across
+        ' cores.  Semantics preserved: macros use TryAdd (first wins,
+        ' won't overwrite a real declaration parsed from another file);
+        ' declarations use the indexer (last-writer wins, but the content
+        ' is nearly always identical when the same name is declared in
+        ' multiple headers).
+        Dim cache As New ConcurrentDictionary(Of String, ResolvedFunction)(StringComparer.OrdinalIgnoreCase)
 
         Dim noisePrefixes As String() = {
                         "WINBASEAPI", "WINADVAPI", "WINUSERAPI",
@@ -1578,7 +1590,7 @@ Public Module SymbolResolver
         Dim parseFile As Action(Of String) =
             Sub(fullPath As String)
                 If Not File.Exists(fullPath) Then Return
-                totalFiles += 1
+                Interlocked.Increment(totalFiles)
                 Try
                     Dim text = File.ReadAllText(fullPath)
 
@@ -1620,8 +1632,12 @@ Public Module SymbolResolver
                                 macroFunc.Parameters.Add(mp)
                             Next
                         End If
-                        cache(macroName) = macroFunc
-                        totalParsed += 1
+                        ' TryAdd instead of indexer: first macro wins, and a
+                        ' real declaration from Pass B (below) or from any
+                        ' other file overwrites via cache(...) = func.
+                        If cache.TryAdd(macroName, macroFunc) Then
+                            Interlocked.Increment(totalParsed)
+                        End If
                     Next
 
                     ' ── Pass B: function declarations ──────────────────────────────
@@ -1683,25 +1699,34 @@ Public Module SymbolResolver
                             func.Parameters = ParseHeaderParams(paramsRaw)
                         End If
 
-                        cache(funcName) = func
-                        totalParsed += 1
+                        cache(funcName) = func   ' ConcurrentDictionary indexer is atomic
+                        Interlocked.Increment(totalParsed)
                     Next
                 Catch ex As Exception
                     AppUtils.DebugLog("Headers", $"  parse warning ({Path.GetFileName(fullPath)}): {ex.Message}", debugAction)
                 End Try
             End Sub
 
+        ' Enumerate every header path up-front, then parseFile in parallel
+        ' across cores.  Previously the four batches ran serially on a single
+        ' thread, which dominated the startup CPU trace (~11% of the whole
+        ' capture spent inside the regex engine).  Order across batches is
+        ' preserved in the logs — actual parse order is nondeterministic
+        ' but the cache semantics tolerate it (macro TryAdd + declaration
+        ' last-writer-wins).
+        Dim allFiles As New List(Of String)()
+
         If sdkIncludePath IsNot Nothing Then
             AppUtils.DebugLog("Headers", "Scanning Windows SDK um\ headers...", debugAction)
             For Each relPath In SdkUmHeaderFiles
-                parseFile(Path.Combine(sdkIncludePath, relPath))
+                allFiles.Add(Path.Combine(sdkIncludePath, relPath))
             Next
 
             Dim kmPath = Path.Combine(sdkIncludePath, "km\ntddk.h")
             If File.Exists(kmPath) Then
                 AppUtils.DebugLog("Headers", "Scanning Windows SDK km\ (WDK) headers...", debugAction)
                 For Each relPath In SdkKmHeaderFiles
-                    parseFile(Path.Combine(sdkIncludePath, relPath))
+                    allFiles.Add(Path.Combine(sdkIncludePath, relPath))
                 Next
             End If
         End If
@@ -1713,19 +1738,19 @@ Public Module SymbolResolver
         If ucrtIncludePath IsNot Nothing Then
             AppUtils.DebugLog("Headers", "Scanning Windows SDK ucrt\ headers (CRT functions)...", debugAction)
             For Each relPath In SdkUcrtHeaderFiles
-                parseFile(Path.Combine(ucrtIncludePath, relPath))
+                allFiles.Add(Path.Combine(ucrtIncludePath, relPath))
             Next
         End If
 
         If phntPath IsNot Nothing Then
             AppUtils.DebugLog("Headers", $"phnt found at: {phntPath}", debugAction)
             For Each fileName In PhntHeaderFiles
-                parseFile(Path.Combine(phntPath, fileName))
+                allFiles.Add(Path.Combine(phntPath, fileName))
             Next
             For Each hFile In Directory.GetFiles(phntPath, "nt*.h")
                 Dim fn = Path.GetFileName(hFile)
                 If Not PhntHeaderFiles.Any(Function(n) n.Equals(fn, StringComparison.OrdinalIgnoreCase)) Then
-                    parseFile(hFile)
+                    allFiles.Add(hFile)
                 End If
             Next
         Else
@@ -1737,10 +1762,16 @@ Public Module SymbolResolver
                 If phntPath IsNot Nothing AndAlso extraDir.Equals(phntPath, StringComparison.OrdinalIgnoreCase) Then Continue For
                 AppUtils.DebugLog("Headers", $"Scanning extra directory: {extraDir}", debugAction)
                 For Each hFile In Directory.GetFiles(extraDir, "*.h")
-                    parseFile(hFile)
+                    allFiles.Add(hFile)
                 Next
             Next
         End If
+
+        ' Fan out.  Degree-of-parallelism defaults to ProcessorCount which
+        ' is what we want — regex work is CPU-bound, and headers already
+        ' sit in the OS file cache after the first pass so File.ReadAllText
+        ' rarely blocks on I/O in practice.
+        Parallel.ForEach(allFiles, Sub(p) parseFile(p))
 
         AppUtils.DebugLog("Headers", $"Parsed {totalFiles} header file(s), {cache.Count} unique signatures indexed", debugAction)
         Return cache

@@ -53,9 +53,16 @@ Public Class DirBusterForm
     Private _statusText As String = "Idle."
     ' True when PostStatus was called with an explicit message — the tick
     ' then leaves _statusText alone instead of auto-formatting the
-    ' Requests/Matches line.
+    ' Requests/Matches line.  Also bypasses the label-write throttle so
+    ' state transitions render immediately.
     Private _statusOverridden As Boolean = True
     Private _statusDirty As Integer = 0
+    ' Label-write throttle.  Same reasoning as PortScannerForm: set_Text
+    ' on a ToolStripItem is ~6% CPU at 60Hz because every write
+    ' invalidates the label and re-layouts the StatusStrip.  Row flushes
+    ' still fire every 16ms; only the label is throttled to ~10Hz.
+    Private _lastLabelTickMs As Long = 0
+    Private Const _labelUpdateGapMs As Long = 100
     Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 16}
     Private _scanDone As Boolean = True
 
@@ -657,7 +664,16 @@ Public Class DirBusterForm
                 Dim pct = If(total > 0, (d * 100L) \ total, 0L)
                 _statusText = $"Requests: {d}/{total} ({pct}%)   Matches: {f}"
             End If
-            _lblStatus.Text = _statusText
+            ' Throttle the actual label write to ~10Hz — see comment on
+            ' _labelUpdateGapMs.  Explicit overrides bypass the throttle
+            ' so Cancelling…/Done./Cancelled render immediately.
+            Dim nowMs = Environment.TickCount64
+            If _statusOverridden OrElse (nowMs - _lastLabelTickMs) >= _labelUpdateGapMs Then
+                If _lblStatus.Text <> _statusText Then
+                    _lblStatus.Text = _statusText
+                End If
+                _lastLabelTickMs = nowMs
+            End If
         End If
 
         If _scanDone AndAlso _pendingRows.IsEmpty Then

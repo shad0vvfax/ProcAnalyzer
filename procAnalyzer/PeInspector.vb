@@ -6059,8 +6059,6 @@ Public Module PeInspector
                     Dim targetSection = pe.FindSectionForRva(jumpTargetRvaU32)
                     If targetSection IsNot Nothing Then
 
-                        AppUtils.DebugLog("Disassemble", $"Following wrapper JMP from 0x{funcRva:X} to 0x{jumpTargetRva:X}.", debugAction)
-
                         Dim remainingBudget As Integer
                         If maxInstructions = -1 Then
                             remainingBudget = -1
@@ -6146,8 +6144,6 @@ Public Module PeInspector
                     remainingBudget = Math.Max(0, maxInstructions - result.Count)
                 End If
                 If remainingBudget = 0 Then Exit For
-
-                AppUtils.DebugLog("Disassemble", $"Following {branchInstr.Mnemonic} from 0x{branchInstr.RVA:X} to previously-unseen target 0x{branchInstr.TargetRva:X}.", debugAction)
 
                 result.Add(CreateDisassemblySeparator(
                 $"---- followed {branchInstr.Mnemonic} target to 0x{branchInstr.TargetRva:X} ----"
@@ -6341,8 +6337,6 @@ Public Module PeInspector
                     Dim targetSection = pe.FindSectionForRva(jumpTargetRvaU32)
                     If targetSection IsNot Nothing Then
 
-                        AppUtils.DebugLog("Disassemble", $"Following wrapper JMP from 0x{funcRva:X} to 0x{jumpTargetRva:X} (cached).", debugAction)
-
                         Dim remainingBudget As Integer
                         If maxInstructions = -1 Then
                             remainingBudget = -1
@@ -6393,8 +6387,6 @@ Public Module PeInspector
                     remainingBudget = Math.Max(0, maxInstructions - result.Count)
                 End If
                 If remainingBudget = 0 Then Exit For
-
-                AppUtils.DebugLog("Disassemble", $"Following {branchInstr.Mnemonic} from 0x{branchInstr.RVA:X} to previously-unseen target 0x{branchInstr.TargetRva:X} (cached).", debugAction)
 
                 result.Add(CreateDisassemblySeparator(
                     $"---- followed {branchInstr.Mnemonic} target to 0x{branchInstr.TargetRva:X} ----"))
