@@ -189,6 +189,7 @@
     <EmbeddedResource Include="DisplayForm.resx">
       <DependentUpon>DisplayForm.vb</DependentUpon>
     </EmbeddedResource>
+    <EmbeddedResource Include="PortScannerForm.resx" />
     <EmbeddedResource Include="SnippetCallForm.resx">
       <DependentUpon>SnippetCallForm.vb</DependentUpon>
     </EmbeddedResource>
@@ -277,11 +278,9 @@
     The GetDirectories call is guarded so the target no-ops on the very
     first (pre-restore) build when the runtimes\ folder doesn't exist yet.
   -->
-  <Target Name="TrimNonWindowsRuntimes" AfterTargets="Build;Publish"
-          Condition="Exists('$(OutDir)runtimes')">
+  <Target Name="TrimNonWindowsRuntimes" AfterTargets="Build;Publish" Condition="Exists('$(OutDir)runtimes')">
     <ItemGroup>
-      <_NonWinRuntimeDirs Include="$([System.IO.Directory]::GetDirectories('$(OutDir)runtimes'))"
-                          Exclude="$(OutDir)runtimes\win;$(OutDir)runtimes\win-x64;$(OutDir)runtimes\win-x86;$(OutDir)runtimes\win-arm64" />
+      <_NonWinRuntimeDirs Include="$([System.IO.Directory]::GetDirectories('$(OutDir)runtimes'))" Exclude="$(OutDir)runtimes\win;$(OutDir)runtimes\win-x64;$(OutDir)runtimes\win-x86;$(OutDir)runtimes\win-arm64" />
     </ItemGroup>
     <RemoveDir Directories="@(_NonWinRuntimeDirs)" ContinueOnError="true" />
   </Target>

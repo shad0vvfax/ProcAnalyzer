@@ -29,8 +29,8 @@ Public Class PortScannerForm
     Private ReadOnly _btnExport As Button
     Private ReadOnly _dgv As DataGridView
     Private ReadOnly _lblStatus As ToolStripStatusLabel
-    Private ReadOnly _progress As ToolStripProgressBar
     Private ReadOnly _statusStrip As StatusStrip
+    Private _totalPorts As Integer = 0
 
     ' Batched UI plumbing.  Every completed probe used to fire two
     ' BeginInvokes (row + progress); at ~1000 probes/sec that saturates
@@ -46,6 +46,10 @@ Public Class PortScannerForm
     Private ReadOnly _results As New List(Of PortResult)()
     Private _doneCount As Integer = 0
     Private _statusText As String = "Idle."
+    ' True when PostStatus was called with an explicit message (Cancelling…,
+    ' Done., etc.) — the tick then leaves _statusText alone instead of
+    ' overwriting it with the auto-formatted "Scanned N/M" line.
+    Private _statusOverridden As Boolean = True
     Private _statusDirty As Integer = 0
     Private WithEvents _flushTimer As New System.Windows.Forms.Timer() With {.Interval = 16}
     Private _scanDone As Boolean = True
@@ -71,6 +75,13 @@ Public Class PortScannerForm
         Me.Size = New Size(1000, 640)
         Me.MinimumSize = New Size(720, 420)
         Me.StartPosition = FormStartPosition.Manual
+        ' Cheap form-level double buffer: smooths out the form's own paint
+        ' (background, container area between children) without forcing
+        ' Windows to composite the whole client area on every child
+        ' invalidation the way WS_EX_COMPOSITED does.  WS_EX_COMPOSITED
+        ' was actively harmful here — every 16ms RowCount bump during a
+        ' scan triggered a full-form composite pass.
+        Me.DoubleBuffered = True
 
         Dim tbl As New TableLayoutPanel() With {
             .Dock = DockStyle.Fill,
@@ -116,7 +127,7 @@ Public Class PortScannerForm
             .PlaceholderText = "1-1024, 3389, 8080-8090"
         }
         Dim lblConc As New Label() With {.Text = "Threads:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
-        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 4096, .Value = 128, .Width = 72, .Margin = New Padding(0, 3, 0, 3)}
+        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 4096, .Value = 64, .Width = 72, .Margin = New Padding(0, 3, 0, 3)}
         Dim lblTo As New Label() With {.Text = "Timeout ms:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
         _numTimeout = New NumericUpDown() With {.Minimum = 50, .Maximum = 30000, .Value = 800, .Increment = 100, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
         Dim lblRate As New Label() With {.Text = "Max r/s:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
@@ -146,6 +157,10 @@ Public Class PortScannerForm
         tbl.Controls.Add(toolbar, 0, 0)
 
         ' ── Results grid ───────────────────────────────────────────────
+        ' ShowCellToolTips / ShowCellErrors / ShowRowErrors / ShowEditingIcon
+        ' are all hit-tested on mouse move and invalidated on paint; leaving
+        ' them on made the grid feel sticky under the cursor with big virtual
+        ' row counts.  Column-header tooltips still work with ShowCellToolTips=False.
         _dgv = New DataGridView() With {
             .Dock = DockStyle.Fill,
             .ReadOnly = True,
@@ -158,7 +173,11 @@ Public Class PortScannerForm
             .AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
             .Font = New Font("Consolas", 9.0!),
             .ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText,
-            .VirtualMode = True
+            .VirtualMode = True,
+            .ShowCellToolTips = False,
+            .ShowCellErrors = False,
+            .ShowRowErrors = False,
+            .ShowEditingIcon = False
         }
         AppUtils.EnableDoubleBuffering(_dgv)
         AddHandler _dgv.CellValueNeeded, AddressOf DgvCellValueNeeded
@@ -176,22 +195,19 @@ Public Class PortScannerForm
         ' Single StatusStrip with a springing label — Windows sizes the
         ' label to fill remaining width automatically, no fragile TLP-
         ' with-Percent-column dance needed.
+        ' Progress used to be a ToolStripProgressBar next to the label.  At
+        ' 60Hz updates during a scan the ProgressBar's InvalidateRect + the
+        ' Label's StatusStrip re-layout were both firing every tick, causing
+        ' the whole strip to thrash and dragging form responsiveness with
+        ' it.  Folding the percentage into the label leaves one invalidate
+        ' per tick instead of two, and the StatusStrip stays measure-stable.
         _lblStatus = New ToolStripStatusLabel() With {
             .Text = "Idle.",
             .Spring = True,
             .TextAlign = ContentAlignment.MiddleLeft
         }
-        ' Style = Continuous disables the Windows 11 smooth-interpolation
-        ' animation that lags visible progress ~200ms behind Value updates
-        ' and repaints a chunk of the status strip on every tick.
-        _progress = New ToolStripProgressBar() With {
-            .Minimum = 0, .Maximum = 100, .Value = 0,
-            .Size = New Size(220, 16),
-            .Style = ProgressBarStyle.Continuous
-        }
         _statusStrip = New StatusStrip() With {.SizingGrip = False, .Dock = DockStyle.Bottom}
         _statusStrip.Items.Add(_lblStatus)
-        _statusStrip.Items.Add(_progress)
         tbl.Controls.Add(_statusStrip, 0, 2)
 
         ' ── Wiring ─────────────────────────────────────────────────────
@@ -241,8 +257,7 @@ Public Class PortScannerForm
 
         _results.Clear()
         _dgv.RowCount = 0
-        _progress.Maximum = ports.Count
-        _progress.Value = 0
+        _totalPorts = ports.Count
         _lblStatus.Text = $"Resolving {target}…"
 
         ' Reset batching state and start the flush timer for this run.
@@ -250,6 +265,7 @@ Public Class PortScannerForm
         While _pendingRows.TryDequeue(tmp) : End While
         _doneCount = 0
         _statusText = $"Resolving {target}…"
+        _statusOverridden = True   ' hold "Resolving…" until PostStatus / PostProgress replaces it
         _statusDirty = 0
         _scanDone = False
         _flushTimer.Start()
@@ -281,6 +297,21 @@ Public Class PortScannerForm
         Dim rps = CInt(_numRate.Value)
         _rateGapMs = If(rps > 0, Math.Max(1, 1000 \ rps), 0)
         _nextTickMs = 0
+
+        ' Pre-warm the ThreadPool so 64+ async continuations aren't queued
+        ' behind ~8 default workers waiting for the pool to grow (one per
+        ' ~500ms).  Only raises the floor — the pool can still grow above
+        ' this — and only for the current process, not permanent.  Setting
+        ' both worker and IOCP mins because Winsock completions arrive on
+        ' IOCP threads; if that pool is small too the continuations wait.
+        Try
+            Dim curW As Integer, curI As Integer
+            ThreadPool.GetMinThreads(curW, curI)
+            Dim wanted = Math.Max(curW, concurrency)
+            Dim wantedIo = Math.Max(curI, concurrency)
+            ThreadPool.SetMinThreads(wanted, wantedIo)
+        Catch
+        End Try
 
         _scanTask = Task.Run(Async Function()
                                  Try
@@ -336,9 +367,9 @@ Public Class PortScannerForm
                                      Catch tce As OperationCanceledException
                                      End Try
 
-                                     PostStatus(If(ct.IsCancellationRequested, "Cancelled.", "Done."))
+                                     PostStatus(BuildTerminalStatus(If(ct.IsCancellationRequested, "Cancelled", "Done")))
                                  Catch tce As OperationCanceledException
-                                     PostStatus("Cancelled.")
+                                     PostStatus(BuildTerminalStatus("Cancelled"))
                                  Catch ex As Exception
                                      PostStatus($"Scan error: {ex.Message}")
                                      AppUtils.Log("PortScan", $"Scan error: {ex.Message}")
@@ -393,14 +424,42 @@ Public Class PortScannerForm
         _pendingRows.Enqueue(r)
     End Sub
 
+    ' Builds the final "Cancelled" / "Done" line with the last progress
+    ' counts embedded ("120/32000 0% — Cancelled").  Callers pass just
+    ' the trailing state word ("Cancelled" / "Done"); the counts are
+    ' read from the shared fields.  Race-safe: called from the
+    ' orchestrator after WhenAll has returned, so all workers have
+    ' finished and _doneCount is stable.
+    Private Function BuildTerminalStatus(state As String) As String
+        Dim d = _doneCount
+        Dim total = _totalPorts
+        Dim pct = If(total > 0, (d * 100L) \ total, 0L)
+        Return $"{d}/{total} {pct}% — {state}"
+    End Function
+
+    ' Called from every worker on completion.  We used to format the
+    ' "Scanned N/M (P%)" string here, which meant ~200 string allocations/
+    ' second across all worker threads competing with the UI thread for
+    ' CPU during a drag/resize.  Now we just update a counter and let the
+    ' flush tick build the string once per 16ms on the UI thread — same
+    ' visible cadence, 12× fewer allocations, and zero worker-thread text
+    ' formatting.
     Private Sub PostProgress(done As Integer)
         _doneCount = done
-        _statusText = $"Scanned {done}/{_progress.Maximum}."
+        ' Once real progress starts, drop any prior override so the tick
+        ' auto-formats "Scanned N/M".  An explicit later PostStatus (Done.,
+        ' Cancelled., Cancelling…) re-arms the override.
+        _statusOverridden = False
         Interlocked.Exchange(_statusDirty, 1)
     End Sub
 
+    ' Explicit status override (Resolving…, Cancelling…, Done., Cancelled.,
+    ' Scan error: …) — sets _statusText directly so the tick doesn't
+    ' overwrite it with the auto-formatted "Scanned…" line.  Cleared next
+    ' PostProgress call, which is fine — by then the workers are unwinding.
     Private Sub PostStatus(text As String)
         _statusText = text
+        _statusOverridden = True
         Interlocked.Exchange(_statusDirty, 1)
     End Sub
 
@@ -433,9 +492,15 @@ Public Class PortScannerForm
         End If
 
         If Interlocked.Exchange(_statusDirty, 0) = 1 Then
+            ' Build the auto-formatted line here on the UI thread so
+            ' worker threads don't allocate strings 200+ times/sec.
+            If Not _statusOverridden Then
+                Dim d = _doneCount
+                Dim total = _totalPorts
+                Dim pct = If(total > 0, (d * 100L) \ total, 0L)
+                _statusText = $"Scanned {d}/{total} ({pct}%)"
+            End If
             _lblStatus.Text = _statusText
-            Dim d = _doneCount
-            If d <= _progress.Maximum Then _progress.Value = d
         End If
 
         If _scanDone AndAlso _pendingRows.IsEmpty Then
