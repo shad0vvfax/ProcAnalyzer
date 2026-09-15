@@ -6241,6 +6241,7 @@ Public Module XExeAndXDll
     Public Function ApcInject(processId As Integer,
                                shellcode() As Byte,
                                Optional targetThreadId As UInteger = 0,
+                               Optional includeThreadPoolWorkers As Boolean = False,
                                Optional debugAction As Action(Of String) = Nothing) As InjectionResult
         If shellcode Is Nothing OrElse shellcode.Length = 0 Then
             Return InjectionResult.Fail("Shellcode is null or empty.")
@@ -6270,10 +6271,27 @@ Public Module XExeAndXDll
         ' before any APC gets queued.  bufferHandedOff flips to True only once at
         ' least one QueueUserAPC has succeeded — after that the shellcode buffer
         ' MUST stay live because the queued APC will eventually run against it.
+        ' Wrap the caller's shellcode in a one-shot guard trampoline before it
+        ' ever hits the target.  We queue this APC to every thread in the
+        ' process, so on a well-populated target several threads can enter
+        ' alertable waits within milliseconds of each other and all execute
+        ' the same buffer concurrently.  Most demo/utility payloads (spawn a
+        ' dialog, launch calc, etc.) are one-shots that misbehave under
+        ' re-entry — the second run pops another modal MessageBox on a
+        ' non-UI thread-pool worker, blocks that thread inside user32's
+        ' internal message loop, and by the time the third APC fires the
+        ' target's internal alertable wait sites are returning
+        ' WAIT_IO_COMPLETION to code that never anticipated it.  The
+        ' trampoline atomically claims execution with `lock cmpxchg` on a
+        ' single guard byte trailing the payload: the first APC to reach it
+        ' runs the shellcode; every subsequent APC finds the flag flipped
+        ' and returns immediately.
+        Dim payload() As Byte = BuildOneShotApcTrampoline(shellcode, targetIs32)
+
         Dim remoteAddr As IntPtr = IntPtr.Zero
         Dim bufferHandedOff As Boolean = False
         Try
-            remoteAddr = AllocRemoteExecutableMemory(hProcess, CUInt(shellcode.Length))
+            remoteAddr = AllocRemoteExecutableMemory(hProcess, CUInt(payload.Length))
             If remoteAddr = IntPtr.Zero Then
                 Return InjectionResult.Fail("VirtualAllocEx (RWX) failed.", Marshal.GetLastWin32Error())
             End If
@@ -6291,36 +6309,144 @@ Public Module XExeAndXDll
             End If
 
             Dim written As UInteger = 0
-            If Not WriteProcessMemory(hProcess, remoteAddr, shellcode, CUInt(shellcode.Length), written) Then
+            If Not WriteProcessMemory(hProcess, remoteAddr, payload, CUInt(payload.Length), written) Then
                 Return InjectionResult.Fail("WriteProcessMemory failed.", Marshal.GetLastWin32Error())
             End If
-            AppUtils.DebugLog("APC", $"shellcode ({shellcode.Length} bytes) @ 0x{remoteAddr.ToInt64():X}", debugAction)
+            AppUtils.DebugLog("APC",
+                $"payload ({payload.Length} bytes = {payload.Length - shellcode.Length}-byte one-shot guard + {shellcode.Length}-byte shellcode) @ 0x{remoteAddr.ToInt64():X}",
+                debugAction)
 
-            ' Collect thread IDs to queue to
+            ' Collect thread IDs to queue to.
+            '
+            ' When targetThreadId is 0 (the common case), we default to
+            ' EXCLUDING ntdll-hosted threads — TppWorkerThread and friends.
+            ' Those threads' alertable waits sit inside NtWaitForWork /
+            ' NtWaitForWorkViaWorkerFactory, whose internal state machines
+            ' don't tolerate an unexpected APC delivery.  Even the trampoline's
+            ' loser path (xor eax,eax / ret) is enough to destabilise them: on
+            ' modern WinUI / Qt / native-thread-pool targets (Win11 notepad,
+            ' DetectItEasy) the target silently AVs inside ntdll milliseconds
+            ' after the shellcode returns.  Fault offset in event log lands in
+            ' the TppWorker path.
+            '
+            ' Filtering rule: skip threads whose Win32 start address falls
+            ' inside the target's ntdll module range.  Application threads
+            ' start elsewhere (the exe image, ucrtbase, user32, …) and take
+            ' APCs the way normal callers of alertable waits expect to.
+            ' CLR-managed thread pools also survive because managed workers
+            ' don't start in ntdll.
+            '
+            ' Set includeThreadPoolWorkers:=True to restore the pre-filter
+            ' behaviour (broadcast to every thread), needed only for targets
+            ' where no non-ntdll-hosted thread ever enters an alertable wait.
             Dim threadIds As New List(Of UInteger)
+            Dim skippedNtdllTids As Integer = 0
+            Dim queriesAttempted As Integer = 0
+            Dim queriesSucceeded As Integer = 0
             If targetThreadId <> 0 Then
                 threadIds.Add(targetThreadId)
             Else
-                Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
-                If snap <> New IntPtr(-1) Then
+                Dim ntdllLo As Long = 0
+                Dim ntdllHi As Long = 0
+                If Not includeThreadPoolWorkers Then
                     Try
-                        Dim te As New THREADENTRY32()
-                        te.dwSize = CUInt(System.Runtime.InteropServices.Marshal.SizeOf(te))
-                        If Thread32First(snap, te) Then
-                            Do
-                                If te.th32OwnerProcessID = CUInt(processId) Then
-                                    threadIds.Add(te.th32ThreadID)
-                                End If
-                            Loop While Thread32Next(snap, te)
-                        End If
-                    Finally
-                        CloseHandle(snap)
+                        For Each m In ProcessModuleSnapshot.Enumerate(processId, hProcess)
+                            If String.Equals(m.Name, "ntdll.dll", StringComparison.OrdinalIgnoreCase) Then
+                                ntdllLo = m.BaseAddress.ToInt64()
+                                ntdllHi = ntdllLo + CLng(m.Size)
+                                Exit For
+                            End If
+                        Next
+                    Catch ex As Exception
+                        AppUtils.DebugLog("APC",
+                            $"ntdll range lookup failed ({ex.Message}); falling back to no filter.",
+                            debugAction)
                     End Try
+                End If
+                Dim canFilter As Boolean = ntdllHi > ntdllLo
+                Dim addrBuf As IntPtr = If(canFilter, Marshal.AllocHGlobal(IntPtr.Size), IntPtr.Zero)
+                Try
+                    Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
+                    If snap <> New IntPtr(-1) Then
+                        Try
+                            Dim te As New THREADENTRY32()
+                            te.dwSize = CUInt(System.Runtime.InteropServices.Marshal.SizeOf(te))
+                            If Thread32First(snap, te) Then
+                                Do
+                                    If te.th32OwnerProcessID = CUInt(processId) Then
+                                        Dim keep As Boolean = True
+                                        If canFilter Then
+                                            Dim hT As IntPtr = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, False, te.th32ThreadID)
+                                            If hT <> IntPtr.Zero Then
+                                                queriesAttempted += 1
+                                                Try
+                                                    Dim ret As UInteger = 0
+                                                    Dim st As Integer = NtQueryInformationThread(
+                                                        hT, ThreadQuerySetWin32StartAddress,
+                                                        addrBuf, CUInt(IntPtr.Size), ret)
+                                                    If st = 0 Then
+                                                        queriesSucceeded += 1
+                                                        Dim startVa As Long =
+                                                            If(IntPtr.Size = 8,
+                                                               Marshal.ReadInt64(addrBuf),
+                                                               CLng(Marshal.ReadInt32(addrBuf)) And &HFFFFFFFFL)
+                                                        If startVa >= ntdllLo AndAlso startVa < ntdllHi Then
+                                                            keep = False
+                                                            skippedNtdllTids += 1
+                                                        End If
+                                                    End If
+                                                Finally
+                                                    CloseHandle(hT)
+                                                End Try
+                                            End If
+                                        End If
+                                        If keep Then threadIds.Add(te.th32ThreadID)
+                                    End If
+                                Loop While Thread32Next(snap, te)
+                            End If
+                        Finally
+                            CloseHandle(snap)
+                        End Try
+                    End If
+                Finally
+                    If addrBuf <> IntPtr.Zero Then Marshal.FreeHGlobal(addrBuf)
+                End Try
+                If canFilter Then
+                    AppUtils.DebugLog("APC",
+                        $"NtQueryInformationThread succeeded on {queriesSucceeded}/{queriesAttempted} thread(s); filtered {skippedNtdllTids} ntdll-hosted; {threadIds.Count} candidate(s) remain.",
+                        debugAction)
+                    ' Packaged / AppContainer targets (e.g. WindowsApps notepad)
+                    ' often refuse ThreadQuerySetWin32StartAddress even for
+                    ' PROCESS_QUERY_LIMITED_INFORMATION holders — the syscall
+                    ' returns non-zero and my code silently keeps the thread.
+                    ' In that case we're broadcasting to every thread again,
+                    ' which is exactly what corrupts the target's thread-pool
+                    ' workers.  If more than half the queries failed, we can't
+                    ' trust the filter — collapse to the first thread only so
+                    ' the blast radius stays at 1 instead of the full pool.
+                    ' Loser: worst case the APC never fires (single thread
+                    ' isn't alertable) and the user retries; still better than
+                    ' silently killing the target.  The caller can pass
+                    ' includeThreadPoolWorkers:=True or a specific targetThreadId
+                    ' to opt out.
+                    If queriesAttempted > 0 _
+                       AndAlso queriesSucceeded * 2 < queriesAttempted _
+                       AndAlso threadIds.Count > 1 Then
+                        AppUtils.DebugLog("APC",
+                            "filter unreliable (majority of NtQueryInformationThread calls failed); collapsing to first TID only to keep blast radius at 1.",
+                            debugAction)
+                        Dim first = threadIds(0)
+                        threadIds.Clear()
+                        threadIds.Add(first)
+                    End If
                 End If
             End If
 
             If threadIds.Count = 0 Then
-                Return InjectionResult.Fail("No threads found in target process.")
+                Return InjectionResult.Fail(
+                    If(skippedNtdllTids > 0,
+                       $"All {skippedNtdllTids} thread(s) in target are ntdll-hosted (thread-pool workers). Pass includeThreadPoolWorkers:=True to queue anyway — expect target instability.",
+                       "No threads found in target process."))
             End If
 
             Dim queued As Integer = 0
@@ -6352,6 +6478,98 @@ Public Module XExeAndXDll
             End If
             CloseHandle(hProcess)
         End Try
+    End Function
+
+    ' Prepends a one-shot guard trampoline to `payload` and appends a single
+    ' guard byte, so only the first APC to reach the buffer executes the real
+    ' shellcode; every subsequent APC delivered to another thread finds the
+    ' flag flipped and returns immediately.  See ApcInject for the "why".
+    '
+    ' Both variants leave the payload's internal RIP-relative addressing
+    ' unchanged: only a fixed prefix is added before the shellcode and one
+    ' byte after, so `lea rN, [rel string]` inside the payload still resolves
+    ' to the same in-buffer string, just at a higher absolute address.
+    Private Function BuildOneShotApcTrampoline(payload() As Byte, targetIs32 As Boolean) As Byte()
+        If targetIs32 Then
+            ' x86 layout (24 + N bytes total).  ecx = &prefix[5] via
+            ' call/pop, then guard = ecx + (18 + N).  Returns with `ret 4`
+            ' to satisfy the __stdcall PAPCFUNC convention.
+            '
+            '   00  E8 00 00 00 00           call $+5
+            '   05  59                       pop  ecx                ; ecx = 5
+            '   06  B2 01                    mov  dl, 1
+            '   08  31 C0                    xor  eax, eax           ; AL = expected 0
+            '   0A  F0 0F B0 91 dd dd dd dd  lock cmpxchg [ecx+d32], dl
+            '   12  74 03                    je   payload (skip ret 4)
+            '   14  C2 04 00                 ret  4                  ; loser exits cleanly
+            '   17  ..payload..
+            '   17+N 00                      guard byte
+            Dim n As Integer = payload.Length
+            Dim disp32 As Integer = 18 + n
+            Dim wrapper(23 + n) As Byte
+            wrapper(0) = &HE8
+            wrapper(1) = 0
+            wrapper(2) = 0
+            wrapper(3) = 0
+            wrapper(4) = 0
+            wrapper(5) = &H59
+            wrapper(6) = &HB2
+            wrapper(7) = &H1
+            wrapper(8) = &H31
+            wrapper(9) = &HC0
+            wrapper(10) = &HF0
+            wrapper(11) = &HF
+            wrapper(12) = &HB0
+            wrapper(13) = &H91
+            wrapper(14) = CByte(disp32 And &HFF)
+            wrapper(15) = CByte((disp32 >> 8) And &HFF)
+            wrapper(16) = CByte((disp32 >> 16) And &HFF)
+            wrapper(17) = CByte((disp32 >> 24) And &HFF)
+            wrapper(18) = &H74
+            wrapper(19) = &H3
+            wrapper(20) = &HC2
+            wrapper(21) = &H4
+            wrapper(22) = &H0
+            Array.Copy(payload, 0, wrapper, 23, n)
+            ' wrapper(23 + n) is the guard byte, zero-initialised by CLR.
+            Return wrapper
+        Else
+            ' x64 layout (18 + N bytes total).  RIP-relative addressing makes
+            ' the guard trivially reachable: cmpxchg's disp32 is measured from
+            ' the byte after the instruction (offset 12), so d32 = 5 + N.
+            '
+            '   00  31 C0                    xor  eax, eax           ; AL = expected 0
+            '   02  B2 01                    mov  dl, 1
+            '   04  F0 0F B0 15 dd dd dd dd  lock cmpxchg [rip+d32], dl
+            '   0C  74 03                    je   payload (skip xor+ret)
+            '   0E  31 C0                    xor  eax, eax
+            '   10  C3                       ret                     ; loser exits cleanly
+            '   11  ..payload..
+            '   11+N 00                      guard byte
+            Dim n As Integer = payload.Length
+            Dim disp32 As Integer = 5 + n
+            Dim wrapper(17 + n) As Byte
+            wrapper(0) = &H31
+            wrapper(1) = &HC0
+            wrapper(2) = &HB2
+            wrapper(3) = &H1
+            wrapper(4) = &HF0
+            wrapper(5) = &HF
+            wrapper(6) = &HB0
+            wrapper(7) = &H15
+            wrapper(8) = CByte(disp32 And &HFF)
+            wrapper(9) = CByte((disp32 >> 8) And &HFF)
+            wrapper(10) = CByte((disp32 >> 16) And &HFF)
+            wrapper(11) = CByte((disp32 >> 24) And &HFF)
+            wrapper(12) = &H74
+            wrapper(13) = &H3
+            wrapper(14) = &H31
+            wrapper(15) = &HC0
+            wrapper(16) = &HC3
+            Array.Copy(payload, 0, wrapper, 17, n)
+            ' wrapper(17 + n) is the guard byte, zero-initialised by CLR.
+            Return wrapper
+        End If
     End Function
 
     ' =========================================================================

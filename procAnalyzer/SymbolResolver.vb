@@ -1993,7 +1993,7 @@ Public Module SymbolResolver
                         Next
                     Next
                 Catch ex As Exception
-                    AppUtils.DebugLog("StructSize", $"ParsePhntStructSizes:Warning ({Path.GetFileName(fullPath)}): {ex.Message}", debugAction)
+                    AppUtils.DebugLog("StructSize", $"ParsePhntStructSizes: Warning ({Path.GetFileName(fullPath)}): {ex.Message}", debugAction)
                 End Try
             End Sub
 
@@ -2021,7 +2021,7 @@ Public Module SymbolResolver
         End If
 
         memberCache = members
-        AppUtils.DebugLog("StructSize", $"ParsePhntStructSizes:Parsed {result.Count} struct size entries from phnt/extra headers", debugAction)
+        AppUtils.DebugLog("StructSize", $"ParsePhntStructSizes: Parsed {result.Count} struct size entries from phnt/extra headers", debugAction)
         Return result
     End Function
 

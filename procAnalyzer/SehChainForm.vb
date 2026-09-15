@@ -1,6 +1,7 @@
 Option Strict On
 Option Infer On
 
+Imports System.Diagnostics
 Imports System.Windows.Forms
 
 ' SEH Chain viewer.  Shown from the thread context menu ("Show SEH
@@ -112,10 +113,21 @@ Public Class SehChainForm
     Private Async Function Populate() As Task
         _dgv.Rows.Clear()
         Me.Cursor = Cursors.WaitCursor
+        Cursor.Current = Cursors.WaitCursor
+        ' Step-timing so we can pinpoint what's slow when the wait cursor
+        ' overstays its welcome (the injection-target case: SEH walk over a
+        ' packaged WinUI process with many DLLs can be dominated by any one
+        ' of walk / module-snap / row-populate / logger sink).  Elapsed
+        ' milliseconds are printed as "SEH populate step:name t=NNms" so a
+        ' cursor-still-spinning report can be triaged from the log alone.
+        Dim swTotal As Stopwatch = Stopwatch.StartNew()
+        Dim swStep As Stopwatch = Stopwatch.StartNew()
         Try
             Dim r As SehChainViewer.SehChainResult = Nothing
             Dim debugAction As Action(Of String) = AddressOf AppUtils.Log
+            swStep.Restart()
             Await Task.Run(Sub() r = SehChainViewer.WalkSehChain(_pid, _tid, 64, debugAction))
+            AppUtils.Log("SEH", $"populate step:walk t={swStep.ElapsedMilliseconds}ms")
 
             If r Is Nothing Then
                 _banner.BackColor = Color.MistyRose
@@ -133,7 +145,9 @@ Public Class SehChainForm
             ' DisplayForm uses for the SEH Function Tables view.  This
             ' form owns its own copy rather than reaching back into the
             ' parent DisplayForm, so it can live standalone.
+            swStep.Restart()
             Dim mods = SnapshotTargetModules(_pid)
+            AppUtils.Log("SEH", $"populate step:modules t={swStep.ElapsedMilliseconds}ms ({mods.Count} entries)")
             Dim boldFont As New Drawing.Font(_dgv.Font, Drawing.FontStyle.Bold)
 
             Dim handlerCount As Integer = 0
@@ -204,12 +218,14 @@ Public Class SehChainForm
                 rows.Add(row)
             Next
 
+            swStep.Restart()
             _dgv.SuspendLayout()
             Try
                 If rows.Count > 0 Then _dgv.Rows.AddRange(rows.ToArray())
             Finally
                 _dgv.ResumeLayout()
             End Try
+            AppUtils.Log("SEH", $"populate step:rows t={swStep.ElapsedMilliseconds}ms ({rows.Count} rows)")
 
             Dim tibSuffix As String = ""
             If r.Bitness = "x86" AndAlso r.TibExceptionListHead <> 0UL Then
@@ -235,7 +251,17 @@ Public Class SehChainForm
             _banner.BackColor = Color.MistyRose
             _banner.Text = "  " & ex.Message
         Finally
+            ' Both the form's stored Cursor and the currently-drawn
+            ' Cursor.Current get reset — the former decides what the next
+            ' WM_SETCURSOR paints, the latter forces the visible bitmap to
+            ' redraw right now so we don't wait on a mouse-move.  Also log
+            ' the total elapsed so a "wait cursor still spinning" report can
+            ' be triaged from the log alone: if the last populate line
+            ' printed at t=Nms and the user saw the cursor spinning long
+            ' after, the cursor is being re-set from outside this function.
             Me.Cursor = Cursors.Default
+            Cursor.Current = Cursors.Default
+            AppUtils.Log("SEH", $"populate done t={swTotal.ElapsedMilliseconds}ms")
         End Try
     End Function
 
@@ -271,6 +297,7 @@ Public Class SehChainForm
             Return
         Finally
             Me.Cursor = Cursors.Default
+            Cursor.Current = Cursors.Default  ' see Populate's Finally for why
         End Try
 
         If _disasmForm Is Nothing OrElse _disasmForm.IsDisposed Then
@@ -308,6 +335,7 @@ Public Class SehChainForm
             Return
         Finally
             Me.Cursor = Cursors.Default
+            Cursor.Current = Cursors.Default  ' see Populate's Finally for why
         End Try
 
         Dim title = $"SEH chain handler — PID {_pid}  @  0x{addr:X16}"
