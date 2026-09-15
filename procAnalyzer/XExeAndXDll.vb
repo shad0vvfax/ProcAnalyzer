@@ -6316,161 +6316,10 @@ Public Module XExeAndXDll
                 $"payload ({payload.Length} bytes = {payload.Length - shellcode.Length}-byte one-shot guard + {shellcode.Length}-byte shellcode) @ 0x{remoteAddr.ToInt64():X}",
                 debugAction)
 
-            ' Collect thread IDs to queue to.
-            '
-            ' When targetThreadId is 0 (the common case), we default to
-            ' EXCLUDING ntdll-hosted threads — TppWorkerThread and friends.
-            ' Those threads' alertable waits sit inside NtWaitForWork /
-            ' NtWaitForWorkViaWorkerFactory, whose internal state machines
-            ' don't tolerate an unexpected APC delivery.  Even the trampoline's
-            ' loser path (xor eax,eax / ret) is enough to destabilise them: on
-            ' modern WinUI / Qt / native-thread-pool targets (Win11 notepad,
-            ' DetectItEasy) the target silently AVs inside ntdll milliseconds
-            ' after the shellcode returns.  Fault offset in event log lands in
-            ' the TppWorker path.
-            '
-            ' Filtering rule: skip threads whose Win32 start address falls
-            ' inside the target's ntdll module range.  Application threads
-            ' start elsewhere (the exe image, ucrtbase, user32, …) and take
-            ' APCs the way normal callers of alertable waits expect to.
-            ' CLR-managed thread pools also survive because managed workers
-            ' don't start in ntdll.
-            '
-            ' Set includeThreadPoolWorkers:=True to restore the pre-filter
-            ' behaviour (broadcast to every thread), needed only for targets
-            ' where no non-ntdll-hosted thread ever enters an alertable wait.
-            Dim threadIds As New List(Of UInteger)
             Dim skippedNtdllTids As Integer = 0
-            Dim queriesAttempted As Integer = 0
-            Dim queriesSucceeded As Integer = 0
-            If targetThreadId <> 0 Then
-                threadIds.Add(targetThreadId)
-            Else
-                Dim ntdllLo As Long = 0
-                Dim ntdllHi As Long = 0
-                If Not includeThreadPoolWorkers Then
-                    Try
-                        For Each m In ProcessModuleSnapshot.Enumerate(processId, hProcess)
-                            If String.Equals(m.Name, "ntdll.dll", StringComparison.OrdinalIgnoreCase) Then
-                                ntdllLo = m.BaseAddress.ToInt64()
-                                ntdllHi = ntdllLo + CLng(m.Size)
-                                Exit For
-                            End If
-                        Next
-                    Catch ex As Exception
-                        AppUtils.DebugLog("APC",
-                            $"ntdll range lookup failed ({ex.Message}); falling back to no filter.",
-                            debugAction)
-                    End Try
-                End If
-                Dim canFilter As Boolean = ntdllHi > ntdllLo
-                Dim addrBuf As IntPtr = If(canFilter, Marshal.AllocHGlobal(IntPtr.Size), IntPtr.Zero)
-                Try
-                    Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
-                    If snap <> New IntPtr(-1) Then
-                        Try
-                            Dim te As New THREADENTRY32()
-                            te.dwSize = CUInt(System.Runtime.InteropServices.Marshal.SizeOf(te))
-                            If Thread32First(snap, te) Then
-                                Do
-                                    If te.th32OwnerProcessID = CUInt(processId) Then
-                                        Dim keep As Boolean = True
-                                        If canFilter Then
-                                            ' ThreadQuerySetWin32StartAddress (info class 9) needs
-                                            ' THREAD_QUERY_INFORMATION, not the LIMITED variant.
-                                            ' LIMITED (0x800) exposes only a whitelisted subset of
-                                            ' info classes; StartAddress isn't in that subset on
-                                            ' Win10+/Win11, so LIMITED silently returned STATUS_*
-                                            ' for every thread and my filter stayed a no-op — which
-                                            ' is exactly the "0/16 succeeded" symptom we saw on
-                                            ' die.exe.  Full THREAD_QUERY_INFORMATION (0x40) is a
-                                            ' larger grant but any process we can SeDebug into hands
-                                            ' it over cheaply; fall back to LIMITED only if a
-                                            ' hardened target refuses the wider mask.
-                                            Dim hT As IntPtr = OpenThread(THREAD_QUERY_INFORMATION, False, te.th32ThreadID)
-                                            If hT = IntPtr.Zero Then
-                                                hT = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, False, te.th32ThreadID)
-                                            End If
-                                            If hT <> IntPtr.Zero Then
-                                                queriesAttempted += 1
-                                                Try
-                                                    Dim ret As UInteger = 0
-                                                    Dim st As Integer = NtQueryInformationThread(
-                                                        hT, ThreadQuerySetWin32StartAddress,
-                                                        addrBuf, CUInt(IntPtr.Size), ret)
-                                                    If st = 0 Then
-                                                        queriesSucceeded += 1
-                                                        Dim startVa As Long =
-                                                            If(IntPtr.Size = 8,
-                                                               Marshal.ReadInt64(addrBuf),
-                                                               CLng(Marshal.ReadInt32(addrBuf)) And &HFFFFFFFFL)
-                                                        If startVa >= ntdllLo AndAlso startVa < ntdllHi Then
-                                                            keep = False
-                                                            skippedNtdllTids += 1
-                                                        End If
-                                                    End If
-                                                Finally
-                                                    CloseHandle(hT)
-                                                End Try
-                                            End If
-                                        End If
-                                        If keep Then threadIds.Add(te.th32ThreadID)
-                                    End If
-                                Loop While Thread32Next(snap, te)
-                            End If
-                        Finally
-                            CloseHandle(snap)
-                        End Try
-                    End If
-                Finally
-                    If addrBuf <> IntPtr.Zero Then Marshal.FreeHGlobal(addrBuf)
-                End Try
-                If canFilter Then
-                    AppUtils.DebugLog("APC",
-                        $"NtQueryInformationThread succeeded on {queriesSucceeded}/{queriesAttempted} thread(s); filtered {skippedNtdllTids} ntdll-hosted; {threadIds.Count} candidate(s) remain.",
-                        debugAction)
-                    ' Packaged / AppContainer targets (e.g. WindowsApps notepad)
-                    ' often refuse ThreadQuerySetWin32StartAddress even for
-                    ' PROCESS_QUERY_LIMITED_INFORMATION holders — the syscall
-                    ' returns non-zero and my code silently keeps the thread.
-                    ' In that case we're broadcasting to every thread again,
-                    ' which is exactly what corrupts the target's thread-pool
-                    ' workers.  If more than half the queries failed, we can't
-                    ' trust the filter — collapse to the first thread only so
-                    ' the blast radius stays at 1 instead of the full pool.
-                    ' Loser: worst case the APC never fires (single thread
-                    ' isn't alertable) and the user retries; still better than
-                    ' silently killing the target.  The caller can pass
-                    ' includeThreadPoolWorkers:=True or a specific targetThreadId
-                    ' to opt out.
-                    If queriesAttempted > 0 _
-                       AndAlso queriesSucceeded * 2 < queriesAttempted _
-                       AndAlso threadIds.Count > 1 Then
-                        ' Toolhelp32 doesn't guarantee enumeration order — a
-                        ' Qt/native target had threadIds(0) resolve to a
-                        ' TppWorker in one earlier test, which then AV'd on
-                        ' its next wait-return.  Pick the lowest TID instead:
-                        ' Windows assigns TIDs monotonically at CreateThread
-                        ' time, so the lowest surviving TID is either the
-                        ' process's primary thread or one of its earliest
-                        ' worker threads — much less likely to be an
-                        ' on-demand ntdll thread-pool worker (which are
-                        ' spawned later and get higher TIDs).  Still a
-                        ' heuristic — the real fix is getting start-address
-                        ' data, which the OpenThread-access change above
-                        ' should now allow.
-                        Dim primaryTid As UInteger = threadIds(0)
-                        For Each t In threadIds
-                            If t < primaryTid Then primaryTid = t
-                        Next
-                        AppUtils.DebugLog("APC",
-                            $"filter unreliable (majority of NtQueryInformationThread calls failed); collapsing to lowest TID {primaryTid} only to keep blast radius at 1.",
-                            debugAction)
-                        threadIds.Clear()
-                        threadIds.Add(primaryTid)
-                    End If
-                End If
-            End If
+            Dim threadIds As List(Of UInteger) = EnumerateApcCandidateThreads(
+                processId, hProcess, targetThreadId, includeThreadPoolWorkers,
+                debugAction, "APC", skippedNtdllTids)
 
             If threadIds.Count = 0 Then
                 Return InjectionResult.Fail(
@@ -6602,6 +6451,140 @@ Public Module XExeAndXDll
         End If
     End Function
 
+    ' Shared thread-candidate enumeration used by ApcInject (shellcode) and
+    ' InjectDllViaApc (LoadLibraryW).  Both variants queue APCs to app-code
+    ' threads and need to keep ntdll-hosted thread-pool workers out of the
+    ' delivery set — a TppWorker that receives an APC still perturbs its
+    ' post-wait state machine even when the APC target is a well-behaved
+    ' function like LoadLibraryW, and the target eventually AVs inside
+    ' ntdll's wait-return path (fault offset 0x41ED9 on 26100.9444).
+    '
+    ' In:  processId, hProcess (for the module snapshot; may be
+    '      PROCESS_QUERY_LIMITED_INFORMATION or the injector's own handle),
+    '      targetThreadId (0 = enumerate, non-zero = single-shot),
+    '      includeThreadPoolWorkers (True to broadcast to every thread —
+    '      caller opt-in for exotic targets with no other alertable
+    '      threads), debugAction, logTag ("APC" / "APC DLL").
+    ' Out: list of TIDs to queue APCs to.  Empty means either "no threads"
+    '      or "every thread was ntdll-hosted and the caller didn't opt in."
+    ' ByRef skippedNtdllTids: how many threads the filter refused.  Callers
+    ' use this to craft the "opt in to broadcast anyway" error message when
+    ' the list comes back empty.
+    Private Function EnumerateApcCandidateThreads(processId As Integer,
+                                                  hProcess As IntPtr,
+                                                  targetThreadId As UInteger,
+                                                  includeThreadPoolWorkers As Boolean,
+                                                  debugAction As Action(Of String),
+                                                  logTag As String,
+                                                  ByRef skippedNtdllTids As Integer) As List(Of UInteger)
+        Dim threadIds As New List(Of UInteger)
+        skippedNtdllTids = 0
+        If targetThreadId <> 0 Then
+            threadIds.Add(targetThreadId)
+            Return threadIds
+        End If
+
+        Dim queriesAttempted As Integer = 0
+        Dim queriesSucceeded As Integer = 0
+        Dim ntdllLo As Long = 0
+        Dim ntdllHi As Long = 0
+        If Not includeThreadPoolWorkers Then
+            Try
+                For Each m In ProcessModuleSnapshot.Enumerate(processId, hProcess)
+                    If String.Equals(m.Name, "ntdll.dll", StringComparison.OrdinalIgnoreCase) Then
+                        ntdllLo = m.BaseAddress.ToInt64()
+                        ntdllHi = ntdllLo + CLng(m.Size)
+                        Exit For
+                    End If
+                Next
+            Catch ex As Exception
+                AppUtils.DebugLog(logTag,
+                    $"ntdll range lookup failed ({ex.Message}); falling back to no filter.",
+                    debugAction)
+            End Try
+        End If
+        Dim canFilter As Boolean = ntdllHi > ntdllLo
+        Dim addrBuf As IntPtr = If(canFilter, Marshal.AllocHGlobal(IntPtr.Size), IntPtr.Zero)
+        Try
+            Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
+            If snap <> New IntPtr(-1) Then
+                Try
+                    Dim te As New THREADENTRY32()
+                    te.dwSize = CUInt(Marshal.SizeOf(te))
+                    If Thread32First(snap, te) Then
+                        Do
+                            If te.th32OwnerProcessID = CUInt(processId) Then
+                                Dim keep As Boolean = True
+                                If canFilter Then
+                                    ' ThreadQuerySetWin32StartAddress (info class 9) needs
+                                    ' THREAD_QUERY_INFORMATION.  THREAD_QUERY_LIMITED
+                                    ' returns STATUS_INFO_LENGTH_MISMATCH here on Win11 —
+                                    ' fall back to LIMITED only for hardened targets that
+                                    ' refuse the wider mask, so we at least get a handle.
+                                    Dim hT As IntPtr = OpenThread(THREAD_QUERY_INFORMATION, False, te.th32ThreadID)
+                                    If hT = IntPtr.Zero Then
+                                        hT = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, False, te.th32ThreadID)
+                                    End If
+                                    If hT <> IntPtr.Zero Then
+                                        queriesAttempted += 1
+                                        Try
+                                            Dim ret As UInteger = 0
+                                            Dim st As Integer = NtQueryInformationThread(
+                                                hT, ThreadQuerySetWin32StartAddress,
+                                                addrBuf, CUInt(IntPtr.Size), ret)
+                                            If st = 0 Then
+                                                queriesSucceeded += 1
+                                                Dim startVa As Long =
+                                                    If(IntPtr.Size = 8,
+                                                       Marshal.ReadInt64(addrBuf),
+                                                       CLng(Marshal.ReadInt32(addrBuf)) And &HFFFFFFFFL)
+                                                If startVa >= ntdllLo AndAlso startVa < ntdllHi Then
+                                                    keep = False
+                                                    skippedNtdllTids += 1
+                                                End If
+                                            End If
+                                        Finally
+                                            CloseHandle(hT)
+                                        End Try
+                                    End If
+                                End If
+                                If keep Then threadIds.Add(te.th32ThreadID)
+                            End If
+                        Loop While Thread32Next(snap, te)
+                    End If
+                Finally
+                    CloseHandle(snap)
+                End Try
+            End If
+        Finally
+            If addrBuf <> IntPtr.Zero Then Marshal.FreeHGlobal(addrBuf)
+        End Try
+        If canFilter Then
+            AppUtils.DebugLog(logTag,
+                $"NtQueryInformationThread succeeded on {queriesSucceeded}/{queriesAttempted} thread(s); filtered {skippedNtdllTids} ntdll-hosted; {threadIds.Count} candidate(s) remain.",
+                debugAction)
+            ' Hardened target refused most queries: collapse to the lowest TID
+            ' to keep blast radius at 1.  Toolhelp32 enumeration order isn't
+            ' guaranteed, but Windows assigns TIDs monotonically at CreateThread
+            ' time, so the lowest surviving TID is usually the primary thread
+            ' or an early worker — less likely to be a late-spawned TppWorker.
+            If queriesAttempted > 0 _
+               AndAlso queriesSucceeded * 2 < queriesAttempted _
+               AndAlso threadIds.Count > 1 Then
+                Dim primaryTid As UInteger = threadIds(0)
+                For Each t In threadIds
+                    If t < primaryTid Then primaryTid = t
+                Next
+                AppUtils.DebugLog(logTag,
+                    $"filter unreliable (majority of NtQueryInformationThread calls failed); collapsing to lowest TID {primaryTid} only to keep blast radius at 1.",
+                    debugAction)
+                threadIds.Clear()
+                threadIds.Add(primaryTid)
+            End If
+        End If
+        Return threadIds
+    End Function
+
     ' =========================================================================
     ' APC injection — DLL variant
     ' =========================================================================
@@ -6627,6 +6610,7 @@ Public Module XExeAndXDll
     Public Function InjectDllViaApc(processId As Integer,
                                      dllPath As String,
                                      Optional targetThreadId As UInteger = 0,
+                                     Optional includeThreadPoolWorkers As Boolean = False,
                                      Optional debugAction As Action(Of String) = Nothing) As InjectionResult
         If String.IsNullOrWhiteSpace(dllPath) Then Return InjectionResult.Fail("DLL path is null or empty.")
         If Not IO.File.Exists(dllPath) Then Return InjectionResult.Fail($"DLL not found on disk: ""{dllPath}""")
@@ -6693,28 +6677,21 @@ Public Module XExeAndXDll
             End If
             AppUtils.DebugLog("APC", $"DLL path buffer @ 0x{remoteAddr.ToInt64():X} ({pathBytes.Length} bytes)", debugAction)
 
-            Dim threadIds As New List(Of UInteger)
-            If targetThreadId <> 0 Then
-                threadIds.Add(targetThreadId)
-            Else
-                Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0UI)
-                If snap <> New IntPtr(-1) Then
-                    Try
-                        Dim te As New THREADENTRY32()
-                        te.dwSize = CUInt(Marshal.SizeOf(te))
-                        If Thread32First(snap, te) Then
-                            Do
-                                If te.th32OwnerProcessID = CUInt(processId) Then
-                                    threadIds.Add(te.th32ThreadID)
-                                End If
-                            Loop While Thread32Next(snap, te)
-                        End If
-                    Finally
-                        CloseHandle(snap)
-                    End Try
-                End If
+            ' Same filter as ApcInject — skip ntdll-hosted TppWorkers so
+            ' the target's thread-pool state stays coherent after the load.
+            ' LoadLibraryW itself is safe to call from any thread, but the
+            ' bare fact of an APC preempting a TppWorker's alertable wait is
+            ' still enough to destabilise its post-wait state machine.
+            Dim skippedNtdllTids As Integer = 0
+            Dim threadIds As List(Of UInteger) = EnumerateApcCandidateThreads(
+                processId, hProcess, targetThreadId, includeThreadPoolWorkers,
+                debugAction, "APC DLL", skippedNtdllTids)
+            If threadIds.Count = 0 Then
+                Return InjectionResult.Fail(
+                    If(skippedNtdllTids > 0,
+                       $"All {skippedNtdllTids} thread(s) in target are ntdll-hosted (thread-pool workers). Pass includeThreadPoolWorkers:=True to queue anyway — expect target instability.",
+                       "No threads found in target process."))
             End If
-            If threadIds.Count = 0 Then Return InjectionResult.Fail("No threads found in target process.")
 
             Dim queued As Integer = 0
             For Each tid In threadIds
