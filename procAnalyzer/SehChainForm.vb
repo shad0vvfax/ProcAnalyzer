@@ -152,16 +152,19 @@ Public Class SehChainForm
 
             Dim handlerCount As Integer = 0
             Dim redFlagCount As Integer = 0
+            Dim amberFlagCount As Integer = 0
             Dim rows As New List(Of DataGridViewRow)
 
             For Each ent In r.Entries
                 Dim handlerStr = If(ent.HandlerAddress = 0UL, "—", $"0x{ent.HandlerAddress:X}")
                 Dim handlerBacking As String = ""
                 Dim handlerOutside As Boolean = False
+                Dim handlerSuspicious As Boolean = False
                 If ent.HandlerAddress <> 0UL Then
-                    Dim loc = LocateAddressInModules(ent.HandlerAddress, mods)
+                    Dim loc = LocateAddressInModules(ent.HandlerAddress, mods, _pid)
                     handlerBacking = loc.Text
                     handlerOutside = loc.OutsideModules
+                    handlerSuspicious = loc.Suspicious
                 End If
 
                 ' x86 and x64 use different semantics for FrameAddress:
@@ -179,14 +182,16 @@ Public Class SehChainForm
                 ' actually looking at.
                 Dim frameBacking As String = ""
                 Dim frameOutside As Boolean = False
+                Dim frameSuspicious As Boolean = False
                 If ent.FrameAddress <> 0UL Then
                     If ent.Kind = "x86" Then
                         frameBacking = "(thread stack)"
                         ' frameOutside stays False — stack presence is normal.
                     Else
-                        Dim loc = LocateAddressInModules(ent.FrameAddress, mods)
+                        Dim loc = LocateAddressInModules(ent.FrameAddress, mods, _pid)
                         frameBacking = loc.Text
                         frameOutside = loc.OutsideModules
+                        frameSuspicious = loc.Suspicious
                     End If
                 End If
 
@@ -204,15 +209,23 @@ Public Class SehChainForm
                                 handlerBacking,
                                 ent.Note)
 
-                ' Same red-flag conditions as the original grid view:
-                '   * Handler VA in non-image memory — someone installed an
-                '     SEH handler in private RX pages (shellcode-hook shape).
-                '   * Frame VA in non-image memory — the executing code
-                '     itself is JIT / manual-mapped / shellcode.
-                If handlerOutside OrElse frameOutside Then
+                ' Three severity tiers now that we classify the non-image
+                ' region with VirtualQueryEx:
+                '   * Suspicious → red bold (private RWX shellcode-shaped, or
+                '     private RX manual-map, or a query we couldn't perform).
+                '   * Outside modules but not suspicious → amber (WinUI XAML
+                '     runtime code and other legit MEM_MAPPED + RX sections
+                '     that Toolhelp/PSAPI don't see).  The frame is still
+                '     "non-image" in the counting sense so power-users can
+                '     find it, but it's not a red flag.
+                '   * Everything else → default.
+                If handlerSuspicious OrElse frameSuspicious Then
                     row.DefaultCellStyle.ForeColor = Color.Firebrick
                     row.DefaultCellStyle.Font = boldFont
                     redFlagCount += 1
+                ElseIf handlerOutside OrElse frameOutside Then
+                    row.DefaultCellStyle.ForeColor = Color.DarkGoldenrod
+                    amberFlagCount += 1
                 End If
                 If ent.HasSehHandler Then handlerCount += 1
                 rows.Add(row)
@@ -232,12 +245,22 @@ Public Class SehChainForm
                 tibSuffix = $"  |  FS:[0]=0x{r.TibExceptionListHead:X}"
             End If
 
+            ' Three banner tones — MistyRose for genuinely-suspicious frames
+            ' (private RWX / RX), Cornsilk for amber "non-image but legit"
+            ' frames (WinUI XAML mapped code and friends — worth noting but
+            ' not a red flag), Honeydew for a clean walk.  Rendering the
+            ' amber case distinctly keeps the operator from developing a
+            ' "the SEH viewer just always looks red on Notepad" habit.
             If redFlagCount > 0 Then
                 _banner.BackColor = Color.MistyRose
-                _banner.Text = $"  {r.Entries.Count} frame(s) ({r.Bitness})  |  {handlerCount} with handler  |  {redFlagCount} non-image frame/handler{tibSuffix}"
+                Dim amberPart As String = If(amberFlagCount > 0, $"  |  {amberFlagCount} non-image (mapped runtime)", "")
+                _banner.Text = $"  {r.Entries.Count} frame(s) ({r.Bitness})  |  {handlerCount} with handler  |  {redFlagCount} suspicious non-image{amberPart}{tibSuffix}"
             ElseIf r.Entries.Count = 0 Then
                 _banner.BackColor = Color.LemonChiffon
                 _banner.Text = "  (SEH chain is empty — thread is likely at entrypoint or the walk found no SEH state.)"
+            ElseIf amberFlagCount > 0 Then
+                _banner.BackColor = Color.Cornsilk
+                _banner.Text = $"  {r.Entries.Count} frame(s) ({r.Bitness})  |  {handlerCount} with handler  |  {amberFlagCount} non-image (mapped runtime code — WinUI / JIT / R2R){tibSuffix}"
             Else
                 _banner.BackColor = Color.Honeydew
                 _banner.Text = $"  {r.Entries.Count} frame(s) ({r.Bitness})  |  {handlerCount} with handler{tibSuffix}"
@@ -385,16 +408,49 @@ Public Class SehChainForm
         Return ranges
     End Function
 
-    Private Shared Function LocateAddressInModules(addr As ULong, mods As List(Of ModuleRange)) _
-                                                As (Text As String, OutsideModules As Boolean)
-        If addr = 0UL Then Return ("(null)", False)
-        If mods Is Nothing OrElse mods.Count = 0 Then Return ($"0x{addr:X}", False)
-        For Each m In mods
-            If addr >= m.Base AndAlso addr < m.End Then
-                Return ($"{m.Name}+0x{addr - m.Base:X}", False)
-            End If
-        Next
-        Return ("(non-image — JIT / manual map / shellcode)", True)
+    ' When an address falls in a registered module, we're done — that's the
+    ' fast common case.  Otherwise run one VirtualQueryEx via
+    ' XExeAndXDll.ClassifyRemoteAddress to distinguish legit mapped runtime
+    ' code (WinUI XAML, JIT, R2R — MEM_MAPPED + RX) from actually-suspicious
+    ' private allocations (RWX shellcode buffers, RX manual maps).
+    ' Suspicious=False on the mapped-runtime case so the row renders amber
+    ' instead of red — the pre-classifier version had no such distinction,
+    ' so every WinUI target flashed red on frames the walker legitimately
+    ' hit in XAML runtime code.
+    Private Shared Function LocateAddressInModules(addr As ULong,
+                                                    mods As List(Of ModuleRange),
+                                                    pid As Integer) _
+                                                As (Text As String, OutsideModules As Boolean, Suspicious As Boolean)
+        If addr = 0UL Then Return ("(null)", False, False)
+        If mods IsNot Nothing Then
+            For Each m In mods
+                If addr >= m.Base AndAlso addr < m.End Then
+                    Return ($"{m.Name}+0x{addr - m.Base:X}", False, False)
+                End If
+            Next
+        End If
+        Select Case XExeAndXDll.ClassifyRemoteAddress(pid, addr)
+            Case XExeAndXDll.RemoteRegionCategory.MappedRuntimeCode
+                Return ("(mapped runtime code — XAML / JIT / R2R)", True, False)
+            Case XExeAndXDll.RemoteRegionCategory.PrivateShellcode
+                Return ("(non-image RWX — shellcode-shaped)", True, True)
+            Case XExeAndXDll.RemoteRegionCategory.PrivateManualMap
+                Return ("(non-image RX — manual-map shape)", True, True)
+            Case XExeAndXDll.RemoteRegionCategory.InImageModule
+                ' MEM_IMAGE but not in our snapshot — the snapshot missed it
+                ' (loader race, Toolhelp32 blind spot).  Not suspicious per se,
+                ' but call it out so the operator knows the region is a real
+                ' PE image we couldn't attribute by name.
+                Return ("(image not in module snapshot)", True, False)
+            Case XExeAndXDll.RemoteRegionCategory.PrivateOther
+                Return ("(non-image data page)", True, False)
+            Case Else
+                ' Query failed — keep the old generic label so we don't claim
+                ' more than we observed.  Treat as suspicious the way the
+                ' pre-classifier code did: an executable address we can't
+                ' attribute to anything is worth operator attention.
+                Return ("(non-image — JIT / manual map / shellcode)", True, True)
+        End Select
     End Function
 
 End Class

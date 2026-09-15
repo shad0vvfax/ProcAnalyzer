@@ -404,6 +404,60 @@ Public Module XExeAndXDll
         Public Type As UInteger
     End Structure
 
+    ' Classification for an executable-code address that the module snapshot
+    ' didn't cover — used to decide whether a "not in any registered module"
+    ' SEH / stack frame is genuinely suspicious or just a legit mapped code
+    ' region.  See ClassifyRemoteAddress below for the full rationale; the
+    ' short version is that WinUI 3 XAML runtime code lives in MEM_MAPPED
+    ' EXECUTE_READ regions that Toolhelp / PSAPI don't enumerate, so those
+    ' would otherwise render as "shellcode" red flags on every WinUI target.
+    Public Enum RemoteRegionCategory
+        Unknown = 0             ' query failed, freed, reserved-only, or non-committed
+        InImageModule = 1       ' MEM_IMAGE — normally caught by ProcessModuleSnapshot too
+        MappedRuntimeCode = 2   ' MEM_MAPPED + executable — WinUI/XAML/JIT/R2R legit code
+        PrivateShellcode = 3    ' MEM_PRIVATE + PAGE_EXECUTE_READWRITE — RWX buffer shape
+        PrivateManualMap = 4    ' MEM_PRIVATE + PAGE_EXECUTE_READ — RX manual-map shape
+        PrivateOther = 5        ' MEM_PRIVATE + non-executable — data page
+    End Enum
+
+    ' Categorises a remote address by running one VirtualQueryEx against it.
+    ' Callers use this to distinguish legit mapped runtime code (WinUI XAML,
+    ' NGen/R2R, JIT arenas — MEM_MAPPED + RX) from shellcode-shaped private
+    ' RWX buffers.  Cheap: one VirtualQueryEx per call.  Two overloads: the
+    ' hProcess variant is what to call in a loop when you already hold a
+    ' handle (SEH walker does this).
+    Public Function ClassifyRemoteAddress(hProcess As IntPtr, addr As ULong) As RemoteRegionCategory
+        If hProcess = IntPtr.Zero OrElse addr = 0UL Then Return RemoteRegionCategory.Unknown
+        Dim mbi As New MEMORY_BASIC_INFORMATION()
+        Dim n As Integer = VirtualQueryEx(hProcess, New IntPtr(CLng(addr)), mbi, Marshal.SizeOf(mbi))
+        If n = 0 Then Return RemoteRegionCategory.Unknown
+        If mbi.State <> MEM_COMMIT Then Return RemoteRegionCategory.Unknown
+        Dim execMask As UInteger =
+            PAGE_EXECUTE Or PAGE_EXECUTE_READ Or PAGE_EXECUTE_READWRITE Or PAGE_EXECUTE_WRITECOPY
+        Dim isExec As Boolean = (mbi.Protect And execMask) <> 0UI
+        If (mbi.Type And MEM_IMAGE) <> 0UI Then Return RemoteRegionCategory.InImageModule
+        If (mbi.Type And MEM_MAPPED) <> 0UI Then
+            If isExec Then Return RemoteRegionCategory.MappedRuntimeCode
+            Return RemoteRegionCategory.PrivateOther
+        End If
+        If (mbi.Type And MEM_PRIVATE) <> 0UI Then
+            If (mbi.Protect And PAGE_EXECUTE_READWRITE) <> 0UI Then Return RemoteRegionCategory.PrivateShellcode
+            If isExec Then Return RemoteRegionCategory.PrivateManualMap
+            Return RemoteRegionCategory.PrivateOther
+        End If
+        Return RemoteRegionCategory.Unknown
+    End Function
+
+    Public Function ClassifyRemoteAddress(processId As Integer, addr As ULong) As RemoteRegionCategory
+        Dim hProc As IntPtr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(processId))
+        If hProc = IntPtr.Zero Then Return RemoteRegionCategory.Unknown
+        Try
+            Return ClassifyRemoteAddress(hProc, addr)
+        Finally
+            CloseHandle(hProc)
+        End Try
+    End Function
+
     <StructLayout(LayoutKind.Sequential)>
     Private Structure THREADENTRY32
         Public dwSize As UInteger
