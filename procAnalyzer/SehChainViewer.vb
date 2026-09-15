@@ -247,7 +247,16 @@ Public Module SehChainViewer
             ' SymGetModuleBase64 can attribute frames.  See the helper's
             ' comment for why this differs from the plain OpenSymbolSession
             ' that DebugSession uses.
-            hSym = SymbolResolver.OpenSymbolSessionAndRegisterAll(hProc, pid, debugAction, mods)
+            '
+            ' cacheOnly:=True — the SEH walk needs unwind info (.pdata, which
+            ' lives in the PE image, not the PDB) and module-base attribution;
+            ' it never asks for symbol names, so a symsrv upstream URL would
+            ' only burn time on synchronous PDB-existence probes during the
+            ' 342-module registration pass without producing any signal we
+            ' consume.  Measured: 166 s → sub-second on a Notepad target
+            ' with this flag on.
+            hSym = SymbolResolver.OpenSymbolSessionAndRegisterAll(
+                hProc, pid, debugAction, mods, cacheOnly:=True)
             If hSym = IntPtr.Zero Then
                 result.ErrorMessage = "Could not open symbol session for stack walk."
                 Return

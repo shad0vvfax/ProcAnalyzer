@@ -2931,7 +2931,8 @@ Public Module SymbolResolver
     ' Returns hProcess itself on success (that IS the session handle used
     ' by every subsequent Sym* call), IntPtr.Zero on failure.
     Public Function OpenSymbolSession(hProcess As IntPtr,
-                                       Optional debugAction As Action(Of String) = Nothing) As IntPtr
+                                       Optional debugAction As Action(Of String) = Nothing,
+                                       Optional cacheOnly As Boolean = False) As IntPtr
         EnsureCaches(debugAction)
         Dim symbolCachePath = AppSettings.SymbolCachePath
         Try
@@ -2952,7 +2953,22 @@ Public Module SymbolResolver
         AppUtils.DebugLog("SymSession", $"bundled dbghelp.dll = {If(File.Exists(dbgPath), "present", "MISSING → using system copy")}", debugAction)
         AppUtils.DebugLog("SymSession", $"bundled symsrv.dll  = {If(File.Exists(srvPath), "present", "MISSING → PDB downloads will silently no-op")}", debugAction)
 
-        Dim symPath As String = AppSettings.BuildSymPath(symbolCachePath)
+        ' cacheOnly=True forces "srv*<cache>" (no upstream URL).  Callers that
+        ' don't resolve symbols — the SEH chain walker only needs unwind info
+        ' from .pdata (which lives in the PE image, not the PDB) and module
+        ' base attribution — should always pass True.  Reason: even with
+        ' SYMOPT_DEFERRED_LOADS set, SymLoadModuleExW does a synchronous
+        ' PDB-existence probe against symsrv for every module we register,
+        ' and on a target with hundreds of modules and modest latency that
+        ' probe cost dominates the whole walk (an SEH walk over a 342-module
+        ' Notepad target measured 166 s in populate step:walk).  With the
+        ' upstream URL stripped, symsrv only checks the local cache and
+        ' returns immediately when it's empty — module registration then
+        ' costs microseconds each, since .pdata is read straight from the
+        ' on-disk PE by DbgHelp's default SymFunctionTableAccess64 later.
+        Dim symPath As String = If(cacheOnly,
+                                   $"srv*{symbolCachePath}",
+                                   AppSettings.BuildSymPath(symbolCachePath))
         If hProcess = IntPtr.Zero Then
             AppUtils.DebugLog("SymSession", "hProcess = 0; refusing to open (StackWalk64 needs a real handle)", debugAction)
             Return IntPtr.Zero
@@ -3000,8 +3016,9 @@ Public Module SymbolResolver
     ' frame just shows blank symbol / module info.
     Public Function OpenSymbolSessionAndRegisterAll(hProcess As IntPtr, pid As Integer,
                                                      Optional debugAction As Action(Of String) = Nothing,
-                                                     Optional preEnumeratedModules As List(Of ProcessModuleSnapshot.ModuleRecord) = Nothing) As IntPtr
-        Dim hSym As IntPtr = OpenSymbolSession(hProcess, debugAction)
+                                                     Optional preEnumeratedModules As List(Of ProcessModuleSnapshot.ModuleRecord) = Nothing,
+                                                     Optional cacheOnly As Boolean = False) As IntPtr
+        Dim hSym As IntPtr = OpenSymbolSession(hProcess, debugAction, cacheOnly)
         If hSym = IntPtr.Zero Then Return IntPtr.Zero
 
         ' Callers that already have a module snapshot (SehChainViewer needs one
