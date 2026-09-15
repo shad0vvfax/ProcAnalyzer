@@ -256,7 +256,7 @@ Public Class ShellcodeInputForm
         If LblMethodHint Is Nothing OrElse CmbMethod Is Nothing Then Return
         Select Case CmbMethod.SelectedIndex
             Case 1
-                LblMethodHint.Text = "APC: shellcode runs when a thread enters an alertable wait."
+                LblMethodHint.Text = "APC: shellcode runs when a thread enters an alertable wait. Target can crash"
             Case 2
                 LblMethodHint.Text = "Section View: no VirtualAllocEx / WriteProcessMemory in the target; view is RX only."
             Case Else

@@ -6376,7 +6376,21 @@ Public Module XExeAndXDll
                                     If te.th32OwnerProcessID = CUInt(processId) Then
                                         Dim keep As Boolean = True
                                         If canFilter Then
-                                            Dim hT As IntPtr = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, False, te.th32ThreadID)
+                                            ' ThreadQuerySetWin32StartAddress (info class 9) needs
+                                            ' THREAD_QUERY_INFORMATION, not the LIMITED variant.
+                                            ' LIMITED (0x800) exposes only a whitelisted subset of
+                                            ' info classes; StartAddress isn't in that subset on
+                                            ' Win10+/Win11, so LIMITED silently returned STATUS_*
+                                            ' for every thread and my filter stayed a no-op — which
+                                            ' is exactly the "0/16 succeeded" symptom we saw on
+                                            ' die.exe.  Full THREAD_QUERY_INFORMATION (0x40) is a
+                                            ' larger grant but any process we can SeDebug into hands
+                                            ' it over cheaply; fall back to LIMITED only if a
+                                            ' hardened target refuses the wider mask.
+                                            Dim hT As IntPtr = OpenThread(THREAD_QUERY_INFORMATION, False, te.th32ThreadID)
+                                            If hT = IntPtr.Zero Then
+                                                hT = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, False, te.th32ThreadID)
+                                            End If
                                             If hT <> IntPtr.Zero Then
                                                 queriesAttempted += 1
                                                 Try
@@ -6432,12 +6446,28 @@ Public Module XExeAndXDll
                     If queriesAttempted > 0 _
                        AndAlso queriesSucceeded * 2 < queriesAttempted _
                        AndAlso threadIds.Count > 1 Then
+                        ' Toolhelp32 doesn't guarantee enumeration order — a
+                        ' Qt/native target had threadIds(0) resolve to a
+                        ' TppWorker in one earlier test, which then AV'd on
+                        ' its next wait-return.  Pick the lowest TID instead:
+                        ' Windows assigns TIDs monotonically at CreateThread
+                        ' time, so the lowest surviving TID is either the
+                        ' process's primary thread or one of its earliest
+                        ' worker threads — much less likely to be an
+                        ' on-demand ntdll thread-pool worker (which are
+                        ' spawned later and get higher TIDs).  Still a
+                        ' heuristic — the real fix is getting start-address
+                        ' data, which the OpenThread-access change above
+                        ' should now allow.
+                        Dim primaryTid As UInteger = threadIds(0)
+                        For Each t In threadIds
+                            If t < primaryTid Then primaryTid = t
+                        Next
                         AppUtils.DebugLog("APC",
-                            "filter unreliable (majority of NtQueryInformationThread calls failed); collapsing to first TID only to keep blast radius at 1.",
+                            $"filter unreliable (majority of NtQueryInformationThread calls failed); collapsing to lowest TID {primaryTid} only to keep blast radius at 1.",
                             debugAction)
-                        Dim first = threadIds(0)
                         threadIds.Clear()
-                        threadIds.Add(first)
+                        threadIds.Add(primaryTid)
                     End If
                 End If
             End If
