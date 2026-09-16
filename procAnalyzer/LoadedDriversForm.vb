@@ -559,8 +559,13 @@ Public Class LoadedDriversForm
 
         Private Sub OpenVirusTotal()
             If String.IsNullOrEmpty(_sha256) Then Return
+            Dim guiBase As String = AppSettings.VirusTotalGuiBase
+            If String.IsNullOrEmpty(guiBase) Then
+                AppUtils.Log("Drivers", "VirusTotal browser link is disabled in settings (virustotal_gui_base is empty).")
+                Return
+            End If
             Try
-                Process.Start(New ProcessStartInfo($"https://www.virustotal.com/gui/file/{_sha256}") With {.UseShellExecute = True})
+                Process.Start(New ProcessStartInfo($"{guiBase}{_sha256}") With {.UseShellExecute = True})
             Catch ex As Exception
                 AppUtils.Log("Drivers", $"VT open failed: {ex.Message}")
             End Try

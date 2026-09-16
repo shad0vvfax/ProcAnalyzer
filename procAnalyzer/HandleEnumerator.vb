@@ -2088,7 +2088,14 @@ Public Module HandleEnumerator
             Return result
         End If
 
-        Dim url As String = $"http://ip-api.com/json/{Uri.EscapeDataString(ipText)}?fields=status,message,country,regionName,city,isp,org,as"
+        Dim apiBase As String = AppSettings.IpApiBase
+        If String.IsNullOrEmpty(apiBase) Then
+            result.ErrorMessage = "IP geolocation lookup is disabled in settings (ip_api_base is empty)."
+            AppUtils.DebugLog("IPLookup", $"LookupIpInfoAsync: disabled by settings ({ipText}).", debugAction)
+            Return result
+        End If
+
+        Dim url As String = $"{apiBase}{Uri.EscapeDataString(ipText)}?fields=status,message,country,regionName,city,isp,org,as"
 
         Try
             Dim json As String = Await _geoHttpClient.GetStringAsync(url).ConfigureAwait(False)

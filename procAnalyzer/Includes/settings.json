@@ -69,5 +69,31 @@
     // Where downloaded PDBs are cached. Default is Includes\symbols\
     // next to the executable — shared by every DbgHelp-using code path.
 
-    // "symbol_cache_path": "D:\\SymbolCache"
+    // "symbol_cache_path": "D:\\SymbolCache",
+
+
+    // ── External lookup endpoints ───────────────────────────────────────
+    // Base URLs for the third-party services ProcAnalyzer contacts on
+    // demand. Same tri-state semantics as symbol_server_url:
+    //     unset / missing → built-in default (shown after each key below)
+    //     ""              → feature disabled (no network call, no link)
+    //     any other value → verbatim override
+    // Keep the trailing slash — the per-request path is appended directly.
+
+    // VirusTotal API v3 files endpoint (used by "Check VirusTotal").
+    // "virustotal_api_base": "https://www.virustotal.com/api/v3/files/",
+
+    // VirusTotal browser link opened from the Loaded Drivers form.
+    // "virustotal_gui_base": "https://www.virustotal.com/gui/file/",
+
+    // MalwareBazaar (abuse.ch) API root — POSTs "get_info" against it.
+    // "malware_bazaar_api": "https://mb-api.abuse.ch/api/v1/",
+
+    // ip-api.com JSON endpoint used by the Network view's "Lookup ISP /
+    // Location" menu. Free tier is HTTP-only and ~45 req/min per caller IP.
+    // "ip_api_base": "http://ip-api.com/json/",
+
+    // MITRE ATT&CK technique browser link used in the malware scan
+    // report and its HTML export.
+    // "mitre_technique_base": "https://attack.mitre.org/techniques/"
 }

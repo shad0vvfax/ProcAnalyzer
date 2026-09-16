@@ -52,9 +52,29 @@ Public Module AppSettings
 
         <JsonPropertyName("symbol_cache_path")>
         Public Property SymbolCachePath As String
+
+        <JsonPropertyName("virustotal_api_base")>
+        Public Property VirusTotalApiBase As String
+
+        <JsonPropertyName("virustotal_gui_base")>
+        Public Property VirusTotalGuiBase As String
+
+        <JsonPropertyName("malware_bazaar_api")>
+        Public Property MalwareBazaarApi As String
+
+        <JsonPropertyName("ip_api_base")>
+        Public Property IpApiBase As String
+
+        <JsonPropertyName("mitre_technique_base")>
+        Public Property MitreTechniqueBase As String
     End Class
 
     Private Const DefaultSymbolServerUrl As String = "https://msdl.microsoft.com/download/symbols"
+    Private Const DefaultVirusTotalApiBase As String = "https://www.virustotal.com/api/v3/files/"
+    Private Const DefaultVirusTotalGuiBase As String = "https://www.virustotal.com/gui/file/"
+    Private Const DefaultMalwareBazaarApi As String = "https://mb-api.abuse.ch/api/v1/"
+    Private Const DefaultIpApiBase As String = "http://ip-api.com/json/"
+    Private Const DefaultMitreTechniqueBase As String = "https://attack.mitre.org/techniques/"
 
     ' ── Load-once state ────────────────────────────────────────────────────
     ' Populated on first access; guarded by the same double-check pattern
@@ -169,6 +189,11 @@ Public Module AppSettings
             result.MsvcToolsetPath = base.MsvcToolsetPath
             result.SymbolServerUrl = base.SymbolServerUrl
             result.SymbolCachePath = base.SymbolCachePath
+            result.VirusTotalApiBase = base.VirusTotalApiBase
+            result.VirusTotalGuiBase = base.VirusTotalGuiBase
+            result.MalwareBazaarApi = base.MalwareBazaarApi
+            result.IpApiBase = base.IpApiBase
+            result.MitreTechniqueBase = base.MitreTechniqueBase
         End If
         If overlay IsNot Nothing Then
             If Not String.IsNullOrWhiteSpace(overlay.SdkIncludePath) Then result.SdkIncludePath = overlay.SdkIncludePath
@@ -183,6 +208,14 @@ Public Module AppSettings
             ' from "unset → use default".
             If overlay.SymbolServerUrl IsNot Nothing Then result.SymbolServerUrl = overlay.SymbolServerUrl
             If Not String.IsNullOrWhiteSpace(overlay.SymbolCachePath) Then result.SymbolCachePath = overlay.SymbolCachePath
+            ' Endpoint URLs deliberately allow explicit empty string ("") through the
+            ' same way SymbolServerUrl does: "" means "disable this feature", which is
+            ' different from "unset → use default".
+            If overlay.VirusTotalApiBase IsNot Nothing Then result.VirusTotalApiBase = overlay.VirusTotalApiBase
+            If overlay.VirusTotalGuiBase IsNot Nothing Then result.VirusTotalGuiBase = overlay.VirusTotalGuiBase
+            If overlay.MalwareBazaarApi IsNot Nothing Then result.MalwareBazaarApi = overlay.MalwareBazaarApi
+            If overlay.IpApiBase IsNot Nothing Then result.IpApiBase = overlay.IpApiBase
+            If overlay.MitreTechniqueBase IsNot Nothing Then result.MitreTechniqueBase = overlay.MitreTechniqueBase
         End If
         Return result
     End Function
@@ -280,6 +313,51 @@ Public Module AppSettings
             Dim appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
             If String.IsNullOrEmpty(appData) Then Return String.Empty
             Return Path.Combine(appData, "ProcAnalyzer", "symbols")
+        End Get
+    End Property
+
+    ' Endpoint URLs used by scanners / lookups. Same tri-state semantics as
+    ' SymbolServerUrl: missing/null → built-in default; explicit "" → feature
+    ' disabled (callers short-circuit); any other value → verbatim override.
+    ' Trailing slash is expected on the "base" URLs — callers concatenate the
+    ' per-request path onto them directly.
+    Public ReadOnly Property VirusTotalApiBase As String
+        Get
+            EnsureLoaded()
+            If _merged.VirusTotalApiBase Is Nothing Then Return DefaultVirusTotalApiBase
+            Return _merged.VirusTotalApiBase
+        End Get
+    End Property
+
+    Public ReadOnly Property VirusTotalGuiBase As String
+        Get
+            EnsureLoaded()
+            If _merged.VirusTotalGuiBase Is Nothing Then Return DefaultVirusTotalGuiBase
+            Return _merged.VirusTotalGuiBase
+        End Get
+    End Property
+
+    Public ReadOnly Property MalwareBazaarApi As String
+        Get
+            EnsureLoaded()
+            If _merged.MalwareBazaarApi Is Nothing Then Return DefaultMalwareBazaarApi
+            Return _merged.MalwareBazaarApi
+        End Get
+    End Property
+
+    Public ReadOnly Property IpApiBase As String
+        Get
+            EnsureLoaded()
+            If _merged.IpApiBase Is Nothing Then Return DefaultIpApiBase
+            Return _merged.IpApiBase
+        End Get
+    End Property
+
+    Public ReadOnly Property MitreTechniqueBase As String
+        Get
+            EnsureLoaded()
+            If _merged.MitreTechniqueBase Is Nothing Then Return DefaultMitreTechniqueBase
+            Return _merged.MitreTechniqueBase
         End Get
     End Property
 
