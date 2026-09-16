@@ -115,6 +115,11 @@ Public Class DisplayForm
     Private _heapBlocks As List(Of HandleEnumerator.HeapBlockInfo) = Nothing
     Private ReadOnly _heapIdStringCache As New Dictionary(Of ULong, String)()
 
+    ' Per-heap rollup that HeapSummaryForm reads. Populated in ViewHeap
+    ' alongside _heapBlocks so opening the summary window costs nothing.
+    Private _heapSummaries As List(Of HandleEnumerator.HeapSummary) = Nothing
+    Private _heapExecuteFont As Font = Nothing
+
     ' Bold font used to highlight tampered rows in the ModuleIntegrity view.
     ' Cached because CellFormatting fires per painted cell and building a Font
     ' object on every callback would churn GDI handles.
@@ -493,6 +498,7 @@ Public Class DisplayForm
 
             Case "Heap"
                 menu.Items.Add("Open Block In Hex Editor", Nothing, AddressOf HeapMenu_OpenBlockInHexEditor)
+                menu.Items.Add("Show Heap Summary", Nothing, AddressOf HeapMenu_ShowHeapSummary)
 
             Case "Thread"
                 menu.Items.Add("View Registers", Nothing, AddressOf ThreadMenu_ViewRegisters)
@@ -1252,6 +1258,21 @@ Public Class DisplayForm
         }
         f.Show()
         f.LoadBytes(bytes, title, baseAddr, CurrentProcessId)
+    End Sub
+
+    ' Opens the per-heap summary window (base / committed / block counts /
+    ' Heap Flags). Populated from the same _heapSummaries built during
+    ' EnumerateHeap so it never runs a second heap walk.
+    Private Sub HeapMenu_ShowHeapSummary(sender As Object, e As EventArgs)
+        If _heapSummaries Is Nothing OrElse _heapSummaries.Count = 0 Then
+            AppUtils.Log("Heap", "No heap summaries available — enumeration may have been skipped or blocked.")
+            Return
+        End If
+        Dim f As New HeapSummaryForm(CurrentProcessId, _heapSummaries) With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 40, Me.Top + 40)
+        }
+        f.Show(Me)
     End Sub
 
     ' Context-menu handler for Heap view.
@@ -5421,6 +5442,7 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colAddress", .HeaderText = "Address", .Width = 150})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSize", .HeaderText = "Size (bytes)", .Width = 120})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colFlags", .HeaderText = "Flags", .Width = 120})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colProtection", .HeaderText = "Protection", .Width = 130})
 
         Me.Cursor = Cursors.WaitCursor
         Try
@@ -5446,8 +5468,12 @@ Public Class DisplayForm
             ' bar so the operator doesn't see "0 blocks" with no context.
             Dim heapResult = Await Task.Run(
                 Function()
-                    Return HandleEnumerator.EnumerateHeap(
+                    Dim r = HandleEnumerator.EnumerateHeap(
                         pid, maxBlocks:=500000, debugAction:=_log, onProgress:=onProgress)
+                    ' Annotate on the worker thread so the UI stays responsive.
+                    ' Cached by AllocationBase, so 500k blocks are a few dozen VirtualQueryEx calls.
+                    HandleEnumerator.AnnotateHeapBlockProtection(r.Blocks, pid, _log)
+                    Return r
                 End Function)
 
             Dim blocks = heapResult.Blocks
@@ -5456,8 +5482,10 @@ Public Class DisplayForm
             ' The grid asks us for values only for cells it actually paints — a few
             ' dozen at any time — via Dgv2_HeapCellValueNeeded, backed by _heapBlocks.
             _heapBlocks = blocks
+            _heapSummaries = heapResult.Summaries
             _heapIdStringCache.Clear()
             AddHandler Me.Dgv2.CellValueNeeded, AddressOf Dgv2_HeapCellValueNeeded
+            AddHandler Me.Dgv2.CellFormatting, AddressOf Dgv2_HeapCellFormatting
             Me.Dgv2.VirtualMode = True
             Me.Dgv2.RowCount = blocks.Count
 
@@ -5492,18 +5520,40 @@ Public Class DisplayForm
                 e.Value = b.BlockSize.ToString()
             Case 3
                 e.Value = b.FlagsText
+            Case 4
+                e.Value = b.ProtectionText
         End Select
+    End Sub
+
+    ' Highlight RWX heap blocks — classic shellcode / beacon staging shape.
+    ' Same red-bold treatment ModuleIntegrity uses for tampered rows so the
+    ' analyst pattern-matches the visual weight across views.
+    Private Sub Dgv2_HeapCellFormatting(sender As Object, e As DataGridViewCellFormattingEventArgs)
+        If _heapBlocks Is Nothing Then Return
+        If e.RowIndex < 0 OrElse e.RowIndex >= _heapBlocks.Count Then Return
+        Dim b = _heapBlocks(e.RowIndex)
+        If b.IsExecutable AndAlso b.IsWritable Then
+            e.CellStyle.ForeColor = Drawing.Color.Firebrick
+            If _heapExecuteFont Is Nothing Then
+                _heapExecuteFont = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            End If
+            e.CellStyle.Font = _heapExecuteFont
+        ElseIf b.IsExecutable Then
+            e.CellStyle.ForeColor = Drawing.Color.DarkOrange
+        End If
     End Sub
 
     Private Sub LeaveAnyVirtualMode()
         If Dgv2.VirtualMode Then
             RemoveHandler Dgv2.CellValueNeeded, AddressOf Dgv2_HeapCellValueNeeded
+            RemoveHandler Dgv2.CellFormatting, AddressOf Dgv2_HeapCellFormatting
             RemoveHandler Dgv2.CellValueNeeded, AddressOf Dgv2_IntegrityCellValueNeeded
             RemoveHandler Dgv2.CellFormatting, AddressOf Dgv2_IntegrityCellFormatting
             Dgv2.VirtualMode = False
             Dgv2.RowCount = 0
         End If
         _heapBlocks = Nothing
+        _heapSummaries = Nothing
         _heapIdStringCache.Clear()
         ' _integrityResults intentionally kept — context-menu handlers still
         ' look up ModulePath by name after the user drills into a row.

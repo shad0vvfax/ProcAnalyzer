@@ -56,6 +56,7 @@
     <Compile Include="ApiHashResolverForm.vb" />
     <Compile Include="SehChainViewer.vb" />
     <Compile Include="SehChainForm.vb" />
+    <Compile Include="HeapSummaryForm.vb" />
     <Compile Include="AboutForm.vb" />
     <Compile Include="AppSettings.vb" />
     <Compile Include="TextFileEditorForm.vb" />

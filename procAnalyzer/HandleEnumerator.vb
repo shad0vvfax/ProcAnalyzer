@@ -3697,6 +3697,15 @@ Public Module HandleEnumerator
         Public Property Address As ULong
         Public Property BlockSize As ULong
         Public Property Flags As UInteger
+
+        ' VirtualQuery-derived VMA metadata for this block, populated post-enum
+        ' by AnnotateHeapBlockProtection. 0 means "not queried" or "query failed"
+        ' — the annotation pass caches by AllocationBase so 500k blocks are only
+        ' a few dozen VirtualQueryEx calls, but a freed page will still fail.
+        Public Property Protection As UInteger
+        Public Property MemType As UInteger
+        Public Property AllocationBase As ULong
+
         Public ReadOnly Property FlagsText As String
             Get
                 Dim parts As New List(Of String)
@@ -3706,7 +3715,146 @@ Public Module HandleEnumerator
                 Return If(parts.Count > 0, String.Join("|", parts), "0x" & Flags.ToString("X"))
             End Get
         End Property
+
+        ' "RWX" / "RX" / "RW" / "R" / "--X" style label. Empty when unqueried.
+        ' MEM_IMAGE tacks on " (image)", MEM_MAPPED on " (mapped)" so a heap
+        ' block that unexpectedly falls in an image mapping stands out.
+        Public ReadOnly Property ProtectionText As String
+            Get
+                If Protection = 0UI Then Return ""
+                Dim r = FormatPageProtection(Protection)
+                If (MemType And MEM_IMAGE_HE) <> 0UI Then
+                    r &= " (image)"
+                ElseIf (MemType And MEM_MAPPED_HE) <> 0UI Then
+                    r &= " (mapped)"
+                End If
+                Return r
+            End Get
+        End Property
+
+        Public ReadOnly Property IsExecutable As Boolean
+            Get
+                Return (Protection And PAGE_EXEC_MASK) <> 0UI
+            End Get
+        End Property
+
+        Public ReadOnly Property IsWritable As Boolean
+            Get
+                Return (Protection And PAGE_WRITE_MASK) <> 0UI
+            End Get
+        End Property
     End Class
+
+    ' Per-heap rollup produced alongside the block list. All byte totals are
+    ' post-enum (BusyBytes / FreeBytes / LargestFree tallied from the entry
+    ' walk); BytesAllocated / BytesCommitted come from RTL_HEAP_INFORMATION
+    ' itself and are zero when only the slow (Toolhelp32) path ran, since
+    ' Heap32ListFirst doesn't expose either. FlagsKnown mirrors that.
+    Public Class HeapSummary
+        Public Property BaseAddress As ULong
+        Public Property IsDefault As Boolean
+        Public Property Flags As UInteger
+        Public Property FlagsKnown As Boolean
+        Public Property BytesAllocated As ULong
+        Public Property BytesCommitted As ULong
+        Public Property BlockCount As Integer
+        Public Property BusyBytes As ULong
+        Public Property FreeBytes As ULong
+        Public Property LargestFree As ULong
+        Public Property SegmentCount As Integer
+
+        ' Number of LFH sub-segment "container" entries that were filtered out of
+        ' the block tally because their address ranges enclose smaller inner
+        ' chunks emitted for the same heap. Non-zero on any heap with active LFH.
+        Public Property LfhContainersElided As Integer
+
+        ' True when the entry-walk tally exceeded BytesCommitted and was
+        ' clamped against the OS's authoritative committed number. When set,
+        ' FreeBytes / LargestFree are the reconciled values, not raw sums.
+        Public Property Reconciled As Boolean
+
+        Public ReadOnly Property IsExecutable As Boolean
+            Get
+                Return FlagsKnown AndAlso (Flags And HEAP_CREATE_ENABLE_EXECUTE) <> 0UI
+            End Get
+        End Property
+
+        Public ReadOnly Property FlagsText As String
+            Get
+                If Not FlagsKnown Then Return ""
+                Dim parts As New List(Of String)
+                If (Flags And HEAP_NO_SERIALIZE) <> 0UI Then parts.Add("NO_SERIALIZE")
+                If (Flags And HEAP_GROWABLE) <> 0UI Then parts.Add("GROWABLE")
+                If (Flags And HEAP_GENERATE_EXCEPTIONS) <> 0UI Then parts.Add("GENERATE_EXCEPTIONS")
+                If (Flags And HEAP_ZERO_MEMORY) <> 0UI Then parts.Add("ZERO_MEMORY")
+                If (Flags And HEAP_TAIL_CHECKING_ENABLED) <> 0UI Then parts.Add("TAIL_CHECKING")
+                If (Flags And HEAP_FREE_CHECKING_ENABLED) <> 0UI Then parts.Add("FREE_CHECKING")
+                If (Flags And HEAP_DISABLE_COALESCE_ON_FREE) <> 0UI Then parts.Add("NO_COALESCE_ON_FREE")
+                If (Flags And HEAP_CREATE_SEGMENT_HEAP) <> 0UI Then parts.Add("SEGMENT_HEAP")
+                If (Flags And HEAP_CREATE_ENABLE_EXECUTE) <> 0UI Then parts.Add("EXECUTABLE")
+                ' Fall back to the raw hex when Flags carries bits we don't decode
+                ' (RtlQueryProcessDebugInformation may include internal class bits).
+                Dim decodedMask As UInteger =
+                    HEAP_NO_SERIALIZE Or HEAP_GROWABLE Or HEAP_GENERATE_EXCEPTIONS Or
+                    HEAP_ZERO_MEMORY Or HEAP_TAIL_CHECKING_ENABLED Or HEAP_FREE_CHECKING_ENABLED Or
+                    HEAP_DISABLE_COALESCE_ON_FREE Or HEAP_CREATE_SEGMENT_HEAP Or HEAP_CREATE_ENABLE_EXECUTE
+                Dim extra As UInteger = Flags And Not decodedMask
+                If extra <> 0UI Then parts.Add($"0x{extra:X}")
+                Return If(parts.Count = 0, "0x0", String.Join("|", parts))
+            End Get
+        End Property
+    End Class
+
+    ' HeapCreate Flags bits — public because HeapSummary exposes Flags too.
+    Public Const HEAP_NO_SERIALIZE As UInteger = &H1UI
+    Public Const HEAP_GROWABLE As UInteger = &H2UI
+    Public Const HEAP_GENERATE_EXCEPTIONS As UInteger = &H4UI
+    Public Const HEAP_ZERO_MEMORY As UInteger = &H8UI
+    Public Const HEAP_TAIL_CHECKING_ENABLED As UInteger = &H20UI
+    Public Const HEAP_FREE_CHECKING_ENABLED As UInteger = &H40UI
+    Public Const HEAP_DISABLE_COALESCE_ON_FREE As UInteger = &H80UI
+    Public Const HEAP_CREATE_SEGMENT_HEAP As UInteger = &H100UI
+    Public Const HEAP_CREATE_ENABLE_EXECUTE As UInteger = &H40000UI
+
+    ' Local mirrors of the PAGE_* / MEM_* constants XExeAndXDll declares
+    ' Private — kept scoped so HeapBlockInfo can decode Protection without
+    ' pulling XExeAndXDll into its evaluation graph.
+    Private Const PAGE_NOACCESS_HE As UInteger = &H1UI
+    Private Const PAGE_READONLY_HE As UInteger = &H2UI
+    Private Const PAGE_READWRITE_HE As UInteger = &H4UI
+    Private Const PAGE_WRITECOPY_HE As UInteger = &H8UI
+    Private Const PAGE_EXECUTE_HE As UInteger = &H10UI
+    Private Const PAGE_EXECUTE_READ_HE As UInteger = &H20UI
+    Private Const PAGE_EXECUTE_READWRITE_HE As UInteger = &H40UI
+    Private Const PAGE_EXECUTE_WRITECOPY_HE As UInteger = &H80UI
+    Private Const PAGE_GUARD_HE As UInteger = &H100UI
+    Public Const PAGE_EXEC_MASK As UInteger =
+        PAGE_EXECUTE_HE Or PAGE_EXECUTE_READ_HE Or PAGE_EXECUTE_READWRITE_HE Or PAGE_EXECUTE_WRITECOPY_HE
+    Public Const PAGE_WRITE_MASK As UInteger =
+        PAGE_READWRITE_HE Or PAGE_WRITECOPY_HE Or PAGE_EXECUTE_READWRITE_HE Or PAGE_EXECUTE_WRITECOPY_HE
+    Private Const MEM_IMAGE_HE As UInteger = &H1000000UI
+    Private Const MEM_MAPPED_HE As UInteger = &H40000UI
+    Private Const MEM_COMMIT_HE As UInteger = &H1000UI
+
+    Private Function FormatPageProtection(p As UInteger) As String
+        ' Strip the modifier bits (PAGE_GUARD / PAGE_NOCACHE / PAGE_WRITECOMBINE)
+        ' so the base access mode is what we render.
+        Dim base = p And &HFFUI
+        Dim r As String
+        Select Case base
+            Case PAGE_NOACCESS_HE : r = "---"
+            Case PAGE_READONLY_HE : r = "R--"
+            Case PAGE_READWRITE_HE : r = "RW-"
+            Case PAGE_WRITECOPY_HE : r = "RWC"
+            Case PAGE_EXECUTE_HE : r = "--X"
+            Case PAGE_EXECUTE_READ_HE : r = "R-X"
+            Case PAGE_EXECUTE_READWRITE_HE : r = "RWX"
+            Case PAGE_EXECUTE_WRITECOPY_HE : r = "RWXC"
+            Case Else : r = $"0x{base:X}"
+        End Select
+        If (p And PAGE_GUARD_HE) <> 0UI Then r &= "+G"
+        Return r
+    End Function
 
     ' ─────────────────────────────────────────────────────────────────────────
     ' Diagnostic helpers — turn cryptic NTSTATUS / Win32 codes returned by
@@ -3755,6 +3903,7 @@ Public Module HandleEnumerator
     ' scan failed or was skipped altogether.
     Public Class HeapEnumResult
         Public Property Blocks As List(Of HeapBlockInfo)
+        Public Property Summaries As List(Of HeapSummary) = New List(Of HeapSummary)()
         Public Property Method As String = ""
         Public Property ErrorMessage As String = ""
         Public Property WasTruncated As Boolean
@@ -3855,9 +4004,12 @@ Public Module HandleEnumerator
         ' internally; we re-check LastFastNtStatus to decide whether to try
         ' the slow path.
         Dim fastStatus As Integer = 0
-        Dim fast = EnumerateHeapBlocksFast(processId, maxBlocks, debugAction, onProgress, fastStatus)
+        Dim fastSummaries As New List(Of HeapSummary)()
+        Dim fast = EnumerateHeapBlocksFast(processId, maxBlocks, debugAction, onProgress, fastStatus, fastSummaries)
         If fast IsNot Nothing Then
             result.Blocks = fast
+            result.Summaries = fastSummaries
+            AnnotateDefaultHeap(processId, result.Summaries, debugAction)
             result.Method = "fast"
             Return result
         End If
@@ -3872,9 +4024,12 @@ Public Module HandleEnumerator
 
         AppUtils.DebugLog("Heap", "EnumerateHeap: falling back to Heap32Next.", debugAction)
         Dim slowErr As Integer = 0
-        Dim slow = EnumerateHeapBlocks(processId, Math.Min(maxBlocks, 50000), debugAction, onProgress, slowErr)
+        Dim slowSummaries As New List(Of HeapSummary)()
+        Dim slow = EnumerateHeapBlocks(processId, Math.Min(maxBlocks, 50000), debugAction, onProgress, slowErr, slowSummaries)
         If slow IsNot Nothing AndAlso slow.Count > 0 Then
             result.Blocks = slow
+            result.Summaries = slowSummaries
+            AnnotateDefaultHeap(processId, result.Summaries, debugAction)
             result.Method = "slow"
             Return result
         End If
@@ -3889,6 +4044,144 @@ Public Module HandleEnumerator
         Return result
     End Function
 
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure PBI_HEAP
+        Public ExitStatus As IntPtr
+        Public PebBaseAddress As IntPtr
+        Public AffinityMask As IntPtr
+        Public BasePriority As IntPtr
+        Public UniqueProcessId As IntPtr
+        Public InheritedFromUniqueProcessId As IntPtr
+    End Structure
+
+    <DllImport("ntdll.dll", EntryPoint:="NtQueryInformationProcess")>
+    Private Function NtQueryInformationProcess_Peb(hProc As IntPtr,
+                                                   infoClass As Integer,
+                                                   ByRef info As PBI_HEAP,
+                                                   infoLen As Integer,
+                                                   ByRef returnLen As Integer) As Integer
+    End Function
+
+    Private Const ProcessBasicInformation_HE As Integer = 0
+    ' PEB.ProcessHeap sits at +0x30 on the 64-bit PEB — stable since Vista.
+    ' We only support 64-bit-host / 64-bit-target here: WOW64 targets are
+    ' filtered out up front by GetHeapBlockerReason, and the fast enum path
+    ' can't walk a WOW64 heap from a 64-bit host anyway.
+    Private Const PEB_ProcessHeap_x64_HE As Integer = &H30
+
+    ' Reads PEB.ProcessHeap from the target and stamps IsDefault=True on the
+    ' matching summary row so the UI can flag it clearly. Non-fatal on any
+    ' failure — a process without a discoverable default heap just renders
+    ' every heap without the marker.
+    Private Sub AnnotateDefaultHeap(pid As Integer, summaries As List(Of HeapSummary),
+                                    debugAction As Action(Of String))
+        If summaries Is Nothing OrElse summaries.Count = 0 Then Return
+        If IntPtr.Size <> 8 Then Return
+
+        Dim h As IntPtr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
+                                      False, CUInt(pid))
+        If h = IntPtr.Zero Then Return
+
+        Try
+            Dim pbi As New PBI_HEAP()
+            Dim retLen As Integer = 0
+            Dim st = NtQueryInformationProcess_Peb(h, ProcessBasicInformation_HE, pbi,
+                                                   Marshal.SizeOf(Of PBI_HEAP)(), retLen)
+            If st < 0 OrElse pbi.PebBaseAddress = IntPtr.Zero Then Return
+
+            Dim buf(IntPtr.Size - 1) As Byte
+            Dim bytesRead As IntPtr = IntPtr.Zero
+            If Not ReadProcessMemory(h, IntPtr.Add(pbi.PebBaseAddress, PEB_ProcessHeap_x64_HE),
+                                     buf, New IntPtr(IntPtr.Size), bytesRead) Then
+                Return
+            End If
+
+            Dim defaultHeap As ULong = BitConverter.ToUInt64(buf, 0)
+            For Each s In summaries
+                If s.BaseAddress = defaultHeap Then
+                    s.IsDefault = True
+                    Exit For
+                End If
+            Next
+            AppUtils.DebugLog("Heap", $"AnnotateDefaultHeap: PID {pid} default heap = 0x{defaultHeap:X}", debugAction)
+        Catch
+            ' Non-fatal — the summary is still useful without the marker.
+        Finally
+            CloseHandle(h)
+        End Try
+    End Sub
+
+    ' Populates HeapBlockInfo.Protection / MemType / AllocationBase for each
+    ' block by running VirtualQueryEx against the block's address. Results are
+    ' cached by the containing region's AllocationBase so 500k blocks amount
+    ' to a few dozen syscalls — a heap's segments are contiguous VMAs and
+    ' every block inside one shares its protection.
+    Public Sub AnnotateHeapBlockProtection(blocks As List(Of HeapBlockInfo), pid As Integer,
+                                            Optional debugAction As Action(Of String) = Nothing)
+        If blocks Is Nothing OrElse blocks.Count = 0 Then Return
+
+        Dim h As IntPtr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
+                                      False, CUInt(pid))
+        If h = IntPtr.Zero Then
+            AppUtils.DebugLog("Heap",
+                $"AnnotateHeapBlockProtection: OpenProcess failed err {Marshal.GetLastWin32Error()}",
+                debugAction)
+            Return
+        End If
+
+        Try
+            ' Cache: region base address (region start + size) → (protection, type, allocBase).
+            ' The cache holds up to a few dozen entries in practice.
+            Dim regionCache As New Dictionary(Of ULong, (prot As UInteger, type As UInteger, allocBase As ULong, regEnd As ULong))()
+            Dim mbiSize = Marshal.SizeOf(Of XExeAndXDll.MEMORY_BASIC_INFORMATION)()
+            Dim queries As Integer = 0
+
+            For Each b In blocks
+                If b.Address = 0UL Then Continue For
+
+                ' Fast path: any cached region whose range contains this block wins.
+                Dim hit As Boolean = False
+                For Each kv In regionCache
+                    If b.Address >= kv.Key AndAlso b.Address < kv.Value.regEnd Then
+                        b.Protection = kv.Value.prot
+                        b.MemType = kv.Value.type
+                        b.AllocationBase = kv.Value.allocBase
+                        hit = True
+                        Exit For
+                    End If
+                Next
+                If hit Then Continue For
+
+                Dim mbi As New XExeAndXDll.MEMORY_BASIC_INFORMATION()
+                Dim n = VirtualQueryEx_Heap(h, New IntPtr(CLng(b.Address)), mbi, New IntPtr(mbiSize))
+                queries += 1
+                If n.ToInt64() = 0 Then Continue For
+
+                Dim regStart As ULong = CULng(mbi.BaseAddress.ToInt64())
+                Dim regSize As ULong = CULng(mbi.RegionSize.ToInt64())
+                Dim regEndAddr As ULong = regStart + regSize
+                Dim allocBase As ULong = CULng(mbi.AllocationBase.ToInt64())
+
+                b.Protection = mbi.Protect
+                b.MemType = mbi.Type
+                b.AllocationBase = allocBase
+
+                regionCache(regStart) = (mbi.Protect, mbi.Type, allocBase, regEndAddr)
+            Next
+
+            AppUtils.DebugLog("Heap",
+                $"AnnotateHeapBlockProtection: {queries} VirtualQueryEx calls for {blocks.Count:N0} blocks", debugAction)
+        Finally
+            CloseHandle(h)
+        End Try
+    End Sub
+
+    <DllImport("kernel32.dll", EntryPoint:="VirtualQueryEx", SetLastError:=True)>
+    Private Function VirtualQueryEx_Heap(hProcess As IntPtr, lpAddress As IntPtr,
+                                          ByRef lpBuffer As XExeAndXDll.MEMORY_BASIC_INFORMATION,
+                                          dwLength As IntPtr) As IntPtr
+    End Function
+
     ' Heap32First/Heap32Next (Toolhelp32) is the only supported way to walk another
     ' process's heap from outside it, and it's well known to be slow — each call does
     ' its own internal heap validation, so a process with tens of thousands of live
@@ -3900,7 +4193,8 @@ Public Module HandleEnumerator
                                          Optional maxBlocks As Integer = 500000,
                                          Optional debugAction As Action(Of String) = Nothing,
                                          Optional onProgress As Action(Of Integer) = Nothing,
-                                         Optional ByRef lastWin32Error As Integer = 0) As List(Of HeapBlockInfo)
+                                         Optional ByRef lastWin32Error As Integer = 0,
+                                         Optional summaries As List(Of HeapSummary) = Nothing) As List(Of HeapBlockInfo)
         Dim results As New List(Of HeapBlockInfo)()
         Dim truncated As Boolean = False
         Const progressInterval As Integer = 2000
@@ -3923,14 +4217,37 @@ Public Module HandleEnumerator
                     Dim he As New HEAPENTRY32()
                     he.dwSize = New IntPtr(Marshal.SizeOf(he))
 
+                    ' Toolhelp32 gives us block enumeration but no per-heap Flags /
+                    ' BytesAllocated / BytesCommitted (that comes from the fast
+                    ' path's RTL_HEAP_INFORMATION). FlagsKnown stays false so the
+                    ' summary UI knows to render "—" instead of a decoded flag list.
+                    Dim heapSummary As HeapSummary = Nothing
+                    If summaries IsNot Nothing Then
+                        heapSummary = New HeapSummary With {
+                            .BaseAddress = CULng(hl.th32HeapID.ToInt64())
+                        }
+                        summaries.Add(heapSummary)
+                    End If
+
                     If Heap32First(he, hl.th32ProcessID, hl.th32HeapID) Then
                         Do
+                            Dim size As ULong = CULng(he.dwBlockSize.ToInt64())
                             results.Add(New HeapBlockInfo With {
                                 .HeapId = CULng(hl.th32HeapID.ToInt64()),
                                 .Address = CULng(he.dwAddress.ToInt64()),
-                                .BlockSize = CULng(he.dwBlockSize.ToInt64()),
+                                .BlockSize = size,
                                 .Flags = he.dwFlags
                             })
+                            If heapSummary IsNot Nothing Then
+                                heapSummary.BlockCount += 1
+                                Dim isFree As Boolean = (he.dwFlags And LF32_FREE) <> 0UI
+                                If isFree Then
+                                    heapSummary.FreeBytes += size
+                                    If size > heapSummary.LargestFree Then heapSummary.LargestFree = size
+                                Else
+                                    heapSummary.BusyBytes += size
+                                End If
+                            End If
                             If results.Count Mod progressInterval = 0 Then onProgress?.Invoke(results.Count)
                             If results.Count >= maxBlocks Then
                                 truncated = True
@@ -3995,6 +4312,9 @@ Public Module HandleEnumerator
     ' than Win10, use the V2 stride. If the OS ever drifts further, the
     ' per-heap sanity check in EnumerateHeapBlocksFast bails cleanly.
     Private ReadOnly RtlHeapInfoSize As Integer = If(IntPtr.Size = 8, &H60, &H40)
+    Private ReadOnly RtlHeapInfoFlagsOff As Integer = If(IntPtr.Size = 8, &H8, &H4)
+    Private ReadOnly RtlHeapInfoBytesAllocOff As Integer = If(IntPtr.Size = 8, &H10, &HC)
+    Private ReadOnly RtlHeapInfoBytesCommitOff As Integer = If(IntPtr.Size = 8, &H18, &H10)
     Private ReadOnly RtlHeapInfoNumEntriesOff As Integer = If(IntPtr.Size = 8, &H24, &H18)
     Private ReadOnly RtlHeapInfoEntriesOff As Integer = If(IntPtr.Size = 8, &H50, &H3C)
 
@@ -4011,11 +4331,96 @@ Public Module HandleEnumerator
     ' what it fills in.
     Private Const DebugBufferSize As UInteger = &H2000000UI  ' 32 MB
 
+    ' SIZE_T is 8 bytes on x64, 4 on x86 — Marshal.ReadInt* doesn't have a
+    ' pointer-sized read for unsigned values, so gate on IntPtr.Size.
+    Private Function ReadSizeT(base As IntPtr, offset As Integer) As ULong
+        If IntPtr.Size = 8 Then
+            Return CULng(Marshal.ReadInt64(base, offset))
+        Else
+            Return CULng(CUInt(Marshal.ReadInt32(base, offset)))
+        End If
+    End Function
+
+    ' Per-heap block entry buffered before the LFH containment filter runs.
+    ' Mutable struct — held in a List and mutated by index during filtering.
+    Private Structure PendingHeapEntry
+        Public Address As ULong
+        Public Size As ULong
+        Public Busy As Boolean
+    End Structure
+
+    ' Removes LFH sub-segment container entries — an entry whose address range
+    ' [addr, addr+size) fully encloses at least one other emitted entry for the
+    ' same heap is a sub-segment marker, not a real allocation, and its bytes
+    ' would double-count against the inner chunks that actually cover the same
+    ' memory.
+    '
+    ' O(N log N): sort by address ASC, size DESC (so a container appears right
+    ' before its first inner chunk), then a single stack-based walk marks any
+    ' entry whose range strictly contains a subsequent entry.
+    Private Function FilterLfhContainers(entries As List(Of PendingHeapEntry),
+                                          ByRef containersElided As Integer) As List(Of PendingHeapEntry)
+        containersElided = 0
+        If entries Is Nothing OrElse entries.Count <= 1 Then Return entries
+
+        ' Preserve original emission order for the leaves so the grid still
+        ' reads roughly in walk order — record index-into-entries alongside
+        ' each pending entry, sort a projection, mark on the projection, then
+        ' filter from the original list.
+        Dim sortedIdx(entries.Count - 1) As Integer
+        For i = 0 To entries.Count - 1
+            sortedIdx(i) = i
+        Next
+        Array.Sort(sortedIdx, Function(a, b)
+                                  Dim ea = entries(a), eb = entries(b)
+                                  If ea.Address <> eb.Address Then Return ea.Address.CompareTo(eb.Address)
+                                  ' Container-before-content on address tie: larger size wins.
+                                  Return eb.Size.CompareTo(ea.Size)
+                              End Function)
+
+        Dim isContainer(entries.Count - 1) As Boolean
+        ' Stack holds (endAddr, originalIndex) for entries still "open" as
+        ' potential containers. Pop when the next entry starts at/after
+        ' endAddr — that container can no longer enclose anything else.
+        Dim stack As New Stack(Of (endAddr As ULong, idx As Integer))()
+
+        For k = 0 To sortedIdx.Length - 1
+            Dim i = sortedIdx(k)
+            Dim e = entries(i)
+            Dim eEnd As ULong = e.Address + e.Size
+
+            While stack.Count > 0 AndAlso stack.Peek().endAddr <= e.Address
+                stack.Pop()
+            End While
+
+            ' Anything on the stack strictly encloses this entry (address >=
+            ' its start, and eEnd <= endAddr since we haven't popped it).
+            ' Only mark the immediate parent — outer containers are already
+            ' marked by their own children.
+            If stack.Count > 0 AndAlso eEnd <= stack.Peek().endAddr Then
+                Dim parentIdx = stack.Peek().idx
+                If Not isContainer(parentIdx) Then
+                    isContainer(parentIdx) = True
+                    containersElided += 1
+                End If
+            End If
+
+            stack.Push((eEnd, i))
+        Next
+
+        Dim leaves As New List(Of PendingHeapEntry)(entries.Count)
+        For i = 0 To entries.Count - 1
+            If Not isContainer(i) Then leaves.Add(entries(i))
+        Next
+        Return leaves
+    End Function
+
     Public Function EnumerateHeapBlocksFast(processId As Integer,
                                              Optional maxBlocks As Integer = 500000,
                                              Optional debugAction As Action(Of String) = Nothing,
                                              Optional onProgress As Action(Of Integer) = Nothing,
-                                             Optional ByRef lastNtStatus As Integer = 0) As List(Of HeapBlockInfo)
+                                             Optional ByRef lastNtStatus As Integer = 0,
+                                             Optional summaries As List(Of HeapSummary) = Nothing) As List(Of HeapBlockInfo)
         Const progressInterval As Integer = 5000
 
         Dim bufferPtr As IntPtr = RtlCreateQueryDebugBuffer(DebugBufferSize, False)
@@ -4085,6 +4490,23 @@ Public Module HandleEnumerator
 
                 Dim numEntries As UInteger = CUInt(Marshal.ReadInt32(heapPtr, RtlHeapInfoNumEntriesOff))
                 Dim entriesPtr As IntPtr = Marshal.ReadIntPtr(heapPtr, RtlHeapInfoEntriesOff)
+
+                ' Read heap-level Flags/BytesAllocated/BytesCommitted for the summary.
+                ' Always emit a summary row (even for zero-entry heaps) so the summary
+                ' matches PEB.NumberOfHeaps — an operator can then correlate an empty
+                ' heap that showed up in the process without any blocks in the grid.
+                Dim heapSummary As HeapSummary = Nothing
+                If summaries IsNot Nothing Then
+                    heapSummary = New HeapSummary With {
+                        .BaseAddress = CULng(baseAddr.ToInt64()),
+                        .Flags = CUInt(Marshal.ReadInt32(heapPtr, RtlHeapInfoFlagsOff)),
+                        .FlagsKnown = True,
+                        .BytesAllocated = ReadSizeT(heapPtr, RtlHeapInfoBytesAllocOff),
+                        .BytesCommitted = ReadSizeT(heapPtr, RtlHeapInfoBytesCommitOff)
+                    }
+                    summaries.Add(heapSummary)
+                End If
+
                 If entriesPtr = IntPtr.Zero OrElse numEntries = 0UI Then Continue For
 
                 Dim entriesStart As Long = entriesPtr.ToInt64()
@@ -4103,6 +4525,16 @@ Public Module HandleEnumerator
                 ' Each RTL_HEAP_ENTRY has no address field — the address is
                 ' derived by seeding from a SEGMENT entry's FirstBlock and
                 ' accumulating Size across successive block entries.
+                '
+                ' LFH-aware pass: buffer this heap's block entries first, then
+                ' run a containment filter before emitting them. On LFH-managed
+                ' heaps, RtlQueryProcessDebugInformation emits BOTH the LFH
+                ' sub-segment "container" entry AND every inner chunk within it,
+                ' so naively tallying every entry double-counts the sub-segment's
+                ' bytes (which is why a raw Busy+Free could easily exceed the
+                ' OS-reported BytesCommitted). FilterLfhContainers below detects
+                ' those containers by address-range enclosure and drops them.
+                Dim pending As New List(Of PendingHeapEntry)()
                 Dim curAddr As ULong = 0UL
                 For j As UInteger = 0 To numEntries - 1UI
                     Dim entryPtr As IntPtr = New IntPtr(entriesStart + CLng(j) * RtlHeapEntrySize)
@@ -4114,30 +4546,81 @@ Public Module HandleEnumerator
                     If (flags And RTL_HEAP_SEGMENT) <> 0US Then
                         Dim firstBlock As IntPtr = Marshal.ReadIntPtr(entryPtr, RtlHeapEntryFirstBlockOff)
                         curAddr = CULng(firstBlock.ToInt64())
+                        If heapSummary IsNot Nothing Then heapSummary.SegmentCount += 1
                     ElseIf (flags And RTL_HEAP_UNCOMMITTED_RANGE) <> 0US Then
                         ' Uncommitted gap inside a segment — advance the cursor
                         ' but don't emit a row (Heap32Next hides these too).
                         curAddr += size
                     Else
-                        Dim mappedFlags As UInteger = If((flags And RTL_HEAP_BUSY) <> 0US, LF32_FIXED, LF32_FREE)
-                        results.Add(New HeapBlockInfo With {
-                            .HeapId = CULng(baseAddr.ToInt64()),
+                        pending.Add(New PendingHeapEntry With {
                             .Address = curAddr,
-                            .BlockSize = size,
-                            .Flags = mappedFlags
+                            .Size = size,
+                            .Busy = (flags And RTL_HEAP_BUSY) <> 0US
                         })
                         curAddr += size
-                        If results.Count Mod progressInterval = 0 Then onProgress?.Invoke(results.Count)
-                        If results.Count >= maxBlocks Then
-                            truncated = True
-                            Exit For
-                        End If
                     End If
                 Next
+
+                ' Filter LFH containers, then emit leaves and tally them.
+                Dim containersElided As Integer = 0
+                Dim leaves = FilterLfhContainers(pending, containersElided)
+                If heapSummary IsNot Nothing Then
+                    heapSummary.LfhContainersElided = containersElided
+                End If
+
+                For Each leaf In leaves
+                    Dim mappedFlags As UInteger = If(leaf.Busy, LF32_FIXED, LF32_FREE)
+                    results.Add(New HeapBlockInfo With {
+                        .HeapId = CULng(baseAddr.ToInt64()),
+                        .Address = leaf.Address,
+                        .BlockSize = leaf.Size,
+                        .Flags = mappedFlags
+                    })
+                    If heapSummary IsNot Nothing Then
+                        heapSummary.BlockCount += 1
+                        If leaf.Busy Then
+                            heapSummary.BusyBytes += leaf.Size
+                        Else
+                            heapSummary.FreeBytes += leaf.Size
+                            If leaf.Size > heapSummary.LargestFree Then heapSummary.LargestFree = leaf.Size
+                        End If
+                    End If
+                    If results.Count Mod progressInterval = 0 Then onProgress?.Invoke(results.Count)
+                    If results.Count >= maxBlocks Then
+                        truncated = True
+                        Exit For
+                    End If
+                Next
+
+                ' Reconcile against the OS-reported BytesCommitted: the entry
+                ' walk still cannot produce a total that exceeds the actual VMA
+                ' committed size. If it does (rare edge case where the LFH
+                ' filter above missed a container, or the debug buffer reports
+                ' phantom entries) clamp Free / LargestFree so the summary
+                ' can never lie. Reconciled=True marks the row as adjusted.
+                If heapSummary IsNot Nothing AndAlso heapSummary.BytesCommitted > 0UL Then
+                    Dim tallied As ULong = heapSummary.BusyBytes + heapSummary.FreeBytes
+                    If tallied > heapSummary.BytesCommitted Then
+                        Dim newFree As ULong = 0UL
+                        If heapSummary.BytesCommitted > heapSummary.BusyBytes Then
+                            newFree = heapSummary.BytesCommitted - heapSummary.BusyBytes
+                        End If
+                        heapSummary.FreeBytes = newFree
+                        If heapSummary.LargestFree > newFree Then heapSummary.LargestFree = newFree
+                        heapSummary.Reconciled = True
+                    End If
+                End If
             Next
 
             Dim summary = $"EnumerateHeapBlocksFast: {results.Count} blocks in PID {processId}"
             If truncated Then summary &= $" (truncated at {maxBlocks} — process has more)"
+            If summaries IsNot Nothing Then
+                Dim totalElided As Integer = summaries.Sum(Function(s) s.LfhContainersElided)
+                Dim reconciled As Integer = summaries.Where(Function(s) s.Reconciled).Count()
+                If totalElided > 0 OrElse reconciled > 0 Then
+                    summary &= $"; LFH containers elided: {totalElided}; heaps reconciled vs BytesCommitted: {reconciled}"
+                End If
+            End If
             AppUtils.DebugLog("Heap", summary, debugAction)
             Return results
         Finally
