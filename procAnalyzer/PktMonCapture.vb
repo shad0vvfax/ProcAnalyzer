@@ -737,6 +737,14 @@ Public Module PacketDissect
             off += 4
         End While
 
+        ' Values below 0x0600 (1536) aren't EtherTypes at all — the field
+        ' is an IEEE 802.3 length, and LLC (DSAP/SSAP/Control) — optionally
+        ' followed by SNAP — sits where an L3 header would in Ethernet II.
+        If etherType < &H600 Then
+            DissectIeee8023(b, off, etherType, dstMac, srcMac, vlans, r)
+            Return
+        End If
+
         r.Lines.Add($"Ethernet II")
         r.Lines.Add($"  Destination: {dstMac}")
         r.Lines.Add($"  Source: {srcMac}")
@@ -756,6 +764,85 @@ Public Module PacketDissect
                 r.Protocol = $"Ether0x{etherType:X4}"
         End Select
     End Sub
+
+    ' IEEE 802.3 with LLC (and optionally SNAP).  The frame's "type" field
+    ' is really the payload length; the L3 protocol is either an LLC SAP
+    ' (IPX, NetBIOS, STP) or, if DSAP=SSAP=0xAA, a SNAP-encapsulated
+    ' EtherType at off+6.
+    Private Sub DissectIeee8023(b As Byte(), off As Integer, length As Integer,
+                                dstMac As String, srcMac As String,
+                                vlans As List(Of Integer), r As DissectResult)
+        r.Lines.Add($"IEEE 802.3 Ethernet")
+        r.Lines.Add($"  Destination: {dstMac}")
+        r.Lines.Add($"  Source: {srcMac}")
+        r.Lines.Add($"  Length: {length}")
+        For Each vid In vlans
+            r.Lines.Add($"  802.1Q VLAN: {vid}")
+        Next
+
+        If b.Length < off + 3 Then
+            r.Protocol = "IEEE 802.3"
+            r.Info = $"IEEE 802.3 Len={length}"
+            Return
+        End If
+
+        Dim dsap As Integer = b(off)
+        Dim ssap As Integer = b(off + 1)
+        Dim ctrl As Integer = b(off + 2)
+        r.Lines.Add($"Logical-Link Control")
+        r.Lines.Add($"  DSAP: 0x{dsap:X2} ({LlcSapName(dsap)})")
+        r.Lines.Add($"  SSAP: 0x{ssap:X2} ({LlcSapName(ssap)})")
+        r.Lines.Add($"  Control: 0x{ctrl:X2}")
+
+        ' SNAP: DSAP=SSAP=0xAA, Control=0x03, then 3-byte OUI + 2-byte type.
+        If dsap = &HAA AndAlso ssap = &HAA AndAlso ctrl = 3 AndAlso b.Length >= off + 8 Then
+            Dim oui = $"{b(off + 3):X2}-{b(off + 4):X2}-{b(off + 5):X2}"
+            Dim snapType = ReadU16Be(b, off + 6)
+            r.Lines.Add($"Subnetwork Access Protocol")
+            r.Lines.Add($"  OUI: {oui}")
+            r.Lines.Add($"  Type: {EtherTypeName(snapType)} (0x{snapType:X4})")
+            Dim payloadOff = off + 8
+            Select Case snapType
+                Case &H800
+                    DissectIp(b, payloadOff, r)
+                Case &H86DD
+                    DissectIpv6(b, payloadOff, r)
+                Case &H806
+                    DissectArp(b, payloadOff, r)
+                Case Else
+                    r.Protocol = $"SNAP:{oui}/0x{snapType:X4}"
+                    r.Info = $"IEEE 802.3 SNAP OUI={oui} type=0x{snapType:X4} Len={length}"
+            End Select
+            Return
+        End If
+
+        r.Protocol = LlcSapProtocol(dsap)
+        r.Info = $"IEEE 802.3 LLC DSAP=0x{dsap:X2} SSAP=0x{ssap:X2} Ctrl=0x{ctrl:X2} Len={length}"
+    End Sub
+
+    Private Function LlcSapName(sap As Integer) As String
+        Select Case sap
+            Case &H0 : Return "Null"
+            Case &H6 : Return "IP"
+            Case &H42 : Return "STP"
+            Case &HAA : Return "SNAP"
+            Case &HE0 : Return "IPX"
+            Case &HF0 : Return "NetBIOS"
+            Case &HFE : Return "OSI"
+            Case &HFF : Return "Global"
+            Case Else : Return $"SAP{sap:X2}"
+        End Select
+    End Function
+
+    Private Function LlcSapProtocol(dsap As Integer) As String
+        Select Case dsap
+            Case &H42 : Return "STP"
+            Case &HE0 : Return "IPX"
+            Case &HF0 : Return "NetBIOS"
+            Case &HFE : Return "OSI"
+            Case Else : Return $"LLC:0x{dsap:X2}"
+        End Select
+    End Function
 
     Private Sub DissectArp(b As Byte(), off As Integer, r As DissectResult)
         r.Protocol = "ARP"
@@ -855,8 +942,76 @@ Public Module PacketDissect
         r.Lines.Add($"  Hop Limit: {hopLimit}")
         r.Lines.Add($"  Source: {r.Src}")
         r.Lines.Add($"  Destination: {r.Dst}")
-        DissectL4(b, off + 40, nextHdr, isV6:=True, r:=r)
+
+        ' Walk IPv6 extension headers so the packet-list column shows the
+        ' real upper-layer protocol (e.g. ICMPv6/MLDv2) instead of stopping
+        ' at "IPv6 Proto0" for a Hop-by-Hop Options header.  Extension
+        ' headers use a common {NextHeader, HdrExtLen} prologue; Fragment
+        ' (44) is fixed 8 bytes and AH (51) counts in 4-byte units.
+        Dim hdrOff As Integer = off + 40
+        Dim guard As Integer = 0
+        Dim fragmented As Boolean = False
+        While guard < 8
+            guard += 1
+            Select Case nextHdr
+                Case 0, 43, 60, 135                                  ' Hop-by-Hop, Routing, DstOpts, Mobility
+                    If b.Length < hdrOff + 2 Then Exit While
+                    Dim nh As Integer = b(hdrOff)
+                    Dim extLen As Integer = (b(hdrOff + 1) + 1) * 8
+                    r.Lines.Add($"IPv6 {Ipv6ExtHeaderName(nextHdr)}")
+                    r.Lines.Add($"  Next Header: {ProtoName(nh)} ({nh})")
+                    r.Lines.Add($"  Header Length: {extLen}")
+                    hdrOff += extLen
+                    nextHdr = nh
+                Case 44                                              ' Fragment
+                    If b.Length < hdrOff + 8 Then Exit While
+                    Dim nh As Integer = b(hdrOff)
+                    Dim fragField = ReadU16Be(b, hdrOff + 2)
+                    Dim fragOffset = fragField >> 3
+                    Dim moreFrag = (fragField And 1) <> 0
+                    r.Lines.Add($"IPv6 Fragment")
+                    r.Lines.Add($"  Next Header: {ProtoName(nh)} ({nh})")
+                    r.Lines.Add($"  Fragment Offset: {fragOffset}")
+                    r.Lines.Add($"  More Fragments: {moreFrag}")
+                    hdrOff += 8
+                    nextHdr = nh
+                    fragmented = fragmented OrElse (fragOffset > 0)
+                Case 51                                              ' Authentication Header
+                    If b.Length < hdrOff + 2 Then Exit While
+                    Dim nh As Integer = b(hdrOff)
+                    Dim ahLen As Integer = (b(hdrOff + 1) + 2) * 4
+                    r.Lines.Add($"IPv6 Authentication Header")
+                    r.Lines.Add($"  Next Header: {ProtoName(nh)} ({nh})")
+                    r.Lines.Add($"  Header Length: {ahLen}")
+                    hdrOff += ahLen
+                    nextHdr = nh
+                Case Else
+                    Exit While
+            End Select
+        End While
+
+        ' A non-initial fragment carries no L4 header, so decoding past
+        ' this point would misinterpret whatever bytes happen to be there.
+        If fragmented Then
+            r.Protocol = "IPv6 Fragment"
+            r.Info = $"IPv6 Fragment {r.Src} → {r.Dst}"
+            Return
+        End If
+
+        DissectL4(b, hdrOff, nextHdr, isV6:=True, r:=r)
     End Sub
+
+    Private Function Ipv6ExtHeaderName(nh As Integer) As String
+        Select Case nh
+            Case 0 : Return "Hop-by-Hop Options"
+            Case 43 : Return "Routing"
+            Case 44 : Return "Fragment"
+            Case 51 : Return "Authentication Header"
+            Case 60 : Return "Destination Options"
+            Case 135 : Return "Mobility"
+            Case Else : Return $"ExtHdr{nh}"
+        End Select
+    End Function
 
     Private Sub DissectL4(b As Byte(), off As Integer, proto As Integer,
                           isV6 As Boolean, r As DissectResult)
@@ -964,25 +1119,90 @@ Public Module PacketDissect
 
     ' Non-handshake TLS records look like: 0x14/0x15/0x16/0x17, 0x03, minor,
     ' length_hi, length_lo.  Handshake is caught by TryDissectTls with
-    ' ClientHello; here we just label ChangeCipherSpec/Alert/AppData so
-    ' ongoing TCP:443 rows don't all read "TCPv4".  Returns True if labelled.
+    ' ClientHello; here we walk through every record in the segment so the
+    ' detail pane shows the same TLS structure for AppData/Alert/ServerHello
+    ' etc. that TryDissectTls builds for ClientHello.  Returns True if the
+    ' payload started with a plausible record.
     Private Function TryLabelTlsRecord(b As Byte(), off As Integer, r As DissectResult) As Boolean
         If b.Length < off + 5 Then Return False
         Dim rtype As Integer = b(off)
         If rtype < &H14 OrElse rtype > &H17 Then Return False
         If b(off + 1) <> 3 Then Return False
-        Dim recVer = TlsVerName(3, b(off + 2))
-        Dim label As String
-        Select Case rtype
-            Case &H14 : label = "ChangeCipherSpec"
-            Case &H15 : label = "Alert"
-            Case &H16 : label = "Handshake"                              ' non-ClientHello handshake (e.g., ServerHello)
-            Case &H17 : label = "AppData"
-            Case Else : label = "TLS"
-        End Select
-        r.Protocol = If(recVer.StartsWith("TLS"), recVer.Replace(" ", ""), "TLS")
-        r.Info = $"{recVer} {label}"
+
+        Dim firstVer = TlsVerName(3, b(off + 2))
+        Dim firstLabel = TlsRecordTypeName(rtype)
+        r.Protocol = If(firstVer.StartsWith("TLS"), firstVer.Replace(" ", ""), "TLS")
+
+        Dim p = off
+        Dim recCount = 0
+        Dim infoParts As New List(Of String)()
+        While p + 5 <= b.Length AndAlso recCount < 8
+            Dim rt As Integer = b(p)
+            If rt < &H14 OrElse rt > &H17 Then Exit While
+            If b(p + 1) <> 3 Then Exit While
+            Dim ver = TlsVerName(3, b(p + 2))
+            Dim recLen = ReadU16Be(b, p + 3)
+            Dim lbl = TlsRecordTypeName(rt)
+
+            Dim header = If(recCount = 0,
+                            "Transport Layer Security",
+                            "Transport Layer Security (record " & (recCount + 1) & ")")
+            r.Lines.Add(header)
+            r.Lines.Add($"  Content Type: {lbl} (0x{rt:X2})")
+            r.Lines.Add($"  Version: {ver}")
+            r.Lines.Add($"  Length: {recLen}")
+
+            ' Handshake records that are not ClientHello (e.g. ServerHello,
+            ' Certificate) still carry a 1-byte handshake type we can name.
+            If rt = &H16 AndAlso p + 5 < b.Length Then
+                Dim hsType As Integer = b(p + 5)
+                r.Lines.Add($"  Handshake Type: {TlsHandshakeTypeName(hsType)} ({hsType})")
+                infoParts.Add($"{ver} {TlsHandshakeTypeName(hsType)}")
+            ElseIf rt = &H15 AndAlso p + 6 < b.Length Then
+                Dim sev As Integer = b(p + 5)
+                Dim desc As Integer = b(p + 6)
+                Dim sevName = If(sev = 1, "warning", If(sev = 2, "fatal", $"level{sev}"))
+                r.Lines.Add($"  Alert: {sevName} desc={desc}")
+                infoParts.Add($"{ver} Alert {sevName}({desc})")
+            Else
+                infoParts.Add($"{ver} {lbl}")
+            End If
+
+            p += 5 + recLen
+            recCount += 1
+        End While
+
+        r.Info = String.Join(", ", infoParts)
         Return True
+    End Function
+
+    Private Function TlsRecordTypeName(t As Integer) As String
+        Select Case t
+            Case &H14 : Return "ChangeCipherSpec"
+            Case &H15 : Return "Alert"
+            Case &H16 : Return "Handshake"
+            Case &H17 : Return "AppData"
+            Case Else : Return $"Type{t}"
+        End Select
+    End Function
+
+    Private Function TlsHandshakeTypeName(t As Integer) As String
+        Select Case t
+            Case 0 : Return "HelloRequest"
+            Case 1 : Return "ClientHello"
+            Case 2 : Return "ServerHello"
+            Case 4 : Return "NewSessionTicket"
+            Case 8 : Return "EncryptedExtensions"
+            Case 11 : Return "Certificate"
+            Case 12 : Return "ServerKeyExchange"
+            Case 13 : Return "CertificateRequest"
+            Case 14 : Return "ServerHelloDone"
+            Case 15 : Return "CertificateVerify"
+            Case 16 : Return "ClientKeyExchange"
+            Case 20 : Return "Finished"
+            Case 24 : Return "KeyUpdate"
+            Case Else : Return $"HS{t}"
+        End Select
     End Function
 
     Private Sub DissectUdp(b As Byte(), off As Integer, isV6 As Boolean, r As DissectResult)
@@ -1368,6 +1588,10 @@ Public Module PacketDissect
                 Case 134 : Return "Router Advertisement"
                 Case 135 : Return "Neighbor Solicitation"
                 Case 136 : Return "Neighbor Advertisement"
+                Case 130 : Return "MLD Query"
+                Case 131 : Return "MLD Report v1"
+                Case 132 : Return "MLD Done"
+                Case 143 : Return "MLD Report v2"
                 Case Else : Return "Unknown"
             End Select
         Else
