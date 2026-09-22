@@ -87,6 +87,39 @@ Public Class AutorunsForm
         _dgv.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSig", .HeaderText = "Signer", .Width = 240})
         tbl.Controls.Add(_dgv, 0, 2)
 
+        ' Context menu — opens the selected entry in its native Windows viewer.
+        Dim cms As New ContextMenuStrip()
+        Dim miRegedit As New ToolStripMenuItem("Open in Regedit")
+        Dim miServices As New ToolStripMenuItem("Open in Services")
+        Dim miTaskSched As New ToolStripMenuItem("Open in Task Scheduler")
+        Dim miOpenFolder As New ToolStripMenuItem("Open Folder in Explorer")
+        Dim sep As New ToolStripSeparator()
+        Dim miFileLocation As New ToolStripMenuItem("Open File Location")
+        AddHandler miRegedit.Click, AddressOf OnOpenRegedit
+        AddHandler miServices.Click, AddressOf OnOpenServices
+        AddHandler miTaskSched.Click, AddressOf OnOpenTaskScheduler
+        AddHandler miOpenFolder.Click, AddressOf OnOpenFolder
+        AddHandler miFileLocation.Click, AddressOf OnOpenFileLocation
+        cms.Items.AddRange(New ToolStripItem() {miRegedit, miServices, miTaskSched, miOpenFolder, sep, miFileLocation})
+        AddHandler cms.Opening, Sub(s2, ev)
+            If _dgv.CurrentRow Is Nothing Then ev.Cancel = True : Return
+            Dim cat = CStr(_dgv.CurrentRow.Cells("colCat").Value)
+            miRegedit.Visible = IsRegistryCategory(cat)
+            miServices.Visible = (cat = "Service (auto)")
+            miTaskSched.Visible = (cat = "Scheduled Task")
+            miOpenFolder.Visible = cat.StartsWith("Startup", StringComparison.OrdinalIgnoreCase)
+            sep.Visible = miFileLocation.Visible AndAlso
+                          (miRegedit.Visible OrElse miServices.Visible OrElse miTaskSched.Visible OrElse miOpenFolder.Visible)
+        End Sub
+        AddHandler _dgv.CellMouseDown, Sub(s2, ev)
+            If ev.Button = MouseButtons.Right AndAlso ev.RowIndex >= 0 Then
+                _dgv.ClearSelection()
+                _dgv.Rows(ev.RowIndex).Selected = True
+                _dgv.CurrentCell = _dgv.Rows(ev.RowIndex).Cells(0)
+            End If
+        End Sub
+        _dgv.ContextMenuStrip = cms
+
         Dim btnRow As New FlowLayoutPanel() With {.Dock = DockStyle.Fill, .FlowDirection = FlowDirection.RightToLeft, .AutoSize = True}
         _btnRefresh = New Button() With {.Text = "Refresh", .AutoSize = True}
         AddHandler _btnRefresh.Click, Sub() LoadAsync().FireAndForget()
@@ -147,6 +180,93 @@ Public Class AutorunsForm
                 $"Export failed writing {sfd.FileName}"))
         End Using
     End Sub
+
+    Private Shared Function IsRegistryCategory(cat As String) As Boolean
+        Return cat.StartsWith("Run", StringComparison.OrdinalIgnoreCase) OrElse
+               cat = "Winlogon" OrElse cat = "AppInit_DLLs" OrElse cat = "IFEO" OrElse
+               cat = "Service (auto)" OrElse cat = "Driver"
+    End Function
+
+    Private Sub OnOpenRegedit(sender As Object, e As EventArgs)
+        If _dgv.CurrentRow Is Nothing Then Return
+        Dim cat = CStr(_dgv.CurrentRow.Cells("colCat").Value)
+        Dim src = CStr(_dgv.CurrentRow.Cells("colSrc").Value)
+        Dim regPath = GetRegeditPath(cat, src)
+        If String.IsNullOrEmpty(regPath) Then Return
+        Try
+            Using rk = Registry.CurrentUser.CreateSubKey("Software\Microsoft\Windows\CurrentVersion\Applets\Regedit")
+                rk.SetValue("LastKey", regPath)
+            End Using
+            Process.Start(New ProcessStartInfo("regedit.exe") With {.UseShellExecute = True})
+        Catch ex As Exception
+            MessageBox.Show($"Could not open Regedit: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Private Sub OnOpenServices(sender As Object, e As EventArgs)
+        Try
+            Process.Start(New ProcessStartInfo("services.msc") With {.UseShellExecute = True})
+        Catch ex As Exception
+            MessageBox.Show($"Could not open Services: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Private Sub OnOpenTaskScheduler(sender As Object, e As EventArgs)
+        Try
+            Process.Start(New ProcessStartInfo("taskschd.msc") With {.UseShellExecute = True})
+        Catch ex As Exception
+            MessageBox.Show($"Could not open Task Scheduler: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Private Sub OnOpenFolder(sender As Object, e As EventArgs)
+        If _dgv.CurrentRow Is Nothing Then Return
+        Dim src = CStr(_dgv.CurrentRow.Cells("colSrc").Value)
+        If String.IsNullOrEmpty(src) OrElse Not Directory.Exists(src) Then Return
+        Try
+            Process.Start(New ProcessStartInfo("explorer.exe", $"""{src}""") With {.UseShellExecute = True})
+        Catch
+        End Try
+    End Sub
+
+    Private Sub OnOpenFileLocation(sender As Object, e As EventArgs)
+        If _dgv.CurrentRow Is Nothing Then Return
+        Dim cmd = CStr(_dgv.CurrentRow.Cells("colCmd").Value)
+        If String.IsNullOrWhiteSpace(cmd) Then Return
+        Dim exePath = ExtractExeFromCommand(cmd)
+        exePath = ResolvePathForCheck(exePath)
+        If String.IsNullOrEmpty(exePath) OrElse Not File.Exists(exePath) Then Return
+        Try
+            Process.Start(New ProcessStartInfo("explorer.exe", $"/select,""{exePath}""") With {.UseShellExecute = True})
+        Catch
+        End Try
+    End Sub
+
+    Private Shared Function GetRegeditPath(category As String, source As String) As String
+        Select Case True
+            Case category.StartsWith("Run", StringComparison.OrdinalIgnoreCase)
+                Dim p = source
+                If p.StartsWith("HKLM (Wow6432)\") Then
+                    p = "HKEY_LOCAL_MACHINE\" & p.Substring("HKLM (Wow6432)\".Length)
+                ElseIf p.StartsWith("HKLM\") Then
+                    p = "HKEY_LOCAL_MACHINE\" & p.Substring("HKLM\".Length)
+                ElseIf p.StartsWith("HKCU\") Then
+                    p = "HKEY_CURRENT_USER\" & p.Substring("HKCU\".Length)
+                End If
+                Return "Computer\" & p
+            Case category = "Winlogon"
+                Return "Computer\HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+            Case category = "AppInit_DLLs"
+                Return "Computer\HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows"
+            Case category = "IFEO"
+                Dim exeName = If(source.StartsWith("IFEO\"), source.Substring(5), source)
+                Return "Computer\HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\" & exeName
+            Case category = "Service (auto)" OrElse category = "Driver"
+                Return "Computer\HKEY_LOCAL_MACHINE\" & source
+            Case Else
+                Return ""
+        End Select
+    End Function
 
     Private Sub Repopulate()
         _dgv.Rows.Clear()
