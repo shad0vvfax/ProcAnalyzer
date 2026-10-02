@@ -181,6 +181,35 @@ Public Module SehViewer
 
         Try
             WalkList(hProc, _rtlpDynamicFunctionTableVa, result.Tables, debugAction)
+
+            ' RtlInstallFunctionTableCallback stores its Callback via
+            ' RtlEncodeSystemPointer — same scheme as a vectored exception
+            ' handler.  Decoding uses the target process's cookie, so read
+            ' it once (reusing VehViewer's cookie-location discovery) and
+            ' decode every RF_CALLBACK entry's Callback field in place.
+            ' If cookie read fails we leave the encoded values as-is; the
+            ' viewer will show them raw and the "non-image callback" red
+            ' flag will fire — not ideal, but safer than printing lies.
+            Dim hasRfCallback As Boolean = False
+            For Each t In result.Tables
+                If t.TypeCode = 2UI AndAlso t.Callback <> 0UL Then
+                    hasRfCallback = True
+                    Exit For
+                End If
+            Next
+            If hasRfCallback Then
+                Dim cookie As UInteger = 0UI
+                Dim cookieErr As String = Nothing
+                If VehViewer.TryReadTargetProcessCookie(hProc, cookie, cookieErr, debugAction) Then
+                    For Each t In result.Tables
+                        If t.TypeCode = 2UI AndAlso t.Callback <> 0UL Then
+                            t.Callback = VehViewer.DecodeSystemPointer(t.Callback, cookie)
+                        End If
+                    Next
+                Else
+                    AppUtils.DebugLog("SEH", $"RF_CALLBACK callback decode skipped — {cookieErr}", debugAction)
+                End If
+            End If
         Finally
             CloseHandle(hProc)
         End Try

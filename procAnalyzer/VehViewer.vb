@@ -93,6 +93,99 @@ Public Module VehViewer
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────
+    ' Shared helpers for other viewers that need to decode a pointer that
+    ' Windows protected with RtlEncodeSystemPointer — SehViewer in particular
+    ' needs this for the RF_CALLBACK Callback slot (RtlInstallFunctionTable-
+    ' Callback encodes it with the same scheme as a vectored handler).
+    '
+    ' The decode is Ptr = ROL64(Encoded, Cookie & 0x3F) XOR Cookie, where
+    ' the rotation is derived from the TARGET's cookie (not ours) — see the
+    ' WalkList comment above for why.
+    ' ─────────────────────────────────────────────────────────────────────
+    Public Function DecodeSystemPointer(encoded As ULong, cookie As UInteger) As ULong
+        If encoded = 0UL Then Return 0UL
+        Dim rot As Integer = CInt(cookie And &H3FUI)
+        Return Rol64(encoded, rot) Xor CULng(cookie)
+    End Function
+
+    ' Reads the target process's RtlEncodeSystemPointer cookie using whichever
+    ' source VehViewer's self-discovery located (KUSER_SHARED_DATA, PEB, or
+    ' an ntdll data page).  Lazily runs discovery if needed.  Returns False
+    ' with a specific error if discovery or the read fails; callers already
+    ' holding a PROCESS_VM_READ handle can skip opening their own.
+    Public Function TryReadTargetProcessCookie(hProc As IntPtr,
+                                                ByRef cookie As UInteger,
+                                                ByRef errorMessage As String,
+                                                Optional debugAction As Action(Of String) = Nothing) As Boolean
+        cookie = 0UI
+        errorMessage = Nothing
+        If hProc = IntPtr.Zero Then
+            errorMessage = "TryReadTargetProcessCookie: null process handle."
+            Return False
+        End If
+        If Not DiscoverLayouts(debugAction) Then
+            errorMessage = "VehViewer self-discovery of cookie location failed — cannot decode RtlEncodeSystemPointer-protected fields."
+            Return False
+        End If
+        Return TryReadTargetProcessCookieCore(hProc, cookie, errorMessage)
+    End Function
+
+    ' Assumes DiscoverLayouts has already succeeded — walks the discovered
+    ' source and reads 4 bytes.  Factored out so EnumerateVectoredHandlers
+    ' and the public TryReadTargetProcessCookie share one implementation.
+    Private Function TryReadTargetProcessCookieCore(hProc As IntPtr,
+                                                     ByRef cookie As UInteger,
+                                                     ByRef errorMessage As String) As Boolean
+        cookie = 0UI
+        If _kuserCookieOffset >= 0 Then
+            Dim kuserBytes(3) As Byte
+            If Not ReadBytes(hProc,
+                             New IntPtr(CLng(KUSER_SHARED_DATA_VA + CULng(_kuserCookieOffset))),
+                             kuserBytes) Then
+                errorMessage = "Failed to read KUSER_SHARED_DATA.Cookie in target."
+                Return False
+            End If
+            cookie = BitConverter.ToUInt32(kuserBytes, 0)
+            Return True
+        ElseIf _ntdllCookieVa <> 0UL Then
+            Dim buf(3) As Byte
+            If Not ReadBytes(hProc, New IntPtr(CLng(_ntdllCookieVa)), buf) Then
+                errorMessage = $"Failed to read cookie at ntdll VA 0x{_ntdllCookieVa:X} in target."
+                Return False
+            End If
+            cookie = BitConverter.ToUInt32(buf, 0)
+            Return True
+        Else
+            Dim pbiSize As Integer = Marshal.SizeOf(GetType(PROCESS_BASIC_INFORMATION))
+            Dim pbiBuf = Marshal.AllocHGlobal(pbiSize)
+            Dim pebBase As IntPtr
+            Try
+                Dim ret As UInteger = 0
+                Dim status = NtQueryInformationProcess(hProc, ProcessBasicInformationClass,
+                                                        pbiBuf, CUInt(pbiSize), ret)
+                If status <> 0 Then
+                    errorMessage = $"NtQueryInformationProcess(ProcessBasicInformation) failed: NTSTATUS 0x{status:X8}"
+                    Return False
+                End If
+                pebBase = Marshal.PtrToStructure(Of PROCESS_BASIC_INFORMATION)(pbiBuf).PebBaseAddress
+            Finally
+                Marshal.FreeHGlobal(pbiBuf)
+            End Try
+            If pebBase = IntPtr.Zero Then
+                errorMessage = "PEB base address was NULL — target may be a system / minimal process."
+                Return False
+            End If
+            Dim cookieBytes(3) As Byte
+            If Not ReadBytes(hProc, IntPtr.Add(pebBase, _pebCookieOffset), cookieBytes) Then
+                errorMessage = $"Failed to read PEB.ProcessCookie at 0x{pebBase.ToInt64() + _pebCookieOffset:X}."
+                Return False
+            End If
+            cookie = BitConverter.ToUInt32(cookieBytes, 0)
+            Return True
+        End If
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
     ' P/Invoke
     ' ─────────────────────────────────────────────────────────────────────
     <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
@@ -242,55 +335,16 @@ Public Module VehViewer
         End If
 
         Try
-            ' 4. Get target's cookie.  Modern Windows stores the XOR cookie
-            '    in KUSER_SHARED_DATA (system-wide, fixed VA — same value
-            '    in every process, so we already have it from discovery).
-            '    Older / different builds may keep it in PEB — fall back
-            '    to reading the target's PEB at the offset we discovered.
-            If _kuserCookieOffset >= 0 Then
-                Dim kuserBytes(3) As Byte
-                If Not ReadBytes(hProc,
-                                 New IntPtr(CLng(KUSER_SHARED_DATA_VA + CULng(_kuserCookieOffset))),
-                                 kuserBytes) Then
-                    result.ErrorMessage = "Failed to read KUSER_SHARED_DATA.Cookie in target."
-                    Return result
-                End If
-                result.ProcessCookie = BitConverter.ToUInt32(kuserBytes, 0)
-            ElseIf _ntdllCookieVa <> 0UL Then
-                ' ntdll is KnownDLL — same VA in target.
-                Dim buf(3) As Byte
-                If Not ReadBytes(hProc, New IntPtr(CLng(_ntdllCookieVa)), buf) Then
-                    result.ErrorMessage = $"Failed to read cookie at ntdll VA 0x{_ntdllCookieVa:X} in target."
-                    Return result
-                End If
-                result.ProcessCookie = BitConverter.ToUInt32(buf, 0)
-            Else
-                Dim pbiSize As Integer = Marshal.SizeOf(GetType(PROCESS_BASIC_INFORMATION))
-                Dim pbiBuf = Marshal.AllocHGlobal(pbiSize)
-                Dim pebBase As IntPtr
-                Try
-                    Dim ret As UInteger = 0
-                    Dim status = NtQueryInformationProcess(hProc, ProcessBasicInformationClass,
-                                                            pbiBuf, CUInt(pbiSize), ret)
-                    If status <> 0 Then
-                        result.ErrorMessage = $"NtQueryInformationProcess(ProcessBasicInformation) failed: NTSTATUS 0x{status:X8}"
-                        Return result
-                    End If
-                    pebBase = Marshal.PtrToStructure(Of PROCESS_BASIC_INFORMATION)(pbiBuf).PebBaseAddress
-                Finally
-                    Marshal.FreeHGlobal(pbiBuf)
-                End Try
-                If pebBase = IntPtr.Zero Then
-                    result.ErrorMessage = "PEB base address was NULL — target may be a system / minimal process."
-                    Return result
-                End If
-                Dim cookieBytes(3) As Byte
-                If Not ReadBytes(hProc, IntPtr.Add(pebBase, _pebCookieOffset), cookieBytes) Then
-                    result.ErrorMessage = $"Failed to read PEB.ProcessCookie at 0x{pebBase.ToInt64() + _pebCookieOffset:X}."
-                    Return result
-                End If
-                result.ProcessCookie = BitConverter.ToUInt32(cookieBytes, 0)
+            ' 4. Get target's cookie.  Shared with any other viewer that needs
+            '    to decode RtlEncodeSystemPointer-protected fields (e.g. the
+            '    SEH viewer's RF_CALLBACK Callback slot).
+            Dim cookieErr As String = Nothing
+            Dim cookie As UInteger = 0UI
+            If Not TryReadTargetProcessCookieCore(hProc, cookie, cookieErr) Then
+                result.ErrorMessage = cookieErr
+                Return result
             End If
+            result.ProcessCookie = cookie
 
             ' 5. Walk each list.  The LIST_ENTRY address itself IS the head
             '    of the circular list; read Flink from it to get the first
@@ -337,8 +391,11 @@ Public Module VehViewer
             Dim refCount As UInteger = 0UI
             If _entryRefCountOffset >= 0 Then refCount = BitConverter.ToUInt32(entryBuf, _entryRefCountOffset)
             Dim encoded As ULong = BitConverter.ToUInt64(entryBuf, _entryHandlerOffset)
-            ' RtlEncodeSystemPointer decode: ROL by (Cookie & 0x3F), then XOR Cookie.
-            Dim decoded As ULong = Rol64(encoded, _encodeRotation) Xor CULng(cookie)
+            ' RtlEncodeSystemPointer decode — shared with SehViewer, which uses
+            ' the same scheme on RF_CALLBACK's encoded Callback slot.  The
+            ' rotation is baked into the TARGET's cookie (not ours); see the
+            ' comment on DecodeSystemPointer for the full rationale.
+            Dim decoded As ULong = DecodeSystemPointer(encoded, cookie)
 
             out.Add(New VehEntry With {
                 .Kind = kind,

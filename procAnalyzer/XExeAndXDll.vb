@@ -37,7 +37,7 @@ Public Module XExeAndXDll
     Private Function GetModuleHandle(lpModuleName As String) As IntPtr
     End Function
 
-    <DllImport("kernel32.dll")>
+    <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function ReadProcessMemory(hProcess As IntPtr,
                                       lpBaseAddress As IntPtr,
                                       lpBuffer As Byte(),
@@ -45,7 +45,7 @@ Public Module XExeAndXDll
                                       ByRef lpNumberOfBytesRead As Integer) As Boolean
     End Function
 
-    <DllImport("kernel32.dll")>
+    <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function VirtualQueryEx(hProcess As IntPtr,
                                   lpAddress As IntPtr,
                                   ByRef lpBuffer As MEMORY_BASIC_INFORMATION,
@@ -6208,15 +6208,64 @@ Public Module XExeAndXDll
             Return (Nothing, $"Could not parse base address: {baseAddressHex}")
         End If
         Dim clampedSize = CInt(Math.Min(regionSizeBytes, 64 * 1024 * 1024L))  ' cap at 64 MB
-        Dim hProcess = OpenProcess(PROCESS_VM_READ, False, CUInt(processId))
+        ' VirtualQueryEx also needs QUERY_LIMITED_INFORMATION to describe the region
+        ' before we attempt to read it. Querying first lets us turn ERROR_NOACCESS
+        ' (998) and ERROR_PARTIAL_COPY (299) into a specific, correct explanation
+        ' instead of a cryptic RPM failure — a hook target that lives in a page
+        ' marked PAGE_NOACCESS / PAGE_GUARD, or a window that straddles two
+        ' differently-protected regions, is a legitimate observation worth naming.
+        Dim hProcess = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION,
+                                   False, CUInt(processId))
         If hProcess = IntPtr.Zero Then Return (Nothing, $"OpenProcess failed (err {Marshal.GetLastWin32Error()})")
         Try
-            Dim buf(clampedSize - 1) As Byte
-            Dim bytesRead As Integer = 0
-            If Not ReadProcessMemory(hProcess, New IntPtr(baseAddr), buf, clampedSize, bytesRead) Then
-                Return (Nothing, $"ReadProcessMemory failed (err {Marshal.GetLastWin32Error()})")
+            ' Probe the region first. If the page at baseAddr isn't committed or
+            ' isn't readable, RPM would just fail with 998/299 and we'd have no
+            ' idea why. VirtualQueryEx tells us precisely.
+            Dim mbi As MEMORY_BASIC_INFORMATION = Nothing
+            Dim mbiSize As Integer = Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION))
+            Dim qRet As Integer = VirtualQueryEx(hProcess, New IntPtr(baseAddr), mbi, mbiSize)
+            If qRet = 0 Then
+                Return (Nothing, $"VirtualQueryEx failed at 0x{baseAddr:X} (err {Marshal.GetLastWin32Error()}) — address is likely outside the user-mode address space.")
             End If
-            If bytesRead < clampedSize Then
+
+            If mbi.State <> MEM_COMMIT Then
+                Dim stateName As String = If(mbi.State = &H2000UI, "MEM_RESERVE", If(mbi.State = &H10000UI, "MEM_FREE", $"0x{mbi.State:X}"))
+                Return (Nothing, $"Address 0x{baseAddr:X} is not committed memory (State={stateName}) — nothing to read here.")
+            End If
+            Dim prot As UInteger = mbi.Protect
+            If (prot And PAGE_GUARD) <> 0UI Then
+                Return (Nothing, $"Address 0x{baseAddr:X} is on a PAGE_GUARD page (Protect=0x{prot:X}) — reading it would trigger a guard violation in the target.")
+            End If
+            If prot = PAGE_NOACCESS Then
+                Return (Nothing, $"Address 0x{baseAddr:X} is PAGE_NOACCESS — the owning process has marked these bytes unreadable (often an obfuscation / anti-analysis measure around a hook trampoline).")
+            End If
+
+            ' Shrink the read to the end of THIS region so the call can't straddle
+            ' into a sibling page with incompatible protection (which is exactly
+            ' what produces ERROR_PARTIAL_COPY mid-sweep).  mbi.RegionSize is the
+            ' size from mbi.BaseAddress; what remains from baseAddr is that minus
+            ' the offset into the region.
+            Dim regionEnd As Long = mbi.BaseAddress.ToInt64() + mbi.RegionSize.ToInt64()
+            Dim remainingInRegion As Long = regionEnd - baseAddr
+            If remainingInRegion <= 0 Then
+                ' Shouldn't happen when VirtualQueryEx succeeds for baseAddr, but
+                ' guard it anyway so a weird MBI can't produce a 0-length buf.
+                Return (Nothing, $"VirtualQueryEx returned a region that does not contain 0x{baseAddr:X}.")
+            End If
+            Dim readSize As Integer = CInt(Math.Min(CLng(clampedSize), remainingInRegion))
+
+            Dim buf(readSize - 1) As Byte
+            Dim bytesRead As Integer = 0
+            Dim ok As Boolean = ReadProcessMemory(hProcess, New IntPtr(baseAddr), buf, readSize, bytesRead)
+            ' A partial copy (ERROR_PARTIAL_COPY) returns False but still fills the
+            ' first `bytesRead` bytes — can still happen if a page inside this
+            ' region was decommitted between the query and the read. Partial data
+            ' is fully usable for disassembly/hex, so only treat a truly empty
+            ' read as failure.
+            If Not ok AndAlso bytesRead <= 0 Then
+                Return (Nothing, $"ReadProcessMemory failed at 0x{baseAddr:X} (err {Marshal.GetLastWin32Error()}, Protect=0x{prot:X}).")
+            End If
+            If bytesRead < readSize Then
                 Dim trimmed(bytesRead - 1) As Byte
                 Buffer.BlockCopy(buf, 0, trimmed, 0, bytesRead)
                 Return (trimmed, "")

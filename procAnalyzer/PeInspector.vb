@@ -6168,7 +6168,7 @@ Public Module PeInspector
 
     End Function
 
-    Private Function CreateDisassemblySeparator(text As String) As DisassembledInstruction
+    Public Function CreateDisassemblySeparator(text As String) As DisassembledInstruction
         Return New DisassembledInstruction With {
         .RVA = 0UL,
         .Offset = -1,

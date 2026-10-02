@@ -5299,9 +5299,29 @@ Public Class DisplayForm
         Return v
     End Function
 
+    ' Rules out values that showed up in cells but can't possibly be live VAs:
+    '   • zero / null
+    '   • below the first 64 KB (Windows reserves [0, 0x10000) — nothing user-code lives there)
+    '   • above the x64 user-mode canonical ceiling 0x7FFF_FFFF_FFFF
+    ' A JIT/SEH table cookie, an encoded pointer, or a struct-field integer that
+    ' happens to format as hex will trip the upper bound; a formatting glitch
+    ' that prepends/doubles digits trips it too.  Guards both the disassemble
+    ' and hex-editor target-address paths so a non-VA produces a one-line log
+    ' instead of a thrown VirtualQueryEx error.
+    Private Const UserVaCeilingX64 As ULong = &H7FFFFFFFFFFFUL
+    Private Shared Function IsPlausibleUserVa(addr As ULong) As Boolean
+        If addr < &H10000UL Then Return False
+        If addr > UserVaCeilingX64 Then Return False
+        Return True
+    End Function
+
     Private Async Function DisassembleTargetAddress(addr As ULong, label As String) As Task
         If addr = 0UL Then
             AppUtils.Log("Display", $"{label}: address is 0.")
+            Return
+        End If
+        If Not IsPlausibleUserVa(addr) Then
+            AppUtils.Log("Disassemble", $"{label}: 0x{addr:X} is not a plausible user-mode VA (outside [0x10000, 0x7FFFFFFFFFFF]) — the cell likely holds an encoded cookie or table-field value, not a code address.")
             Return
         End If
         Const ReadBytes As Integer = 256
@@ -5330,6 +5350,10 @@ Public Class DisplayForm
     Private Async Function OpenTargetAddressInHex(addr As ULong, label As String) As Task
         If addr = 0UL Then
             AppUtils.Log("Display", $"{label}: address is 0.")
+            Return
+        End If
+        If Not IsPlausibleUserVa(addr) Then
+            AppUtils.Log("HexEditor", $"{label}: 0x{addr:X} is not a plausible user-mode VA (outside [0x10000, 0x7FFFFFFFFFFF]) — the cell likely holds an encoded cookie or table-field value, not a code address.")
             Return
         End If
         Const ReadBytes As Integer = 4096
@@ -6100,6 +6124,7 @@ Public Class DisplayForm
         Dim pid = CurrentProcessId
         Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
         Dim graph As PeInspector.ModuleCallGraph = Nothing
+        Dim liveUsed As Boolean = False
 
         Try
             Await Task.Run(Sub()
@@ -6113,11 +6138,50 @@ Public Class DisplayForm
                                Dim pe = GetOrParsePe(m.FullPath)
                                If pe Is Nothing OrElse Not pe.IsValidPe Then Throw New Exception($"Could not parse PE: {m.FullPath}")
 
-                               instrs = PeInspector.DisassembleFunctionAtRva(pe, rva, -1, _log, True)
-                               If instrs Is Nothing OrElse instrs.Count = 0 Then Throw New Exception("No instructions disassembled.")
-
+                               ' The call graph is built from the on-disk image — it describes
+                               ' the pristine function body, which is still the useful reference
+                               ' for "what does this export normally call".
                                graph = PeInspector.BuildModuleCallGraph(pe, _log, startRva:=rva,
                                    maxPerFunctionInstructions:=-1, maxNodes:=-1, scanTextForSeeds:=False)
+
+                               ' Disassemble the LIVE bytes at the VA, not the on-disk image.
+                               ' An inline hook (e.g. the MOVABS-JMP the hook scan flags) only
+                               ' exists in process memory; the file on disk still holds the clean
+                               ' syscall stub, so reading from disk would hide the very patch the
+                               ' user clicked in to see. We snapshot a short window at the VA and
+                               ' decode it linearly — stopAtFunctionBoundary stops the sweep at the
+                               ' hook's terminal jmp (or the clean stub's ret), so the patch shows
+                               ' clearly without trailing garbage.
+                               Const LiveReadLen As UInteger = 128UI
+                               Dim liveBytes = HandleEnumerator.ReadModuleImage(CUInt(pid), CULng(va), LiveReadLen)
+                               If liveBytes IsNot Nothing AndAlso liveBytes.Length > 0 Then
+                                   Dim bitness As Integer = If(pe.IsPe32Plus, 64, 32)
+                                   Dim body = PeInspector.DisassembleBytes(
+                                       code:=liveBytes,
+                                       startRva:=rva,
+                                       bitness:=bitness,
+                                       fileOffset:=0,
+                                       maxInstructions:=-1,
+                                       debugAction:=_log,
+                                       pe:=pe,
+                                       stopAtFunctionBoundary:=True,
+                                       currentSection:=Nothing)
+                                   If body IsNot Nothing AndAlso body.Count > 0 Then
+                                       instrs = New List(Of PeInspector.DisassembledInstruction)()
+                                       instrs.Add(PeInspector.CreateDisassemblySeparator(
+                                           "---- live process memory (reflects inline hooks) ----"))
+                                       instrs.AddRange(body)
+                                       liveUsed = True
+                                   End If
+                               End If
+
+                               ' Fall back to the on-disk image only if live memory was unreadable
+                               ' (e.g. process exited, or insufficient rights to open it for read).
+                               If Not liveUsed Then
+                                   instrs = PeInspector.DisassembleFunctionAtRva(pe, rva, -1, _log, True)
+                               End If
+
+                               If instrs Is Nothing OrElse instrs.Count = 0 Then Throw New Exception("No instructions disassembled.")
                            End Sub)
         Catch ex As Exception
             AppUtils.Log("HookScan", $"disassemble: {ex.Message}")
@@ -6126,7 +6190,8 @@ Public Class DisplayForm
             Me.Cursor = Cursors.Default
         End Try
 
-        ShowDisassemblyForm(instrs, $"{modName}!{funcName} @ {vaStr}", graph)
+        Dim srcTag As String = If(liveUsed, " (live memory)", " (on-disk — live read failed)")
+        ShowDisassemblyForm(instrs, $"{modName}!{funcName} @ {vaStr}{srcTag}", graph)
     End Sub
 
     ' =========================================================================
