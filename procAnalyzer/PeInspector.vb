@@ -5091,9 +5091,23 @@ Public Module PeInspector
     ' ── Iced disassembly integration ────────────────────────────────────────────
     ' Requires NuGet: Iced (by 0xd4d)
 
-    Public Class DisassembledInstruction
+    ' Value type on purpose — a whole-section sweep of a large binary can
+    ' produce 40M+ of these, and a reference-type class pays a 24-byte object
+    ' header per instance on x64 (so ~1 GB of pure overhead for Discord.exe-sized
+    ' inputs). As a Structure the fields live inline in the backing List(Of T)
+    ' array, so the backing store is just the fields themselves plus the string
+    ' refs — no per-row object header, no per-row GC root. The field names and
+    ' property surface are identical to the previous class so no caller changes.
+    '
+    ' Note on Is Nothing: a value-typed instance is never Nothing. All producers
+    ' and consumers in this module and in DisassemblerForm/DebuggerForm check
+    ' Offset = -1 as the separator-row sentinel instead; the pre-existing
+    ' "If di Is Nothing" guards against list elements were dead code (the list
+    ' never contained a null element) and have been removed where they would
+    ' have become unreachable.
+    Public Structure DisassembledInstruction
         Public Property RVA As ULong          ' file RVA (not rebased)
-        Public Property Offset As Long        ' file offset
+        Public Property Offset As Long        ' file offset (-1 marks a separator row)
         Public Property Bytes As String       ' raw hex bytes of the instruction
         Public Property Mnemonic As String    ' e.g. "mov"
         Public Property Operands As String    ' e.g. "rax, rcx"
@@ -5102,7 +5116,7 @@ Public Module PeInspector
         ' Stored separately so consumers never need to reverse-engineer it from the
         ' display label in Operands (which may be a named export, ord_N, sub_XXXX etc.)
         Public Property TargetRva As ULong
-    End Class
+    End Structure
 
     ' =========================================================
     ' RVA index and jump-map builder — lives here so it can be
@@ -5127,7 +5141,7 @@ Public Module PeInspector
         ' Pass 1: map RVA -> row index (skip separator rows)
         For i As Integer = 0 To instrs.Count - 1
             Dim di = instrs(i)
-            If di Is Nothing OrElse di.Offset = -1 Then Continue For
+            If di.Offset = -1 Then Continue For
 
             If Not rvaIndex.ContainsKey(di.RVA) Then
                 rvaIndex(di.RVA) = i
@@ -5142,7 +5156,7 @@ Public Module PeInspector
         ' for no benefit; ValueTuple stores the same two ints inline.
         For i As Integer = 0 To instrs.Count - 1
             Dim di = instrs(i)
-            If di Is Nothing OrElse di.Offset = -1 Then Continue For
+            If di.Offset = -1 Then Continue For
 
             If IsJumpInstruction(di.Mnemonic) AndAlso di.TargetRva <> 0UL Then
                 Dim targetIndex As Integer = -1
@@ -5190,6 +5204,30 @@ Public Module PeInspector
 
     Private Function InternMnemonic(mnemonic As String) As String
         Return _mnemonicCache.GetOrAdd(mnemonic, mnemonic)
+    End Function
+
+    ' Per-call string dedupe. Same idea as _mnemonicCache but call-scoped: a
+    ' whole-section sweep sees the exact same "48 89 CE" bytes string, or the
+    ' exact same "rax, rax" operand string, millions of times — each occurrence
+    ' is a separately-allocated String object (StringBuilder.ToString and
+    ' String.Trim/Split do not share storage). Routing them through one
+    ' dictionary per call collapses that to one String instance per distinct
+    ' value for the rest of that call, so the per-row memory cost drops from
+    ' "~40 bytes of string payload × N rows" to "~8 bytes of pointer × N rows
+    ' + one copy of the value". Not module-level like _mnemonicCache because
+    ' these two have unbounded cardinality (every unique instruction encoding
+    ' and every unique operand expression) and a persistent cache would just
+    ' leak those forever.
+    '
+    ' Returns the input unchanged when cache is Nothing, so callers that don't
+    ' care about dedupe (per-function sweeps producing a handful of rows) can
+    ' pass Nothing and skip the dictionary overhead.
+    Private Function DedupeString(cache As Dictionary(Of String, String), s As String) As String
+        If cache Is Nothing OrElse s Is Nothing OrElse s.Length = 0 Then Return s
+        Dim existing As String = Nothing
+        If cache.TryGetValue(s, existing) Then Return existing
+        cache(s) = s
+        Return s
     End Function
 
     ' Cached reference to Iced.Intel.Formatter.Format(in Instruction, FormatterOutput).
@@ -5329,6 +5367,18 @@ Public Module PeInspector
         Dim count As Integer = 0
         Dim consecutiveInt3Count As Integer = 0
 
+        ' Per-call string dedupe for Bytes and Operands — only worth standing up
+        ' when we're doing a long sweep (full .text, which routinely produces
+        ' tens of millions of near-duplicate strings).  Per-function sweeps
+        ' bypass this (cache stays Nothing, DedupeString returns the input
+        ' unchanged) so the common handful-of-rows cases pay no dict overhead.
+        Dim bytesCache As Dictionary(Of String, String) = Nothing
+        Dim operandsCache As Dictionary(Of String, String) = Nothing
+        If maxInstructions = -1 OrElse maxInstructions > 10000 Then
+            bytesCache = New Dictionary(Of String, String)(StringComparer.Ordinal)
+            operandsCache = New Dictionary(Of String, String)(StringComparer.Ordinal)
+        End If
+
         Do While reader.CanReadByte AndAlso (maxInstructions = -1 OrElse count < maxInstructions)
 
             Dim instr As Iced.Intel.Instruction
@@ -5423,16 +5473,19 @@ Public Module PeInspector
                 TryGetNearBranchTargetRva(instr, branchTargetRva)
             End If
 
-            ' .Text is intentionally left empty for normal rows — the DGV reads
+            ' .Text is intentionally left Nothing for normal rows — the DGV reads
             ' .RVA / .Bytes / .Mnemonic / .Operands directly via CellValueNeeded.
-            ' Only separator rows (Offset = -1) need .Text set.
+            ' Only separator rows (Offset = -1) need .Text set, and the separator
+            ' factory sets it explicitly. Leaving it Nothing here (instead of the
+            ' empty string literal) saves one more string reference per row and
+            ' the CellValueNeeded path never dereferences it on non-separator rows.
             Dim di As New DisassembledInstruction With {
             .RVA = instr.IP,
             .Offset = instrOffset,
-            .Bytes = bytesHex,
+            .Bytes = DedupeString(bytesCache, bytesHex),
             .Mnemonic = mnemonic,
-            .Operands = displayOperands,
-            .Text = "",
+            .Operands = DedupeString(operandsCache, displayOperands),
+            .Text = Nothing,
             .TargetRva = branchTargetRva
         }
 
@@ -6594,7 +6647,6 @@ Public Module PeInspector
                    DisassembleSection(pe, codeSectionName, maxTextInstructions, debugAction))
 
             For Each di In textInstrs
-                If di Is Nothing Then Continue For
                 If di.Offset = -1 Then Continue For
 
                 If di.Mnemonic.Equals("call", StringComparison.OrdinalIgnoreCase) Then
@@ -6640,7 +6692,7 @@ Public Module PeInspector
             cachedRvaIndex = New Dictionary(Of ULong, Integer)()
             For i As Integer = 0 To cachedInstrs.Count - 1
                 Dim d = cachedInstrs(i)
-                If d Is Nothing OrElse d.Offset = -1 Then Continue For
+                If d.Offset = -1 Then Continue For
                 If Not cachedRvaIndex.ContainsKey(d.RVA) Then
                     cachedRvaIndex(d.RVA) = i
                 End If
@@ -6716,7 +6768,6 @@ Public Module PeInspector
 
             For Each di In nodeInstrs
 
-                If di Is Nothing Then Continue For
                 If di.Offset = -1 Then Continue For
 
                 If di.Mnemonic.Equals("call", StringComparison.OrdinalIgnoreCase) Then

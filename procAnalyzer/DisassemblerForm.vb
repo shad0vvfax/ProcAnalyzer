@@ -328,8 +328,6 @@ Public Class DisassemblerForm
         row.DefaultCellStyle.ForeColor = DgvDis.DefaultCellStyle.ForeColor
         row.DefaultCellStyle.Font = DgvDis.DefaultCellStyle.Font
 
-        If di Is Nothing Then Return
-
         If di.Offset = -1 Then
             row.DefaultCellStyle.BackColor = Color.Black
             row.DefaultCellStyle.ForeColor = Color.Lime
@@ -402,7 +400,7 @@ Public Class DisassemblerForm
             e.Cancel = True : Return
         End If
         Dim di = _instrs(row.Index)
-        If di Is Nothing OrElse di.Offset = -1 Then
+        If di.Offset = -1 Then
             e.Cancel = True
         End If
     End Sub
@@ -415,7 +413,6 @@ Public Class DisassemblerForm
         Dim row = DgvDis.CurrentRow
         If row Is Nothing OrElse row.Index < 0 OrElse row.Index >= _instrs.Count Then Return
         Dim di = _instrs(row.Index)
-        If di Is Nothing Then Return
 
         Dim seed As String = ExtractLikelyHashConstant(di.Operands)
         ProcessActions.ShowApiHashResolver(Me, "", seed, -1)
@@ -457,7 +454,6 @@ Public Class DisassemblerForm
         End If
 
         Dim di = _instrs(e.RowIndex)
-        If di Is Nothing Then Return
 
         ' Separator rows
         If di.Offset = -1 Then
@@ -586,7 +582,6 @@ Public Class DisassemblerForm
             Dim longestBytes As String = ""
             Dim maxMnem = 0, maxOps = 0
             For Each di In _instrs
-                If di Is Nothing Then Continue For
                 If Not String.IsNullOrEmpty(di.Bytes) AndAlso di.Bytes.Length > longestBytes.Length Then
                     longestBytes = di.Bytes
                 End If
@@ -617,7 +612,6 @@ Public Class DisassemblerForm
         If e.RowIndex < 0 OrElse e.RowIndex >= _instrs.Count Then Return
 
         Dim di = _instrs(e.RowIndex)
-        If di Is Nothing Then Return
         If Not PeInspector.IsJumpInstruction(di.Mnemonic) Then Return
 
         ' Indirect jumps through the IAT (e.g. "jmp msvcrt!__dllonexit", encoded
