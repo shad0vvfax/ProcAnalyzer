@@ -2,6 +2,7 @@ Option Strict On
 Option Infer On
 
 Imports System.ComponentModel
+Imports System.Diagnostics
 Imports System.Runtime.InteropServices
 
 ' Table-based SEH enumeration for a target process.
@@ -164,6 +165,28 @@ Public Module SehViewer
             result.ErrorMessage = "SEH viewer requires a 64-bit host process."
             Return result
         End If
+
+        ' Up-front liveness check — matches VehViewer.EnumerateVeh.  The
+        ' main window's process list does not auto-refresh, so a stale
+        ' PID would otherwise fail later with a misleading error.
+        If pid <= 0 Then
+            result.ErrorMessage = "No process is loaded — select a process first."
+            Return result
+        End If
+        Try
+            Using p = Process.GetProcessById(pid)
+                If p.HasExited Then
+                    result.ErrorMessage = $"PID {pid} has exited (exit code {p.ExitCode}) — refresh the process list and pick a running target."
+                    Return result
+                End If
+            End Using
+        Catch ex As ArgumentException
+            result.ErrorMessage = $"No process with PID {pid} is running — the process list is stale, refresh it and pick a running target."
+            Return result
+        Catch ex As InvalidOperationException
+            result.ErrorMessage = $"PID {pid} is no longer running — refresh the process list and pick a running target."
+            Return result
+        End Try
 
         If Not DiscoverAndVerifyLayout(debugAction) Then
             result.ErrorMessage = "Could not verify DYNAMIC_FUNCTION_TABLE layout against a self-registered probe.  See log for detail."

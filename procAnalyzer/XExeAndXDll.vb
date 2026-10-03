@@ -52,6 +52,33 @@ Public Module XExeAndXDll
                                   dwLength As Integer) As Integer
     End Function
 
+    ' Correctly-signed aliases for the two SIZE_T P/Invokes above.  The Windows
+    ' x64 ABI makes `nSize`, `dwLength`, `*lpNumberOfBytesRead` and the return
+    ' values of VirtualQueryEx **64-bit** (SIZE_T), but the legacy declarations
+    ' use `Integer` (32-bit).  For the by-value size params that's harmless
+    ' because .NET zero-extends 32-bit args into R9/stack when passing to a
+    ' SIZE_T slot; for the ByRef bytes-read pointer it is NOT harmless — the
+    ' native function writes 8 bytes to a 4-byte managed Int32 slot, which
+    ' corrupts whatever sits in the next 4 bytes of the stack frame.  That
+    ' manifests intermittently as ExecutionEngineException once the trampled
+    ' bytes happen to hold a live managed reference or a saved register.
+    ' Use these aliases in paths that must be correct; migrate legacy callers
+    ' opportunistically.
+    <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory", SetLastError:=True)>
+    Private Function ReadProcessMemorySized(hProcess As IntPtr,
+                                            lpBaseAddress As IntPtr,
+                                            lpBuffer As Byte(),
+                                            nSize As IntPtr,
+                                            ByRef lpNumberOfBytesRead As IntPtr) As Boolean
+    End Function
+
+    <DllImport("kernel32.dll", EntryPoint:="VirtualQueryEx", SetLastError:=True)>
+    Private Function VirtualQueryExSized(hProcess As IntPtr,
+                                         lpAddress As IntPtr,
+                                         ByRef lpBuffer As MEMORY_BASIC_INFORMATION,
+                                         dwLength As IntPtr) As IntPtr
+    End Function
+
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function GetExitCodeThread(hThread As IntPtr,
                                    ByRef lpExitCode As UInteger) As Boolean
@@ -6221,10 +6248,13 @@ Public Module XExeAndXDll
             ' Probe the region first. If the page at baseAddr isn't committed or
             ' isn't readable, RPM would just fail with 998/299 and we'd have no
             ' idea why. VirtualQueryEx tells us precisely.
+            ' Use the IntPtr-sized alias — the legacy VirtualQueryEx uses Integer
+            ' for dwLength / return (both SIZE_T natively), which doesn't corrupt
+            ' memory for by-value params but is wrong for the return.
             Dim mbi As MEMORY_BASIC_INFORMATION = Nothing
-            Dim mbiSize As Integer = Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION))
-            Dim qRet As Integer = VirtualQueryEx(hProcess, New IntPtr(baseAddr), mbi, mbiSize)
-            If qRet = 0 Then
+            Dim mbiSize As IntPtr = New IntPtr(Marshal.SizeOf(GetType(MEMORY_BASIC_INFORMATION)))
+            Dim qRet As IntPtr = VirtualQueryExSized(hProcess, New IntPtr(baseAddr), mbi, mbiSize)
+            If qRet = IntPtr.Zero Then
                 Return (Nothing, $"VirtualQueryEx failed at 0x{baseAddr:X} (err {Marshal.GetLastWin32Error()}) — address is likely outside the user-mode address space.")
             End If
 
@@ -6255,8 +6285,14 @@ Public Module XExeAndXDll
             Dim readSize As Integer = CInt(Math.Min(CLng(clampedSize), remainingInRegion))
 
             Dim buf(readSize - 1) As Byte
-            Dim bytesRead As Integer = 0
-            Dim ok As Boolean = ReadProcessMemory(hProcess, New IntPtr(baseAddr), buf, readSize, bytesRead)
+            ' Use the IntPtr-sized RPM alias so that `bytesRead` is a true SIZE_T
+            ' slot (8 bytes on x64).  The legacy `ByRef Integer` version lets the
+            ' native kernel write 8 bytes to a 4-byte managed slot, trampling the
+            ' adjacent stack and eventually crashing the CLR.
+            Dim bytesReadNative As IntPtr = IntPtr.Zero
+            Dim ok As Boolean = ReadProcessMemorySized(hProcess, New IntPtr(baseAddr), buf,
+                                                       New IntPtr(readSize), bytesReadNative)
+            Dim bytesRead As Integer = CInt(Math.Min(CLng(readSize), bytesReadNative.ToInt64()))
             ' A partial copy (ERROR_PARTIAL_COPY) returns False but still fills the
             ' first `bytesRead` bytes — can still happen if a page inside this
             ' region was decommitted between the query and the read. Partial data

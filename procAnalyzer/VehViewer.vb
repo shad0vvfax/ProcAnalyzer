@@ -2,6 +2,7 @@ Option Strict On
 Option Infer On
 
 Imports System.ComponentModel
+Imports System.Diagnostics
 Imports System.IO
 Imports System.Runtime.InteropServices
 Imports Iced.Intel
@@ -241,6 +242,19 @@ Public Module VehViewer
                                        ByRef lpNumberOfBytesRead As Integer) As Boolean
     End Function
 
+    ' Correctly-signed alias — the legacy declaration above uses `ByRef Integer`
+    ' for the SIZE_T* out parameter, but on x64 kernel32!ReadProcessMemory writes
+    ' 8 bytes to that pointer.  A 4-byte managed Int32 local gets 4 extra bytes
+    ' smashed into the adjacent stack slot, which has shown up here as an
+    ' intermittent ExecutionEngineException once the trampled bytes happen to
+    ' hold a live GC reference or a saved register.  Use this alias in the hot
+    ' path; legacy callers can be migrated opportunistically.
+    <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory", SetLastError:=True)>
+    Private Function ReadProcessMemorySized(hProcess As IntPtr, lpBaseAddress As IntPtr,
+                                            lpBuffer As Byte(), nSize As IntPtr,
+                                            ByRef lpNumberOfBytesRead As IntPtr) As Boolean
+    End Function
+
     <DllImport("ntdll.dll")>
     Private Function NtQueryInformationProcess(ProcessHandle As IntPtr,
                                                 ProcessInformationClass As Integer,
@@ -300,6 +314,33 @@ Public Module VehViewer
             result.ErrorMessage = "VEH viewer requires a 64-bit host process."
             Return result
         End If
+
+        ' Up-front liveness check — the process list in the main window does
+        ' not auto-refresh, so a user can easily click a PID that has since
+        ' exited.  Later OpenProcess calls would return "err 87" (parameter
+        ' invalid) which reads as a code bug; name the actual condition.
+        ' Process.GetProcessById throws ArgumentException when no process
+        ' with that PID is running — exactly what we want to surface.
+        If pid <= 0 Then
+            result.ErrorMessage = "No process is loaded — select a process first."
+            Return result
+        End If
+        Try
+            Using p = Process.GetProcessById(pid)
+                If p.HasExited Then
+                    result.ErrorMessage = $"PID {pid} has exited (exit code {p.ExitCode}) — refresh the process list and pick a running target."
+                    Return result
+                End If
+            End Using
+        Catch ex As ArgumentException
+            result.ErrorMessage = $"No process with PID {pid} is running — the process list is stale, refresh it and pick a running target."
+            Return result
+        Catch ex As InvalidOperationException
+            ' Thrown by HasExited when the process is already gone between
+            ' GetProcessById and HasExited — same user action.
+            result.ErrorMessage = $"PID {pid} is no longer running — refresh the process list and pick a running target."
+            Return result
+        End Try
 
         ' 0. Discover struct field offsets on first call.  Both the entry
         '    layout and PEB.ProcessCookie offset have shifted enough between
@@ -416,8 +457,12 @@ Public Module VehViewer
     End Sub
 
     Private Function ReadBytes(hProc As IntPtr, addr As IntPtr, buf As Byte()) As Boolean
-        Dim readN As Integer = 0
-        Return ReadProcessMemory(hProc, addr, buf, buf.Length, readN) AndAlso readN = buf.Length
+        ' Use the correctly-sized alias so the SIZE_T* out parameter lands in a
+        ' real 8-byte slot (see ReadProcessMemorySized above).  Every VehViewer
+        ' RPM funnel runs through here, so one change buys back the whole module.
+        Dim readN As IntPtr = IntPtr.Zero
+        Dim ok As Boolean = ReadProcessMemorySized(hProc, addr, buf, New IntPtr(buf.Length), readN)
+        Return ok AndAlso readN.ToInt64() = CLng(buf.Length)
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────
@@ -527,12 +572,17 @@ Public Module VehViewer
             '   3. ntdll's data pages — the RtlpProcessCookie internal
             '      global lives here on some Windows builds; ntdll is a
             '      KnownDLL so its VA matches in the target.
-            Dim readN As Integer = 0
+            ' NOTE: readN is IntPtr (SIZE_T), not Int32 — see the comment on
+            ' ReadProcessMemorySized.  A 4-byte managed slot gets 8 bytes
+            ' written to it by the native kernel, which was corrupting the
+            ' adjacent stack and surfacing as ExecutionEngineException.
+            Dim readN As IntPtr = IntPtr.Zero
 
             ' Step A: KUSER_SHARED_DATA full scan.
             Dim kuserBuf(4095) As Byte
-            If ReadProcessMemory(_selfHandle, New IntPtr(CLng(KUSER_SHARED_DATA_VA)),
-                                 kuserBuf, kuserBuf.Length, readN) AndAlso readN = kuserBuf.Length Then
+            If ReadProcessMemorySized(_selfHandle, New IntPtr(CLng(KUSER_SHARED_DATA_VA)),
+                                      kuserBuf, New IntPtr(kuserBuf.Length), readN) AndAlso
+               readN.ToInt64() = CLng(kuserBuf.Length) Then
                 For i As Integer = 0 To kuserBuf.Length - 4 Step 4
                     If BitConverter.ToUInt32(kuserBuf, i) = ourCookie Then
                         _kuserCookieOffset = i
@@ -555,8 +605,10 @@ Public Module VehViewer
                 Marshal.FreeHGlobal(pbiBuf)
             End Try
             Dim pebBuf(8191) As Byte
-            If ReadProcessMemory(_selfHandle, myPeb, pebBuf, pebBuf.Length, readN) AndAlso readN >= 4 Then
-                For i As Integer = 0 To readN - 4 Step 4
+            If ReadProcessMemorySized(_selfHandle, myPeb, pebBuf, New IntPtr(pebBuf.Length), readN) AndAlso
+               readN.ToInt64() >= 4 Then
+                Dim readNInt As Integer = CInt(Math.Min(CLng(pebBuf.Length), readN.ToInt64()))
+                For i As Integer = 0 To readNInt - 4 Step 4
                     If BitConverter.ToUInt32(pebBuf, i) = ourCookie Then
                         _pebCookieOffset = i
                         AppUtils.DebugLog("VEH", $"discover:cookie source = PEB[+0x{i:X}]", debugAction)
@@ -585,8 +637,11 @@ Public Module VehViewer
                         Dim cur As ULong = CULng(mbi.BaseAddress.ToInt64())
                         While cur < regionEnd
                             Dim readSize As Integer = CInt(Math.Min(CLng(scanBuf.Length), CLng(regionEnd - cur)))
-                            If Not ReadProcessMemory(_selfHandle, New IntPtr(CLng(cur)), scanBuf, readSize, readN) OrElse readN < 4 Then Exit While
-                            For i As Integer = 0 To readN - 4 Step 4
+                            If Not ReadProcessMemorySized(_selfHandle, New IntPtr(CLng(cur)),
+                                                          scanBuf, New IntPtr(readSize), readN) OrElse
+                               readN.ToInt64() < 4 Then Exit While
+                            Dim readNInt As Integer = CInt(Math.Min(CLng(readSize), readN.ToInt64()))
+                            For i As Integer = 0 To readNInt - 4 Step 4
                                 If BitConverter.ToUInt32(scanBuf, i) = ourCookie Then
                                     Dim absVa As ULong = cur + CULng(i)
                                     ' Store as a KUSER-style absolute offset — we'll treat this as an ntdll-relative address in the target.
@@ -597,7 +652,7 @@ Public Module VehViewer
                                     Return True
                                 End If
                             Next
-                            cur += CULng(readN)
+                            cur += CULng(readNInt)
                         End While
                     End If
                     addr = CULng(mbi.BaseAddress.ToInt64()) + CULng(mbi.RegionSize.ToInt64())
@@ -636,8 +691,9 @@ Public Module VehViewer
     Private Function ReadOwnUlong(addr As ULong) As ULong
         If addr = 0UL Then Return 0UL
         Dim buf(7) As Byte
-        Dim read As Integer = 0
-        If ReadProcessMemory(_selfHandle, New IntPtr(CLng(addr)), buf, 8, read) AndAlso read = 8 Then
+        Dim read As IntPtr = IntPtr.Zero
+        If ReadProcessMemorySized(_selfHandle, New IntPtr(CLng(addr)), buf,
+                                   New IntPtr(8), read) AndAlso read.ToInt64() = 8 Then
             Return BitConverter.ToUInt64(buf, 0)
         End If
         Return 0UL
