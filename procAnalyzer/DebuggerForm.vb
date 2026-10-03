@@ -737,8 +737,7 @@ Public Class DebuggerForm
             _session.SendStepInto()
             Return
         End If
-        Dim insLen As Integer =
-            ins.Bytes.Split({" "c}, StringSplitOptions.RemoveEmptyEntries).Length
+        Dim insLen As Integer = CInt(ins.Length)
         If insLen <= 0 OrElse insLen > 16 Then
             _session.SendStepInto()
             Return
@@ -2164,19 +2163,16 @@ Public Class DebuggerForm
     End Sub
 
     ' Returns the absolute VA one byte past the last decoded instruction —
-    ' the address ExtendDisasm should start reading from on PageDown.
-    ' Iced's DisassembledInstruction doesn't expose Length directly, but
-    ' the Bytes hex string is space-separated pairs so counting entries
-    ' gives us the byte count.
+    ' the address ExtendDisasm should start reading from on PageDown. The
+    ' decoded length comes straight off the DisassembledInstruction.Length
+    ' field (populated by DisassembleBytes alongside .Bytes, so it's valid
+    ' here even when a future caller skips materializing the hex string).
     Private Function ComputeNextVA(instrs As List(Of PeInspector.DisassembledInstruction),
                                      ripFallback As ULong) As Long
         If instrs Is Nothing OrElse instrs.Count = 0 Then Return CLng(ripFallback)
         Dim last = instrs(instrs.Count - 1)
         Dim lastRvaAbs As Long = CLng(last.RVA) + _disasmBaseOffset
-        Dim insLen As Integer = 0
-        If Not String.IsNullOrEmpty(last.Bytes) Then
-            insLen = last.Bytes.Split({" "c}, StringSplitOptions.RemoveEmptyEntries).Length
-        End If
+        Dim insLen As Integer = CInt(last.Length)
         If insLen <= 0 Then insLen = 1
         Return lastRvaAbs + insLen
     End Function
@@ -2356,9 +2352,9 @@ Public Class DebuggerForm
             Return
         End If
 
-        ' Instruction length: recover from the space-separated hex byte
-        ' representation Iced formatted for us.
-        Dim insLen As Integer = ins.Bytes.Split({" "c}, StringSplitOptions.RemoveEmptyEntries).Length
+        ' Instruction length comes straight off DisassembledInstruction.Length —
+        ' no need to Split the hex string to count space-separated pairs.
+        Dim insLen As Integer = CInt(ins.Length)
         If insLen <= 0 OrElse insLen > 16 Then
             _session.SendStepInto()
             Return

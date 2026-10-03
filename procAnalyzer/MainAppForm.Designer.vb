@@ -68,6 +68,7 @@ Partial Class MainAppForm
         ToolStripMenuItemOpenSettings = New ToolStripMenuItem()
         ToolStripMenuItemRestoreSnippets = New ToolStripMenuItem()
         ToolStripMenuItemAsAdmin = New ToolStripMenuItem()
+        ToolStripMenuItemHeapBreakdown = New ToolStripMenuItem()
         ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripMenuItemAbout = New ToolStripMenuItem()
         TextBox1 = New TextBox()
@@ -349,7 +350,7 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemAppSettings
         ' 
-        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreSnippets, ToolStripMenuItemAsAdmin})
+        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreSnippets, ToolStripMenuItemHeapBreakdown, ToolStripMenuItemAsAdmin})
         ToolStripMenuItemAppSettings.Name = "ToolStripMenuItemAppSettings"
         ToolStripMenuItemAppSettings.Size = New Size(270, 34)
         ToolStripMenuItemAppSettings.Text = "App Settings"
@@ -386,8 +387,14 @@ Partial Class MainAppForm
         ToolStripMenuItemRestoreSnippets.Size = New Size(278, 34)
         ToolStripMenuItemRestoreSnippets.Text = "Restore Snippets…"
         '
+        ' ToolStripMenuItemHeapBreakdown
+        '
+        ToolStripMenuItemHeapBreakdown.Name = "ToolStripMenuItemHeapBreakdown"
+        ToolStripMenuItemHeapBreakdown.Size = New Size(278, 34)
+        ToolStripMenuItemHeapBreakdown.Text = "Log Heap Breakdown (Diag)"
+        '
         ' ToolStripMenuItemAsAdmin
-        ' 
+        '
         ToolStripMenuItemAsAdmin.Name = "ToolStripMenuItemAsAdmin"
         ToolStripMenuItemAsAdmin.Size = New Size(278, 34)
         ToolStripMenuItemAsAdmin.Text = "Restart (Admin)"
@@ -529,6 +536,7 @@ Partial Class MainAppForm
     Friend WithEvents ButtonSelectExec As Button
     Friend WithEvents ToolStripDropDownButtonMore As ToolStripDropDownButton
     Friend WithEvents ToolStripMenuItemAsAdmin As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemHeapBreakdown As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemClrSymbols As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemApiHash As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemDiffFiles As ToolStripMenuItem

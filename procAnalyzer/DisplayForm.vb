@@ -1503,7 +1503,7 @@ Public Class DisplayForm
         Dim res = Await ProcessActions.DisassembleDotTextAsync(modulePath, Me, preparsedPe:=pe)
         If res Is Nothing Then Return
 
-        ShowDisassemblyForm(res.Instrs, res.Title, res.Graph)
+        ShowDisassemblyForm(res.Instrs, res.Title, res.Graph, res.FileBytes)
     End Function
 
     Private Async Sub FunctionMenu_Disassemble(sender As Object, e As EventArgs)
@@ -1581,7 +1581,8 @@ Public Class DisplayForm
 
     Private Sub ShowDisassemblyForm(instrs As List(Of PeInspector.DisassembledInstruction),
                                 title As String,
-                                graph As PeInspector.ModuleCallGraph)
+                                graph As PeInspector.ModuleCallGraph,
+                                Optional fileBytes As Byte() = Nothing)
 
         If _disasmForm Is Nothing OrElse _disasmForm.IsDisposed Then
             _disasmForm = New DisassemblerForm With {
@@ -1591,17 +1592,17 @@ Public Class DisplayForm
 
             ' Without this, _disasmForm keeps pointing at the closed form
             ' until the NEXT disassemble call overwrites it — which means
-            ' the multi-gigabyte instruction list, jump map, and call graph
-            ' that form was holding stay reachable (and therefore
-            ' un-collectible) for as long as the app keeps running, not just
-            ' until the window closes. DisassemblerForm clears its own big
-            ' fields in OnFormClosed; this is what lets the form itself, and
-            ' through it those now-emptied fields, actually become garbage
-            ' right when the user closes the window.
+            ' the multi-gigabyte instruction list, RVA index, call graph and
+            ' retained PE file buffer that form was holding stay reachable
+            ' (and therefore un-collectible) for as long as the app keeps
+            ' running, not just until the window closes. DisassemblerForm
+            ' clears its own big fields in OnFormClosed; this is what lets
+            ' the form itself, and through it those now-emptied fields,
+            ' actually become garbage right when the user closes the window.
             AddHandler _disasmForm.FormClosed, Sub(s, args) _disasmForm = Nothing
         End If
 
-        _disasmForm.LoadData(instrs, title, graph)
+        _disasmForm.LoadData(instrs, title, graph, fileBytes)
 
         If Not _disasmForm.Visible Then
             _disasmForm.Show()

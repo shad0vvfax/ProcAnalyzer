@@ -5108,7 +5108,7 @@ Public Module PeInspector
     Public Structure DisassembledInstruction
         Public Property RVA As ULong          ' file RVA (not rebased)
         Public Property Offset As Long        ' file offset (-1 marks a separator row)
-        Public Property Bytes As String       ' raw hex bytes of the instruction
+        Public Property Bytes As String       ' raw hex bytes of the instruction — Nothing on big-sweep rows (format on demand from Offset + Length against the kept FileBytes buffer)
         Public Property Mnemonic As String    ' e.g. "mov"
         Public Property Operands As String    ' e.g. "rax, rcx"
         Public Property Text As String        ' full formatted line (separator rows only)
@@ -5116,64 +5116,125 @@ Public Module PeInspector
         ' Stored separately so consumers never need to reverse-engineer it from the
         ' display label in Operands (which may be a named export, ord_N, sub_XXXX etc.)
         Public Property TargetRva As ULong
+        ' Instruction byte count (0..15). Always populated by DisassembleBytes even
+        ' when .Bytes is Nothing, so viewers can reconstruct the hex string from the
+        ' kept file buffer on demand and callers that only need the length (e.g.
+        ' DebuggerForm's "how many bytes did this instruction consume?" check) don't
+        ' have to Split a hex string just to count entries.
+        Public Property Length As Byte
     End Structure
 
-    ' =========================================================
-    ' RVA index and jump-map builder — lives here so it can be
-    ' reused by any consumer of DisassembledInstruction lists
-    ' without pulling in Form5 as a dependency.
+    ' Compact replacement for the Dictionary(Of ULong, Integer) the disassembler
+    ' used to carry around for RVA -> row index lookups. On a 47M-instruction
+    ' .text sweep the dictionary alone cost ~1.4 GB (entry struct + buckets);
+    ' two parallel arrays sorted by RVA do the same job in ~565 MB and with
+    ' comparable lookup cost (binary search over 47M entries is ~26 compares
+    ' vs. one hashed probe — well below the DGV paint latency floor).
     '
-    ' Returns:
-    '   rvaIndex  — maps RVA -> row index for fast navigation
-    '   jumpMap   — (sourceRowIndex, targetRowIndex) pairs for
-    '               jump-arrow overlay rendering
+    ' The arrays are sorted by RVA. The producer (BuildRvaIndex) walks the
+    ' instruction list in order; RVA is monotonic in a linear sweep so the
+    ' arrays come out pre-sorted and we never call Array.Sort.
+    Public NotInheritable Class RvaIndex
+        Private ReadOnly _rvas As ULong()
+        Private ReadOnly _rows As Integer()
+
+        Public Sub New(rvas As ULong(), rows As Integer())
+            _rvas = rvas
+            _rows = rows
+        End Sub
+
+        Public ReadOnly Property Count As Integer
+            Get
+                Return If(_rvas IsNot Nothing, _rvas.Length, 0)
+            End Get
+        End Property
+
+        Public Function TryGetValue(rva As ULong, ByRef rowIndex As Integer) As Boolean
+            If _rvas Is Nothing OrElse _rvas.Length = 0 Then
+                rowIndex = -1
+                Return False
+            End If
+            Dim idx As Integer = Array.BinarySearch(_rvas, rva)
+            If idx < 0 Then
+                rowIndex = -1
+                Return False
+            End If
+            rowIndex = _rows(idx)
+            Return True
+        End Function
+
+        Public Function ContainsKey(rva As ULong) As Boolean
+            If _rvas Is Nothing OrElse _rvas.Length = 0 Then Return False
+            Return Array.BinarySearch(_rvas, rva) >= 0
+        End Function
+    End Class
+
     ' =========================================================
-    Public Sub BuildRvaIndexAndJumpMap(
-        instrs As List(Of DisassembledInstruction),
-        ByRef rvaIndex As Dictionary(Of ULong, Integer),
-        ByRef jumpMap As List(Of (Integer, Integer)))
+    ' RVA index builder — lives here so it can be reused by any
+    ' consumer of DisassembledInstruction lists without pulling in
+    ' DisassemblerForm as a dependency.
+    '
+    ' Returns an RvaIndex: two parallel sorted arrays (RVA, rowIndex)
+    ' backing an Array.BinarySearch lookup, replacing the earlier
+    ' Dictionary(Of ULong, Integer) that cost ~1.4 GB on a 47M-row
+    ' sweep. The jump-map pairs (source,target row index) are no
+    ' longer produced: the visible-arrow overlay was removed, and
+    ' DisassemblerForm uses the per-instruction TargetRva field plus
+    ' this RvaIndex for the one remaining consumer (CellDoubleClick
+    ' navigation). Dropping the jump pass alone saves another couple
+    ' hundred MB per million jump instructions.
+    ' =========================================================
+    Public Function BuildRvaIndex(instrs As List(Of DisassembledInstruction)) As RvaIndex
+        If instrs Is Nothing OrElse instrs.Count = 0 Then
+            Return New RvaIndex(Array.Empty(Of ULong)(), Array.Empty(Of Integer)())
+        End If
 
-        rvaIndex = New Dictionary(Of ULong, Integer)()
-        jumpMap = New List(Of (Integer, Integer))()
+        ' DisassembleBytes walks IP forward, so RVAs are monotonically
+        ' increasing for the normal (non-separator) rows. We don't call
+        ' Array.Sort — appending in walk order already produces a sorted
+        ' sequence that BinarySearch can use directly. If a future producer
+        ' ever violates that invariant the search still succeeds for exactly
+        ' matching entries; only duplicate-RVA collisions would resolve to
+        ' a different row than the first one encountered, which matches
+        ' the pre-existing dictionary's "first write wins" behavior anyway.
+        Dim n As Integer = instrs.Count
+        Dim rvas(n - 1) As ULong
+        Dim rows(n - 1) As Integer
+        Dim write As Integer = 0
+        Dim prevRva As ULong = 0UL
+        Dim haveSeenOne As Boolean = False
+        Dim needsSort As Boolean = False
 
-        If instrs Is Nothing OrElse instrs.Count = 0 Then Return
-
-        ' Pass 1: map RVA -> row index (skip separator rows)
-        For i As Integer = 0 To instrs.Count - 1
+        For i As Integer = 0 To n - 1
             Dim di = instrs(i)
             If di.Offset = -1 Then Continue For
-
-            If Not rvaIndex.ContainsKey(di.RVA) Then
-                rvaIndex(di.RVA) = i
+            If haveSeenOne AndAlso di.RVA < prevRva Then
+                ' Non-monotonic: a separator-with-followed-jump splice can
+                ' legitimately produce a backward step. Fall back to a sort
+                ' at the end rather than silently returning a broken index.
+                needsSort = True
             End If
+            rvas(write) = di.RVA
+            rows(write) = i
+            prevRva = di.RVA
+            haveSeenOne = True
+            write += 1
         Next
 
-        ' Pass 2: build jump pairs using the pre-computed TargetRva field.
-        ' This is always correct regardless of how the display label was formatted
-        ' (named export, ord_N, sub_XXXX, entry_XXXX, raw hex address, etc.)
-        ' ValueTuple instead of System.Tuple — for a file with millions of jump
-        ' instructions, System.Tuple meant a separate heap allocation per entry
-        ' for no benefit; ValueTuple stores the same two ints inline.
-        For i As Integer = 0 To instrs.Count - 1
-            Dim di = instrs(i)
-            If di.Offset = -1 Then Continue For
+        If write = 0 Then
+            Return New RvaIndex(Array.Empty(Of ULong)(), Array.Empty(Of Integer)())
+        End If
+        If write < n Then
+            ReDim Preserve rvas(write - 1)
+            ReDim Preserve rows(write - 1)
+        End If
 
-            If IsJumpInstruction(di.Mnemonic) AndAlso di.TargetRva <> 0UL Then
-                Dim targetIndex As Integer = -1
-                If rvaIndex.TryGetValue(di.TargetRva, targetIndex) Then
-                    jumpMap.Add((i, targetIndex))
-                End If
-            End If
-        Next
+        If needsSort Then
+            Array.Sort(rvas, rows)
+        End If
 
-        ' Sort once, here, by the lower of the two row indices. The jump-arrow
-        ' painter needs every entry whose lower endpoint falls within the
-        ' current viewport; with this sorted, it can binary-search straight to
-        ' the first candidate and stop as soon as it walks past the bottom of
-        ' the screen, instead of scanning the entire (potentially multi-million
-        ' entry) list on every single repaint.
-        jumpMap.Sort(Function(a, b) Math.Min(a.Item1, a.Item2).CompareTo(Math.Min(b.Item1, b.Item2)))
-    End Sub
+        Return New RvaIndex(rvas, rows)
+    End Function
 
     ' Formats raw instruction bytes as space-separated hex without the intermediate
     ' alloc that BitConverter.ToString + Replace("-", " ") requires.
@@ -5368,13 +5429,36 @@ Public Module PeInspector
         Dim consecutiveInt3Count As Integer = 0
 
         ' Per-call string dedupe for Bytes and Operands — only worth standing up
-        ' when we're doing a long sweep (full .text, which routinely produces
-        ' tens of millions of near-duplicate strings).  Per-function sweeps
-        ' bypass this (cache stays Nothing, DedupeString returns the input
-        ' unchanged) so the common handful-of-rows cases pay no dict overhead.
+        ' for the whole-section sweep (unbounded AND not stopping at the first
+        ' function boundary), which routinely produces tens of millions of
+        ' near-duplicate strings.  Per-function sweeps and bounded sweeps bypass
+        ' this (cache stays Nothing, DedupeString returns the input unchanged)
+        ' so the common handful-of-rows callers pay no dict overhead AND keep
+        ' their .Bytes string populated inline — DebuggerForm, SehChainForm,
+        ' SyscallViewer and ShellcodeInput paths all route through here and
+        ' rely on reading .Bytes directly without a backing file buffer.
+        '
+        ' The big-sweep flag drives TWO things:
+        '   1. Dedupe caches get built (reused by DedupeString).
+        '   2. The hex string is not materialized at all — .Bytes is left
+        '      Nothing and the viewer formats it on demand from Offset + Length
+        '      against the FileBytes buffer carried on DisassemblyResult.
+        ' A "big sweep" is: unbounded instruction count AND not stopping at a
+        ' function boundary AND decoding a large buffer. Only the whole-.text
+        ' path from DisassembleDotTextAsync hits all three — live-process-memory
+        ' peeks (DisplayForm's OpenTargetAddressInDisasm, SehChainForm's handler
+        ' probe) also pass maxInstructions=-1 but with ~64–256 byte buffers,
+        ' and single-function sweeps pass stopAtFunctionBoundary=True. Guarding
+        ' on code.Length keeps those paths materializing .Bytes inline as
+        ' before (they have no FileBytes buffer to format against anyway).
+        Const BigSweepBufferThreshold As Integer = 1_000_000
+        Dim isWholeSectionSweep As Boolean =
+            (maxInstructions = -1 AndAlso
+             Not stopAtFunctionBoundary AndAlso
+             code.Length >= BigSweepBufferThreshold)
         Dim bytesCache As Dictionary(Of String, String) = Nothing
         Dim operandsCache As Dictionary(Of String, String) = Nothing
-        If maxInstructions = -1 OrElse maxInstructions > 10000 Then
+        If isWholeSectionSweep Then
             bytesCache = New Dictionary(Of String, String)(StringComparer.Ordinal)
             operandsCache = New Dictionary(Of String, String)(StringComparer.Ordinal)
         End If
@@ -5410,8 +5494,22 @@ Public Module PeInspector
             rawRingCount = If(rawRingCount < BacktrackWindow, rawRingCount + 1, BacktrackWindow)
 
             Dim instrOffset As Long = fileOffset + delta
+            Dim instrLen As Byte = CByte(Math.Min(instr.Length, 15))
 
-            Dim bytesHex As String = BytesToHexSpaced(code, instrIndex, instr.Length)
+            ' For the whole-section sweep we skip materializing the hex string
+            ' entirely — on a 47M-instruction binary the deduped-but-still-
+            ' millions-unique Bytes strings cost ~2.5 GB on their own.  The
+            ' viewer reconstructs the display string from the kept PE file
+            ' buffer at paint time using Offset + Length, so skipping it here
+            ' loses nothing for that caller.  Smaller sweeps still materialize
+            ' it so DebuggerForm / SehChainForm / Syscall / Shellcode callers
+            ' (which don't carry a persistent file buffer) are unaffected.
+            Dim bytesHex As String
+            If bytesCache Is Nothing Then
+                bytesHex = BytesToHexSpaced(code, instrIndex, instr.Length)
+            Else
+                bytesHex = Nothing
+            End If
 
             Dim formatted As String
             Try
@@ -5486,7 +5584,8 @@ Public Module PeInspector
             .Mnemonic = mnemonic,
             .Operands = DedupeString(operandsCache, displayOperands),
             .Text = Nothing,
-            .TargetRva = branchTargetRva
+            .TargetRva = branchTargetRva,
+            .Length = instrLen
         }
 
             result.Add(di)

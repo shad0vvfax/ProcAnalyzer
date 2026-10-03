@@ -3,9 +3,20 @@ Public Class DisassemblerForm
     Private _instrs As List(Of PeInspector.DisassembledInstruction) = New List(Of PeInspector.DisassembledInstruction)()
     Private _title As String = ""
 
-    ' Fast lookup for RVA -> row index (populated by PeInspector.BuildRvaIndexAndJumpMap
-    ' and consumed by CellDoubleClick to navigate to jump/call targets).
-    Private _rvaToRowIndex As New Dictionary(Of ULong, Integer)
+    ' Fast lookup for RVA -> row index (populated by PeInspector.BuildRvaIndex
+    ' and consumed by CellDoubleClick to navigate to jump/call targets).  Uses
+    ' two parallel sorted arrays instead of a Dictionary(Of ULong, Integer) —
+    ' on a 47M-row sweep the dictionary alone cost ~1.4 GB; the arrays do the
+    ' same job in ~565 MB.
+    Private _rvaToRowIndex As PeInspector.RvaIndex =
+        New PeInspector.RvaIndex(Array.Empty(Of ULong)(), Array.Empty(Of Integer)())
+
+    ' Raw PE file bytes carried by the whole-section sweep so the Bytes column
+    ' can format its hex display on demand instead of pre-materializing it (a
+    ' 47M-row sweep otherwise paid ~2.5 GB in deduplicated hex strings alone).
+    ' Nothing on small sweeps — those still populate DisassembledInstruction.Bytes
+    ' inline, so CellValueNeeded falls back to it without touching this buffer.
+    Private _fileBytes As Byte()
 
     Private isClosing As Boolean = False
 
@@ -47,11 +58,103 @@ Public Class DisassemblerForm
         ' instance drops the only reference to the old backing storage so
         ' the GC can actually reclaim it.
         _instrs = New List(Of PeInspector.DisassembledInstruction)()
-        _rvaToRowIndex = New Dictionary(Of ULong, Integer)()
+        _rvaToRowIndex = New PeInspector.RvaIndex(Array.Empty(Of ULong)(), Array.Empty(Of Integer)())
+        _fileBytes = Nothing
         _graph = Nothing
 
         MyBase.OnFormClosed(e)
     End Sub
+
+    ' Public so the "Heap Breakdown" diagnostic on MainAppForm → More… →
+    ' App Settings can invoke it on every open DisassemblerForm.  Walks the
+    ' form's own fields and reports actual byte counts for each big container;
+    ' the caller runs a full compacting Gen 2 collection and logs the global
+    ' GC totals before dispatching, so this routine stays focused on
+    ' form-local data. Reference-identity hash sets on purpose — a successful
+    ' dedupe pass shows as "1 unique"; a silent dedupe miss shows millions.
+    Public Sub LogHeapBreakdown()
+        Try
+            AppUtils.Log("Heap", $"DisassemblerForm '{_title}' field sizes:")
+
+            If _instrs IsNot Nothing Then
+                ' struct size: 7 ref/numeric fields × 8 B = 56 B (natural alignment).
+                ' Capacity, not Count — the backing array is allocated to Capacity.
+                Dim structBytes As Long = CLng(_instrs.Capacity) * 56L
+                AppUtils.Log("Heap", $"  _instrs: {_instrs.Count:N0} rows (capacity {_instrs.Capacity:N0}) -> backing array {FormatBytes(structBytes)}")
+
+                ' String payloads. Use reference-equality so an aggressive dedupe
+                ' pass shows up as a tiny unique-count; a dedupe miss shows up as
+                ' millions of distinct refs even if the character content repeats.
+                Dim operandsSet As New HashSet(Of String)(ReferenceEqualityComparer.Instance)
+                Dim bytesSet As New HashSet(Of String)(ReferenceEqualityComparer.Instance)
+                Dim mnemonicSet As New HashSet(Of String)(ReferenceEqualityComparer.Instance)
+                Dim textSet As New HashSet(Of String)(ReferenceEqualityComparer.Instance)
+                Dim nullBytesCount As Integer = 0
+
+                For i As Integer = 0 To _instrs.Count - 1
+                    Dim di = _instrs(i)
+                    If di.Operands IsNot Nothing Then operandsSet.Add(di.Operands)
+                    If di.Bytes IsNot Nothing Then
+                        bytesSet.Add(di.Bytes)
+                    Else
+                        nullBytesCount += 1
+                    End If
+                    If di.Mnemonic IsNot Nothing Then mnemonicSet.Add(di.Mnemonic)
+                    If di.Text IsNot Nothing Then textSet.Add(di.Text)
+                Next
+
+                AppUtils.Log("Heap", $"  _instrs rows with .Bytes = Nothing (deferred): {nullBytesCount:N0}")
+                LogStringSetSummary("    .Operands", operandsSet)
+                LogStringSetSummary("    .Bytes   ", bytesSet)
+                LogStringSetSummary("    .Mnemonic", mnemonicSet)
+                LogStringSetSummary("    .Text    ", textSet)
+            End If
+
+            If _rvaToRowIndex IsNot Nothing Then
+                ' Two parallel arrays, 12 bytes/entry (ULong 8 + Int 4).
+                Dim rvaBytes As Long = CLng(_rvaToRowIndex.Count) * 12L
+                AppUtils.Log("Heap", $"  _rvaToRowIndex: {_rvaToRowIndex.Count:N0} entries -> arrays {FormatBytes(rvaBytes)}")
+            End If
+
+            If _fileBytes IsNot Nothing Then
+                AppUtils.Log("Heap", $"  _fileBytes: {FormatBytes(_fileBytes.Length)}")
+            End If
+
+            If _graph IsNot Nothing AndAlso _graph.Nodes IsNot Nothing Then
+                Dim internalEdges As Long = 0
+                Dim externalEdges As Long = 0
+                For Each node In _graph.Nodes.Values
+                    If node.InternalCallees IsNot Nothing Then internalEdges += node.InternalCallees.Count
+                    If node.ExternalCallees IsNot Nothing Then externalEdges += node.ExternalCallees.Count
+                Next
+                AppUtils.Log("Heap", $"  _graph: {_graph.Nodes.Count:N0} nodes, {internalEdges:N0} internal + {externalEdges:N0} external edges")
+            End If
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Shared Sub LogStringSetSummary(label As String, strings As HashSet(Of String))
+        If strings Is Nothing OrElse strings.Count = 0 Then
+            AppUtils.Log("Heap", $"{label}: 0 unique")
+            Return
+        End If
+        ' .NET string object: 24-byte object header + 2 bytes/char + 2-byte
+        ' terminator slot = 26 + 2 * Length. Round up to 8-byte alignment.
+        Dim totalPayload As Long = 0
+        For Each s In strings
+            Dim raw As Long = 26L + 2L * CLng(s.Length)
+            totalPayload += ((raw + 7L) \ 8L) * 8L
+        Next
+        AppUtils.Log("Heap", $"{label}: {strings.Count:N0} unique, approx {FormatBytes(totalPayload)} total payload")
+    End Sub
+
+    Private Shared Function FormatBytes(n As Long) As String
+        If n < 1024L Then Return $"{n:N0} B"
+        If n < 1024L * 1024L Then Return $"{n / 1024.0:N1} KiB"
+        If n < 1024L * 1024L * 1024L Then Return $"{n / (1024.0 * 1024.0):N1} MiB"
+        Return $"{n / (1024.0 * 1024.0 * 1024.0):N2} GiB"
+    End Function
 
     Private Sub ToolStripButtonSearch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonSearch.Click
         If DgvDis.Visible = True Then
@@ -180,21 +283,33 @@ Public Class DisassemblerForm
 
     Public Sub LoadData(instrs As List(Of PeInspector.DisassembledInstruction),
                         title As String,
-                        graph As PeInspector.ModuleCallGraph)
+                        graph As PeInspector.ModuleCallGraph,
+                        Optional fileBytes As Byte() = Nothing)
 
         _instrs = If(instrs IsNot Nothing, instrs, New List(Of PeInspector.DisassembledInstruction)())
         _title = title
+        _fileBytes = fileBytes
+
+        ' List(Of T) doubles its backing array each time Add() overflows the
+        ' current capacity, so a 47M-row sweep lands at a 67M-slot (next power
+        ' of two above 33M) array — ~1 GB of empty struct slots at 56 B each
+        ' for the Discord.exe-sized case. Nothing is going to Add() after this
+        ' point (the list is read-only for the viewer's lifetime), so compact
+        ' it down to Count now and let the oversized backing array go.
+        ' Threshold matches List(Of T).TrimExcess's own 90% rule so we don't
+        ' Array.Copy for a few percent of wasted slots on small sweeps.
+        If _instrs.Count > 0 AndAlso _instrs.Count < CInt(_instrs.Capacity * 0.9) Then
+            _instrs.TrimExcess()
+        End If
 
         SetupDisassemblyColumns()
         AutoFitColumnWidths()
 
         ' Delegate RVA-index construction to PeInspector — pure data logic
-        ' belongs there, not in the form.  The jump-map output is unused
-        ' (the visible-arrow overlay was removed); CellDoubleClick uses
-        ' _rvaToRowIndex + the per-instruction TargetRva field for
-        ' navigation, so the map itself buys us nothing.
-        Dim _unusedJumpMap As New List(Of (Integer, Integer))()
-        PeInspector.BuildRvaIndexAndJumpMap(_instrs, _rvaToRowIndex, _unusedJumpMap)
+        ' belongs there, not in the form.  CellDoubleClick is the only
+        ' consumer; it uses the index together with the per-instruction
+        ' TargetRva field for navigation.
+        _rvaToRowIndex = PeInspector.BuildRvaIndex(_instrs)
 
         DgvDis.RowCount = _instrs.Count
 
@@ -471,7 +586,19 @@ Public Class DisassemblerForm
             Case 0
                 e.Value = $"0x{di.RVA:X16}"
             Case 1
-                e.Value = di.Bytes
+                ' Big-sweep rows carry Bytes = Nothing; reconstruct the hex
+                ' string on demand from the kept PE file buffer at Offset +
+                ' Length. Only the visible rows ever reach here, so this
+                ' trades a one-time ~2.5 GB cost for a per-paint ~N µs cost
+                ' bounded by viewport size. Small-sweep rows still carry
+                ' Bytes populated inline and skip the formatter entirely.
+                If di.Bytes IsNot Nothing Then
+                    e.Value = di.Bytes
+                ElseIf _fileBytes IsNot Nothing AndAlso di.Length > 0 Then
+                    e.Value = FormatBytesHex(_fileBytes, di.Offset, di.Length)
+                Else
+                    e.Value = ""
+                End If
             Case 2
                 e.Value = di.Mnemonic
             Case 3
@@ -489,6 +616,31 @@ Public Class DisassemblerForm
                 End If
         End Select
     End Sub
+
+    ' Local reproduction of PeInspector.BytesToHexSpaced's output format,
+    ' kept here rather than exposed from the module so the hot path only pays
+    ' the ~N-byte StringBuilder cost per visible row — no inter-assembly call,
+    ' no array copy, no slice allocation. Guards defensively against offsets
+    ' or lengths that would walk past the end of the buffer (shouldn't happen
+    ' from a well-formed sweep, but a truncated file or a stale snapshot can).
+    Private Shared ReadOnly s_hex As Char() = "0123456789ABCDEF".ToCharArray()
+
+    Private Shared Function FormatBytesHex(buf As Byte(), offset As Long, length As Byte) As String
+        If buf Is Nothing OrElse length = 0 Then Return ""
+        If offset < 0 OrElse offset >= buf.Length Then Return ""
+        Dim available As Long = buf.Length - offset
+        Dim n As Integer = CInt(Math.Min(CLng(length), available))
+        If n <= 0 Then Return ""
+        Dim sb As New System.Text.StringBuilder(n * 3 - 1)
+        Dim start As Integer = CInt(offset)
+        For i As Integer = 0 To n - 1
+            If i > 0 Then sb.Append(" "c)
+            Dim b As Byte = buf(start + i)
+            sb.Append(s_hex(b >> 4))
+            sb.Append(s_hex(b And &HF))
+        Next
+        Return sb.ToString()
+    End Function
 
     Private Sub ToolStripButtonDis_Click(sender As Object, e As EventArgs) Handles ToolStripButtonDis.Click
         _showingCallGraph = False
@@ -513,7 +665,7 @@ Public Class DisassemblerForm
 
         Dim res = Await ProcessActions.DisassembleDotTextAsync(path, Me)
         If res Is Nothing Then Return
-        LoadData(res.Instrs, res.Title, res.Graph)
+        LoadData(res.Instrs, res.Title, res.Graph, res.FileBytes)
     End Sub
 
     Private Sub ToolStripButtonCG_Click(sender As Object, e As EventArgs) Handles ToolStripButtonCG.Click
@@ -580,14 +732,30 @@ Public Class DisassemblerForm
             DgvDis.Columns("RVA").Width = rvaTextW + 24
 
             Dim longestBytes As String = ""
+            Dim maxBytesLen As Integer = 0
             Dim maxMnem = 0, maxOps = 0
             For Each di In _instrs
-                If Not String.IsNullOrEmpty(di.Bytes) AndAlso di.Bytes.Length > longestBytes.Length Then
-                    longestBytes = di.Bytes
+                If Not String.IsNullOrEmpty(di.Bytes) Then
+                    If di.Bytes.Length > longestBytes.Length Then
+                        longestBytes = di.Bytes
+                    End If
+                ElseIf di.Length > 0 Then
+                    ' Big-sweep row: no materialized hex string, but we know
+                    ' how many instruction bytes it represents, and the display
+                    ' is "XX XX XX ..." — so the width is deterministically
+                    ' (Length * 3 - 1) hex-char slots.  Measuring with "F"s is
+                    ' close enough for a monospace cell.
+                    Dim predicted As Integer = CInt(di.Length) * 3 - 1
+                    If predicted > maxBytesLen Then maxBytesLen = predicted
                 End If
                 maxMnem = Math.Max(maxMnem, If(di.Mnemonic?.Length, 0))
                 maxOps = Math.Max(maxOps, If(di.Operands?.Length, 0))
             Next
+            ' If any row contributed a predicted length, use it as the fallback
+            ' when no materialized string was longer.
+            If maxBytesLen > longestBytes.Length Then
+                longestBytes = New String("F"c, maxBytesLen)
+            End If
 
             Const Pad As Integer = 16
             Const TargetRvaChars As Integer = 18 ' "0x" + up to 16 hex digits

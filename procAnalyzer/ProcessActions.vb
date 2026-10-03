@@ -746,6 +746,12 @@ Friend Module ProcessActions
         Public Instrs As List(Of PeInspector.DisassembledInstruction)
         Public Title As String
         Public Graph As PeInspector.ModuleCallGraph
+        ' Raw file bytes of the PE the disassembly came from. The big-sweep
+        ' path leaves DisassembledInstruction.Bytes Nothing to save several
+        ' GB of string allocations; the viewer reconstructs the hex display
+        ' on demand from (FileBytes, di.Offset, di.Length).  Nothing when the
+        ' sweep was small enough to keep .Bytes populated inline.
+        Public FileBytes As Byte()
     End Class
 
     ' Heavy work half of the disassembly pipeline: parse PE (unless one is
@@ -870,7 +876,8 @@ Friend Module ProcessActions
         Return New DisassemblyResult With {
             .Instrs = instrs,
             .Title = title,
-            .Graph = graph
+            .Graph = graph,
+            .FileBytes = If(pe IsNot Nothing, pe.FileBytes, Nothing)
         }
     End Function
 
@@ -889,7 +896,7 @@ Friend Module ProcessActions
             .Location = New Point(owner.Left + 60, owner.Top - 100)
         }
         f.Show()
-        f.LoadData(res.Instrs, res.Title, res.Graph)
+        f.LoadData(res.Instrs, res.Title, res.Graph, res.FileBytes)
     End Function
 
     Friend Sub AttachDebugger(pid As Integer, owner As Form)
