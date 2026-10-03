@@ -819,12 +819,16 @@ Public Module ExportReverser
     Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
     Private Const PROCESS_VM_READ As UInteger = &H10UI
 
+    ' SIZE_T params use IntPtr so the native 8-byte write to the out-param
+    ' lands in a correctly-sized managed slot — a `ByRef Integer` here would
+    ' make the native kernel scribble 4 bytes past the slot, intermittently
+    ' corrupting the adjacent stack and surfacing as ExecutionEngineException.
     <DllImport("kernel32.dll", SetLastError:=True, EntryPoint:="ReadProcessMemory")>
     Private Function ReadProcessMemory(hProcess As IntPtr,
                                         lpBaseAddress As IntPtr,
                                         lpBuffer As Byte(),
-                                        nSize As Integer,
-                                        ByRef lpNumberOfBytesRead As Integer) As Boolean
+                                        nSize As IntPtr,
+                                        ByRef lpNumberOfBytesRead As IntPtr) As Boolean
     End Function
 
     Private Function ReadRemote(pid As Integer,
@@ -841,9 +845,11 @@ Public Module ExportReverser
 
         Try
             Dim buf(length - 1) As Byte
-            Dim read As Integer = 0
-            If ReadProcessMemory(h, New IntPtr(CLng(remoteAddr)), buf, length, read) AndAlso read > 0 Then
-                If read < length Then ReDim Preserve buf(read - 1)
+            Dim read As IntPtr = IntPtr.Zero
+            If ReadProcessMemory(h, New IntPtr(CLng(remoteAddr)), buf,
+                                 New IntPtr(length), read) AndAlso read.ToInt64() > 0 Then
+                Dim readInt As Integer = CInt(Math.Min(CLng(length), read.ToInt64()))
+                If readInt < length Then ReDim Preserve buf(readInt - 1)
                 Return buf
             End If
             AppUtils.DebugLog("ExportReverser",

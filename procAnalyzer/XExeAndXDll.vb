@@ -37,22 +37,11 @@ Public Module XExeAndXDll
     Private Function GetModuleHandle(lpModuleName As String) As IntPtr
     End Function
 
-    <DllImport("kernel32.dll", SetLastError:=True)>
-    Private Function ReadProcessMemory(hProcess As IntPtr,
-                                      lpBaseAddress As IntPtr,
-                                      lpBuffer As Byte(),
-                                      nSize As Integer,
-                                      ByRef lpNumberOfBytesRead As Integer) As Boolean
-    End Function
-
-    <DllImport("kernel32.dll", SetLastError:=True)>
-    Private Function VirtualQueryEx(hProcess As IntPtr,
-                                  lpAddress As IntPtr,
-                                  ByRef lpBuffer As MEMORY_BASIC_INFORMATION,
-                                  dwLength As Integer) As Integer
-    End Function
-
-    ' Correctly-signed aliases for the two SIZE_T P/Invokes above.  The Windows
+    ' Legacy `ReadProcessMemory` and `VirtualQueryEx` with `Integer` SIZE_T
+    ' parameters have been removed.  All callers in this file go through the
+    ' Rpm / Vqe wrappers (defined below), which route through the SIZE_T-
+    ' correct `ReadProcessMemorySized` / `VirtualQueryExSized` aliases.
+    ' Correctly-signed aliases:  The Windows
     ' x64 ABI makes `nSize`, `dwLength`, `*lpNumberOfBytesRead` and the return
     ' values of VirtualQueryEx **64-bit** (SIZE_T), but the legacy declarations
     ' use `Integer` (32-bit).  For the by-value size params that's harmless
@@ -77,6 +66,30 @@ Public Module XExeAndXDll
                                          lpAddress As IntPtr,
                                          ByRef lpBuffer As MEMORY_BASIC_INFORMATION,
                                          dwLength As IntPtr) As IntPtr
+    End Function
+
+    ' Int32-friendly wrappers around the SIZE_T-correct P/Invokes above.
+    ' Legacy `ReadProcessMemory` / `VirtualQueryEx` callers in this file use
+    ' `Dim bytesRead As Integer`, which exposes them to the ByRef SIZE_T*
+    ' overflow bug; routing them through these wrappers makes the actual
+    ' kernel call use proper SIZE_T slots while keeping the Int32 call-site
+    ' contract intact.  Every caller reads at most a few MB per call so the
+    ' Int32 cap is safe.
+    Private Function Rpm(hProcess As IntPtr, lpBaseAddress As IntPtr,
+                         lpBuffer As Byte(), nSize As Integer,
+                         ByRef bytesRead As Integer) As Boolean
+        Dim nativeRead As IntPtr = IntPtr.Zero
+        Dim ok As Boolean = ReadProcessMemorySized(hProcess, lpBaseAddress, lpBuffer,
+                                                    New IntPtr(nSize), nativeRead)
+        bytesRead = CInt(Math.Min(CLng(nSize), nativeRead.ToInt64()))
+        Return ok
+    End Function
+
+    Private Function Vqe(hProcess As IntPtr, lpAddress As IntPtr,
+                         ByRef lpBuffer As MEMORY_BASIC_INFORMATION,
+                         dwLength As Integer) As Integer
+        Dim ret As IntPtr = VirtualQueryExSized(hProcess, lpAddress, lpBuffer, New IntPtr(dwLength))
+        Return CInt(Math.Min(CLng(dwLength), ret.ToInt64()))
     End Function
 
     <DllImport("kernel32.dll", SetLastError:=True)>
@@ -456,7 +469,7 @@ Public Module XExeAndXDll
     Public Function ClassifyRemoteAddress(hProcess As IntPtr, addr As ULong) As RemoteRegionCategory
         If hProcess = IntPtr.Zero OrElse addr = 0UL Then Return RemoteRegionCategory.Unknown
         Dim mbi As New MEMORY_BASIC_INFORMATION()
-        Dim n As Integer = VirtualQueryEx(hProcess, New IntPtr(CLng(addr)), mbi, Marshal.SizeOf(mbi))
+        Dim n As Integer = Vqe(hProcess, New IntPtr(CLng(addr)), mbi, Marshal.SizeOf(mbi))
         If n = 0 Then Return RemoteRegionCategory.Unknown
         If mbi.State <> MEM_COMMIT Then Return RemoteRegionCategory.Unknown
         Dim execMask As UInteger =
@@ -2249,7 +2262,7 @@ Public Module XExeAndXDll
             ' header + PE header + section table on every realistic DLL.
             Dim hdrBuf(4095) As Byte
             Dim readCount As Integer = 0
-            If Not ReadProcessMemory(hProcess, remoteImageBase, hdrBuf,
+            If Not Rpm(hProcess, remoteImageBase, hdrBuf,
                                      hdrBuf.Length, readCount) OrElse readCount < 64 Then
                 Return InjectionResult.Fail(
                     $"ReadProcessMemory failed at 0x{remoteImageBase.ToInt64():X} — " &
@@ -2297,7 +2310,7 @@ Public Module XExeAndXDll
                 Dim tlsBuf(tlsMinSize - 1) As Byte
                 Dim tlsRead As Integer = 0
                 Dim tlsAddr As New IntPtr(remoteImageBase.ToInt64() + CLng(hdr.TlsDirRva))
-                If ReadProcessMemory(hProcess, tlsAddr, tlsBuf, tlsBuf.Length, tlsRead) _
+                If Rpm(hProcess, tlsAddr, tlsBuf, tlsBuf.Length, tlsRead) _
                         AndAlso tlsRead = tlsBuf.Length Then
                     If hdr.IsPe32Plus Then
                         tlsCallbackArrayAddr = CLng(MMReadUInt64(tlsBuf, 24))
@@ -2731,7 +2744,7 @@ Public Module XExeAndXDll
             ' x86 layout: hProcess(4) hThread(4) dwProcessId(4) dwThreadId(4)
             Dim piBytes(piSize - 1) As Byte
             Dim bytesRead As Integer = 0
-            ReadProcessMemory(hProcess, remotePiAddr, piBytes, piSize, bytesRead)
+            Rpm(hProcess, remotePiAddr, piBytes, piSize, bytesRead)
             Dim pidOffset As Integer = If(is32, 8, 16)
             Dim spawnedPid As UInteger = BitConverter.ToUInt32(piBytes, pidOffset)
             AppUtils.DebugLog("SpoofSpawn", $"CreateProcessW succeeded — spawned PID {spawnedPid}", debugAction)
@@ -2848,7 +2861,7 @@ Public Module XExeAndXDll
         Dim mbi As New MEMORY_BASIC_INFORMATION()
         Dim mbiSize As Integer = Marshal.SizeOf(mbi)
 
-        Do While VirtualQueryEx(hProcess, New IntPtr(addr), mbi, mbiSize) = mbiSize
+        Do While Vqe(hProcess, New IntPtr(addr), mbi, mbiSize) = mbiSize
             ' WOW64 targets: 32-bit EIP cannot address anything above 4 GB, so caves
             ' inside x64 emulation modules (wow64.dll, wow64cpu.dll, ntdll64.dll, all
             ' of which live above 4 GB) are unreachable.  Filter them out up front.
@@ -2862,7 +2875,7 @@ Public Module XExeAndXDll
                 If readSize >= minRun Then
                     Dim readBuf(readSize - 1) As Byte
                     Dim bytesRead As Integer = 0
-                    If ReadProcessMemory(hProcess, mbi.BaseAddress, readBuf, readSize, bytesRead) AndAlso bytesRead >= minRun Then
+                    If Rpm(hProcess, mbi.BaseAddress, readBuf, readSize, bytesRead) AndAlso bytesRead >= minRun Then
                         ' Skip the first page to avoid actively-executed entry-point code.
                         ' Also skip past the startAfter offset within this region so the retry
                         ' loop in the caller never re-finds an already-rejected cave: VirtualQueryEx
@@ -3298,7 +3311,7 @@ Public Module XExeAndXDll
                     ' If SENTINEL + beacon=0           → crash was in stub setup (before call)
                     Dim diagBuf(15) As Byte  ' read 16 bytes: [+0x10] retVal + [+0x18] beacon
                     Dim diagRead As Integer = 0
-                    ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 16), diagBuf, 16, diagRead)
+                    Rpm(hProcess, New IntPtr(remoteStruct.ToInt64() + 16), diagBuf, 16, diagRead)
                     Dim rpmErr As Integer = Marshal.GetLastWin32Error()
                     Dim retValAtDeath As Long = If(diagRead >= 8, BitConverter.ToInt64(diagBuf, 0), SENTINEL)
                     Dim beaconAtDeath As UInteger = If(diagRead >= 12, BitConverter.ToUInt32(diagBuf, 8), 0UI)
@@ -3325,7 +3338,7 @@ Public Module XExeAndXDll
                     Dim piPostMortem(piSize - 1) As Byte
                     Dim piPMRead As Integer = 0
                     Dim earlySpawnNote As String = ""
-                    If ReadProcessMemory(hProcess, remotePiAddr, piPostMortem, piSize, piPMRead) AndAlso piPMRead >= 20 Then
+                    If Rpm(hProcess, remotePiAddr, piPostMortem, piSize, piPMRead) AndAlso piPMRead >= 20 Then
                         Dim childPidAtDeath As UInteger = BitConverter.ToUInt32(piPostMortem, 16)
                         If childPidAtDeath <> 0 Then
                             earlySpawnNote = $" Child PID {childPidAtDeath} found in PROCESS_INFORMATION — spawn likely succeeded before parent died."
@@ -3350,7 +3363,7 @@ Public Module XExeAndXDll
                         avHint)
                 End If
 
-                ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 16), pollBuf, 8, pollRead)
+                Rpm(hProcess, New IntPtr(remoteStruct.ToInt64() + 16), pollBuf, 8, pollRead)
                 If BitConverter.ToInt64(pollBuf, 0) <> SENTINEL Then Exit Do
                 If sw.Elapsed.TotalSeconds >= 15.0 Then
                     ' Suspend and check whether the stub actually started executing.
@@ -3408,9 +3421,9 @@ Public Module XExeAndXDll
 
             Dim b8(7) As Byte
             Dim read As Integer = 0
-            ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 16), b8, 8, read)
+            Rpm(hProcess, New IntPtr(remoteStruct.ToInt64() + 16), b8, 8, read)
             Dim retVal As Long = BitConverter.ToInt64(b8, 0)
-            ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 24), b8, 8, read)
+            Rpm(hProcess, New IntPtr(remoteStruct.ToInt64() + 24), b8, 8, read)
             Dim lastErr As Long = BitConverter.ToInt64(b8, 0)
             AppUtils.DebugLog("ThreadHijack", $"CreateProcessW (hijack): retVal={retVal} lastError={lastErr}", debugAction)
 
@@ -3422,7 +3435,7 @@ Public Module XExeAndXDll
             End If
 
             Dim piBytes(piSize - 1) As Byte
-            ReadProcessMemory(hProcess, remotePiAddr, piBytes, piSize, read)
+            Rpm(hProcess, remotePiAddr, piBytes, piSize, read)
             Dim spawnedPid As UInteger = BitConverter.ToUInt32(piBytes, 16)  ' dwProcessId @ offset 16 in x64 PI
 
             Return New InjectionResult With {
@@ -3791,7 +3804,7 @@ Public Module XExeAndXDll
                     ' Read retVal (struct+8) and progress beacon (struct+12).
                     Dim diagBuf(7) As Byte
                     Dim diagRead As Integer = 0
-                    ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 8), diagBuf, 8, diagRead)
+                    Rpm(hProcess, New IntPtr(remoteStruct.ToInt64() + 8), diagBuf, 8, diagRead)
                     Dim rpmErr As Integer = Marshal.GetLastWin32Error()
                     Dim retValAtDeath As UInteger = If(diagRead >= 4, BitConverter.ToUInt32(diagBuf, 0), SENTINEL)
                     Dim beaconAtDeath As UInteger = If(diagRead >= 8, BitConverter.ToUInt32(diagBuf, 4), 0UI)
@@ -3815,7 +3828,7 @@ Public Module XExeAndXDll
                     Dim piPostMortem(piSize - 1) As Byte
                     Dim piPMRead As Integer = 0
                     Dim earlySpawnNote As String = ""
-                    If ReadProcessMemory(hProcess, remotePiAddr, piPostMortem, piSize, piPMRead) AndAlso piPMRead >= 12 Then
+                    If Rpm(hProcess, remotePiAddr, piPostMortem, piSize, piPMRead) AndAlso piPMRead >= 12 Then
                         Dim childPidAtDeath As UInteger = BitConverter.ToUInt32(piPostMortem, 8)  ' PI+8 for x86
                         If childPidAtDeath <> 0 Then
                             earlySpawnNote = $" Child PID {childPidAtDeath} found in PROCESS_INFORMATION — spawn likely succeeded before parent died."
@@ -3839,7 +3852,7 @@ Public Module XExeAndXDll
                         avHint)
                 End If
 
-                ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 8), pollBuf, 4, pollRead)
+                Rpm(hProcess, New IntPtr(remoteStruct.ToInt64() + 8), pollBuf, 4, pollRead)
                 If BitConverter.ToUInt32(pollBuf, 0) <> SENTINEL Then Exit Do
                 If sw.Elapsed.TotalSeconds >= 15.0 Then
                     ' Suspend and check whether the stub actually started executing.
@@ -3881,9 +3894,9 @@ Public Module XExeAndXDll
 
             Dim b4(3) As Byte
             Dim read As Integer = 0
-            ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 8), b4, 4, read)
+            Rpm(hProcess, New IntPtr(remoteStruct.ToInt64() + 8), b4, 4, read)
             Dim retVal As UInteger = BitConverter.ToUInt32(b4, 0)
-            ReadProcessMemory(hProcess, New IntPtr(remoteStruct.ToInt64() + 12), b4, 4, read)
+            Rpm(hProcess, New IntPtr(remoteStruct.ToInt64() + 12), b4, 4, read)
             Dim lastErr As UInteger = BitConverter.ToUInt32(b4, 0)
             AppUtils.DebugLog("ThreadHijack", $"CreateProcessW (WOW64 hijack): retVal={retVal} lastError={lastErr}", debugAction)
 
@@ -3895,7 +3908,7 @@ Public Module XExeAndXDll
             End If
 
             Dim piBytes(piSize - 1) As Byte
-            ReadProcessMemory(hProcess, remotePiAddr, piBytes, piSize, read)
+            Rpm(hProcess, remotePiAddr, piBytes, piSize, read)
             Dim spawnedPid As UInteger = BitConverter.ToUInt32(piBytes, 8)  ' dwProcessId @ offset 8 in x86 PI
 
             Return New InjectionResult With {
@@ -4206,7 +4219,7 @@ Public Module XExeAndXDll
                                     Optional debugAction As Action(Of String) = Nothing) As Byte()
         Dim buf(count - 1) As Byte
         Dim read As Integer = 0
-        If ReadProcessMemory(hProcess, addr, buf, count, read) Then
+        If Rpm(hProcess, addr, buf, count, read) Then
             Return buf
         End If
         AppUtils.DebugLog("RemoteMem", $"ReadRemoteBytes:ReadProcessMemory failed @ 0x{addr.ToInt64():X} count={count} err={Marshal.GetLastWin32Error()}", debugAction)
@@ -4749,17 +4762,17 @@ Public Module XExeAndXDll
                 ' process) are not sign-extended into negative 64-bit values.
                 Dim retBytes(3) As Byte
                 Dim read As Integer = 0
-                ReadProcessMemory(hProcess, New IntPtr(structAddr.ToInt64() + 8), retBytes, 4, read)
+                Rpm(hProcess, New IntPtr(structAddr.ToInt64() + 8), retBytes, 4, read)
                 result.ReturnValue = CLng(BitConverter.ToUInt32(retBytes, 0))
-                ReadProcessMemory(hProcess, New IntPtr(structAddr.ToInt64() + 12), retBytes, 4, read)
+                Rpm(hProcess, New IntPtr(structAddr.ToInt64() + 12), retBytes, 4, read)
                 result.LastError = CLng(BitConverter.ToUInt32(retBytes, 0))
             Else
                 ' x64: retVal @ +16 (QWORD), lastError @ +24 (QWORD)
                 Dim retBytes(7) As Byte
                 Dim read As Integer = 0
-                ReadProcessMemory(hProcess, New IntPtr(structAddr.ToInt64() + 16), retBytes, 8, read)
+                Rpm(hProcess, New IntPtr(structAddr.ToInt64() + 16), retBytes, 8, read)
                 result.ReturnValue = BitConverter.ToInt64(retBytes, 0)
-                ReadProcessMemory(hProcess, New IntPtr(structAddr.ToInt64() + 24), retBytes, 8, read)
+                Rpm(hProcess, New IntPtr(structAddr.ToInt64() + 24), retBytes, 8, read)
                 result.LastError = BitConverter.ToInt64(retBytes, 0)
             End If
 
@@ -4768,7 +4781,7 @@ Public Module XExeAndXDll
             If errnoAddr <> IntPtr.Zero Then
                 Dim errnoBytes(3) As Byte
                 Dim read As Integer = 0
-                If ReadProcessMemory(hProcess, errnoAddr, errnoBytes, 4, read) AndAlso read = 4 Then
+                If Rpm(hProcess, errnoAddr, errnoBytes, 4, read) AndAlso read = 4 Then
                     result.ErrnoValue = BitConverter.ToInt32(errnoBytes, 0)
                 End If
             End If
@@ -4788,7 +4801,7 @@ Public Module XExeAndXDll
                     Dim slotBuf(slotSize - 1) As Byte
                     Dim slotRead As Integer = 0
                     Dim slotAddr As New IntPtr(structAddr.ToInt64() + headerSize + i * slotSize)
-                    If ReadProcessMemory(hProcess, slotAddr, slotBuf, slotSize, slotRead) Then
+                    If Rpm(hProcess, slotAddr, slotBuf, slotSize, slotRead) Then
                         If slotBuf.Any(Function(b) b <> 0) Then
                             allArgSlotsZero = False
                             Exit For
@@ -5017,7 +5030,7 @@ Public Module XExeAndXDll
 
             Do While addr >= 0 ' addr goes negative on x64 when it wraps past 0x7FFFFFFFFFFFFFFF
 
-                Dim queryResult = VirtualQueryEx(handle, New IntPtr(addr), mbi, mbiSize)
+                Dim queryResult = Vqe(handle, New IntPtr(addr), mbi, mbiSize)
                 If queryResult = 0 Then
                     AppUtils.DebugLog("MemScan", "VirtualQueryEx failed or reached end of address space", debugAction)
                     Exit Do
@@ -5039,7 +5052,7 @@ Public Module XExeAndXDll
                     If readSize > 0 Then
                         Dim bytesRead As Integer = 0
 
-                        If ReadProcessMemory(handle, mbi.BaseAddress, readBuf, readSize, bytesRead) AndAlso bytesRead > 0 Then
+                        If Rpm(handle, mbi.BaseAddress, readBuf, readSize, bytesRead) AndAlso bytesRead > 0 Then
                             ' Copy only the bytes that were actually read — no double allocation
                             Dim actual(bytesRead - 1) As Byte
                             Buffer.BlockCopy(readBuf, 0, actual, 0, bytesRead)
@@ -5537,7 +5550,7 @@ Public Module XExeAndXDll
         Try
             Dim buf(count - 1) As Byte
             Dim bytesRead As Integer = 0
-            If ReadProcessMemory(hProc, addr, buf, count, bytesRead) AndAlso bytesRead > 0 Then
+            If Rpm(hProc, addr, buf, count, bytesRead) AndAlso bytesRead > 0 Then
                 ' Trim to actual bytes read in case the region shrank mid-read.
                 If bytesRead < count Then
                     Dim trimmed(bytesRead - 1) As Byte
@@ -7397,11 +7410,11 @@ Public Module XExeAndXDll
                 End If
                 AppUtils.DebugLog("Hollow", $"32-bit PEB base = 0x{peb32Base.ToInt64():X}", debugAction)
                 Dim ibBytes32(3) As Byte
-                ReadProcessMemory(hProcess, New IntPtr(peb32Base.ToInt64() + PEB_IMAGEBASE_OFFSET_X86), ibBytes32, 4, bytesRead)
+                Rpm(hProcess, New IntPtr(peb32Base.ToInt64() + PEB_IMAGEBASE_OFFSET_X86), ibBytes32, 4, bytesRead)
                 currentImageBase = CLng(BitConverter.ToUInt32(ibBytes32, 0))
             Else
                 Dim ibBytes(7) As Byte
-                ReadProcessMemory(hProcess, New IntPtr(pebBase.ToInt64() + PEB_IMAGEBASE_OFFSET_X64), ibBytes, 8, bytesRead)
+                Rpm(hProcess, New IntPtr(pebBase.ToInt64() + PEB_IMAGEBASE_OFFSET_X64), ibBytes, 8, bytesRead)
                 currentImageBase = BitConverter.ToInt64(ibBytes, 0)
             End If
             AppUtils.DebugLog("Hollow", $"Target image base = 0x{currentImageBase:X}", debugAction)
@@ -7639,7 +7652,7 @@ Public Module XExeAndXDll
                     Dim remoteAddr As New IntPtr(remoteBase.ToInt64() + targetRva)
                     Dim patchBytes(7) As Byte
                     Dim read As Integer = 0
-                    ReadProcessMemory(hProcess, remoteAddr, patchBytes, 8, read)
+                    Rpm(hProcess, remoteAddr, patchBytes, 8, read)
                     Dim original As Long = BitConverter.ToInt64(patchBytes, 0)
                     BitConverter.GetBytes(original + delta).CopyTo(patchBytes, 0)
                     Dim written As UInteger = 0
@@ -7650,7 +7663,7 @@ Public Module XExeAndXDll
                     Dim remoteAddr As New IntPtr(remoteBase.ToInt64() + targetRva)
                     Dim patchBytes(3) As Byte
                     Dim read As Integer = 0
-                    ReadProcessMemory(hProcess, remoteAddr, patchBytes, 4, read)
+                    Rpm(hProcess, remoteAddr, patchBytes, 4, read)
                     Dim original As Long = CLng(BitConverter.ToUInt32(patchBytes, 0))
                     BitConverter.GetBytes(CUInt(original + delta)).CopyTo(patchBytes, 0)
                     Dim written As UInteger = 0
@@ -7911,7 +7924,7 @@ Public Module XExeAndXDll
         ' would be a needless malware signature).
         Dim firstCb(7) As Byte
         Dim readCount As Integer = 0
-        If Not ReadProcessMemory(hProcess, New IntPtr(CLng(addrOfCallbacksVa)), firstCb, 8, readCount) OrElse readCount < 8 Then
+        If Not Rpm(hProcess, New IntPtr(CLng(addrOfCallbacksVa)), firstCb, 8, readCount) OrElse readCount < 8 Then
             Return IntPtr.Zero
         End If
         If BitConverter.ToUInt64(firstCb, 0) = 0UL Then
@@ -8103,7 +8116,7 @@ Public Module XExeAndXDll
                         Dim buf(readSize - 1) As Byte
                         Dim rd As Integer = 0
                         Dim secBase As New IntPtr(remoteBase + CLng(sec.VirtualAddress))
-                        If ReadProcessMemory(hProcess, secBase, buf, readSize, rd) AndAlso rd > 0 Then
+                        If Rpm(hProcess, secBase, buf, readSize, rd) AndAlso rd > 0 Then
                             If rd < readSize Then ReDim Preserve buf(rd - 1)
                             liveBySection(sec) = buf
                         End If
@@ -8294,7 +8307,7 @@ Public Module XExeAndXDll
                 Dim ptrSize As Integer = If(is64, 8, 4)
                 Dim ptrBytes(ptrSize - 1) As Byte
                 Dim rd As Integer = 0
-                If Not ReadProcessMemory(hProcess, New IntPtr(ptrLoc), ptrBytes, ptrSize, rd) OrElse rd < ptrSize Then
+                If Not Rpm(hProcess, New IntPtr(ptrLoc), ptrBytes, ptrSize, rd) OrElse rd < ptrSize Then
                     Return 0
                 End If
                 Return If(is64, BitConverter.ToInt64(ptrBytes, 0), CLng(BitConverter.ToUInt32(ptrBytes, 0)))
@@ -8501,7 +8514,7 @@ Public Module XExeAndXDll
                 Dim ptrSize As Integer = If(is64, 8, 4)
                 Dim ptrBytes(ptrSize - 1) As Byte
                 Dim rd As Integer = 0
-                If Not ReadProcessMemory(hProcess, New IntPtr(ptrLoc),
+                If Not Rpm(hProcess, New IntPtr(ptrLoc),
                                          ptrBytes, ptrSize, rd) OrElse rd < ptrSize Then
                     Return False
                 End If
@@ -8635,7 +8648,7 @@ Public Module XExeAndXDll
                     remoteVa = CULng(remoteBase + CLng(rva))
                     Dim tmp(byteCount - 1) As Byte
                     Dim read As Integer = 0
-                    If ReadProcessMemory(hProcess, New IntPtr(CLng(remoteVa)), tmp, byteCount, read) AndAlso read >= 5 Then
+                    If Rpm(hProcess, New IntPtr(CLng(remoteVa)), tmp, byteCount, read) AndAlso read >= 5 Then
                         If read < byteCount Then
                             Dim shrunk(read - 1) As Byte
                             Array.Copy(tmp, shrunk, read)

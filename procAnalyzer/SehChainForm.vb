@@ -90,25 +90,74 @@ Public Class SehChainForm
         _dgv.ContextMenuStrip = ctx
     End Sub
 
-    ' Only offer disassemble/hex when the row actually has a resolved
-    ' handler address — placeholder rows for frames with no SEH handler
-    ' have colHandler="—" and there is nothing to inspect at 0.
+    ' Three address columns can each be inspected (disassemble / hex) when
+    ' they resolve to something.  Enable rules:
+    '   * Handler VA   → whenever present and non-zero.
+    '   * Function VA  → whenever present and non-zero (x64 only in practice;
+    '                    the field is 0 on x86 because the chain is on the
+    '                    stack, not inside functions).
+    '   * Frame VA     → hex: always when non-zero (on x86 the stack-resident
+    '                    EXCEPTION_REGISTRATION_RECORD is worth seeing raw;
+    '                    on x64 it's the frame RIP memory).
+    '                  → disassemble: x64 only — on x86 Frame VA points at a
+    '                    data record on the stack, not code.
     Private Sub OnContextMenuOpening(sender As Object, e As System.ComponentModel.CancelEventArgs)
         Dim ctx = CType(sender, ContextMenuStrip)
         ctx.Items.Clear()
 
         Dim row = _dgv.CurrentRow
-        Dim handlerCell = ""
+        Dim kind As String = ""
+        Dim frameVa As ULong = 0UL
+        Dim funcVa As ULong = 0UL
+        Dim handlerVa As ULong = 0UL
         If row IsNot Nothing Then
-            handlerCell = If(row.Cells("colHandler").Value?.ToString(), "")
+            kind = If(row.Cells("colKind").Value?.ToString(), "")
+            frameVa = ParseHexCell(If(row.Cells("colFrame").Value?.ToString(), ""))
+            funcVa = ParseHexCell(If(row.Cells("colFunc").Value?.ToString(), ""))
+            handlerVa = ParseHexCell(If(row.Cells("colHandler").Value?.ToString(), ""))
         End If
 
-        Dim hasHandler = Not String.IsNullOrEmpty(handlerCell) AndAlso handlerCell <> "—"
-        Dim disasmItem = ctx.Items.Add("Disassemble at Handler", Nothing, AddressOf OnDisassembleHandler)
-        Dim hexItem = ctx.Items.Add("Open Handler In Hex Editor", Nothing, AddressOf OnHexHandler)
-        disasmItem.Enabled = hasHandler
-        hexItem.Enabled = hasHandler
+        Dim frameDisasmOk As Boolean = (kind = "x64" AndAlso frameVa <> 0UL)
+        Dim frameHexOk As Boolean = (frameVa <> 0UL)
+        Dim funcOk As Boolean = (funcVa <> 0UL)
+        Dim handlerOk As Boolean = (handlerVa <> 0UL)
+
+        Dim disasm As New ToolStripMenuItem("Disassemble at")
+        Dim disFrame As New ToolStripMenuItem("Frame", Nothing,
+            Async Sub(s, args) Await DoDisassemble(frameVa, $"frame @ 0x{frameVa:X}"))
+        disFrame.Enabled = frameDisasmOk
+        Dim disFunc As New ToolStripMenuItem("Function", Nothing,
+            Async Sub(s, args) Await DoDisassemble(funcVa, $"function @ 0x{funcVa:X}"))
+        disFunc.Enabled = funcOk
+        Dim disHandler As New ToolStripMenuItem("Handler", Nothing,
+            Async Sub(s, args) Await DoDisassemble(handlerVa, $"handler @ 0x{handlerVa:X}"))
+        disHandler.Enabled = handlerOk
+        disasm.DropDownItems.AddRange(New ToolStripItem() {disFrame, disFunc, disHandler})
+        disasm.Enabled = frameDisasmOk OrElse funcOk OrElse handlerOk
+        ctx.Items.Add(disasm)
+
+        Dim hex As New ToolStripMenuItem("Open in Hex Editor")
+        Dim hexFrame As New ToolStripMenuItem("Frame", Nothing,
+            Async Sub(s, args) Await DoHexEdit(frameVa, $"frame @ 0x{frameVa:X}"))
+        hexFrame.Enabled = frameHexOk
+        Dim hexFunc As New ToolStripMenuItem("Function", Nothing,
+            Async Sub(s, args) Await DoHexEdit(funcVa, $"function @ 0x{funcVa:X}"))
+        hexFunc.Enabled = funcOk
+        Dim hexHandler As New ToolStripMenuItem("Handler", Nothing,
+            Async Sub(s, args) Await DoHexEdit(handlerVa, $"handler @ 0x{handlerVa:X}"))
+        hexHandler.Enabled = handlerOk
+        hex.DropDownItems.AddRange(New ToolStripItem() {hexFrame, hexFunc, hexHandler})
+        hex.Enabled = frameHexOk OrElse funcOk OrElse handlerOk
+        ctx.Items.Add(hex)
     End Sub
+
+    Private Shared Function ParseHexCell(s As String) As ULong
+        If String.IsNullOrEmpty(s) OrElse s = "—" Then Return 0UL
+        If s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then s = s.Substring(2)
+        Dim v As ULong = 0UL
+        ULong.TryParse(s, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, v)
+        Return v
+    End Function
 
     Private Async Function Populate() As Task
         _dgv.Rows.Clear()
@@ -288,16 +337,17 @@ Public Class SehChainForm
         End Try
     End Function
 
-    ' ── Row-level actions on the resolved handler VA ─────────────────────
-    ' Same pair the old context menu offered.  We inline the primitives
-    ' (ReadMemoryRegion → DisassembleBytes / raw hex) here so this form
-    ' doesn't have to reach back into DisplayForm; only the primitive
-    ' helpers from XExeAndXDll / PeInspector are shared.
+    ' ── Row-level actions on a chosen VA (Frame / Function / Handler) ────
+    ' We inline the primitives (ReadMemoryRegion → DisassembleBytes / raw
+    ' hex) here so this form doesn't have to reach back into DisplayForm;
+    ' only the primitive helpers from XExeAndXDll / PeInspector are shared.
+    ' The label parameter is folded into the window title so the operator
+    ' can tell "frame RIP 0x…" apart from "handler @ 0x…" when both are
+    ' open at the same time.
 
-    Private Async Sub OnDisassembleHandler(sender As Object, e As EventArgs)
-        Dim addr = GetSelectedHandlerVa()
+    Private Async Function DoDisassemble(addr As ULong, label As String) As Task
         If addr = 0UL Then
-            AppUtils.Log("Disassemble", "SEH chain handler: address is 0.")
+            AppUtils.Log("Disassemble", $"SEH chain {label}: address is 0.")
             Return
         End If
 
@@ -316,7 +366,7 @@ Public Class SehChainForm
                                End If
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log("Disassemble", $"SEH chain handler: {ex.Message}")
+            AppUtils.Log("Disassemble", $"SEH chain {label}: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
@@ -330,15 +380,14 @@ Public Class SehChainForm
             }
             AddHandler _disasmForm.FormClosed, Sub(s, args) _disasmForm = Nothing
         End If
-        _disasmForm.LoadData(instrs, $"SEH chain handler @ 0x{addr:X}", Nothing)
+        _disasmForm.LoadData(instrs, $"SEH chain {label}", Nothing)
         If Not _disasmForm.Visible Then _disasmForm.Show()
         _disasmForm.BringToFront()
-    End Sub
+    End Function
 
-    Private Async Sub OnHexHandler(sender As Object, e As EventArgs)
-        Dim addr = GetSelectedHandlerVa()
+    Private Async Function DoHexEdit(addr As ULong, label As String) As Task
         If addr = 0UL Then
-            AppUtils.Log("HexEditor", "SEH chain handler: address is 0.")
+            AppUtils.Log("HexEditor", $"SEH chain {label}: address is 0.")
             Return
         End If
 
@@ -354,30 +403,20 @@ Public Class SehChainForm
                                bytes = res.Data
                            End Sub)
         Catch ex As Exception
-            AppUtils.Log("HexEditor", $"SEH chain handler: {ex.Message}")
+            AppUtils.Log("HexEditor", $"SEH chain {label}: {ex.Message}")
             Return
         Finally
             Me.Cursor = Cursors.Default
             Cursor.Current = Cursors.Default  ' see Populate's Finally for why
         End Try
 
-        Dim title = $"SEH chain handler — PID {_pid}  @  0x{addr:X16}"
+        Dim title = $"SEH chain {label} — PID {_pid}  @  0x{addr:X16}"
         Dim f As New HexEditorForm With {
             .StartPosition = FormStartPosition.Manual,
             .Location = New Point(Me.Left + 60, Me.Top - 100)
         }
         f.Show()
         f.LoadBytes(bytes, title, CLng(addr), _pid)
-    End Sub
-
-    Private Function GetSelectedHandlerVa() As ULong
-        If _dgv.CurrentRow Is Nothing Then Return 0UL
-        Dim s = If(_dgv.CurrentRow.Cells("colHandler").Value?.ToString(), "")
-        If String.IsNullOrEmpty(s) OrElse s = "—" Then Return 0UL
-        If s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) Then s = s.Substring(2)
-        Dim v As ULong = 0UL
-        ULong.TryParse(s, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, v)
-        Return v
     End Function
 
     ' ── Local module snapshot & lookup (matches DisplayForm's shape) ──

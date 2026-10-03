@@ -96,19 +96,35 @@ Public Module ProcessModuleSnapshot
     End Function
 
     ' Bindings used by the manual-map sweep.
+    ' SIZE_T params/returns use IntPtr so the native 8-byte writes to the
+    ' out-param (and the 8-byte return) match managed slot sizes exactly —
+    ' see XExeAndXDll / VehViewer for the identical fix.
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function VirtualQueryEx(hProcess As IntPtr,
                                     lpAddress As IntPtr,
                                     ByRef lpBuffer As XExeAndXDll.MEMORY_BASIC_INFORMATION,
-                                    dwLength As Integer) As Integer
+                                    dwLength As IntPtr) As IntPtr
     End Function
 
-    <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory")>
+    <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory", SetLastError:=True)>
     Private Function ReadProcessMemory_MM(hProcess As IntPtr,
                                           lpBaseAddress As IntPtr,
                                           lpBuffer As Byte(),
-                                          nSize As Integer,
-                                          ByRef lpNumberOfBytesRead As Integer) As Boolean
+                                          nSize As IntPtr,
+                                          ByRef lpNumberOfBytesRead As IntPtr) As Boolean
+    End Function
+
+    ' Int32-friendly wrapper around the SIZE_T-correct P/Invoke above — same
+    ' pattern as HandleEnumerator.RpmHE.  All callers in this file read a few
+    ' KB at most, so capping nSize at Int32.MaxValue is safe.
+    Private Function RpmMM(hProcess As IntPtr, lpBaseAddress As IntPtr,
+                           lpBuffer As Byte(), nSize As Integer,
+                           ByRef bytesRead As Integer) As Boolean
+        Dim nativeRead As IntPtr = IntPtr.Zero
+        Dim ok As Boolean = ReadProcessMemory_MM(hProcess, lpBaseAddress, lpBuffer,
+                                                  New IntPtr(nSize), nativeRead)
+        bytesRead = CInt(Math.Min(CLng(nSize), nativeRead.ToInt64()))
+        Return ok
     End Function
 
     Private Const MEM_COMMIT_MM As UInteger = &H1000UI
@@ -257,12 +273,12 @@ Public Module ProcessModuleSnapshot
 
         Try
             Dim mbi As New XExeAndXDll.MEMORY_BASIC_INFORMATION()
-            Dim mbiSize As Integer = Marshal.SizeOf(mbi)
+            Dim mbiSize As IntPtr = New IntPtr(Marshal.SizeOf(mbi))
             Dim hdr(&HFFF) As Byte             ' one page: DOS + PE + a few directories
             Dim addr As Long = 0
             Dim bytesRead As Integer = 0
 
-            Do While VirtualQueryEx(hProc, New IntPtr(addr), mbi, mbiSize) = mbiSize
+            Do While VirtualQueryEx(hProc, New IntPtr(addr), mbi, mbiSize).ToInt64() = mbiSize.ToInt64()
                 Dim regionSize As Long = mbi.RegionSize.ToInt64()
                 Dim baseAddr As Long = mbi.BaseAddress.ToInt64()
                 Dim nextAddr As Long = baseAddr + regionSize
@@ -272,7 +288,7 @@ Public Module ProcessModuleSnapshot
                    mbi.Type = MEM_PRIVATE_MM AndAlso
                    mbi.AllocationBase = mbi.BaseAddress AndAlso
                    regionSize >= &H1000L AndAlso
-                   ReadProcessMemory_MM(hProc, mbi.BaseAddress, hdr, hdr.Length, bytesRead) AndAlso
+                   RpmMM(hProc, mbi.BaseAddress, hdr, hdr.Length, bytesRead) AndAlso
                    bytesRead >= &H40 Then
 
                     If hdr(0) = &H4D AndAlso hdr(1) = &H5A Then
@@ -341,18 +357,18 @@ Public Module ProcessModuleSnapshot
         Try
             Dim expDir(15) As Byte
             Dim n As Integer = 0
-            If Not ReadProcessMemory_MM(hProc,
-                                        New IntPtr(remoteBase + CLng(expDirRva)),
-                                        expDir, expDir.Length, n) OrElse n < 16 Then
+            If Not RpmMM(hProc,
+                         New IntPtr(remoteBase + CLng(expDirRva)),
+                         expDir, expDir.Length, n) OrElse n < 16 Then
                 Return Nothing
             End If
             Dim nameRva As UInteger = BitConverter.ToUInt32(expDir, 12)
             If nameRva = 0UI OrElse CULng(nameRva) >= CULng(sizeOfImage) Then Return Nothing
 
             Dim nameBuf(255) As Byte
-            If Not ReadProcessMemory_MM(hProc,
-                                        New IntPtr(remoteBase + CLng(nameRva)),
-                                        nameBuf, nameBuf.Length, n) OrElse n < 1 Then
+            If Not RpmMM(hProc,
+                         New IntPtr(remoteBase + CLng(nameRva)),
+                         nameBuf, nameBuf.Length, n) OrElse n < 1 Then
                 Return Nothing
             End If
 

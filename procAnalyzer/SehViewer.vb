@@ -110,10 +110,13 @@ Public Module SehViewer
     Private Const PAGE_EXECUTE_READWRITE As UInteger = &H40UI
     Private Const PAGE_EXECUTE_WRITECOPY As UInteger = &H80UI
 
+    ' SIZE_T params use IntPtr so the native 8-byte write to the out-param
+    ' lands in a correctly-sized managed slot — see the identical fix in
+    ' XExeAndXDll / VehViewer for the full story.
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function ReadProcessMemory(hProcess As IntPtr, lpBaseAddress As IntPtr,
-                                       lpBuffer As Byte(), nSize As Integer,
-                                       ByRef lpNumberOfBytesRead As Integer) As Boolean
+                                       lpBuffer As Byte(), nSize As IntPtr,
+                                       ByRef lpNumberOfBytesRead As IntPtr) As Boolean
     End Function
 
     ' RtlAddFunctionTable is straight ntdll — kernel32 doesn't re-export it
@@ -457,8 +460,9 @@ Public Module SehViewer
     End Function
 
     Private Function ReadBytes(hProc As IntPtr, addr As IntPtr, buf As Byte()) As Boolean
-        Dim readN As Integer = 0
-        Return ReadProcessMemory(hProc, addr, buf, buf.Length, readN) AndAlso readN = buf.Length
+        Dim readN As IntPtr = IntPtr.Zero
+        Return ReadProcessMemory(hProc, addr, buf, New IntPtr(buf.Length), readN) AndAlso
+               readN.ToInt64() = CLng(buf.Length)
     End Function
 
 End Module

@@ -236,19 +236,10 @@ Public Module VehViewer
 
     Private Const MEM_COMMIT As UInteger = &H1000UI
 
-    <DllImport("kernel32.dll", SetLastError:=True)>
-    Private Function ReadProcessMemory(hProcess As IntPtr, lpBaseAddress As IntPtr,
-                                       lpBuffer As Byte(), nSize As Integer,
-                                       ByRef lpNumberOfBytesRead As Integer) As Boolean
-    End Function
-
-    ' Correctly-signed alias — the legacy declaration above uses `ByRef Integer`
-    ' for the SIZE_T* out parameter, but on x64 kernel32!ReadProcessMemory writes
-    ' 8 bytes to that pointer.  A 4-byte managed Int32 local gets 4 extra bytes
-    ' smashed into the adjacent stack slot, which has shown up here as an
-    ' intermittent ExecutionEngineException once the trampled bytes happen to
-    ' hold a live GC reference or a saved register.  Use this alias in the hot
-    ' path; legacy callers can be migrated opportunistically.
+    ' SIZE_T params use IntPtr so the native 8-byte write to the out-param
+    ' lands in a correctly-sized managed slot.  A `ByRef Integer` here would
+    ' make kernel32!ReadProcessMemory scribble 4 bytes past the slot into
+    ' adjacent stack, surfacing intermittently as ExecutionEngineException.
     <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory", SetLastError:=True)>
     Private Function ReadProcessMemorySized(hProcess As IntPtr, lpBaseAddress As IntPtr,
                                             lpBuffer As Byte(), nSize As IntPtr,

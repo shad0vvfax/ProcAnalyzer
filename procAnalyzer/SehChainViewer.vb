@@ -137,9 +137,10 @@ Public Module SehChainViewer
 
                 ' First DWORD of the 32-bit TIB is the ExceptionList pointer.
                 Dim headBuf(3) As Byte
-                Dim readN As Integer
+                Dim readN As IntPtr = IntPtr.Zero
                 If Not ReadProcessMemory(hProc, New IntPtr(CLng(fsBase)),
-                                          headBuf, headBuf.Length, readN) OrElse readN <> 4 Then
+                                          headBuf, New IntPtr(headBuf.Length), readN) OrElse
+                   readN.ToInt64() <> 4 Then
                     result.ErrorMessage = $"ReadProcessMemory failed at 32-bit TIB base 0x{fsBase:X}"
                     Return
                 End If
@@ -171,7 +172,8 @@ Public Module SehChainViewer
                     End If
                     Dim rec(7) As Byte
                     If Not ReadProcessMemory(hProc, New IntPtr(CLng(cur)),
-                                              rec, rec.Length, readN) OrElse readN <> rec.Length Then
+                                              rec, New IntPtr(rec.Length), readN) OrElse
+                       readN.ToInt64() <> CLng(rec.Length) Then
                         Dim badEntry As New SehChainEntry With {
                             .Index = idx,
                             .Kind = "x86",
@@ -406,8 +408,9 @@ Public Module SehChainViewer
         End If
 
         Dim header(3) As Byte
-        Dim n As Integer
-        If Not ReadProcessMemory(hProc, New IntPtr(CLng(unwindVa)), header, header.Length, n) OrElse n <> 4 Then
+        Dim n As IntPtr = IntPtr.Zero
+        If Not ReadProcessMemory(hProc, New IntPtr(CLng(unwindVa)), header, New IntPtr(header.Length), n) OrElse
+           n.ToInt64() <> 4 Then
             entry.Note = $"UNWIND_INFO read failed at 0x{unwindVa:X}" & ChainSuffix(depth)
             Return
         End If
@@ -444,7 +447,8 @@ Public Module SehChainViewer
             ' chain viewer only UnwindData is load-bearing.
             Dim chainBuf(11) As Byte
             If Not ReadProcessMemory(hProc, New IntPtr(CLng(unwindVa) + tailOff),
-                                      chainBuf, chainBuf.Length, n) OrElse n <> chainBuf.Length Then
+                                      chainBuf, New IntPtr(chainBuf.Length), n) OrElse
+               n.ToInt64() <> CLng(chainBuf.Length) Then
                 entry.Note = "chained RUNTIME_FUNCTION read failed" & ChainSuffix(depth)
                 Return
             End If
@@ -466,7 +470,8 @@ Public Module SehChainViewer
 
         Dim handlerBuf(3) As Byte
         If Not ReadProcessMemory(hProc, New IntPtr(CLng(unwindVa) + tailOff),
-                                  handlerBuf, handlerBuf.Length, n) OrElse n <> 4 Then
+                                  handlerBuf, New IntPtr(handlerBuf.Length), n) OrElse
+           n.ToInt64() <> 4 Then
             entry.Note = "handler RVA read failed" & ChainSuffix(depth)
             Return
         End If
@@ -577,12 +582,15 @@ Public Module SehChainViewer
     Private Function CloseHandle(hObject As IntPtr) As Boolean
     End Function
 
+    ' SIZE_T params use IntPtr so the native 8-byte write to the out-param
+    ' lands in a correctly-sized managed slot — see the identical fix in
+    ' XExeAndXDll / VehViewer for the full story.
     <DllImport("kernel32.dll", SetLastError:=True)>
     Private Function ReadProcessMemory(hProcess As IntPtr,
                                         lpBaseAddress As IntPtr,
                                         lpBuffer As Byte(),
-                                        nSize As Integer,
-                                        ByRef lpNumberOfBytesRead As Integer) As Boolean
+                                        nSize As IntPtr,
+                                        ByRef lpNumberOfBytesRead As IntPtr) As Boolean
     End Function
 
     <DllImport("kernel32.dll", SetLastError:=True)>

@@ -1133,8 +1133,8 @@ Public Module HandleEnumerator
             ' ── PE headers: locate export directory + SizeOfImage ────────────
             Dim hdr(&HFFF) As Byte
             Dim bytesRead As Integer = 0
-            If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase),
-                                        hdr, hdr.Length, bytesRead) OrElse bytesRead < &H40 Then
+            If Not RpmHE(hProc, New IntPtr(remoteBase), hdr, hdr.Length, bytesRead) OrElse
+               bytesRead < &H40 Then
                 AppUtils.DebugLog("MMExports",
                     $"could not read headers at 0x{remoteBase:X}", debugAction)
                 Return results.ToArray()
@@ -1196,8 +1196,8 @@ Public Module HandleEnumerator
             '   +32 AddressOfNames             (RVA)
             '   +36 AddressOfNameOrdinals      (RVA)
             Dim expDir(39) As Byte
-            If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(expDirRva)),
-                                        expDir, expDir.Length, bytesRead) OrElse bytesRead < 40 Then
+            If Not RpmHE(hProc, New IntPtr(remoteBase + CLng(expDirRva)),
+                         expDir, expDir.Length, bytesRead) OrElse bytesRead < 40 Then
                 AppUtils.DebugLog("MMExports", "could not read export directory", debugAction)
                 Return results.ToArray()
             End If
@@ -1218,8 +1218,8 @@ Public Module HandleEnumerator
 
             ' ── Batch-read the three parallel arrays ─────────────────────────
             Dim funcTable(CInt(numberOfFunctions) * 4 - 1) As Byte
-            If Not ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(addressOfFunctions)),
-                                        funcTable, funcTable.Length, bytesRead) OrElse
+            If Not RpmHE(hProc, New IntPtr(remoteBase + CLng(addressOfFunctions)),
+                         funcTable, funcTable.Length, bytesRead) OrElse
                bytesRead < funcTable.Length Then
                 AppUtils.DebugLog("MMExports", "could not read AddressOfFunctions", debugAction)
                 Return results.ToArray()
@@ -1232,12 +1232,12 @@ Public Module HandleEnumerator
                 Dim ordTable(CInt(numberOfNames) * 2 - 1) As Byte
 
                 Dim namesOk As Boolean =
-                    ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(addressOfNames)),
-                                         nameTable, nameTable.Length, bytesRead) AndAlso
+                    RpmHE(hProc, New IntPtr(remoteBase + CLng(addressOfNames)),
+                          nameTable, nameTable.Length, bytesRead) AndAlso
                     bytesRead >= nameTable.Length
                 Dim ordsOk As Boolean =
-                    ReadProcessMemory_HE(hProc, New IntPtr(remoteBase + CLng(addressOfNameOrdinals)),
-                                         ordTable, ordTable.Length, bytesRead) AndAlso
+                    RpmHE(hProc, New IntPtr(remoteBase + CLng(addressOfNameOrdinals)),
+                          ordTable, ordTable.Length, bytesRead) AndAlso
                     bytesRead >= ordTable.Length
 
                 If namesOk AndAlso ordsOk Then
@@ -1249,9 +1249,9 @@ Public Module HandleEnumerator
                             If nameRva = 0UI OrElse CULng(nameRva) >= CULng(sizeOfImage) Then Continue For
 
                             Dim got As Integer = 0
-                            If Not ReadProcessMemory_HE(hProc,
-                                                        New IntPtr(remoteBase + CLng(nameRva)),
-                                                        nameBuf, nameBuf.Length, got) OrElse got < 1 Then
+                            If Not RpmHE(hProc,
+                                         New IntPtr(remoteBase + CLng(nameRva)),
+                                         nameBuf, nameBuf.Length, got) OrElse got < 1 Then
                                 Continue For
                             End If
 
@@ -5104,12 +5104,34 @@ Public Module HandleEnumerator
     ' ─────────────────────────────────────────────────────────────────────────
     ' Module integrity check — compare live executable sections vs disk bytes
     ' ─────────────────────────────────────────────────────────────────────────
-    <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory")>
+    ' SIZE_T params use IntPtr so the native 8-byte write to the out-param
+    ' lands in a correctly-sized managed slot — a `ByRef Integer` here would
+    ' make the native kernel scribble 4 bytes past the slot, intermittently
+    ' corrupting the adjacent stack and surfacing as ExecutionEngineException.
+    ' See XExeAndXDll / VehViewer for the identical fix.
+    <DllImport("kernel32.dll", EntryPoint:="ReadProcessMemory", SetLastError:=True)>
     Private Function ReadProcessMemory_HE(hProcess As IntPtr,
                                            lpBaseAddress As IntPtr,
                                            lpBuffer As Byte(),
-                                           nSize As Integer,
-                                           ByRef lpNumberOfBytesRead As Integer) As Boolean
+                                           nSize As IntPtr,
+                                           ByRef lpNumberOfBytesRead As IntPtr) As Boolean
+    End Function
+
+    ' Int32-friendly wrapper around the SIZE_T-correct P/Invoke above.  All
+    ' pre-existing callers used `Dim bytesRead As Integer` and compared it
+    ' against byte-array lengths; this preserves that contract while routing
+    ' the actual kernel call through the IntPtr out-param so the 8-byte write
+    ' no longer stomps managed stack.  The nSize is capped at Int32.MaxValue
+    ' which comfortably covers every call site in this file (all read a few
+    ' KB at most).
+    Private Function RpmHE(hProcess As IntPtr, lpBaseAddress As IntPtr,
+                           lpBuffer As Byte(), nSize As Integer,
+                           ByRef bytesRead As Integer) As Boolean
+        Dim nativeRead As IntPtr = IntPtr.Zero
+        Dim ok As Boolean = ReadProcessMemory_HE(hProcess, lpBaseAddress, lpBuffer,
+                                                  New IntPtr(nSize), nativeRead)
+        bytesRead = CInt(Math.Min(CLng(nSize), nativeRead.ToInt64()))
+        Return ok
     End Function
 
     ' psapi's GetMappedFileNameW / kernel32's QueryDosDeviceW — used to
@@ -5432,7 +5454,7 @@ Public Module HandleEnumerator
         Dim liveBytes(size - 1) As Byte
         Dim read As Integer = 0
         Dim expRemote As New IntPtr(modBase.ToInt64() + CLng(dd.VirtualAddress))
-        ReadProcessMemory_HE(hProcess, expRemote, liveBytes, size, read)
+        RpmHE(hProcess, expRemote, liveBytes, size, read)
         If read < size Then size = read
         If size <= 0 Then
             Return (0, 0, "Forwarder DLL — export dir unreadable in live memory")
@@ -5552,7 +5574,7 @@ Public Module HandleEnumerator
         Dim liveBytes(checkSize - 1) As Byte
         Dim read As Integer = 0
         Dim secRemote As New IntPtr(modBaseAddr + CLng(textSec.VirtualAddress))
-        Dim rpmOk As Boolean = ReadProcessMemory_HE(hProcess, secRemote, liveBytes, checkSize, read)
+        Dim rpmOk As Boolean = RpmHE(hProcess, secRemote, liveBytes, checkSize, read)
         result.LiveReadOk = rpmOk AndAlso read > 0
         If read < checkSize Then checkSize = read
 
@@ -5631,7 +5653,7 @@ Public Module HandleEnumerator
     Private Function ReadRemoteAsciiString(hProcess As IntPtr, remote As IntPtr, maxLen As Integer) As String
         Dim buf(maxLen - 1) As Byte
         Dim read As Integer = 0
-        If Not ReadProcessMemory_HE(hProcess, remote, buf, maxLen, read) OrElse read <= 0 Then Return Nothing
+        If Not RpmHE(hProcess, remote, buf, maxLen, read) OrElse read <= 0 Then Return Nothing
         Dim n As Integer = 0
         While n < read AndAlso buf(n) <> 0
             n += 1
