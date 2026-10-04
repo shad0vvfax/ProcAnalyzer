@@ -1247,20 +1247,152 @@ Public Module PeInspector
         Public Property Calls As New HashSet(Of String)
     End Class
 
-    Public Class CallGraphNodeEx
+    ' Node in the module call graph.
+    '
+    ' Post-build layout is sorted-array-based rather than HashSet-based:
+    ' every edge collection ends up as a compact, immutable array keyed by
+    ' Array.BinarySearch for lookups.  Two reasons that matters here:
+    '   1. External callee names are interned once per graph into
+    '      ModuleCallGraph.ExternalNames, so each node only pays an Integer
+    '      index per external edge instead of a String reference — the same
+    '      "KERNEL32!GetLastError" string shared across every one of its
+    '      callers lives exactly once in memory.
+    '   2. The analysis cap in BuildModuleCallGraph can now be lifted
+    '      (maxNodes:=-1 in DisassembleDotTextAsync) without the per-node
+    '      cost blowing up — HashSets had an ~80-byte object overhead
+    '      regardless of content, which was fine at 20K nodes but added up
+    '      quickly past 100K.
+    '
+    ' Mutation during BuildModuleCallGraph goes through AddInternalCallee /
+    ' AddExternalCallee, which route into transient builder HashSets.  The
+    ' Compact() pass on ModuleCallGraph sorts and drops those builders.
+    ' Consumers that iterate the final arrays treat them as sorted and
+    ' deduplicated.
+    '
+    ' A node holds a back-reference to its ParentGraph so the string-table
+    ' lookup in the ExternalCallees iterator stays encapsulated — consumers
+    ' keep enumerating names directly.  This creates a cycle (graph -> node
+    ' -> graph), harmless under GC but worth flagging if the graph ever
+    ' becomes directly serializable: System.Text.Json / Newtonsoft.Json
+    ' would infinite-recurse without a [JsonIgnore]-equivalent on
+    ' ParentGraph.  The existing exporter walks fields manually and is
+    ' unaffected.
+    Public NotInheritable Class CallGraphNodeEx
         Public Property RVA As ULong
         Public Property Name As String = ""
 
-        ' Internal calls -> other functions inside this PE
-        Public Property InternalCallees As New HashSet(Of ULong)()
+        Public Property InternalCallees As ULong() = Array.Empty(Of ULong)()
+        Public Property ExternalCalleeIndices As Integer() = Array.Empty(Of Integer)()
+        Public Property ParentGraph As ModuleCallGraph
 
-        ' External/import calls -> e.g. kernel32!CreateFileW
-        Public Property ExternalCallees As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        ' Builder-only state, nulled by CompactCallees.  Kept as HashSets
+        ' rather than Lists so Add() dedupes in O(1) without needing to
+        ' walk the set — a hot function called 50 times from the same
+        ' caller otherwise adds 50 duplicate RVAs that we'd have to filter
+        ' out later anyway.
+        Private _internalBuilder As HashSet(Of ULong)
+        Private _externalIndexBuilder As HashSet(Of Integer)
+
+        Friend Sub AddInternalCallee(rva As ULong)
+            If _internalBuilder Is Nothing Then
+                _internalBuilder = New HashSet(Of ULong)()
+            End If
+            _internalBuilder.Add(rva)
+        End Sub
+
+        Friend Sub AddExternalCallee(name As String, graph As ModuleCallGraph)
+            If graph Is Nothing OrElse String.IsNullOrEmpty(name) Then Return
+            Dim idx As Integer = graph.GetOrAddExternalIndex(name)
+            If _externalIndexBuilder Is Nothing Then
+                _externalIndexBuilder = New HashSet(Of Integer)()
+            End If
+            _externalIndexBuilder.Add(idx)
+        End Sub
+
+        Friend Sub CompactCallees()
+            If _internalBuilder IsNot Nothing AndAlso _internalBuilder.Count > 0 Then
+                Dim arr(_internalBuilder.Count - 1) As ULong
+                _internalBuilder.CopyTo(arr)
+                Array.Sort(arr)
+                InternalCallees = arr
+            Else
+                InternalCallees = Array.Empty(Of ULong)()
+            End If
+            _internalBuilder = Nothing
+
+            If _externalIndexBuilder IsNot Nothing AndAlso _externalIndexBuilder.Count > 0 Then
+                Dim arr(_externalIndexBuilder.Count - 1) As Integer
+                _externalIndexBuilder.CopyTo(arr)
+                Array.Sort(arr)
+                ExternalCalleeIndices = arr
+            Else
+                ExternalCalleeIndices = Array.Empty(Of Integer)()
+            End If
+            _externalIndexBuilder = Nothing
+        End Sub
+
+        ' Lazy iterator over external callee names via ParentGraph's string
+        ' table — consumers get names (which is what they want) while the
+        ' node stays small (indices only).  Returns nothing when the graph
+        ' hasn't been Compact()'d yet, which is a programming error we
+        ' tolerate silently here rather than throwing from a hot UI path.
+        Public ReadOnly Iterator Property ExternalCallees As IEnumerable(Of String)
+            Get
+                If ParentGraph Is Nothing Then Return
+                Dim names = ParentGraph.ExternalNames
+                If names Is Nothing OrElse names.Length = 0 Then Return
+                For Each idx In ExternalCalleeIndices
+                    If idx >= 0 AndAlso idx < names.Length Then
+                        Yield names(idx)
+                    End If
+                Next
+            End Get
+        End Property
     End Class
 
-    Public Class ModuleCallGraph
+    Public NotInheritable Class ModuleCallGraph
         Public Property Nodes As New Dictionary(Of ULong, CallGraphNodeEx)()
         Public Property RootFunctions As New HashSet(Of ULong)()
+
+        ' Deduplicated external callee names shared across every node in
+        ' this graph.  Populated by Compact() from the per-build _nameList.
+        ' Nodes point into this via ExternalCalleeIndices.
+        Public Property ExternalNames As String() = Array.Empty(Of String)()
+
+        Private _externalNameToIndex As Dictionary(Of String, Integer)
+        Private _externalNameList As List(Of String)
+
+        Friend Function GetOrAddExternalIndex(name As String) As Integer
+            If _externalNameToIndex Is Nothing Then
+                _externalNameToIndex = New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
+                _externalNameList = New List(Of String)()
+            End If
+            Dim idx As Integer
+            If _externalNameToIndex.TryGetValue(name, idx) Then Return idx
+            idx = _externalNameList.Count
+            _externalNameList.Add(name)
+            _externalNameToIndex(name) = idx
+            Return idx
+        End Function
+
+        ' Freezes the graph: externalizes the name table, compacts every
+        ' node's edge builders into sorted immutable arrays, and wires up
+        ' each node's ParentGraph back-reference.  Must be called exactly
+        ' once at the end of BuildModuleCallGraph.
+        Public Sub Compact()
+            If _externalNameList IsNot Nothing Then
+                ExternalNames = _externalNameList.ToArray()
+            Else
+                ExternalNames = Array.Empty(Of String)()
+            End If
+            _externalNameToIndex = Nothing
+            _externalNameList = Nothing
+
+            For Each node In Nodes.Values
+                node.CompactCallees()
+                node.ParentGraph = Me
+            Next
+        End Sub
     End Class
 
     ' =========================================================
@@ -6879,7 +7011,7 @@ Public Module PeInspector
                     If di.TargetRva <> 0UL Then
 
                         If di.TargetRva <> funcRva AndAlso IsExecutableRva(pe, di.TargetRva) Then
-                            node.InternalCallees.Add(di.TargetRva)
+                            node.AddInternalCallee(di.TargetRva)
                             inbound.Add(di.TargetRva)
 
                             If Not discovered.Contains(di.TargetRva) Then
@@ -6900,7 +7032,7 @@ Public Module PeInspector
                     If TryExtractExternalCallTargetName(di.Operands, externalName) Then
                         If Not String.IsNullOrWhiteSpace(externalName) AndAlso
                            externalName.Contains("!"c) Then
-                            node.ExternalCallees.Add(externalName)
+                            node.AddExternalCallee(externalName, graph)
                         End If
                     End If
 
@@ -6926,7 +7058,16 @@ Public Module PeInspector
             End If
         End If
 
-        AppUtils.DebugLog("CallGraph", $"built graph with {graph.Nodes.Count} function node(s).", debugAction)
+        ' Freeze the graph: externalize the shared name table, convert each
+        ' node's edge builders into sorted immutable arrays, wire up every
+        ' node's ParentGraph back-reference.  Must happen before Return so
+        ' downstream consumers see the compact layout, not the half-built
+        ' HashSet state.
+        graph.Compact()
+
+        AppUtils.DebugLog("CallGraph",
+            $"built graph with {graph.Nodes.Count} function node(s), {graph.ExternalNames.Length} distinct external callee name(s).",
+            debugAction)
 
         Return graph
     End Function

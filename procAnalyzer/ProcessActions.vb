@@ -837,12 +837,21 @@ Friend Module ProcessActions
                                        Return
                                    End If
 
+                                   ' maxNodes:=-1 (uncapped). Previously we capped at 20K to
+                                   ' bound HashSet-per-node overhead on huge binaries, which
+                                   ' left Discord/Docker-sized Chromium builds with ~500K
+                                   ' functions showing only the first 20K worth of edges
+                                   ' (and exported JSON full of dangling "truncated" stubs).
+                                   ' Post the CallGraphNodeEx compact-array refactor, per-
+                                   ' node cost is ~70 B instead of ~5 KB, so a full-coverage
+                                   ' Chromium graph costs ~40 MB rather than ~2.5 GB — the
+                                   ' cap no longer earns its keep.
                                    graph = PeInspector.BuildModuleCallGraph(
                                                         pe,
                                                         AddressOf AppUtils.Log,
                                                         startRva:=Nothing,
                                                         maxPerFunctionInstructions:=1000,
-                                                        maxNodes:=20000,
+                                                        maxNodes:=-1,
                                                         scanTextForSeeds:=False,
                                                         cachedInstrs:=instrs)
                                Catch exInner As Exception

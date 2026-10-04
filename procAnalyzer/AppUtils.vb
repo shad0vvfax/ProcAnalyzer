@@ -200,6 +200,12 @@ Public Module AppUtils
     '     "nodes": { "0x1234": { "name":"sub_1234",
     '                            "internalCallees":["0x5678",...],
     '                            "externalCallees":["kernel32!CreateFile",...] }, ... } }
+    '
+    ' Stub nodes — those that were referenced from another node's
+    ' internalCallees but never analyzed before BuildModuleCallGraph hit its
+    ' maxNodes cap — carry a "truncated":true marker and empty callee arrays,
+    ' so a downstream tool can tell "unknown callees, stopped here" apart
+    ' from "known function with no callees".
     Public Function ExportCallGraphToJsonFile(
         filePath As String,
         graph As PeInspector.ModuleCallGraph,
@@ -210,6 +216,25 @@ Public Module AppUtils
             If graph Is Nothing OrElse graph.Nodes Is Nothing OrElse graph.Nodes.Count = 0 Then
                 Return False
             End If
+
+            ' BuildModuleCallGraph is BFS-capped by maxNodes. When the cap
+            ' trips, items still in the pending queue never get their own
+            ' graph.Nodes[rva] entry — but their RVAs are already sitting in
+            ' some already-processed node's InternalCallees (that's how they
+            ' were discovered). The TreeView papers over this at expand time
+            ' by falling back to "sub_<rva>" text, but a JSON export that
+            ' only wrote graph.Nodes would emit dangling internalCallees
+            ' references with no corresponding nodes[...] entry. Collect
+            ' every referenced-but-unprocessed RVA up front so we can emit a
+            ' stub entry per one and the output stays self-contained.
+            Dim stubRvas As New SortedSet(Of ULong)()
+            For Each kvp In graph.Nodes
+                For Each calleeRva In kvp.Value.InternalCallees
+                    If Not graph.Nodes.ContainsKey(calleeRva) Then
+                        stubRvas.Add(calleeRva)
+                    End If
+                Next
+            Next
 
             Const BufSize As Integer = 256 * 1024
             Using writer As New IO.StreamWriter(filePath, False, Text.Encoding.UTF8, BufSize)
@@ -249,10 +274,11 @@ Public Module AppUtils
                     writer.Write(JsonString(node.Name))
                     writer.WriteLine(",")
 
-                    ' internal callees
+                    ' internal callees — already sorted by graph.Compact(), so
+                    ' no LINQ pass needed.
                     writer.Write("    ""internalCallees"":[")
                     Dim firstInt As Boolean = True
-                    For Each calleeRva In node.InternalCallees.OrderBy(Function(r) r)
+                    For Each calleeRva In node.InternalCallees
                         If Not firstInt Then writer.Write(",")
                         firstInt = False
                         writer.Write(JsonString($"0x{calleeRva:X}"))
@@ -272,10 +298,39 @@ Public Module AppUtils
                     writer.Write("  }")
                 Next
 
+                ' ── stub entries for referenced-but-unprocessed RVAs ──────────
+                ' Emitted with "truncated":true so downstream consumers can
+                ' tell "this entry exists because something pointed at it"
+                ' apart from "this entry was analyzed and has empty callees".
+                For Each stubRva In stubRvas
+                    If Not firstNode Then writer.WriteLine(",")
+                    firstNode = False
+
+                    writer.Write("  ")
+                    writer.Write(JsonString($"0x{stubRva:X}"))
+                    writer.WriteLine(":{")
+
+                    writer.Write("    ""name"":")
+                    writer.Write(JsonString($"sub_{stubRva:X}"))
+                    writer.WriteLine(",")
+
+                    writer.Write("    ""truncated"":true,")
+                    writer.WriteLine()
+                    writer.WriteLine("    ""internalCallees"":[],")
+                    writer.Write("    ""externalCallees"":[]")
+
+                    writer.Write("  }")
+                Next
+
                 writer.WriteLine()
                 writer.Write("}}")
 
             End Using
+
+            Log($"ExportCallGraphToJsonFile wrote {graph.Nodes.Count:N0} analyzed node(s) + {stubRvas.Count:N0} truncation stub(s) to '{filePath}'.")
+            If stubRvas.Count > 0 Then
+                Log($"ExportCallGraphToJsonFile: {stubRvas.Count:N0} callee RVA(s) were referenced but never analyzed (maxNodes cap during BuildModuleCallGraph). These are now in the JSON as ""truncated"":true stubs so no dangling references remain.")
+            End If
 
             Return True
 

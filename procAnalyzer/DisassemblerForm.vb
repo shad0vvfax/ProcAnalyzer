@@ -22,6 +22,17 @@ Public Class DisassemblerForm
 
     Private _graph As PeInspector.ModuleCallGraph
 
+    ' Per-function instruction count, keyed by function RVA.  Built lazily on
+    ' first tree populate so the LoadData path doesn't pay for it until the
+    ' user actually opens the Call Graph view.  Calculated as "distance in
+    ' row indices from this function's entry row to the next function's
+    ' entry row" — an approximation (padding and inter-function junk get
+    ' counted toward the preceding function), but close enough for the
+    ' per-node label to tell "40-line wrapper" apart from "400-line init".
+    ' Reset to Nothing in LoadData / OnFormClosed so successive loads of
+    ' different binaries don't show stale counts.
+    Private _funcInstructionCounts As Dictionary(Of ULong, Integer) = Nothing
+
     ' Pre-created bold font — reused in RowPrePaint to avoid GDI leaks
     Private _boldFont As Font = Nothing
 
@@ -61,6 +72,7 @@ Public Class DisassemblerForm
         _rvaToRowIndex = New PeInspector.RvaIndex(Array.Empty(Of ULong)(), Array.Empty(Of Integer)())
         _fileBytes = Nothing
         _graph = Nothing
+        _funcInstructionCounts = Nothing
 
         MyBase.OnFormClosed(e)
     End Sub
@@ -124,10 +136,11 @@ Public Class DisassemblerForm
                 Dim internalEdges As Long = 0
                 Dim externalEdges As Long = 0
                 For Each node In _graph.Nodes.Values
-                    If node.InternalCallees IsNot Nothing Then internalEdges += node.InternalCallees.Count
-                    If node.ExternalCallees IsNot Nothing Then externalEdges += node.ExternalCallees.Count
+                    internalEdges += node.InternalCallees.Length
+                    externalEdges += node.ExternalCalleeIndices.Length
                 Next
-                AppUtils.Log("Heap", $"  _graph: {_graph.Nodes.Count:N0} nodes, {internalEdges:N0} internal + {externalEdges:N0} external edges")
+                Dim externalNameCount As Integer = If(_graph.ExternalNames IsNot Nothing, _graph.ExternalNames.Length, 0)
+                AppUtils.Log("Heap", $"  _graph: {_graph.Nodes.Count:N0} nodes, {internalEdges:N0} internal + {externalEdges:N0} external edges, {externalNameCount:N0} distinct external name(s) in table")
             End If
         Catch ex As Exception
             AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
@@ -195,8 +208,60 @@ Public Class DisassemblerForm
         End If
     End Sub
 
+    ' Builds the (RVA -> instruction count) cache if it isn't already built,
+    ' so every TreeNode label gets the "(N instructions)" suffix in O(1)
+    ' lookup.  Count is approximated as "row distance from this function's
+    ' entry to the next function's entry in the sorted-by-row list of
+    ' known function RVAs" — any padding or inter-function data decoded as
+    ' instructions by Iced gets attributed to the preceding function, but
+    ' the number is still a good "size at a glance" signal that lets the
+    ' user tell a 40-instruction Qt wrapper from a 400-instruction init
+    ' function without having to switch views and scroll.
+    Private Sub EnsureFuncInstructionCounts()
+        If _funcInstructionCounts IsNot Nothing Then Return
+        _funcInstructionCounts = New Dictionary(Of ULong, Integer)()
+
+        If _graph Is Nothing OrElse _graph.Nodes Is Nothing OrElse _instrs Is Nothing Then Return
+
+        ' Pair each function RVA with its row index in the full .text sweep.
+        ' Nodes whose RVA isn't in _rvaToRowIndex were truncation stubs or
+        ' live past the sweep range, so they stay at count 0 — the label
+        ' omits the suffix for those rather than printing "(0 instructions)"
+        ' which would read as misleading.
+        Dim rowed As New List(Of KeyValuePair(Of ULong, Integer))(_graph.Nodes.Count)
+        For Each rva In _graph.Nodes.Keys
+            Dim row As Integer
+            If _rvaToRowIndex.TryGetValue(rva, row) Then
+                rowed.Add(New KeyValuePair(Of ULong, Integer)(rva, row))
+            End If
+        Next
+
+        rowed.Sort(Function(a, b) a.Value.CompareTo(b.Value))
+
+        Dim total As Integer = _instrs.Count
+        For i As Integer = 0 To rowed.Count - 1
+            Dim nextRow As Integer = If(i + 1 < rowed.Count, rowed(i + 1).Value, total)
+            Dim count As Integer = nextRow - rowed(i).Value
+            If count < 1 Then count = 1
+            _funcInstructionCounts(rowed(i).Key) = count
+        Next
+    End Sub
+
+    ' Format "Name (N instructions)" when we have a count, bare Name otherwise.
+    ' Called from every TreeNode-text site so the suffix shows uniformly on
+    ' roots, lazy-expanded children, and search-materialized nodes.
+    Private Function FormatCalleeLabel(rva As ULong, name As String) As String
+        EnsureFuncInstructionCounts()
+        Dim count As Integer
+        If _funcInstructionCounts.TryGetValue(rva, count) AndAlso count > 0 Then
+            Return $"{name}  ({count:N0} instruction{If(count = 1, "", "s")})"
+        End If
+        Return name
+    End Function
+
     Private Sub ShowModuleCallGraph(graph As PeInspector.ModuleCallGraph)
         _graph = graph
+        _funcInstructionCounts = Nothing
 
         TreeView1.BeginUpdate()
         TreeView1.Nodes.Clear()
@@ -211,13 +276,17 @@ Public Class DisassemblerForm
         For Each rootRva In roots
             If Not _graph.Nodes.ContainsKey(rootRva) Then Continue For
 
-            Dim rootNode As New TreeNode(_graph.Nodes(rootRva).Name) With {
+            Dim rootNode As New TreeNode(FormatCalleeLabel(rootRva, _graph.Nodes(rootRva).Name)) With {
             .Tag = rootRva
         }
 
-            ' Add a dummy child so the node can expand lazily
-            If _graph.Nodes(rootRva).InternalCallees.Count > 0 OrElse
-           _graph.Nodes(rootRva).ExternalCallees.Count > 0 Then
+            ' Add a dummy child so the node can expand lazily.  Post-Compact
+            ' InternalCallees is a ULong() (.Length) and ExternalCalleeIndices
+            ' holds the external edge count — using the index array avoids
+            ' walking the lazy string-materializing ExternalCallees iterator
+            ' just to count entries.
+            Dim cgRoot = _graph.Nodes(rootRva)
+            If cgRoot.InternalCallees.Length > 0 OrElse cgRoot.ExternalCalleeIndices.Length > 0 Then
                 rootNode.Nodes.Add(New TreeNode("(loading...)"))
             End If
 
@@ -253,21 +322,25 @@ Public Class DisassemblerForm
 
         Dim cgNode = _graph.Nodes(funcRva)
 
-        ' Internal callees
-        For Each calleeRva In cgNode.InternalCallees.OrderBy(Function(r) r)
+        ' Internal callees. The array is already sorted by Compact(), so no
+        ' OrderBy pass is needed — iterating directly saves a per-expand
+        ' allocation of the LINQ ordered enumerator on wide fan-out nodes.
+        For Each calleeRva In cgNode.InternalCallees
             Dim childText As String =
             If(_graph.Nodes.ContainsKey(calleeRva),
-               _graph.Nodes(calleeRva).Name,
-               $"sub_{calleeRva:X}")
+               FormatCalleeLabel(calleeRva, _graph.Nodes(calleeRva).Name),
+               FormatCalleeLabel(calleeRva, $"sub_{calleeRva:X}"))
 
             Dim childNode As New TreeNode(childText) With {
             .Tag = calleeRva
         }
 
-            ' Only add dummy child if this child itself has children
+            ' Only add the lazy-load placeholder when this child itself has
+            ' children.  Length on the index array covers externals without
+            ' spinning up the string-materializing iterator just for a count.
             If _graph.Nodes.ContainsKey(calleeRva) Then
                 Dim childCg = _graph.Nodes(calleeRva)
-                If childCg.InternalCallees.Count > 0 OrElse childCg.ExternalCallees.Count > 0 Then
+                If childCg.InternalCallees.Length > 0 OrElse childCg.ExternalCalleeIndices.Length > 0 Then
                     childNode.Nodes.Add(New TreeNode("(loading...)"))
                 End If
             End If
@@ -275,7 +348,11 @@ Public Class DisassemblerForm
             e.Node.Nodes.Add(childNode)
         Next
 
-        ' External/API callees
+        ' External/API callees. Indices are sorted by Compact() but the
+        ' visible order should be alphabetical by resolved name — the
+        ' underlying ExternalNames table isn't itself sorted (interning
+        ' preserves first-seen order).  OrderBy stays; it operates on a
+        ' typically-tiny per-node set so the cost is noise.
         For Each ext In cgNode.ExternalCallees.OrderBy(Function(s) s)
             e.Node.Nodes.Add(New TreeNode(ext))
         Next
@@ -361,6 +438,10 @@ Public Class DisassemblerForm
         _instrs = If(instrs IsNot Nothing, instrs, New List(Of PeInspector.DisassembledInstruction)())
         _title = title
         _fileBytes = fileBytes
+        ' Invalidate the per-function instruction count cache — the new
+        ' _instrs/_graph pair invalidates every row index the previous one
+        ' was keyed off.  Rebuilt lazily on first ShowModuleCallGraph.
+        _funcInstructionCounts = Nothing
 
         ' List(Of T) doubles its backing array each time Add() overflows the
         ' current capacity, so a 47M-row sweep lands at a 67M-slot (next power
@@ -458,9 +539,9 @@ Public Class DisassemblerForm
             ' entire tree to find where it lives.
             Dim cgNode = _graph.Nodes(matchRva)
 
-            targetNode = New TreeNode(cgNode.Name) With {.Tag = matchRva}
+            targetNode = New TreeNode(FormatCalleeLabel(matchRva, cgNode.Name)) With {.Tag = matchRva}
 
-            If cgNode.InternalCallees.Count > 0 OrElse cgNode.ExternalCallees.Count > 0 Then
+            If cgNode.InternalCallees.Length > 0 OrElse cgNode.ExternalCalleeIndices.Length > 0 Then
                 targetNode.Nodes.Add(New TreeNode("(loading...)"))
             End If
 
