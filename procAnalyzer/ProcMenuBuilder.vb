@@ -137,6 +137,7 @@ Friend Class ProcMenuBuilder
 
     Private Function BuildModulesMemoryMenu() As ToolStripMenuItem
         Dim m As New ToolStripMenuItem("Modules && Memory")
+        m.DropDownItems.Add("File Properties…", Nothing, AddressOf OnFileProperties)
         m.DropDownItems.Add("Open in Hex Editor", Nothing, AddressOf OnOpenInHexEditor)
         m.DropDownItems.Add("Open in Disassembler", Nothing, AddressOf OnOpenInDisassembler)
         m.DropDownItems.Add("Open in .NET Decompiler", Nothing, AddressOf OnOpenInDecompiler)
@@ -388,6 +389,15 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ObtainDisplayForm().ViewModuleIntegrity(pid).FireAndForget()
+    End Sub
+
+    Private Sub OnFileProperties(sender As Object, e As EventArgs)
+        Dim path As String = If(ExecutablePathProvider?.Invoke(), "")
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
+            AppUtils.Log("ProcMenu", "No executable path available for the selected process.")
+            Return
+        End If
+        ProcessActions.ShowFileProperties(path, Owner)
     End Sub
 
     Private Sub OnOpenInHexEditor(sender As Object, e As EventArgs)

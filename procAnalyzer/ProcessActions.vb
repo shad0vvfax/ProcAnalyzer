@@ -3,6 +3,7 @@ Option Infer On
 
 Imports System.Drawing
 Imports System.IO
+Imports System.Runtime.InteropServices
 Imports System.Text
 Imports System.Threading.Tasks
 Imports System.Windows.Forms
@@ -1347,5 +1348,47 @@ Friend Module ProcessActions
         If dlg.ShowDialog(owner) <> DialogResult.OK Then Return Nothing
         Return computeMask()
     End Function
+
+    ' ── File properties (shell dialog) ────────────────────────────────────────
+    '
+    ' Pops the standard Windows Explorer "Properties" dialog for a file
+    ' (General / Details / Digital Signatures / Security / Previous Versions,
+    ' depending on which shell extensions are registered).  Equivalent to
+    ' right-clicking the file in Explorer → Properties, so the user gets the
+    ' same tabs they're already used to instead of a duplicate in-app view.
+    '
+    ' SHObjectProperties blocks until the dialog closes; it's modal to the
+    ' owning window.  Available since XP.
+
+    <DllImport("shell32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Function SHObjectProperties(hwnd As IntPtr, shopObjectType As UInteger,
+                                        pszObjectName As String, pszPropertyPage As String) As Boolean
+    End Function
+
+    Private Const SHOP_FILEPATH As UInteger = &H2UI
+
+    Public Sub ShowFileProperties(path As String, owner As IWin32Window)
+        If String.IsNullOrWhiteSpace(path) OrElse Not File.Exists(path) Then
+            AppUtils.Log("FileInfo", "No file available for the selected item.")
+            Return
+        End If
+
+        Dim hwnd As IntPtr = IntPtr.Zero
+        If owner IsNot Nothing Then
+            Try
+                hwnd = owner.Handle
+            Catch
+                hwnd = IntPtr.Zero
+            End Try
+        End If
+
+        Try
+            If Not SHObjectProperties(hwnd, SHOP_FILEPATH, path, Nothing) Then
+                AppUtils.Log("FileInfo", $"Properties dialog could not be shown for {path} (SHObjectProperties returned false).")
+            End If
+        Catch ex As Exception
+            AppUtils.Log("FileInfo", $"Properties dialog failed for {path}: {ex.Message}")
+        End Try
+    End Sub
 
 End Module

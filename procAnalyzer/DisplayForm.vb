@@ -381,6 +381,7 @@ Public Class DisplayForm
         Select Case CurrentViewMode
 
             Case "Module"
+                menu.Items.Add("File Properties…", Nothing, AddressOf SharedMenu_ShowFileProperties)
                 menu.Items.Add("View Exported Functions", Nothing, AddressOf ModuleMenu_ViewExportedFunctions)
                 menu.Items.Add("View PE Info", Nothing, AddressOf ModuleMenu_ViewPeInfo)
                 menu.Items.Add("View Strings", Nothing, AddressOf SharedMenu_ViewStrings)
@@ -1119,6 +1120,18 @@ Public Class DisplayForm
             AppUtils.Log("Eject", $"Failed to eject manual-mapped '{displayName}' at 0x{baseVal:X} " &
                          $"from PID {CurrentProcessId}. {result.Message}")
         End If
+    End Sub
+
+    ' Pops the standard Windows Explorer "Properties" dialog for the current
+    ' row's on-disk file.  Works from any view ResolveTargetPath handles
+    ' (currently Module and PEInfo).
+    Public Sub SharedMenu_ShowFileProperties(sender As Object, e As EventArgs)
+        Dim path = ResolveTargetPath()
+        If String.IsNullOrWhiteSpace(path) Then
+            AppUtils.Log("FileInfo", "No file path available for the selected row.")
+            Return
+        End If
+        ProcessActions.ShowFileProperties(path, Me)
     End Sub
 
     ' Shared hex-view for Module and PEInfo views.
