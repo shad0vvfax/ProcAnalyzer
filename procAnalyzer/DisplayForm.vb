@@ -3347,12 +3347,35 @@ Public Class DisplayForm
         Await ViewNetworkConnections(CurrentProcessId)
     End Sub
 
-    Private Sub ToolStripButtonSearch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonSearch.Click
-        Dim sRet As String = AppUtils.FindInDgv(Dgv2)
-        If Not String.IsNullOrEmpty(sRet) Then
-            AppUtils.Log("Search", sRet)
-        End If
+    ' Persistent search state for Dgv2 — chameleon grid that swaps between
+    ' many views (modules, handles, memory regions, heap, integrity, etc.).
+    ' Some of those views switch to VirtualMode; without a per-view getter
+    ' the DGV-cell fallback is used, which is fine for the typical row counts
+    ' (thousands, not millions).  The getter infrastructure is in place via
+    ' FindInGridAsync if a specific view ever needs it.
+    Private _dgv2SearchState As New AppUtils.GridSearchState()
+
+    Private Async Sub ToolStripButtonSearch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonSearch.Click
+        Await AppUtils.FindInGridAsync(
+            Dgv2, _dgv2SearchState, AppUtils.GridSearchStep.NewSearch,
+            sourceName:="Search")
     End Sub
+
+    ' F3 / Shift+F3 navigate the cached match set from the last search.
+    Protected Overrides Function ProcessCmdKey(ByRef msg As Message, keyData As Keys) As Boolean
+        If keyData = Keys.F3 Then
+            AppUtils.FindInGridAsync(
+                Dgv2, _dgv2SearchState, AppUtils.GridSearchStep.Next,
+                sourceName:="Search").FireAndForget()
+            Return True
+        ElseIf keyData = (Keys.Shift Or Keys.F3) Then
+            AppUtils.FindInGridAsync(
+                Dgv2, _dgv2SearchState, AppUtils.GridSearchStep.Previous,
+                sourceName:="Search").FireAndForget()
+            Return True
+        End If
+        Return MyBase.ProcessCmdKey(msg, keyData)
+    End Function
 
     Public Sub OpenOrViewPEInfo(procId As Integer)
         If procId > 0 Then

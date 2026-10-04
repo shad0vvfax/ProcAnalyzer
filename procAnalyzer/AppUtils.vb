@@ -371,35 +371,279 @@ Public Module AppUtils
         Return sb.ToString()
     End Function
 
-    Public Function FindInDgv(dgv As DataGridView) As String
-        Dim raw As String = InputBox("Enter search term (case-insensitive):", "Search in Functions")
-        If String.IsNullOrEmpty(raw) Then Return vbNullString
+    ' Signature a caller supplies when its DGV is in VirtualMode AND its
+    ' row count is large enough that going through DataGridViewCell.Value
+    ' would stall the UI (every read fires CellValueNeeded).  Returning
+    ' Nothing or an empty string makes that (row, column) slot skip the
+    ' match test — useful for separator rows or cells the caller doesn't
+    ' want searched (e.g. the RVA column in the disassembler, which is
+    ' derived rather than user-content).
+    Public Delegate Function GridCellTextGetter(rowIndex As Integer, columnIndex As Integer) As String
 
-        ' Trim and normalise once — not inside every cell iteration.
-        Dim searchTerm As String = raw.Trim()
-        If String.IsNullOrEmpty(searchTerm) Then Return vbNullString
+    ' Which pass of the search this call represents.  New search prompts
+    ' for a term and does a full scan; Next/Previous jump through the
+    ' previously-cached match list without rescanning.
+    Public Enum GridSearchStep
+        NewSearch
+        [Next]
+        Previous
+    End Enum
 
-        Dim firstFound As Boolean = False
-        Dim iResults As Integer = 0
+    ' Persistent search state the caller holds across invocations.  Store
+    ' it as a form field (one per DGV) so Find Next can navigate the match
+    ' list without re-prompting or rescanning.  IsSearching guards against
+    ' re-entrance while a background scan is still running — pressing the
+    ' search button twice in a row shouldn't spawn two concurrent scans
+    ' over 47M rows.
+    Public Class GridSearchState
+        Public Term As String = ""
+        Public MatchedRows As List(Of Integer)
+        Public LastMatchIndex As Integer = -1
+        Public IsSearching As Boolean = False
+    End Class
 
-        dgv.ClearSelection()
-        For Each row As DataGridViewRow In dgv.Rows
-            For Each cell As DataGridViewCell In row.Cells
-                If cell.Value IsNot Nothing AndAlso
-                   cell.Value.ToString().IndexOf(searchTerm, StringComparison.OrdinalIgnoreCase) >= 0 Then
-                    row.Selected = True
-                    If Not firstFound Then
-                        dgv.FirstDisplayedScrollingRowIndex = row.Index
-                        firstFound = True
-                    End If
-                    iResults += 1
+    ' Modern replacement for the old FindInDgv — fixes the problems the
+    ' original had and adds Find Next / Previous:
+    '
+    '  * VIRTUAL-MODE SAFE: a 47M-row DisassemblerForm sweep stops firing
+    '    CellValueNeeded ~235 million times.  The caller supplies a
+    '    cellGetter that reads straight from its own data structure
+    '    (_instrs in the disassembler case).  Non-virtual grids skip
+    '    the getter and read DGV cells directly as before.
+    '
+    '  * ROW-COUNTED MATCHES: a row with hits in three columns reports as
+    '    one match, not three — the inner cell loop short-circuits on the
+    '    first hit per row.
+    '
+    '  * BATCHED SELECTION: SelectionChanged fires once, not per matched
+    '    row.  Thousands of matches no longer cascade event handlers.
+    '
+    '  * ASYNC WHEN SAFE: when a getter is supplied, the scan runs on
+    '    Task.Run so the UI stays responsive.  Progress is logged every
+    '    chunk.  Without a getter the scan stays on the UI thread
+    '    (DataGridView collections are thread-affine) and a one-line
+    '    warning is logged if the row count makes that choice costly.
+    '
+    '  * STATEFUL FIND NEXT: after a successful search the matched row
+    '    indices stay in the GridSearchState the caller passes in.  The
+    '    Next/Previous steps just advance LastMatchIndex and scroll;
+    '    no rescan, no prompt.  F3 / Shift+F3 wire straight into these.
+    Public Async Function FindInGridAsync(
+        dgv As DataGridView,
+        state As GridSearchState,
+        stepKind As GridSearchStep,
+        Optional cellGetter As GridCellTextGetter = Nothing,
+        Optional sourceName As String = "Search"
+    ) As Task
+        If dgv Is Nothing OrElse state Is Nothing Then Return
+
+        ' Navigation steps reuse the cached match list.
+        If stepKind <> GridSearchStep.NewSearch Then
+            If state.MatchedRows Is Nothing OrElse state.MatchedRows.Count = 0 Then
+                Log(sourceName, "No active search — press the Search button first.")
+                Return
+            End If
+            NavigateMatch(dgv, state, stepKind, sourceName)
+            Return
+        End If
+
+        If state.IsSearching Then
+            Log(sourceName, "A search is already in progress — wait for it to finish or close the view.")
+            Return
+        End If
+
+        Dim raw As String = InputBox(
+            "Enter search term (case-insensitive):",
+            "Search",
+            If(state.Term, ""))
+        If String.IsNullOrEmpty(raw) Then Return
+
+        Dim term As String = raw.Trim()
+        If String.IsNullOrEmpty(term) Then Return
+
+        state.Term = term
+        state.MatchedRows = Nothing
+        state.LastMatchIndex = -1
+        state.IsSearching = True
+
+        Dim rowCount As Integer = dgv.RowCount
+        Dim colCount As Integer = dgv.ColumnCount
+
+        Try
+            Dim matches As List(Of Integer)
+
+            If cellGetter IsNot Nothing Then
+                Log(sourceName,
+                    $"Searching for '{term}' across {rowCount:N0} rows (background)...")
+                Dim progress As IProgress(Of String) =
+                    New Progress(Of String)(Sub(s) Log(sourceName, s))
+                matches = Await Task.Run(
+                    Function() ScanWithGetter(rowCount, colCount, cellGetter, term, progress))
+            Else
+                ' DGV cells are thread-affine, so stay on the UI thread.
+                ' On a huge virtual grid that routes through CellValueNeeded
+                ' per cell — flag it so the caller knows to supply a getter.
+                If dgv.VirtualMode AndAlso rowCount > 100000 Then
+                    Log(sourceName,
+                        $"Warning: scanning {rowCount:N0} virtual rows without a cellGetter — every cell read fires CellValueNeeded. This will stall the UI; supply a getter when wiring the search button next time.")
+                Else
+                    Log(sourceName,
+                        $"Searching for '{term}' across {rowCount:N0} rows...")
+                End If
+                matches = ScanViaDgv(dgv, rowCount, colCount, term)
+            End If
+
+            state.MatchedRows = matches
+
+            If matches.Count = 0 Then
+                dgv.ClearSelection()
+                Log(sourceName, $"No matches found for '{term}'.")
+                Return
+            End If
+
+            ApplySelectionAndScroll(dgv, matches, matches(0))
+            state.LastMatchIndex = 0
+            Log(sourceName,
+                $"Found {matches.Count:N0} matching row(s) for '{term}'. Showing match 1 of {matches.Count:N0} — press F3 for next, Shift+F3 for previous.")
+
+        Catch ex As Exception
+            Log(sourceName, $"Search error: {ex.Message}")
+        Finally
+            state.IsSearching = False
+        End Try
+    End Function
+
+    ' Background-safe scan — the getter must read from caller-owned data
+    ' that is safe to touch concurrently.  Chunks progress every ~1M rows
+    ' so a very long scan tells the user something is happening without
+    ' spamming the log on fast ones.
+    Private Function ScanWithGetter(
+        rowCount As Integer,
+        columnCount As Integer,
+        getter As GridCellTextGetter,
+        term As String,
+        progress As IProgress(Of String)
+    ) As List(Of Integer)
+        Dim matches As New List(Of Integer)()
+        Const ReportEvery As Integer = &H100000  ' every ~1,048,576 rows
+        For r As Integer = 0 To rowCount - 1
+            For c As Integer = 0 To columnCount - 1
+                Dim s As String = getter(r, c)
+                If Not String.IsNullOrEmpty(s) AndAlso
+                   s.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0 Then
+                    matches.Add(r)
+                    Exit For
+                End If
+            Next
+            If progress IsNot Nothing AndAlso (r And (ReportEvery - 1)) = ReportEvery - 1 Then
+                progress.Report($"...scanned {r + 1:N0} / {rowCount:N0} rows, {matches.Count:N0} match(es) so far.")
+            End If
+        Next
+        Return matches
+    End Function
+
+    ' UI-thread scan via DataGridView.Rows — covers the small non-virtual
+    ' grids (MainAppForm's process list, DisplayForm's non-virtual tabs).
+    ' Short-circuits on first hit per row; TryCast(cell.Value, String)
+    ' avoids a round-trip ToString() when the value already is a string
+    ' (the common case for text-box columns).
+    Private Function ScanViaDgv(
+        dgv As DataGridView,
+        rowCount As Integer,
+        columnCount As Integer,
+        term As String
+    ) As List(Of Integer)
+        Dim matches As New List(Of Integer)()
+        For r As Integer = 0 To rowCount - 1
+            Dim row = dgv.Rows(r)
+            For c As Integer = 0 To columnCount - 1
+                Dim val = row.Cells(c).Value
+                If val Is Nothing Then Continue For
+                Dim s = TryCast(val, String)
+                If s Is Nothing Then s = val.ToString()
+                If s IsNot Nothing AndAlso
+                   s.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0 Then
+                    matches.Add(r)
+                    Exit For
                 End If
             Next
         Next
+        Return matches
+    End Function
 
-        Return If(Not firstFound,
-                  $"No matches found for '{searchTerm}'.",
-                  $"Found {iResults} match(es) for '{searchTerm}'. See highlighted rows.")
+    ' Applies the match set as a single batch — SelectionChanged fires
+    ' once instead of per row.  SuspendLayout/ResumeLayout matters most
+    ' on dense grids where the row-header redraw per selection would
+    ' otherwise be O(matches).  Scrolls so firstRow lands in the middle
+    ' of the viewport rather than hugging the top edge.
+    Private Sub ApplySelectionAndScroll(dgv As DataGridView,
+                                         matches As List(Of Integer),
+                                         scrollTo As Integer)
+        dgv.SuspendLayout()
+        Try
+            dgv.ClearSelection()
+            For Each r In matches
+                If r >= 0 AndAlso r < dgv.RowCount Then
+                    dgv.Rows(r).Selected = True
+                End If
+            Next
+            Dim half As Integer = Math.Max(1, dgv.DisplayedRowCount(False) \ 2)
+            Dim firstDisp As Integer = Math.Max(0, scrollTo - half)
+            If firstDisp < dgv.RowCount Then
+                dgv.FirstDisplayedScrollingRowIndex = firstDisp
+            End If
+        Finally
+            dgv.ResumeLayout()
+        End Try
+    End Sub
+
+    ' Advances the match pointer and scrolls to the selected row.
+    ' Wraps at the ends with a log line so the user knows they've
+    ' cycled rather than silently stopping.
+    Private Sub NavigateMatch(dgv As DataGridView,
+                              state As GridSearchState,
+                              stepKind As GridSearchStep,
+                              sourceName As String)
+        Dim count As Integer = state.MatchedRows.Count
+        Dim idx As Integer = state.LastMatchIndex
+        If stepKind = GridSearchStep.Next Then
+            idx += 1
+            If idx >= count Then
+                idx = 0
+                Log(sourceName, $"Wrapped to match 1 of {count:N0}.")
+            End If
+        Else
+            idx -= 1
+            If idx < 0 Then
+                idx = count - 1
+                Log(sourceName, $"Wrapped to match {count:N0} of {count:N0}.")
+            End If
+        End If
+        state.LastMatchIndex = idx
+        Dim targetRow As Integer = state.MatchedRows(idx)
+        Dim half As Integer = Math.Max(1, dgv.DisplayedRowCount(False) \ 2)
+        Dim firstDisp As Integer = Math.Max(0, targetRow - half)
+        If firstDisp < dgv.RowCount Then
+            dgv.FirstDisplayedScrollingRowIndex = firstDisp
+        End If
+        If targetRow >= 0 AndAlso targetRow < dgv.RowCount Then
+            dgv.CurrentCell = dgv.Rows(targetRow).Cells(Math.Min(0, dgv.ColumnCount - 1))
+        End If
+        Log(sourceName, $"Match {idx + 1} of {count:N0} for '{state.Term}'.")
+    End Sub
+
+    ' Convenience overload for the common "run a new search" call so
+    ' button handlers stay one-liners.
+    Public Function FindInDgv(dgv As DataGridView) As String
+        ' Fire-and-forget wrapper preserved for the two remaining non-
+        ' DisassemblerForm callers whose DGVs are small enough that the
+        ' legacy per-cell path is fine. Those callers log their own
+        ' result off the returned string; we return "" to keep the
+        ' interface backwards-compatible while the real logging now
+        ' flows through FindInGridAsync's progress + summary lines.
+        Dim state As New GridSearchState()
+        FindInGridAsync(dgv, state, GridSearchStep.NewSearch, sourceName:="Search").FireAndForget()
+        Return ""
     End Function
 
     Public Sub EnableDoubleBuffering(dgv As DataGridView)

@@ -204,12 +204,34 @@ Public Class MainAppForm
         bKoc.BackColor = If(_killOnClose, _kocOnColor, _kocOffColor)
     End Sub
 
-    Private Sub Button4_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFind.Click
-        Dim sRet As String = AppUtils.FindInDgv(Dgv1)
-        If Not String.IsNullOrEmpty(sRet) Then
-            AppUtils.Log("Search", sRet)
-        End If
+    ' Persistent search state for the process list so F3 / Shift+F3 can walk
+    ' matches without reopening the prompt.  Non-virtual grid — no cell
+    ' getter needed; AppUtils reads cells directly.
+    Private _dgv1SearchState As New AppUtils.GridSearchState()
+
+    Private Async Sub Button4_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFind.Click
+        Await AppUtils.FindInGridAsync(
+            Dgv1, _dgv1SearchState, AppUtils.GridSearchStep.NewSearch,
+            sourceName:="Search")
     End Sub
+
+    ' F3 / Shift+F3 jump through the cached matches from the last successful
+    ' search.  Only wired for the process list — Dgv1 is the only searchable
+    ' grid on this form.
+    Protected Overrides Function ProcessCmdKey(ByRef msg As Message, keyData As Keys) As Boolean
+        If keyData = Keys.F3 Then
+            AppUtils.FindInGridAsync(
+                Dgv1, _dgv1SearchState, AppUtils.GridSearchStep.Next,
+                sourceName:="Search").FireAndForget()
+            Return True
+        ElseIf keyData = (Keys.Shift Or Keys.F3) Then
+            AppUtils.FindInGridAsync(
+                Dgv1, _dgv1SearchState, AppUtils.GridSearchStep.Previous,
+                sourceName:="Search").FireAndForget()
+            Return True
+        End If
+        Return MyBase.ProcessCmdKey(msg, keyData)
+    End Function
 
     Public Sub DebugLog(msg As String)
         Try

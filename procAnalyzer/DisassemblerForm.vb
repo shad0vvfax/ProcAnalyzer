@@ -18,6 +18,10 @@ Public Class DisassemblerForm
     ' inline, so CellValueNeeded falls back to it without touching this buffer.
     Private _fileBytes As Byte()
 
+    ' Persistent search state for the disassembly grid.  Held per form instance
+    ' so F3 / Shift+F3 can walk the match list without re-prompting.
+    Private _dgvSearchState As New AppUtils.GridSearchState()
+
     Private isClosing As Boolean = False
 
     Private _graph As PeInspector.ModuleCallGraph
@@ -169,14 +173,77 @@ Public Class DisassemblerForm
         Return $"{n / (1024.0 * 1024.0 * 1024.0):N2} GiB"
     End Function
 
-    Private Sub ToolStripButtonSearch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonSearch.Click
+    Private Async Sub ToolStripButtonSearch_Click(sender As Object, e As EventArgs) Handles ToolStripButtonSearch.Click
         If DgvDis.Visible = True Then
-            Dim sRet As String = AppUtils.FindInDgv(DgvDis)
-            If Not String.IsNullOrEmpty(sRet) Then AppUtils.Log("Disassembler", sRet)
+            ' Virtual-mode-aware search — supplies a getter that reads straight
+            ' from _instrs instead of going through DataGridViewCell.Value,
+            ' which would fire CellValueNeeded ~235 million times on a Discord-
+            ' sized sweep (47M rows × 5 columns) and freeze the UI.
+            Await AppUtils.FindInGridAsync(
+                DgvDis, _dgvSearchState, AppUtils.GridSearchStep.NewSearch,
+                cellGetter:=AddressOf GetDisassemblyCellText,
+                sourceName:="Disassembler")
         ElseIf TreeView1.Visible = True Then
             SearchCallGraph()
         End If
     End Sub
+
+    ' Virtual-grid getter used by FindInGridAsync.  Mirrors DgvDis_CellValueNeeded
+    ' column by column, but bypasses the DGV completely — safe to call from a
+    ' background Task.Run thread because _instrs is a plain List read with no
+    ' mutation after LoadData.  Separator rows return empty for every column
+    ' except Operands, which carries the separator text.
+    Private Function GetDisassemblyCellText(rowIndex As Integer, columnIndex As Integer) As String
+        If _instrs Is Nothing OrElse rowIndex < 0 OrElse rowIndex >= _instrs.Count Then Return ""
+        Dim di = _instrs(rowIndex)
+        If di.Offset = -1 Then
+            If columnIndex = 3 Then Return If(di.Text, "")
+            Return ""
+        End If
+        Select Case columnIndex
+            Case 0
+                Return $"0x{di.RVA:X16}"
+            Case 1
+                If di.Bytes IsNot Nothing Then Return di.Bytes
+                If _fileBytes IsNot Nothing AndAlso di.Length > 0 Then
+                    Return FormatBytesHex(_fileBytes, di.Offset, di.Length)
+                End If
+                Return ""
+            Case 2
+                Return If(di.Mnemonic, "")
+            Case 3
+                Return If(di.Operands, "")
+            Case 4
+                If PeInspector.IsJumpInstruction(di.Mnemonic) AndAlso di.TargetRva <> 0UL Then
+                    Return $"0x{di.TargetRva:X}"
+                End If
+                Return ""
+            Case Else
+                Return ""
+        End Select
+    End Function
+
+    ' F3 / Shift+F3 drive the stateful Find Next / Previous steps against the
+    ' cached match list — no re-prompt, no rescan.  Only fires while the DGV
+    ' is the visible panel; the Call Graph view has its own search path.
+    Protected Overrides Function ProcessCmdKey(ByRef msg As Message, keyData As Keys) As Boolean
+        If DgvDis.Visible Then
+            If keyData = Keys.F3 Then
+                AppUtils.FindInGridAsync(
+                    DgvDis, _dgvSearchState, AppUtils.GridSearchStep.Next,
+                    cellGetter:=AddressOf GetDisassemblyCellText,
+                    sourceName:="Disassembler").FireAndForget()
+                Return True
+            ElseIf keyData = (Keys.Shift Or Keys.F3) Then
+                AppUtils.FindInGridAsync(
+                    DgvDis, _dgvSearchState, AppUtils.GridSearchStep.Previous,
+                    cellGetter:=AddressOf GetDisassemblyCellText,
+                    sourceName:="Disassembler").FireAndForget()
+                Return True
+            End If
+        End If
+        Return MyBase.ProcessCmdKey(msg, keyData)
+    End Function
 
     Private Sub ToolStripButtonExport_Click(sender As Object, e As EventArgs) Handles ToolStripButtonExport.Click
         Dim filepicker As New SaveFileDialog() With {
