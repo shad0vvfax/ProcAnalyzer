@@ -281,6 +281,78 @@ Public Class DisassemblerForm
         Next
     End Sub
 
+    ' Lazily-built context menu for TreeView1 nodes.  Can't use a design-time
+    ' ContextMenuStrip without touching the Designer file (which auto-regens);
+    ' building it on first right-click keeps the Designer alone and costs
+    ' effectively nothing per form instance.
+    Private _cgContextMenu As ContextMenuStrip = Nothing
+    Private _cgContextMenuNode As TreeNode = Nothing
+
+    ' Right-click on a call-graph node opens a context menu with "Jump to in
+    ' Disassembly".  We can't repurpose double-click here — TreeView already
+    ' consumes it for expand/collapse — and we don't want to re-add the heavy
+    ' inline-expansion feature the original implementation had.  All this
+    ' handler does is look up the node's RVA in _rvaToRowIndex (the same
+    ' index CellDoubleClick uses for jump navigation) and reseat the grid.
+    ' External API nodes have no .Tag so the menu simply does not open on
+    ' them — nothing in this file to jump to.
+    Private Sub TreeView1_NodeMouseClick(sender As Object,
+                                         e As TreeNodeMouseClickEventArgs) _
+                                         Handles TreeView1.NodeMouseClick
+        If e.Button <> MouseButtons.Right Then Return
+        If e.Node Is Nothing OrElse e.Node.Tag Is Nothing Then Return
+
+        ' TreeView does not auto-select on right-click the way DGV does, so
+        ' do it ourselves — otherwise the user sees a menu that visibly
+        ' refers to one node while a different node stays highlighted.
+        TreeView1.SelectedNode = e.Node
+        _cgContextMenuNode = e.Node
+
+        If _cgContextMenu Is Nothing Then
+            _cgContextMenu = New ContextMenuStrip()
+            Dim jump As New ToolStripMenuItem("Jump to in Disassembly")
+            AddHandler jump.Click, AddressOf CgContextMenu_JumpClick
+            _cgContextMenu.Items.Add(jump)
+        End If
+
+        _cgContextMenu.Show(TreeView1, e.Location)
+    End Sub
+
+    Private Sub CgContextMenu_JumpClick(sender As Object, e As EventArgs)
+        Dim node = _cgContextMenuNode
+        If node Is Nothing OrElse node.Tag Is Nothing Then Return
+
+        Dim funcRva As ULong
+        If Not ULong.TryParse(node.Tag.ToString(), funcRva) Then Return
+
+        Dim targetRow As Integer
+        If Not _rvaToRowIndex.TryGetValue(funcRva, targetRow) Then
+            ' The call graph walker and the linear .text sweep share RVAs by
+            ' construction, so a miss here means the sweep got truncated —
+            ' or the user has somehow landed on a node from a graph that
+            ' isn't paired with the current disassembly.  Say so plainly
+            ' instead of silently doing nothing.
+            AppUtils.Log("Disassembler", $"Function 0x{funcRva:X} is in the call graph but not in the current disassembly listing.")
+            Return
+        End If
+
+        ' Flip to the disassembly view and reuse CellDoubleClick's "centre
+        ' the target row in the viewport" positioning so the user sees
+        ' context on either side of the function entry, not just a bare
+        ' selection at the top.
+        _showingCallGraph = False
+        DgvDis.Visible = True
+        TreeView1.Visible = False
+
+        Dim halfPage As Integer = Math.Max(1, DgvDis.DisplayedRowCount(False) \ 2)
+        Dim firstRow As Integer = Math.Max(0, targetRow - halfPage)
+        DgvDis.FirstDisplayedScrollingRowIndex = firstRow
+        DgvDis.ClearSelection()
+        DgvDis.Rows(targetRow).Selected = True
+        DgvDis.CurrentCell = DgvDis.Rows(targetRow).Cells(0)
+        DgvDis.Focus()
+    End Sub
+
     Public Sub LoadData(instrs As List(Of PeInspector.DisassembledInstruction),
                         title As String,
                         graph As PeInspector.ModuleCallGraph,
