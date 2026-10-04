@@ -940,6 +940,16 @@ Public Class MainAppForm
         f.LoadFiles(pathA, pathB)
     End Sub
 
+    ' Queues files for Session Manager to delete at the next boot — the
+    ' usual "I can't rm this because it's locked by a driver / service /
+    ' AV / Windows Update" workflow.  Also surfaces whatever is currently
+    ' in HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\
+    ' PendingFileRenameOperations so entries queued elsewhere are
+    ' visible (and removable) too.  Needs admin for both halves.
+    Private Sub ToolStripMenuItemDeleteOnReboot_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemDeleteOnReboot.Click
+        ShowChildForm(New DeleteOnRebootForm())
+    End Sub
+
     Private Sub ToolStripMenuItemAbout_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemAbout.Click
         Using dlg As New AboutForm()
             dlg.ShowDialog(Me)

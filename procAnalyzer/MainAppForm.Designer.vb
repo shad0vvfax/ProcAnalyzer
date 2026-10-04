@@ -45,6 +45,7 @@ Partial Class MainAppForm
         ToolStripButtonDis = New ToolStripMenuItem()
         ToolStripMenuItemDecompiler = New ToolStripMenuItem()
         ToolStripMenuItemDiffFiles = New ToolStripMenuItem()
+        ToolStripMenuItemDeleteOnReboot = New ToolStripMenuItem()
         ToolStripMenuItemUtilities = New ToolStripMenuItem()
         ToolStripMenuItemApiHash = New ToolStripMenuItem()
         ToolStripMenuItemObjectNamespace = New ToolStripMenuItem()
@@ -220,7 +221,7 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemFileTools
         ' 
-        ToolStripMenuItemFileTools.DropDownItems.AddRange(New ToolStripItem() {ToolStripButtonHexView, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemDiffFiles})
+        ToolStripMenuItemFileTools.DropDownItems.AddRange(New ToolStripItem() {ToolStripButtonHexView, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemDiffFiles, ToolStripMenuItemDeleteOnReboot})
         ToolStripMenuItemFileTools.Name = "ToolStripMenuItemFileTools"
         ToolStripMenuItemFileTools.Size = New Size(270, 34)
         ToolStripMenuItemFileTools.Text = "File Tools"
@@ -248,7 +249,13 @@ Partial Class MainAppForm
         ToolStripMenuItemDiffFiles.Name = "ToolStripMenuItemDiffFiles"
         ToolStripMenuItemDiffFiles.Size = New Size(255, 34)
         ToolStripMenuItemDiffFiles.Text = "Diff Files"
-        ' 
+        '
+        ' ToolStripMenuItemDeleteOnReboot
+        '
+        ToolStripMenuItemDeleteOnReboot.Name = "ToolStripMenuItemDeleteOnReboot"
+        ToolStripMenuItemDeleteOnReboot.Size = New Size(255, 34)
+        ToolStripMenuItemDeleteOnReboot.Text = "Delete on Reboot"
+        '
         ' ToolStripMenuItemUtilities
         ' 
         ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace, ToolStripMenuItemRpcViewer, ToolStripMenuItemPortScanner, ToolStripMenuItemDirBuster})
@@ -540,6 +547,7 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemClrSymbols As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemApiHash As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemDiffFiles As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemDeleteOnReboot As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemPktMonCapture As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemBatchScan As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemJsonToHtml As ToolStripMenuItem
