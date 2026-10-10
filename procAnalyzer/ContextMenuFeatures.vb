@@ -923,9 +923,27 @@ Public Module ModuleContextFeatures
     End Class
 
     Public Function HashFile(path As String) As HashResult
-        Dim r As New HashResult() With {.FilePath = path}
         Try
             Dim bytes = File.ReadAllBytes(path)
+            Return HashBytes(bytes, path)
+        Catch ex As Exception
+            Return New HashResult() With {.FilePath = path, .ErrorMessage = ex.Message}
+        End Try
+    End Function
+
+    ' Hashes an arbitrary byte buffer the caller already has in memory —
+    ' manual-mapped modules in particular have no on-disk file, so the
+    ' "Show Hashes" action for them hashes the in-memory image instead.
+    ' Those hashes WILL differ from an on-disk hash of the same DLL (the
+    ' mapped image has had relocations applied, IAT fixed up, headers
+    ' optionally scrubbed), which the caller should surface in the UI.
+    Public Function HashBytes(bytes As Byte(), displayName As String) As HashResult
+        Dim r As New HashResult() With {.FilePath = displayName}
+        If bytes Is Nothing Then
+            r.ErrorMessage = "No data to hash."
+            Return r
+        End If
+        Try
             r.FileSize = bytes.LongLength
             Using md5 As MD5 = MD5.Create()
                 r.Md5 = ToHex(md5.ComputeHash(bytes))

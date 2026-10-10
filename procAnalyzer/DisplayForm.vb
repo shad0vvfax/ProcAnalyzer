@@ -381,26 +381,61 @@ Public Class DisplayForm
         Select Case CurrentViewMode
 
             Case "Module"
-                menu.Items.Add("File Properties…", Nothing, AddressOf SharedMenu_ShowFileProperties)
+                ' The module context menu is split by what works against a
+                ' manual-mapped image (no on-disk file): the top-level items
+                ' operate on either source — view exports and the three
+                ' upgraded items (hex, hashes, disassemble) read from remote
+                ' memory for manual-mapped modules, from the file on disk
+                ' otherwise.  The "On-Disk Analysis" submenu groups actions
+                ' that genuinely require the file (ACL / signature queries,
+                ' overlay / resources that are stripped at load time, YARA
+                ' and .NET decompile tools that take a path argument, diffs
+                ' and PE walks that go through PeInspector.ParsePe).  For a
+                ' manual-mapped row that submenu is shown greyed-out so the
+                ' operator still sees what's possible on a loader-mapped
+                ' module without being able to pick a doomed action here.
+                Dim modRow = Dgv2.CurrentRow
+                Dim modMi As ProcessModuleSnapshot.ModuleRecord = Nothing
+                If modRow IsNot Nothing Then
+                    modMi = TryCast(modRow.Tag, ProcessModuleSnapshot.ModuleRecord)
+                End If
+                Dim modIsMM As Boolean = modMi IsNot Nothing AndAlso modMi.IsManualMapped
+
+                ' ── Works for both loader-mapped and manual-mapped ───
                 menu.Items.Add("View Exported Functions", Nothing, AddressOf ModuleMenu_ViewExportedFunctions)
-                menu.Items.Add("View PE Info", Nothing, AddressOf ModuleMenu_ViewPeInfo)
-                menu.Items.Add("View Strings", Nothing, AddressOf SharedMenu_ViewStrings)
-                menu.Items.Add("View Entropy / Sections Chart", Nothing, AddressOf SharedMenu_ViewPeCharts)
-                menu.Items.Add("View File Access Info", Nothing, AddressOf SharedMenu_ViewFileAccessInfo)
-                menu.Items.Add("Show TLS Callbacks", Nothing, AddressOf ModuleMenu_ShowTlsCallbacks)
-                menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf SharedMenu_DisassembleDotText)
                 menu.Items.Add("Open in Hex Editor", Nothing, AddressOf SharedMenu_OpenInHexEditor)
-                menu.Items.Add("Diff Live vs On-Disk", Nothing, AddressOf ModuleMenu_DiffLiveVsDisk)
                 menu.Items.Add("Show Hashes (MD5 / SHA1 / SHA256 / ssdeep)", Nothing, AddressOf ModuleMenu_ShowHashes)
-                menu.Items.Add("Scan For Malware Indicators", Nothing, AddressOf SharedMenu_ScanForMalware)
-                menu.Items.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ModuleMenu_ResolveApiHash)
-                menu.Items.Add("View .NET Metadata (if CLR)", Nothing, AddressOf ModuleMenu_ViewDotNetMetadata)
-                menu.Items.Add("Decompile (.NET)", Nothing, AddressOf ModuleMenu_DecompileNet)
-                menu.Items.Add("View Code-Signing Chain", Nothing, AddressOf SharedMenu_ViewCertChain)
+                menu.Items.Add("Disassemble .text Section", Nothing, AddressOf SharedMenu_DisassembleDotText)
                 menu.Items.Add(New ToolStripSeparator())
-                menu.Items.Add("Extract Resources", Nothing, AddressOf SharedMenu_ExtractResources)
-                menu.Items.Add("Extract Overlay", Nothing, AddressOf SharedMenu_ExtractOverlay)
+
+                ' ── On-disk-only actions, collected in one submenu ───
+                Dim diskSub As New ToolStripMenuItem("On-Disk Analysis")
+                If modIsMM Then
+                    diskSub.Enabled = False
+                    diskSub.ToolTipText =
+                        "This module was manual-mapped — these actions all need " &
+                        "an on-disk file (ACL / signature queries, overlay / " &
+                        "resources stripped at load, PE walks through PeInspector.ParsePe)."
+                End If
+                diskSub.DropDownItems.Add("File Properties…", Nothing, AddressOf SharedMenu_ShowFileProperties)
+                diskSub.DropDownItems.Add("View PE Info", Nothing, AddressOf ModuleMenu_ViewPeInfo)
+                diskSub.DropDownItems.Add("View Strings", Nothing, AddressOf SharedMenu_ViewStrings)
+                diskSub.DropDownItems.Add("View Entropy / Sections Chart", Nothing, AddressOf SharedMenu_ViewPeCharts)
+                diskSub.DropDownItems.Add("View File Access Info", Nothing, AddressOf SharedMenu_ViewFileAccessInfo)
+                diskSub.DropDownItems.Add("Show TLS Callbacks", Nothing, AddressOf ModuleMenu_ShowTlsCallbacks)
+                diskSub.DropDownItems.Add(New ToolStripSeparator())
+                diskSub.DropDownItems.Add("Diff Live vs On-Disk", Nothing, AddressOf ModuleMenu_DiffLiveVsDisk)
+                diskSub.DropDownItems.Add("Scan For Malware Indicators", Nothing, AddressOf SharedMenu_ScanForMalware)
+                diskSub.DropDownItems.Add("Resolve API Hash Against This Module…", Nothing, AddressOf ModuleMenu_ResolveApiHash)
+                diskSub.DropDownItems.Add(New ToolStripSeparator())
+                diskSub.DropDownItems.Add("View .NET Metadata (if CLR)", Nothing, AddressOf ModuleMenu_ViewDotNetMetadata)
+                diskSub.DropDownItems.Add("Decompile (.NET)", Nothing, AddressOf ModuleMenu_DecompileNet)
+                diskSub.DropDownItems.Add("View Code-Signing Chain", Nothing, AddressOf SharedMenu_ViewCertChain)
+                diskSub.DropDownItems.Add(New ToolStripSeparator())
+                diskSub.DropDownItems.Add("Extract Resources", Nothing, AddressOf SharedMenu_ExtractResources)
+                diskSub.DropDownItems.Add("Extract Overlay", Nothing, AddressOf SharedMenu_ExtractOverlay)
+                menu.Items.Add(diskSub)
+
                 menu.Items.Add(New ToolStripSeparator())
                 menu.Items.Add("Eject DLL", Nothing, AddressOf ModuleMenu_EjectDll)
 
@@ -1136,17 +1171,50 @@ Public Class DisplayForm
 
     ' Shared hex-view for Module and PEInfo views.
     Public Sub SharedMenu_OpenInHexEditor(sender As Object, e As EventArgs)
+        ' Manual-mapped modules have no on-disk file — read the mapped image
+        ' from the target's address space and hand bytes to the memory-mode
+        ' hex editor instead.  Writeback via WriteProcessMemory still works
+        ' because we pass CurrentProcessId, so the operator can patch bytes
+        ' live, same as on an in-process memory region.
+        If CurrentViewMode = "Module" AndAlso Dgv2.CurrentRow IsNot Nothing Then
+            Dim mi = TryCast(Dgv2.CurrentRow.Tag, ProcessModuleSnapshot.ModuleRecord)
+            If mi IsNot Nothing AndAlso mi.IsManualMapped Then
+                Dim baseVa As Long = mi.BaseAddress.ToInt64()
+                Me.Cursor = Cursors.WaitCursor
+                Dim bytes As Byte() = Nothing
+                Try
+                    bytes = HandleEnumerator.ReadMappedImage(CurrentProcessId, baseVa, mi.Size, _log)
+                Finally
+                    Me.Cursor = Cursors.Default
+                End Try
+                If bytes Is Nothing Then
+                    AppUtils.Log("HexEditor", "Could not read manual-mapped image bytes.")
+                    Return
+                End If
+                Dim f As New HexEditorForm With {
+                    .StartPosition = FormStartPosition.Manual,
+                    .Location = New Point(Me.Left + 60, Me.Top - 100)
+                }
+                f.Show()
+                f.LoadBytes(bytes,
+                            $"{mi.Name} [manual-mapped @ 0x{baseVa:X}]",
+                            baseVa,
+                            CurrentProcessId)
+                Return
+            End If
+        End If
+
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) Then
             AppUtils.Log("HexEditor", "No file path available for hex view.")
             Return
         End If
-        Dim f As New HexEditorForm With {
+        Dim fFile As New HexEditorForm With {
             .StartPosition = FormStartPosition.Manual,
             .Location = New Point(Me.Left + 60, Me.Top - 100)
         }
-        f.Show()
-        f.LoadFile(path)
+        fFile.Show()
+        fFile.LoadFile(path)
     End Sub
 
     ' Writes pe.FileBytes[Overlay.OverlayOffset .. end] to a user-picked file.
@@ -1496,6 +1564,20 @@ Public Class DisplayForm
     End Function
 
     Private Async Sub SharedMenu_DisassembleDotText(sender As Object, e As EventArgs)
+        ' Manual-mapped modules have no on-disk file, so the normal
+        ' PeInspector.ParsePe path can't run.  Read the mapped image's
+        ' code section bytes directly and feed them to DisassembleBytes;
+        ' no call graph (that requires full-image parsing we deliberately
+        ' skipped), but the instruction stream itself is enough for
+        ' triage of a reflectively-loaded payload.
+        If CurrentViewMode = "Module" AndAlso Dgv2.CurrentRow IsNot Nothing Then
+            Dim mi = TryCast(Dgv2.CurrentRow.Tag, ProcessModuleSnapshot.ModuleRecord)
+            If mi IsNot Nothing AndAlso mi.IsManualMapped Then
+                Await DisassembleDotTextManualMapped(mi)
+                Return
+            End If
+        End If
+
         Dim path = ResolveTargetPath()
         If String.IsNullOrWhiteSpace(path) Then
             AppUtils.Log("Disassemble", "No file path available to disassemble.")
@@ -1517,6 +1599,48 @@ Public Class DisplayForm
         If res Is Nothing Then Return
 
         ShowDisassemblyForm(res.Instrs, res.Title, res.Graph, res.FileBytes)
+    End Function
+
+    Private Async Function DisassembleDotTextManualMapped(mi As ProcessModuleSnapshot.ModuleRecord) As Task
+        Dim pid As Integer = CurrentProcessId
+        Dim baseVa As Long = mi.BaseAddress.ToInt64()
+        Dim moduleName As String = mi.Name
+
+        Me.Cursor = Cursors.WaitCursor
+        Dim sec As HandleEnumerator.MappedCodeSection = Nothing
+        Dim instrs As List(Of PeInspector.DisassembledInstruction) = Nothing
+        Try
+            Await Task.Run(Sub()
+                               sec = HandleEnumerator.ReadMappedCodeSection(pid, baseVa, _log)
+                               If sec Is Nothing OrElse sec.SectionBytes Is Nothing Then Return
+                               instrs = PeInspector.DisassembleBytes(
+                                             code:=sec.SectionBytes,
+                                             startRva:=CULng(sec.SectionRva),
+                                             bitness:=sec.Bitness,
+                                             fileOffset:=0,
+                                             maxInstructions:=-1,
+                                             debugAction:=AddressOf AppUtils.Log)
+                           End Sub)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        If sec Is Nothing OrElse sec.SectionBytes Is Nothing Then
+            AppUtils.Log("Disassemble", "Could not read code section from manual-mapped image.")
+            Return
+        End If
+        If instrs Is Nothing OrElse instrs.Count = 0 Then
+            AppUtils.Log("Disassemble",
+                $"No instructions disassembled from {sec.SectionName} of {moduleName}.")
+            Return
+        End If
+
+        Dim title As String = $"{moduleName} — {sec.SectionName}  (manual-mapped, {instrs.Count:N0} instructions)"
+        ' graph = Nothing: a module-wide call graph requires the full PE
+        ' parse we skipped; DisassemblerForm renders a flat instruction
+        ' stream fine without one.  FileBytes = the section bytes so the
+        ' viewer can materialize .Bytes on demand for the big-sweep path.
+        ShowDisassemblyForm(instrs, title, graph:=Nothing, fileBytes:=sec.SectionBytes)
     End Function
 
     Private Async Sub FunctionMenu_Disassemble(sender As Object, e As EventArgs)
@@ -7271,21 +7395,63 @@ Public Class DisplayForm
     ' =========================================================================
     Private Async Sub ModuleMenu_ShowHashes(sender As Object, e As EventArgs)
         If Dgv2.CurrentRow Is Nothing Then Return
-        Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
-        If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
-            AppUtils.Log("Display", "Module path unavailable or file missing.")
-            Return
-        End If
-        Me.Cursor = Cursors.WaitCursor
+
+        Dim mi = TryCast(Dgv2.CurrentRow.Tag, ProcessModuleSnapshot.ModuleRecord)
         Dim r As ModuleContextFeatures.HashResult = Nothing
-        Try
-            r = Await Task.Run(Function() ModuleContextFeatures.HashFile(path))
-        Finally
-            Me.Cursor = Cursors.Default
-        End Try
+        Dim titleName As String
+        Dim fileLineLabel As String
+        Dim mmNote As String = ""
+
+        If mi IsNot Nothing AndAlso mi.IsManualMapped Then
+            ' Manual-mapped image: no on-disk file to hash, so hash the
+            ' in-memory image.  The result is useful for change-detection
+            ' and comparing two live samples of the same injector, but it
+            ' is NOT comparable to a VT / on-disk hash because relocations
+            ' and IAT patches have already been applied to the bytes.
+            Dim baseVa As Long = mi.BaseAddress.ToInt64()
+            Dim pid As Integer = CurrentProcessId
+            Dim size As UInteger = mi.Size
+            Dim name As String = mi.Name
+            titleName = name
+            fileLineLabel = $"Image  : {name}  (manual-mapped @ 0x{baseVa:X})"
+            mmNote = "NOTE: Hashes computed over the mapped image in the target " &
+                     "process — relocations applied, IAT fixed up, headers may be " &
+                     "scrubbed.  These values WILL NOT match an on-disk hash of the " &
+                     "same DLL." & vbCrLf
+            Me.Cursor = Cursors.WaitCursor
+            Try
+                r = Await Task.Run(Function()
+                                       Dim bytes = HandleEnumerator.ReadMappedImage(pid, baseVa, size, _log)
+                                       If bytes Is Nothing Then
+                                           Return New ModuleContextFeatures.HashResult() With {
+                                               .FilePath = name,
+                                               .ErrorMessage = "Could not read mapped image bytes."
+                                           }
+                                       End If
+                                       Return ModuleContextFeatures.HashBytes(bytes, name)
+                                   End Function)
+            Finally
+                Me.Cursor = Cursors.Default
+            End Try
+        Else
+            Dim path = If(Dgv2.CurrentRow.Cells(1).Value?.ToString(), "")
+            If String.IsNullOrWhiteSpace(path) OrElse Not IO.File.Exists(path) Then
+                AppUtils.Log("Display", "Module path unavailable or file missing.")
+                Return
+            End If
+            titleName = IO.Path.GetFileName(path)
+            fileLineLabel = $"File   : {path}"
+            Me.Cursor = Cursors.WaitCursor
+            Try
+                r = Await Task.Run(Function() ModuleContextFeatures.HashFile(path))
+            Finally
+                Me.Cursor = Cursors.Default
+            End Try
+        End If
 
         Dim sb As New Text.StringBuilder()
-        sb.AppendLine($"File   : {r.FilePath}")
+        If mmNote.Length > 0 Then sb.AppendLine(mmNote)
+        sb.AppendLine(fileLineLabel)
         sb.AppendLine($"Size   : {r.FileSize:N0} bytes")
         sb.AppendLine()
         If Not String.IsNullOrEmpty(r.ErrorMessage) Then
@@ -7297,7 +7463,7 @@ Public Class DisplayForm
             sb.AppendLine($"SHA512 : {r.Sha512}")
             If Not String.IsNullOrEmpty(r.Ssdeep) Then sb.AppendLine($"ssdeep : {r.Ssdeep}")
         End If
-        ShowValuePreviewPopup($"Hashes — {IO.Path.GetFileName(path)}", sb.ToString())
+        ShowValuePreviewPopup($"Hashes — {titleName}", sb.ToString())
     End Sub
 
     Private Async Sub ModuleMenu_ViewDotNetMetadata(sender As Object, e As EventArgs)

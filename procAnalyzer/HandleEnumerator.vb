@@ -1319,6 +1319,196 @@ Public Module HandleEnumerator
                                StringComparer.Ordinal).ToArray()
     End Function
 
+    ' Reads the full mapped image (size bytes starting at remoteBase) of a
+    ' module in the target process.  Caller already has size from the
+    ' ModuleRecord so we don't re-walk headers for it.  Returns Nothing on
+    ' any failure (process gone, protected target, caller lacks RPM rights,
+    ' size implausible).  The returned buffer is EXACTLY `size` bytes long —
+    ' partial reads are rejected because the hex-view / hash consumer needs
+    ' a stable size to show against the module's declared SizeOfImage.
+    Public Function ReadMappedImage(pid As Integer,
+                                     remoteBase As Long,
+                                     size As UInteger,
+                                     Optional debugAction As Action(Of String) = Nothing) As Byte()
+        If size = 0UI OrElse size > 512UI * 1024UI * 1024UI Then
+            AppUtils.DebugLog("MappedImage",
+                $"ReadMappedImage: implausible size 0x{size:X} for base 0x{remoteBase:X}",
+                debugAction)
+            Return Nothing
+        End If
+
+        Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
+                                False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            AppUtils.DebugLog("MappedImage",
+                $"ReadMappedImage: OpenProcess failed for PID {pid} " &
+                $"(err {Marshal.GetLastWin32Error()})", debugAction)
+            Return Nothing
+        End If
+
+        Try
+            Dim buf(CInt(size) - 1) As Byte
+            Dim bytesRead As Integer = 0
+            If Not RpmHE(hProc, New IntPtr(remoteBase), buf, buf.Length, bytesRead) OrElse
+               bytesRead < buf.Length Then
+                AppUtils.DebugLog("MappedImage",
+                    $"ReadMappedImage: partial read at 0x{remoteBase:X} " &
+                    $"({bytesRead}/{buf.Length} bytes)", debugAction)
+                Return Nothing
+            End If
+            Return buf
+        Catch ex As Exception
+            AppUtils.DebugLog("MappedImage",
+                $"ReadMappedImage: {ex.GetType().Name}: {ex.Message}", debugAction)
+            Return Nothing
+        Finally
+            CloseHandle(hProc)
+        End Try
+    End Function
+
+    ' Isolates a single executable section ('.text' when present, else the
+    ' first IMAGE_SCN_MEM_EXECUTE section containing the entry point) from a
+    ' mapped image in the target process, parsing only enough of the PE
+    ' header to find it.  This is the memory-side counterpart of
+    ' PeInspector.PickCodeSectionName + DisassembleSection, used for the
+    ' "Disassemble .text" action on manual-mapped modules where there is
+    ' no on-disk file.  SectionRva is in image-relative terms (ready to be
+    ' handed to DisassembleBytes as its startRva); Bitness is 32 or 64.
+    Public Class MappedCodeSection
+        Public Property SectionBytes As Byte()
+        Public Property SectionRva As UInteger
+        Public Property Bitness As Integer
+        Public Property SectionName As String = ".text"
+    End Class
+
+    Public Function ReadMappedCodeSection(pid As Integer,
+                                           remoteBase As Long,
+                                           Optional debugAction As Action(Of String) = Nothing) As MappedCodeSection
+        Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ,
+                                False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            AppUtils.DebugLog("MappedCode",
+                $"ReadMappedCodeSection: OpenProcess failed for PID {pid} " &
+                $"(err {Marshal.GetLastWin32Error()})", debugAction)
+            Return Nothing
+        End If
+
+        Try
+            ' One header page is enough for every normal PE — section table
+            ' sits right after the optional header and section headers are
+            ' only 40 bytes each.
+            Dim hdr(&HFFF) As Byte
+            Dim bytesRead As Integer = 0
+            If Not RpmHE(hProc, New IntPtr(remoteBase), hdr, hdr.Length, bytesRead) OrElse
+               bytesRead < &H100 Then
+                AppUtils.DebugLog("MappedCode", "could not read headers", debugAction)
+                Return Nothing
+            End If
+
+            If hdr(0) <> &H4D OrElse hdr(1) <> &H5A Then
+                AppUtils.DebugLog("MappedCode", "no MZ at remote base", debugAction)
+                Return Nothing
+            End If
+
+            Dim e_lfanew As Integer = BitConverter.ToInt32(hdr, &H3C)
+            If e_lfanew <= 0 OrElse e_lfanew + &H108 > bytesRead OrElse
+               hdr(e_lfanew) <> &H50 OrElse hdr(e_lfanew + 1) <> &H45 Then
+                AppUtils.DebugLog("MappedCode", "bad NT headers", debugAction)
+                Return Nothing
+            End If
+
+            Dim numberOfSections As UShort = BitConverter.ToUInt16(hdr, e_lfanew + 6)
+            Dim sizeOfOptional As UShort = BitConverter.ToUInt16(hdr, e_lfanew + 20)
+            Dim optMagic As UShort = BitConverter.ToUInt16(hdr, e_lfanew + &H18)
+            Dim bitness As Integer
+            Select Case optMagic
+                Case &H10BUS : bitness = 32
+                Case &H20BUS : bitness = 64
+                Case Else
+                    AppUtils.DebugLog("MappedCode",
+                        $"unknown optional-header magic 0x{optMagic:X4}", debugAction)
+                    Return Nothing
+            End Select
+
+            Dim addressOfEntryPoint As UInteger = BitConverter.ToUInt32(hdr, e_lfanew + 40)
+            Dim sectionTableOffset As Integer = e_lfanew + 24 + sizeOfOptional
+            If sectionTableOffset + 40 * CInt(numberOfSections) > bytesRead Then
+                AppUtils.DebugLog("MappedCode", "section table past header page", debugAction)
+                Return Nothing
+            End If
+
+            ' Prefer '.text' by name; otherwise the first executable section
+            ' containing the entry point; otherwise the first executable
+            ' section at all.  Mirrors PeInspector.PickCodeSectionName.
+            Const IMAGE_SCN_MEM_EXECUTE As UInteger = &H20000000UI
+            Dim pickedName As String = Nothing
+            Dim pickedRva As UInteger = 0UI
+            Dim pickedVSize As UInteger = 0UI
+            Dim fallbackName As String = Nothing
+            Dim fallbackRva As UInteger = 0UI
+            Dim fallbackVSize As UInteger = 0UI
+
+            For i As Integer = 0 To CInt(numberOfSections) - 1
+                Dim off As Integer = sectionTableOffset + i * 40
+                Dim nameBytes(7) As Byte
+                Array.Copy(hdr, off, nameBytes, 0, 8)
+                Dim nulIdx As Integer = Array.IndexOf(nameBytes, CByte(0))
+                If nulIdx < 0 Then nulIdx = 8
+                Dim name As String = Text.Encoding.ASCII.GetString(nameBytes, 0, nulIdx)
+                Dim vSize As UInteger = BitConverter.ToUInt32(hdr, off + 8)
+                Dim vAddr As UInteger = BitConverter.ToUInt32(hdr, off + 12)
+                Dim chars As UInteger = BitConverter.ToUInt32(hdr, off + 36)
+                If (chars And IMAGE_SCN_MEM_EXECUTE) = 0UI Then Continue For
+
+                If name.Equals(".text", StringComparison.Ordinal) Then
+                    pickedName = name
+                    pickedRva = vAddr
+                    pickedVSize = vSize
+                    Exit For
+                End If
+                If fallbackName Is Nothing OrElse
+                   (addressOfEntryPoint >= vAddr AndAlso addressOfEntryPoint < vAddr + vSize) Then
+                    fallbackName = name
+                    fallbackRva = vAddr
+                    fallbackVSize = vSize
+                End If
+            Next
+
+            If pickedName Is Nothing Then
+                pickedName = fallbackName
+                pickedRva = fallbackRva
+                pickedVSize = fallbackVSize
+            End If
+            If pickedName Is Nothing OrElse pickedVSize = 0UI Then
+                AppUtils.DebugLog("MappedCode", "no executable section found", debugAction)
+                Return Nothing
+            End If
+
+            Dim secBuf(CInt(pickedVSize) - 1) As Byte
+            If Not RpmHE(hProc, New IntPtr(remoteBase + CLng(pickedRva)),
+                         secBuf, secBuf.Length, bytesRead) OrElse
+               bytesRead < secBuf.Length Then
+                AppUtils.DebugLog("MappedCode",
+                    $"partial section read at RVA 0x{pickedRva:X} " &
+                    $"({bytesRead}/{secBuf.Length} bytes)", debugAction)
+                Return Nothing
+            End If
+
+            Return New MappedCodeSection With {
+                .SectionBytes = secBuf,
+                .SectionRva = pickedRva,
+                .Bitness = bitness,
+                .SectionName = pickedName
+            }
+        Catch ex As Exception
+            AppUtils.DebugLog("MappedCode",
+                $"ReadMappedCodeSection: {ex.GetType().Name}: {ex.Message}", debugAction)
+            Return Nothing
+        Finally
+            CloseHandle(hProc)
+        End Try
+    End Function
+
     ' Resolves a thread start address (hex string, e.g. "0x7FFABC123456") to a
     ' human-readable symbol by walking the process module list and export table.
     ' Returns "module!export+offset", "module+offset", or an error string.

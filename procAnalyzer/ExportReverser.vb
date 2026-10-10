@@ -65,7 +65,11 @@ Public Module ExportReverser
 
         Dim rf As New SymbolResolver.ResolvedFunction With {.RVA = rva}
         SplitReturnAndName(demangled, rf)
-        rf.Parameters = paramParser(demangled)
+        ' A paramParser returning Nothing (parse failure, unexpected shape)
+        ' would NRE the debug log below and anyone reading rf.Parameters.Count
+        ' downstream — fall back to an empty list so Tier 1 still delivers a
+        ' usable return type + name even when args couldn't be split.
+        rf.Parameters = If(paramParser(demangled), New List(Of SymbolResolver.ResolvedParameter)())
 
         AppUtils.DebugLog("ExportReverser",
             $"demangled '{rawName}' → {rf.ReturnType} {rf.Name}({rf.Parameters.Count} params)",
@@ -85,11 +89,42 @@ Public Module ExportReverser
         Dim parenOpen As Integer = FindTopLevelParen(demangled)
         Dim head As String = If(parenOpen >= 0, demangled.Substring(0, parenOpen).Trim(), demangled.Trim())
 
+        ' Tokenize while respecting template brackets.  "std::basic_string
+        ' <char, struct std::char_traits<char>, class std::allocator<char>>"
+        ' contains commas-with-spaces that a naive split-on-space shatters
+        ' into pieces, so the LAST token lands in the middle of a template
+        ' ("long>::Bar") and rf.Name comes out garbage.  Collapse any run of
+        ' whitespace inside <...>, [...] or (...) into the current token.
+        Dim tokens As New List(Of String)()
+        Dim sb As New StringBuilder()
+        Dim depth As Integer = 0
+        For Each c In head
+            Select Case c
+                Case "<"c, "["c, "("c
+                    depth += 1
+                    sb.Append(c)
+                Case ">"c, "]"c, ")"c
+                    If depth > 0 Then depth -= 1
+                    sb.Append(c)
+                Case " "c, ChrW(9)
+                    If depth = 0 Then
+                        If sb.Length > 0 Then
+                            tokens.Add(sb.ToString())
+                            sb.Clear()
+                        End If
+                    Else
+                        sb.Append(c)
+                    End If
+                Case Else
+                    sb.Append(c)
+            End Select
+        Next
+        If sb.Length > 0 Then tokens.Add(sb.ToString())
+
         ' Access specifiers ("public:", "private:", "protected:"), storage
         ' ("static", "virtual"), calling conventions ("__cdecl" etc.) and
         ' "class"/"struct"/"union"/"enum" tags carry no signal for the
         ' Result-struct / call-site generation the template does later.
-        Dim tokens = head.Split({" "c, ChrW(9)}, StringSplitOptions.RemoveEmptyEntries)
         Dim filtered = tokens.Where(Function(t)
                                         If t.EndsWith(":") Then Return False               ' public: / private:
                                         If t.StartsWith("__") Then Return False            ' __cdecl / __stdcall / __fastcall / __thiscall
@@ -99,31 +134,51 @@ Public Module ExportReverser
                                                 Return False
                                         End Select
                                         Return True
-                                    End Function).ToArray()
+                                    End Function).ToList()
 
-        If filtered.Length = 0 Then
+        If filtered.Count = 0 Then
             rf.Name = head
             rf.ReturnType = "?"
             Return
         End If
 
-        rf.Name = filtered(filtered.Length - 1)
-        rf.ReturnType = If(filtered.Length >= 2,
-                           String.Join(" ", filtered.Take(filtered.Length - 1)),
+        rf.Name = filtered(filtered.Count - 1)
+        rf.ReturnType = If(filtered.Count >= 2,
+                           String.Join(" ", filtered.Take(filtered.Count - 1)),
                            "?")
     End Sub
 
-    ' Finds the first "(" at the top level (depth 0) — a demangled signature
-    ' can have nested parens from function-pointer return types like
-    ' "void (__cdecl*)(int)".
+    ' Finds the "(" that opens the real argument list in a demangled
+    ' signature.  A function-pointer return type like
+    '     "void (__cdecl*)(int) __cdecl Foo(args)"
+    ' puts the first two "(" INSIDE the return type.  Tracking only <> / []
+    ' depth (the previous implementation) made this function pick the first
+    ' of those inner parens and SplitReturnAndName then mis-identified the
+    ' name and return type.  We now also track "(" depth, and only accept a
+    ' top-level "(" whose preceding non-space character is an identifier
+    ' character (letter/digit/_/>) — the parens inside "(__cdecl*)" and
+    ' "(int)" are preceded by " " and ")" respectively, so they're skipped.
+    ' Known limitation: an "operator()" method whose demangling collides
+    ' with this heuristic may still be mis-split.
     Private Function FindTopLevelParen(s As String) As Integer
-        Dim depth As Integer = 0
+        Dim bracketDepth As Integer = 0
+        Dim parenDepth As Integer = 0
         For i As Integer = 0 To s.Length - 1
             Select Case s(i)
-                Case "<"c, "["c : depth += 1
-                Case ">"c, "]"c : depth -= 1
+                Case "<"c, "["c
+                    bracketDepth += 1
+                Case ">"c, "]"c
+                    If bracketDepth > 0 Then bracketDepth -= 1
                 Case "("c
-                    If depth = 0 Then Return i
+                    If bracketDepth = 0 AndAlso parenDepth = 0 Then
+                        Dim prev As Char = If(i > 0, s(i - 1), " "c)
+                        If Char.IsLetterOrDigit(prev) OrElse prev = "_"c OrElse prev = ">"c Then
+                            Return i
+                        End If
+                    End If
+                    parenDepth += 1
+                Case ")"c
+                    If parenDepth > 0 Then parenDepth -= 1
             End Select
         Next
         Return -1
@@ -155,28 +210,45 @@ Public Module ExportReverser
                                           rva As UInteger,
                                           functionName As String,
                                           debugAction As Action(Of String)) As ReverseResult
-        ' Read enough of the target's own PE headers to bound the module
-        ' for in-range checks on call targets.  Fresh RPM here (not via
-        ' the reader closure) so it can't recurse.
-        Dim hdr As Byte() = ReadRemote(processId, remoteBase, 4096, debugAction)
-        If hdr Is Nothing OrElse hdr.Length < &H80 Then
+        ' Hoist a single process handle for the whole Tier-2 walk.  The
+        ' walker's recursion can invoke the reader closure many times (one
+        ' per prologue, plus up to MaxRecurseDepth helper prologues), and
+        ' opening/closing a handle per read is both slow and noisy — EDRs
+        ' flag high-rate OpenProcess calls as RPM reconnaissance.
+        Dim hProcess = NativeMethods.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
             AppUtils.DebugLog("ExportReverser",
-                $"could not read headers at 0x{remoteBase:X}", debugAction)
-            Return Nothing
-        End If
-        Dim sizeOfImage As UInteger = ExtractSizeOfImage(hdr)
-        If sizeOfImage = 0UI Then
-            AppUtils.DebugLog("ExportReverser",
-                $"could not extract SizeOfImage at 0x{remoteBase:X}", debugAction)
+                $"OpenProcess failed for PID {processId} (err {Marshal.GetLastWin32Error()})",
+                debugAction)
             Return Nothing
         End If
 
-        Dim reader As RvaByteReader =
-            Function(r As UInteger, len As Integer) As Byte()
-                Return ReadRemote(processId, remoteBase + CULng(r), len, debugAction)
-            End Function
+        Try
+            ' Read enough of the target's own PE headers to bound the module
+            ' for in-range checks on call targets.
+            Dim hdr As Byte() = ReadRemoteWithHandle(hProcess, remoteBase, 4096, debugAction)
+            If hdr Is Nothing OrElse hdr.Length < &H80 Then
+                AppUtils.DebugLog("ExportReverser",
+                    $"could not read headers at 0x{remoteBase:X}", debugAction)
+                Return Nothing
+            End If
+            Dim sizeOfImage As UInteger = ExtractSizeOfImage(hdr)
+            If sizeOfImage = 0UI Then
+                AppUtils.DebugLog("ExportReverser",
+                    $"could not extract SizeOfImage at 0x{remoteBase:X}", debugAction)
+                Return Nothing
+            End If
 
-        Return BuildResultFromReader(rva, functionName, "target memory", sizeOfImage, reader, debugAction)
+            Dim reader As RvaByteReader =
+                Function(r As UInteger, len As Integer) As Byte()
+                    Return ReadRemoteWithHandle(hProcess, remoteBase + CULng(r), len, debugAction)
+                End Function
+
+            Return BuildResultFromReader(rva, functionName, "target memory", sizeOfImage, reader, debugAction)
+        Finally
+            NativeMethods.CloseHandle(hProcess)
+        End Try
     End Function
 
     ' File-backed twin.  For regular (loader-mapped) DLLs where the on-disk
@@ -310,6 +382,11 @@ Public Module ExportReverser
         Public XmmReadBeforeWrite As Boolean() = New Boolean(3) {} ' XMM0..3
         Public XmmWritten As Boolean() = New Boolean(3) {}
         Public PointerLike As Boolean() = New Boolean(3) {}
+        ' Per-XMM-slot single-precision flag — true if we saw a `ss` variant
+        ' (movss/addss/mulss/subss/divss/comiss/ucomiss/cvtsi2ss/cvtss2sd...)
+        ' touching that slot, false otherwise.  SummarizeSignals surfaces
+        ' this as "float" vs "double".
+        Public XmmIsSingle As Boolean() = New Boolean(3) {}
         ' True for arg regs whose usage was contributed by a recursive
         ' pass into an inner function — i.e. the current function's own
         ' prologue never read the register, but a callee that received
@@ -327,6 +404,18 @@ Public Module ExportReverser
         ' matter how many args the real syscall takes.  BuildResultFrom
         ' Reader surfaces a hint pointing the user at Resolve for these.
         Public IsSyscallStub As Boolean
+        ' Instruction count the walker actually processed (hit MaxInstrs or
+        ' terminated earlier at ret/jmp/call).  Used by the leaf-guard
+        ' heuristic — a sub-10-instruction body that reads at most RCX and
+        ' nothing else looks like __security_check_cookie / __CheckForDebugger
+        ' JustMyCode and we don't want its RCX read to leak into the caller.
+        Public InstructionsWalked As Integer
+        Public EndedAtRet As Boolean
+        ' True when this prologue matches the MSVC-style parameter-guard
+        ' shape (small leaf body, at most RCX touched, no XMM / stack / arg
+        ' propagation).  Callers skip merging the guard's incidental RCX
+        ' read into their own signals.
+        Public IsLeafGuardShape As Boolean
     End Class
 
     Private Structure PrologueSummary
@@ -348,11 +437,13 @@ Public Module ExportReverser
         Dim total As Integer = Math.Max(highestReg + 1, stackArgLowerBound)
         If total < 0 Then total = 0
 
-        Dim types(Math.Max(total, 1) - 1) As String
+        ' VB happily allows `Dim arr(-1) As T` as a zero-length array, so no
+        ' Math.Max(total, 1) scaffolding is needed.
+        Dim types(total - 1) As String
         For i As Integer = 0 To total - 1
             If i < 4 Then
                 If sig.XmmReadBeforeWrite(i) Then
-                    types(i) = "double"
+                    types(i) = If(sig.XmmIsSingle(i), "float", "double")
                 ElseIf sig.PointerLike(i) Then
                     types(i) = "void*"
                 ElseIf sig.RecursionOnly(i) Then
@@ -370,12 +461,13 @@ Public Module ExportReverser
         Next
 
         Dim retHint As String =
-            If(sig.ReturnUsesXmm0 AndAlso Not sig.ReturnUsesRax, "double",
+            If(sig.ReturnUsesXmm0 AndAlso Not sig.ReturnUsesRax,
+                If(sig.XmmIsSingle(0), "float", "double"),
             If(sig.ReturnUsesRax, "LONG_PTR", "LONG"))
 
         Return New PrologueSummary With {
             .ArgCount = total,
-            .ArgTypes = If(total > 0, types, Array.Empty(Of String)()),
+            .ArgTypes = types,
             .ReturnHint = retHint
         }
     End Function
@@ -434,6 +526,7 @@ Public Module ExportReverser
         Dim xmmReadBeforeWrite = sig.XmmReadBeforeWrite
         Dim xmmWritten = sig.XmmWritten
         Dim pointerLike = sig.PointerLike
+        Dim xmmIsSingle = sig.XmmIsSingle
 
         ' Cumulative RSP adjustment relative to function entry.  Positive
         ' means RSP has been decreased (stack grew).  Tracked so a read
@@ -448,12 +541,26 @@ Public Module ExportReverser
         Dim rspAdjust As Long = 0
         Dim rspUnknown As Boolean = False
 
+        ' Frame-pointer tracking.  Compilers with /Oy- (and most hand-written
+        ' assembly) emit `mov rbp, rsp` early and then address locals/args
+        ' through [rbp+disp] instead of [rsp+disp].  Without mirroring that
+        ' into the walker, every rbp-relative read goes untracked and we
+        ' under-count stack args for frame-pointer-using functions.  Once a
+        ' `mov rbp, rsp` is observed we remember the RSP adjustment at that
+        ' point; later any write to RBP (sub rbp, …; lea rbp, …; pop rbp)
+        ' invalidates the mirror.
+        Dim rbpTracksRsp As Boolean = False
+        Dim rspAdjustAtRbp As Long = 0
+
         Dim instr As Iced.Intel.Instruction
         Const MaxInstrs As Integer = 60
+        Dim walked As Integer = 0
+        Dim endedAtRet As Boolean = False
         For i As Integer = 0 To MaxInstrs - 1
             If Not reader.CanReadByte Then Exit For
             decoder.Decode(instr)
             If instr.IsInvalid OrElse instr.Length = 0 Then Exit For
+            walked += 1
 
             ' Syscall stubs (Nt*/Zw*/Rtl*/Ldr* in ntdll) never touch their
             ' arg registers past `mov r10, rcx` — the SYSCALL / INT 2Eh
@@ -478,39 +585,65 @@ Public Module ExportReverser
             ' arg-reg usage IS what the CURRENT function was handed by ITS
             ' caller.  Recurse (bounded) and merge the callee's signals in
             ' for arg registers we haven't already written.
-            Select Case instr.Mnemonic
-                Case Iced.Intel.Mnemonic.Ret, Iced.Intel.Mnemonic.Retf,
-                     Iced.Intel.Mnemonic.Jmp
-                    Exit For
+            Dim mnemonic = instr.Mnemonic
+            If mnemonic = Iced.Intel.Mnemonic.Ret OrElse
+               mnemonic = Iced.Intel.Mnemonic.Retf Then
+                endedAtRet = True
+                Exit For
+            End If
+            If mnemonic = Iced.Intel.Mnemonic.Jmp Then
+                Exit For
+            End If
 
-                Case Iced.Intel.Mnemonic.Call
-                    Dim anyArgWritten As Boolean = False
-                    For k As Integer = 0 To 3
-                        If written(k) Then anyArgWritten = True : Exit For
-                    Next
+            If mnemonic = Iced.Intel.Mnemonic.Call Then
+                Dim anyArgWritten As Boolean = False
+                For k As Integer = 0 To 3
+                    If written(k) Then anyArgWritten = True : Exit For
+                Next
 
-                    If Not anyArgWritten AndAlso depth < MaxRecurseDepth Then
-                        Dim targetRva As UInteger = 0UI
-                        If TryGetInModuleCallTarget(instr, sizeOfImage, targetRva) AndAlso
-                           visited.Add(targetRva) Then
-                            AppUtils.DebugLog("ExportReverser",
-                                $"recursing (depth {depth + 1}) into RVA 0x{targetRva:X} " &
-                                $"from callsite at 0x{instr.IP:X}", debugAction)
+                Dim exitAfterCall As Boolean = True
 
-                            ' Snapshot caller's own signals BEFORE the merge so we
-                            ' can mark newly-True slots as "recursion-only".  Those
-                            ' slots didn't get their read from the current function's
-                            ' own prologue — they got it from the callee — and thus
-                            ' represent a pass-through arg (usually a pointer/handle
-                            ' in Windows-shaped code).
-                            Dim priorRead = New Boolean() { readBeforeWrite(0), readBeforeWrite(1),
-                                                             readBeforeWrite(2), readBeforeWrite(3) }
-                            Dim priorPointerLike = New Boolean() { pointerLike(0), pointerLike(1),
-                                                                    pointerLike(2), pointerLike(3) }
+                If Not anyArgWritten AndAlso depth < MaxRecurseDepth Then
+                    Dim targetRva As UInteger = 0UI
+                    ' NOTE: visited.Add doubles as the cycle check — the
+                    ' starting RVA is already seeded in BuildResultFromReader,
+                    ' so a direct call back to the function entry won't recurse.
+                    If TryGetInModuleCallTarget(instr, sizeOfImage, targetRva) AndAlso
+                       visited.Add(targetRva) Then
+                        AppUtils.DebugLog("ExportReverser",
+                            $"recursing (depth {depth + 1}) into RVA 0x{targetRva:X} " &
+                            $"from callsite at 0x{instr.IP:X}", debugAction)
 
-                            Dim inner = AnalyzePrologueX64(targetRva, readerFn, sizeOfImage,
-                                                            visited, depth + 1, debugAction)
-                            If inner IsNot Nothing Then
+                        ' Snapshot caller's own signals BEFORE the merge so we
+                        ' can mark newly-True slots as "recursion-only".  Those
+                        ' slots didn't get their read from the current function's
+                        ' own prologue — they got it from the callee — and thus
+                        ' represent a pass-through arg (usually a pointer/handle
+                        ' in Windows-shaped code).
+                        Dim priorRead = New Boolean() {readBeforeWrite(0), readBeforeWrite(1),
+                                                         readBeforeWrite(2), readBeforeWrite(3)}
+                        Dim priorPointerLike = New Boolean() {pointerLike(0), pointerLike(1),
+                                                                pointerLike(2), pointerLike(3)}
+
+                        Dim inner = AnalyzePrologueX64(targetRva, readerFn, sizeOfImage,
+                                                        visited, depth + 1, debugAction)
+                        If inner IsNot Nothing Then
+                            ' If the callee looks like an MSVC parameter guard
+                            ' (__security_check_cookie / __CheckForDebugger
+                            ' JustMyCode / _RTC_* / __stack_chk_fail): short
+                            ' leaf body, at most RCX read, no XMM / stack / arg
+                            ' propagation.  Those guards consume RCX incidentally
+                            ' as part of the check — merging their signals here
+                            ' would falsely credit the CURRENT function with an
+                            ' RCX arg use it never performed.  Skip the merge
+                            ' entirely and keep walking the caller's own code.
+                            If inner.IsLeafGuardShape Then
+                                AppUtils.DebugLog("ExportReverser",
+                                    $"callee at 0x{targetRva:X} matches leaf-guard shape — " &
+                                    "skipping merge and continuing past the call",
+                                    debugAction)
+                                exitAfterCall = False
+                            Else
                                 For k As Integer = 0 To 3
                                     ' Only propagate arg-reg reads for registers we
                                     ' haven't touched — those are the pass-through
@@ -521,6 +654,7 @@ Public Module ExportReverser
                                     End If
                                     If inner.XmmReadBeforeWrite(k) AndAlso Not xmmWritten(k) Then
                                         xmmReadBeforeWrite(k) = True
+                                        If inner.XmmIsSingle(k) Then xmmIsSingle(k) = True
                                     End If
                                     If inner.PointerLike(k) AndAlso Not written(k) Then
                                         pointerLike(k) = True
@@ -545,21 +679,38 @@ Public Module ExportReverser
                             End If
                         End If
                     End If
+                End If
 
+                If exitAfterCall Then
                     Exit For
-            End Select
+                Else
+                    ' A call to a guard scribbles the volatile scratch regs per
+                    ' Microsoft x64 ABI.  Mark RCX as written so later reads of
+                    ' RCX in the caller's own code aren't misread as arg uses —
+                    ' the guard just clobbered whatever was there.
+                    written(0) = True
+                    Continue For
+                End If
+            End If
 
-            ' ── RSP tracking ─────────────────────────────────────────
+            ' ── RSP / RBP tracking ───────────────────────────────────
             ' Handle before the operand walk so subsequent memory-ref
             ' analysis in this same instruction can use the pre-op value.
             ' (An instruction that reads [rsp+X] AND modifies RSP is rare
             ' outside push/pop, and for push/pop the memory reference is
             ' the pushed/popped value at the OLD rsp.)
-            Select Case instr.Mnemonic
+            Select Case mnemonic
                 Case Iced.Intel.Mnemonic.Push
                     rspAdjust += 8
                 Case Iced.Intel.Mnemonic.Pop
                     rspAdjust -= 8
+                    ' `pop rbp` undoes the frame-pointer save.
+                    If instr.OpCount >= 1 AndAlso
+                       instr.GetOpKind(0) = Iced.Intel.OpKind.Register AndAlso
+                       Iced.Intel.RegisterExtensions.GetFullRegister(instr.GetOpRegister(0)) =
+                           Iced.Intel.Register.RBP Then
+                        rbpTracksRsp = False
+                    End If
                 Case Iced.Intel.Mnemonic.Sub
                     If instr.OpCount >= 2 AndAlso
                        instr.GetOpKind(0) = Iced.Intel.OpKind.Register AndAlso
@@ -582,7 +733,57 @@ Public Module ExportReverser
                             rspUnknown = True
                         End If
                     End If
+                Case Iced.Intel.Mnemonic.Mov
+                    ' `mov rbp, rsp` installs the frame pointer; subsequent
+                    ' reads via [rbp+disp] translate the same way [rsp+disp]
+                    ' would at this point.
+                    If instr.OpCount = 2 AndAlso
+                       instr.GetOpKind(0) = Iced.Intel.OpKind.Register AndAlso
+                       instr.GetOpKind(1) = Iced.Intel.OpKind.Register AndAlso
+                       Iced.Intel.RegisterExtensions.GetFullRegister(instr.GetOpRegister(0)) =
+                           Iced.Intel.Register.RBP AndAlso
+                       Iced.Intel.RegisterExtensions.GetFullRegister(instr.GetOpRegister(1)) =
+                           Iced.Intel.Register.RSP Then
+                        rbpTracksRsp = True
+                        rspAdjustAtRbp = rspAdjust
+                    End If
             End Select
+
+            ' Any write to RSP via a mnemonic we DON'T decode above (lea rsp,
+            ' …; xchg rsp, reg; and rsp, imm for 16-byte alignment) silently
+            ' breaks the rspAdjust accounting.  Detect the write generically
+            ' and declare RSP unknown rather than keep interpreting stale
+            ' offsets.  Likewise, any write to RBP that isn't the mov above
+            ' invalidates the RBP mirror.
+            If mnemonic <> Iced.Intel.Mnemonic.Push AndAlso
+               mnemonic <> Iced.Intel.Mnemonic.Pop AndAlso
+               mnemonic <> Iced.Intel.Mnemonic.Sub AndAlso
+               mnemonic <> Iced.Intel.Mnemonic.Add Then
+                If instr.OpCount >= 1 AndAlso
+                   instr.GetOpKind(0) = Iced.Intel.OpKind.Register Then
+                    Dim op0Full = Iced.Intel.RegisterExtensions.GetFullRegister(instr.GetOpRegister(0))
+                    Dim op0Role = ClassifyOp0(mnemonic)
+                    If op0Role = OperandRole.Write OrElse op0Role = OperandRole.ReadWrite Then
+                        If op0Full = Iced.Intel.Register.RSP Then rspUnknown = True
+                        If op0Full = Iced.Intel.Register.RBP AndAlso
+                           mnemonic <> Iced.Intel.Mnemonic.Mov Then
+                            rbpTracksRsp = False
+                        End If
+                    End If
+                End If
+            End If
+
+            ' ── Cdq / Cqo / Cwd — zero-operand sign-extension ───────
+            ' Writes RDX (or DX / EDX) from the sign of RAX.  Iced reports
+            ' these with OpCount = 0, so the normal operand walk never
+            ' notices RDX got clobbered.  Mark it written so a later read
+            ' of RDX isn't misclassified as an arg use.
+            If mnemonic = Iced.Intel.Mnemonic.Cdq OrElse
+               mnemonic = Iced.Intel.Mnemonic.Cqo OrElse
+               mnemonic = Iced.Intel.Mnemonic.Cwd Then
+                written(1) = True   ' argRegs(1) = RDX
+                Continue For
+            End If
 
             ' ── xor reg, reg zeroing idiom ──────────────────────────
             ' `xor rax, rax` etc. is hardware-recognized as a zero-write:
@@ -590,7 +791,7 @@ Public Module ExportReverser
             ' normal ReadWrite classification so it doesn't falsely mark
             ' RCX/RDX/R8/R9 as "read before written" when the prologue
             ' zeros them to pass NULL to the next call.
-            If instr.Mnemonic = Iced.Intel.Mnemonic.Xor AndAlso
+            If mnemonic = Iced.Intel.Mnemonic.Xor AndAlso
                instr.OpCount = 2 AndAlso
                instr.GetOpKind(0) = Iced.Intel.OpKind.Register AndAlso
                instr.GetOpKind(1) = Iced.Intel.OpKind.Register AndAlso
@@ -601,10 +802,33 @@ Public Module ExportReverser
                     If zeroedFull = argRegs(k) Then written(k) = True : Exit For
                     If zeroedFull = xmmRegs(k) Then xmmWritten(k) = True : Exit For
                 Next
+                ' Zero IS a write — the `xor eax, eax; ret` pattern that returns
+                ' 0 must still register as "RAX is used for the return" or the
+                ' return-type hint defaults to LONG instead of LONG_PTR.  Same
+                ' for `xorps xmm0, xmm0` on functions returning 0.0.
+                If zeroedFull = Iced.Intel.Register.RAX Then sig.ReturnUsesRax = True
+                If zeroedFull = Iced.Intel.Register.XMM0 Then sig.ReturnUsesXmm0 = True
                 Continue For
             End If
 
-            Dim op0Kind As OperandRole = ClassifyOp0(instr.Mnemonic)
+            Dim op0Kind As OperandRole = ClassifyOp0(mnemonic)
+
+            ' Imul has three distinct encodings sharing one mnemonic:
+            '   1-op (`imul rcx`)       — op0 is read (implicit RDX:RAX written)
+            '   2-op (`imul rcx, rdx`)  — op0 is read + written
+            '   3-op (`imul rcx, rdx, imm`) — op0 is written only
+            ' The classifier can't tell them apart; disambiguate here so we
+            ' don't under-report writes on the 2-op form or falsely mark the
+            ' 3-op destination as "read before written".
+            If mnemonic = Iced.Intel.Mnemonic.Imul Then
+                Select Case instr.OpCount
+                    Case 3 : op0Kind = OperandRole.Write
+                    Case 2 : op0Kind = OperandRole.ReadWrite
+                    Case Else : op0Kind = OperandRole.Read
+                End Select
+            End If
+
+            Dim singlePrec As Boolean = IsSinglePrecision(mnemonic)
 
             ' Walk each operand once.  For register operands, decide read/write
             ' by (opIdx == 0) × classifier; for memory operands, base and
@@ -627,15 +851,24 @@ Public Module ExportReverser
                                 If isWrite Then written(k) = True
                                 Exit For
                             ElseIf full = xmmRegs(k) Then
-                                If isRead AndAlso Not xmmWritten(k) Then xmmReadBeforeWrite(k) = True
-                                If isWrite Then xmmWritten(k) = True
+                                If isRead AndAlso Not xmmWritten(k) Then
+                                    xmmReadBeforeWrite(k) = True
+                                    If singlePrec Then xmmIsSingle(k) = True
+                                End If
+                                If isWrite Then
+                                    xmmWritten(k) = True
+                                    If singlePrec Then xmmIsSingle(k) = True
+                                End If
                                 Exit For
                             End If
                         Next
 
                         If isWrite Then
                             If full = Iced.Intel.Register.RAX Then sig.ReturnUsesRax = True
-                            If full = Iced.Intel.Register.XMM0 Then sig.ReturnUsesXmm0 = True
+                            If full = Iced.Intel.Register.XMM0 Then
+                                sig.ReturnUsesXmm0 = True
+                                If singlePrec Then xmmIsSingle(0) = True
+                            End If
                         End If
 
                     Case Iced.Intel.OpKind.Memory
@@ -648,10 +881,24 @@ Public Module ExportReverser
                         ' Below-shadow (0..0x20) offsets are either the callee's
                         ' own spill slots for its args (a reload of arg 0..3) or
                         ' locals — not new stack args.  Above 0x28 = stack args.
-                        If baseReg = Iced.Intel.Register.RSP AndAlso
-                           indexReg = Iced.Intel.Register.None AndAlso
-                           isRead AndAlso Not rspUnknown Then
-                            Dim effectiveDisp As Long = disp - rspAdjust
+                        ' RBP addressing: when the function has established a
+                        ' frame pointer via `mov rbp, rsp`, [rbp+disp] translates
+                        ' the same way [rsp+disp] would AT THAT POINT, i.e. with
+                        ' the RSP adjustment captured when the mov happened.
+                        Dim stackBaseAdjust As Long = 0
+                        Dim stackBaseKnown As Boolean = False
+                        If indexReg = Iced.Intel.Register.None Then
+                            If baseReg = Iced.Intel.Register.RSP AndAlso Not rspUnknown Then
+                                stackBaseAdjust = rspAdjust
+                                stackBaseKnown = True
+                            ElseIf baseReg = Iced.Intel.Register.RBP AndAlso rbpTracksRsp Then
+                                stackBaseAdjust = rspAdjustAtRbp
+                                stackBaseKnown = True
+                            End If
+                        End If
+
+                        If stackBaseKnown AndAlso isRead Then
+                            Dim effectiveDisp As Long = disp - stackBaseAdjust
                             If effectiveDisp >= &H28L Then
                                 Dim stackIdx As Integer = CInt((effectiveDisp - &H28L) \ 8L)
                                 If stackIdx > sig.MaxStackArgIdx Then sig.MaxStackArgIdx = stackIdx
@@ -666,6 +913,20 @@ Public Module ExportReverser
                                 If argIdx >= 0 AndAlso argIdx <= 3 AndAlso Not written(argIdx) Then
                                     readBeforeWrite(argIdx) = True
                                 End If
+                            End If
+                        End If
+
+                        ' Memory-reference float detection — e.g. `movss xmm0,
+                        ' [rcx]` where op0 is the XMM dest (handled in the
+                        ' register branch above) but the mnemonic context
+                        ' alone also tells us this slot is single-precision.
+                        If singlePrec Then
+                            Dim op0Reg = instr.GetOpRegister(0)
+                            If instr.GetOpKind(0) = Iced.Intel.OpKind.Register Then
+                                Dim op0Full = Iced.Intel.RegisterExtensions.GetFullRegister(op0Reg)
+                                For k As Integer = 0 To 3
+                                    If op0Full = xmmRegs(k) Then xmmIsSingle(k) = True : Exit For
+                                Next
                             End If
                         End If
 
@@ -686,6 +947,33 @@ Public Module ExportReverser
                 End Select
             Next
         Next
+
+        sig.InstructionsWalked = walked
+        sig.EndedAtRet = endedAtRet
+
+        ' Leaf-guard shape: a tiny leaf body (ended at ret within a handful of
+        ' instructions) that touched at most RCX and nothing else matches the
+        ' MSVC parameter-guard pattern (__security_check_cookie, _RTC_*,
+        ' __CheckForDebuggerJustMyCode, __stack_chk_fail).  Callers use this
+        ' bit to suppress merge of the guard's incidental RCX read.
+        If endedAtRet AndAlso walked > 0 AndAlso walked <= 12 AndAlso
+           sig.MaxStackArgIdx = -1 AndAlso Not sig.IsSyscallStub Then
+            Dim extraArgsTouched As Boolean = False
+            For k As Integer = 1 To 3    ' RDX, R8, R9
+                If readBeforeWrite(k) OrElse written(k) Then extraArgsTouched = True : Exit For
+            Next
+            Dim xmmTouched As Boolean = False
+            For k As Integer = 0 To 3
+                If xmmReadBeforeWrite(k) OrElse xmmWritten(k) Then xmmTouched = True : Exit For
+            Next
+            Dim pointerTouched As Boolean = False
+            For k As Integer = 0 To 3
+                If pointerLike(k) Then pointerTouched = True : Exit For
+            Next
+            If Not extraArgsTouched AndAlso Not xmmTouched AndAlso Not pointerTouched Then
+                sig.IsLeafGuardShape = True
+            End If
+        End If
 
         Return sig
     End Function
@@ -773,6 +1061,10 @@ Public Module ExportReverser
         ReadWrite  ' op0 is read AND written (arithmetic/bitwise)
     End Enum
 
+    ' Op0 access classification per mnemonic — the Write cluster below also
+    ' includes `setcc` (writes a 1/0 byte to op0); the ReadWrite cluster
+    ' includes `cmovcc`, which is architecturally "op0 = cc ? op1 : op0" —
+    ' the old op0 value is read regardless of whether the condition fires.
     Private Function ClassifyOp0(m As Iced.Intel.Mnemonic) As OperandRole
         Select Case m
             Case Iced.Intel.Mnemonic.Mov,
@@ -789,7 +1081,23 @@ Public Module ExportReverser
                  Iced.Intel.Mnemonic.Movdqa,
                  Iced.Intel.Mnemonic.Movdqu,
                  Iced.Intel.Mnemonic.Xorps,
-                 Iced.Intel.Mnemonic.Xorpd
+                 Iced.Intel.Mnemonic.Xorpd,
+                 Iced.Intel.Mnemonic.Seto,
+                 Iced.Intel.Mnemonic.Setno,
+                 Iced.Intel.Mnemonic.Setb,
+                 Iced.Intel.Mnemonic.Setae,
+                 Iced.Intel.Mnemonic.Sete,
+                 Iced.Intel.Mnemonic.Setne,
+                 Iced.Intel.Mnemonic.Setbe,
+                 Iced.Intel.Mnemonic.Seta,
+                 Iced.Intel.Mnemonic.Sets,
+                 Iced.Intel.Mnemonic.Setns,
+                 Iced.Intel.Mnemonic.Setp,
+                 Iced.Intel.Mnemonic.Setnp,
+                 Iced.Intel.Mnemonic.Setl,
+                 Iced.Intel.Mnemonic.Setge,
+                 Iced.Intel.Mnemonic.Setle,
+                 Iced.Intel.Mnemonic.Setg
                 Return OperandRole.Write
 
             Case Iced.Intel.Mnemonic.Xor,
@@ -803,11 +1111,53 @@ Public Module ExportReverser
                  Iced.Intel.Mnemonic.Inc,
                  Iced.Intel.Mnemonic.Dec,
                  Iced.Intel.Mnemonic.Neg,
-                 Iced.Intel.Mnemonic.Not
+                 Iced.Intel.Mnemonic.Not,
+                 Iced.Intel.Mnemonic.Cmovo,
+                 Iced.Intel.Mnemonic.Cmovno,
+                 Iced.Intel.Mnemonic.Cmovb,
+                 Iced.Intel.Mnemonic.Cmovae,
+                 Iced.Intel.Mnemonic.Cmove,
+                 Iced.Intel.Mnemonic.Cmovne,
+                 Iced.Intel.Mnemonic.Cmovbe,
+                 Iced.Intel.Mnemonic.Cmova,
+                 Iced.Intel.Mnemonic.Cmovs,
+                 Iced.Intel.Mnemonic.Cmovns,
+                 Iced.Intel.Mnemonic.Cmovp,
+                 Iced.Intel.Mnemonic.Cmovnp,
+                 Iced.Intel.Mnemonic.Cmovl,
+                 Iced.Intel.Mnemonic.Cmovge,
+                 Iced.Intel.Mnemonic.Cmovle,
+                 Iced.Intel.Mnemonic.Cmovg
                 Return OperandRole.ReadWrite
 
             Case Else
                 Return OperandRole.Read
+        End Select
+    End Function
+
+    ' True for the SSE "scalar single" family — any match marks the involved
+    ' XMM slot as float (instead of the default double) in the type hint.
+    Private Function IsSinglePrecision(m As Iced.Intel.Mnemonic) As Boolean
+        Select Case m
+            Case Iced.Intel.Mnemonic.Movss,
+                 Iced.Intel.Mnemonic.Addss,
+                 Iced.Intel.Mnemonic.Subss,
+                 Iced.Intel.Mnemonic.Mulss,
+                 Iced.Intel.Mnemonic.Divss,
+                 Iced.Intel.Mnemonic.Comiss,
+                 Iced.Intel.Mnemonic.Ucomiss,
+                 Iced.Intel.Mnemonic.Cvtsi2ss,
+                 Iced.Intel.Mnemonic.Cvtss2sd,
+                 Iced.Intel.Mnemonic.Cvtss2si,
+                 Iced.Intel.Mnemonic.Cvttss2si,
+                 Iced.Intel.Mnemonic.Sqrtss,
+                 Iced.Intel.Mnemonic.Minss,
+                 Iced.Intel.Mnemonic.Maxss,
+                 Iced.Intel.Mnemonic.Rcpss,
+                 Iced.Intel.Mnemonic.Rsqrtss
+                Return True
+            Case Else
+                Return False
         End Select
     End Function
 
@@ -831,33 +1181,56 @@ Public Module ExportReverser
                                         ByRef lpNumberOfBytesRead As IntPtr) As Boolean
     End Function
 
+    ' Handle-based read.  Callers that make many reads in a row should open
+    ' one handle and keep calling this, rather than repeatedly going through
+    ' the pid-based ReadRemote (which pays an OpenProcess/CloseHandle per
+    ' call — slow, and EDR-visible as suspicious RPM reconnaissance).
+    Private Function ReadRemoteWithHandle(hProcess As IntPtr,
+                                           remoteAddr As ULong,
+                                           length As Integer,
+                                           debugAction As Action(Of String)) As Byte()
+        ' Guard the common degenerate case explicitly — `Dim buf(length - 1)`
+        ' with length == 0 produces `Dim buf(-1)` which VB allows as an empty
+        ' array, but length < 0 overflows ReDim.  Return a defined empty slice
+        ' either way so callers always see Byte() | Nothing semantics.
+        If length <= 0 Then Return Array.Empty(Of Byte)()
+
+        Dim buf(length - 1) As Byte
+        Dim read As IntPtr = IntPtr.Zero
+        ' AsSignedLong rather than CLng — remoteAddr is ULong and a kernel-space
+        ' address (or an ASLR'd module above 0x8000_0000_0000_0000) overflows
+        ' the range check CLng applies.  BitConverter is a pure reinterpret.
+        If ReadProcessMemory(hProcess, New IntPtr(AsSignedLong(remoteAddr)), buf,
+                             New IntPtr(length), read) AndAlso read.ToInt64() > 0 Then
+            Dim readInt As Integer = CInt(Math.Min(CLng(length), read.ToInt64()))
+            If readInt < length Then ReDim Preserve buf(readInt - 1)
+            Return buf
+        End If
+        AppUtils.DebugLog("ExportReverser",
+            $"ReadRemote: ReadProcessMemory failed at 0x{remoteAddr:X} " &
+            $"(err {Marshal.GetLastWin32Error()})", debugAction)
+        Return Nothing
+    End Function
+
+    ' Thin wrapper for one-shot reads.  TryReverseByPrologue holds its own
+    ' handle for the duration of a Tier-2 walk and uses ReadRemoteWithHandle
+    ' directly; this helper is kept for other callers that want a single read.
     Private Function ReadRemote(pid As Integer,
                                  remoteAddr As ULong,
                                  length As Integer,
                                  debugAction As Action(Of String)) As Byte()
-        Dim h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        Dim h = NativeMethods.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
         If h = IntPtr.Zero Then
             AppUtils.DebugLog("ExportReverser",
                 $"ReadRemote: OpenProcess failed for PID {pid} " &
                 $"(err {Marshal.GetLastWin32Error()})", debugAction)
             Return Nothing
         End If
-
         Try
-            Dim buf(length - 1) As Byte
-            Dim read As IntPtr = IntPtr.Zero
-            If ReadProcessMemory(h, New IntPtr(CLng(remoteAddr)), buf,
-                                 New IntPtr(length), read) AndAlso read.ToInt64() > 0 Then
-                Dim readInt As Integer = CInt(Math.Min(CLng(length), read.ToInt64()))
-                If readInt < length Then ReDim Preserve buf(readInt - 1)
-                Return buf
-            End If
-            AppUtils.DebugLog("ExportReverser",
-                $"ReadRemote: ReadProcessMemory failed at 0x{remoteAddr:X} " &
-                $"(err {Marshal.GetLastWin32Error()})", debugAction)
-            Return Nothing
+            Return ReadRemoteWithHandle(h, remoteAddr, length, debugAction)
         Finally
-            CloseHandle(h)
+            NativeMethods.CloseHandle(h)
         End Try
     End Function
 
