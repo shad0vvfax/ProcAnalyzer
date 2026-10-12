@@ -6734,7 +6734,8 @@ Public Class DisplayForm
         Dim pattern = Microsoft.VisualBasic.Interaction.InputBox(
             "Pattern to scan for." & vbCrLf & vbCrLf &
             "  • Hex bytes: 48 8B ?? 24  (?? = wildcard)" & vbCrLf &
-            "  • ASCII: enclose in double quotes:  ""kernel32""",
+            "  • ASCII: enclose in double quotes:  ""kernel32""" & vbCrLf &
+            "  • UTF-16LE (wide): prefix with L or W:  L""Program""",
             "Scan Region For Pattern", "")
         If String.IsNullOrWhiteSpace(pattern) Then Return
 
@@ -6780,6 +6781,17 @@ Public Class DisplayForm
 
     Private Function ParseScanPattern(pattern As String, ByRef bytes As Byte(), ByRef mask As Boolean()) As Boolean
         pattern = pattern.Trim()
+        ' L"…" / W"…" — UTF-16LE (wide) literal, so a C#/Win32-style
+        ' wide string in the target lays down as the alternating
+        ' XX 00 XX 00 pattern you see in the hex dump of Unicode
+        ' strings.  Must be checked before the plain ASCII form.
+        If pattern.Length >= 3 AndAlso (pattern(0) = "L"c OrElse pattern(0) = "l"c OrElse pattern(0) = "W"c OrElse pattern(0) = "w"c) _
+           AndAlso pattern(1) = """"c AndAlso pattern.EndsWith("""") Then
+            Dim s = pattern.Substring(2, pattern.Length - 3)
+            bytes = System.Text.Encoding.Unicode.GetBytes(s)
+            mask = Enumerable.Repeat(True, bytes.Length).ToArray()
+            Return bytes.Length > 0
+        End If
         If pattern.StartsWith("""") AndAlso pattern.EndsWith("""") AndAlso pattern.Length >= 2 Then
             Dim s = pattern.Substring(1, pattern.Length - 2)
             bytes = System.Text.Encoding.ASCII.GetBytes(s)

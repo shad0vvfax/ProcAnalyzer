@@ -503,6 +503,217 @@ Public Class HexEditorForm
         End Using
     End Sub
 
+    ' ── Find / Find Next ────────────────────────────────────────────────────
+    '
+    ' Prompts for a pattern and scans the loaded buffer (file-backed or
+    ' memory-backed; both go through the provider dispatchers).  Three input
+    ' forms, same shape as DisplayForm.ParseScanPattern so muscle-memory
+    ' carries between the two tools:
+    '
+    '   • Hex bytes with wildcards:  48 8B ?? 24
+    '   • ASCII literal:             "kernel32"
+    '   • UTF-16LE literal:          L"Program"   (or W"…")
+    '
+    ' Pattern + mask are cached in _searchNeedle / _searchMask so Find Next
+    ' (F3) and the toolbar button can keep walking without reprompting.
+    Private _searchNeedle As Byte() = Nothing
+    Private _searchMask As Boolean() = Nothing
+    Private _lastSearchText As String = ""
+
+    Private Sub ToolStripButtonFind_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFind.Click
+        PromptAndFind()
+    End Sub
+
+    Private Sub ToolStripButtonFindNext_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFindNext.Click
+        FindNextFromCurrent()
+    End Sub
+
+    Private Sub PromptAndFind()
+        If _provider Is Nothing Then
+            AppUtils.Log("HexEditor", "Find: no data loaded.")
+            Return
+        End If
+
+        Dim pattern = Microsoft.VisualBasic.Interaction.InputBox(
+            "Pattern to find." & vbCrLf & vbCrLf &
+            "  • Hex bytes: 48 8B ?? 24  (?? = wildcard)" & vbCrLf &
+            "  • ASCII: enclose in double quotes:  ""kernel32""" & vbCrLf &
+            "  • UTF-16LE (wide): prefix with L or W:  L""Program""",
+            "Find", _lastSearchText)
+        If String.IsNullOrWhiteSpace(pattern) Then Return
+
+        Dim needle As Byte() = Nothing
+        Dim mask As Boolean() = Nothing
+        If Not ParseSearchPattern(pattern, needle, mask) Then
+            AppUtils.Log("HexEditor", "Find: pattern parse failed.")
+            Return
+        End If
+
+        _searchNeedle = needle
+        _searchMask = mask
+        _lastSearchText = pattern
+
+        ' Start the search from the beginning of the selection if there is
+        ' one (so re-running Find with a tweaked pattern re-tries at the same
+        ' spot), otherwise from the top of the buffer.
+        Dim startAt As Long = 0
+        If _selAnchorByte >= 0 Then
+            startAt = Math.Min(_selAnchorByte, _selCurrentByte)
+        End If
+
+        Dim hit As Long = FindNextMatch(startAt)
+        If hit < 0 Then
+            AppUtils.Log("HexEditor", $"Find: no match for '{pattern}'.")
+            Return
+        End If
+        SeekToOffset(hit, needle.Length)
+        AppUtils.Log("HexEditor", $"Find: match at 0x{hit:X} ({needle.Length} byte(s)).")
+    End Sub
+
+    Private Sub FindNextFromCurrent()
+        If _provider Is Nothing Then Return
+        If _searchNeedle Is Nothing OrElse _searchNeedle.Length = 0 Then
+            ' First-time F3 with no cached pattern: fall through to the prompt
+            ' so the shortcut always does something sensible.
+            PromptAndFind()
+            Return
+        End If
+
+        ' Advance past the current anchor (if any) by one byte so Find Next
+        ' doesn't just re-hit the match we're already parked on.
+        Dim startAt As Long = 0
+        If _selAnchorByte >= 0 Then
+            startAt = Math.Min(_selAnchorByte, _selCurrentByte) + 1
+        End If
+
+        Dim hit As Long = FindNextMatch(startAt)
+        If hit < 0 Then
+            AppUtils.Log("HexEditor", $"Find Next: no further match for '{_lastSearchText}'.")
+            Return
+        End If
+        SeekToOffset(hit, _searchNeedle.Length)
+        AppUtils.Log("HexEditor", $"Find Next: match at 0x{hit:X}.")
+    End Sub
+
+    ' Linear scan over the loaded buffer using provider-backed row reads.
+    ' Walks the buffer in 16 KB chunks with a (needleLen-1) overlap so
+    ' matches that straddle a chunk boundary aren't missed. Not Boyer-Moore
+    ' or anything fancy — a hex editor's "find next" is user-triggered and
+    ' the pattern is typically short enough that a plain scan is instant.
+    Private Function FindNextMatch(startByte As Long) As Long
+        If _searchNeedle Is Nothing OrElse _searchNeedle.Length = 0 Then Return -1
+        Dim total As Long = ProviderTotalLength()
+        If total <= 0 Then Return -1
+        Dim needleLen As Integer = _searchNeedle.Length
+        If startByte < 0 Then startByte = 0
+        If startByte + needleLen > total Then Return -1
+
+        Const ChunkBytes As Integer = 16 * 1024
+        Dim pos As Long = startByte
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            While pos + needleLen <= total
+                Dim remain As Long = total - pos
+                Dim toRead As Integer = CInt(Math.Min(CLng(ChunkBytes), remain))
+                Dim buf = ReadRangeFromProvider(pos, toRead)
+                If buf.Length < needleLen Then Return -1
+
+                Dim lastStart As Integer = buf.Length - needleLen
+                For i As Integer = 0 To lastStart
+                    Dim ok As Boolean = True
+                    For j As Integer = 0 To needleLen - 1
+                        If _searchMask(j) AndAlso buf(i + j) <> _searchNeedle(j) Then
+                            ok = False
+                            Exit For
+                        End If
+                    Next
+                    If ok Then Return pos + i
+                Next
+
+                ' Advance so the next chunk overlaps by (needleLen-1) bytes.
+                pos += (buf.Length - (needleLen - 1))
+                If buf.Length < toRead Then Exit While ' hit EOF
+            End While
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        Return -1
+    End Function
+
+    ' Stitches a contiguous byte range together out of successive GetRow
+    ' calls — the only read API the provider abstraction exposes.  Both
+    ' providers cache internally (HexFileProvider pages the file, the
+    ' memory one is already in RAM), so chunked row reads are cheap even on
+    ' large files.
+    Private Function ReadRangeFromProvider(startByte As Long, count As Integer) As Byte()
+        Dim total As Long = ProviderTotalLength()
+        If startByte >= total OrElse count <= 0 Then Return Array.Empty(Of Byte)()
+        If startByte + count > total Then count = CInt(total - startByte)
+
+        Dim result(count - 1) As Byte
+        Dim readSoFar As Integer = 0
+        Dim rowIdx As Long = startByte \ BytesPerRow
+        Dim colInRow As Integer = CInt(startByte Mod BytesPerRow)
+
+        While readSoFar < count
+            Dim row As HexRow = GetRowFromProvider(rowIdx)
+            If row.Bytes Is Nothing OrElse row.Bytes.Length = 0 Then Exit While
+            If colInRow >= row.Bytes.Length Then Exit While
+            Dim takeLen As Integer = Math.Min(row.Bytes.Length - colInRow, count - readSoFar)
+            Buffer.BlockCopy(row.Bytes, colInRow, result, readSoFar, takeLen)
+            readSoFar += takeLen
+            rowIdx += 1
+            colInRow = 0
+        End While
+
+        If readSoFar = count Then Return result
+        Dim trimmed(readSoFar - 1) As Byte
+        Array.Copy(result, trimmed, readSoFar)
+        Return trimmed
+    End Function
+
+    ' Mirror of DisplayForm.ParseScanPattern — kept in sync so the two
+    ' tools accept the same syntax (same hex-wildcard form, same quoted
+    ' ASCII and L""/W"" wide literals).  Small enough that duplication
+    ' beats hoisting it into AppUtils for a single extra caller.
+    Private Function ParseSearchPattern(pattern As String, ByRef bytes As Byte(), ByRef mask As Boolean()) As Boolean
+        pattern = pattern.Trim()
+        If pattern.Length >= 3 AndAlso (pattern(0) = "L"c OrElse pattern(0) = "l"c OrElse pattern(0) = "W"c OrElse pattern(0) = "w"c) _
+           AndAlso pattern(1) = """"c AndAlso pattern.EndsWith("""") Then
+            Dim s = pattern.Substring(2, pattern.Length - 3)
+            bytes = System.Text.Encoding.Unicode.GetBytes(s)
+            mask = Enumerable.Repeat(True, bytes.Length).ToArray()
+            Return bytes.Length > 0
+        End If
+        If pattern.StartsWith("""") AndAlso pattern.EndsWith("""") AndAlso pattern.Length >= 2 Then
+            Dim s = pattern.Substring(1, pattern.Length - 2)
+            bytes = System.Text.Encoding.ASCII.GetBytes(s)
+            mask = Enumerable.Repeat(True, bytes.Length).ToArray()
+            Return bytes.Length > 0
+        End If
+        Dim toks = pattern.Split(New Char() {" "c, ","c, "-"c}, StringSplitOptions.RemoveEmptyEntries)
+        If toks.Length = 0 Then Return False
+        Dim bl As New List(Of Byte)
+        Dim ml As New List(Of Boolean)
+        For Each t In toks
+            If t = "??" OrElse t = "?" Then
+                bl.Add(0)
+                ml.Add(False)
+            Else
+                Dim b As Byte
+                If Not Byte.TryParse(t, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture, b) Then
+                    Return False
+                End If
+                bl.Add(b)
+                ml.Add(True)
+            End If
+        Next
+        bytes = bl.ToArray()
+        mask = ml.ToArray()
+        Return True
+    End Function
+
     Private Sub OpenHexFile(path As String)
         DisposeProvider()
         ClearByteSelection()
@@ -620,7 +831,24 @@ Public Class HexEditorForm
     Private Sub Form4_Load(sender As Object, e As EventArgs) Handles Me.Load
         EnableDoubleBuffering(DataGridView1)
         SetupGrid()
+        ' KeyPreview lets the form see Ctrl+F / F3 before the DataGridView
+        ' eats them (the grid absorbs most unmodified keys for editing).
+        Me.KeyPreview = True
     End Sub
+
+    Protected Overrides Function ProcessCmdKey(ByRef msg As Message, keyData As Keys) As Boolean
+        ' Ctrl+F → Find prompt;  F3 → Find Next.  ProcessCmdKey fires before
+        ' the DataGridView's own key handling, so these work no matter which
+        ' control currently has focus.
+        If keyData = (Keys.Control Or Keys.F) Then
+            PromptAndFind()
+            Return True
+        ElseIf keyData = Keys.F3 Then
+            FindNextFromCurrent()
+            Return True
+        End If
+        Return MyBase.ProcessCmdKey(msg, keyData)
+    End Function
 End Class
 
 ' ---------------------------------------------------------------------------

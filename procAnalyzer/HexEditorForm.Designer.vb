@@ -24,6 +24,9 @@ Partial Class HexEditorForm
     Private Sub InitializeComponent()
         ToolStrip1 = New ToolStrip()
         ToolStripButtonOpen = New ToolStripButton()
+        ToolStripSeparatorFind = New ToolStripSeparator()
+        ToolStripButtonFind = New ToolStripButton()
+        ToolStripButtonFindNext = New ToolStripButton()
         DataGridView1 = New DataGridView()
         ToolStrip1.SuspendLayout()
         CType(DataGridView1, ComponentModel.ISupportInitialize).BeginInit()
@@ -32,7 +35,7 @@ Partial Class HexEditorForm
         ' ToolStrip1
         '
         ToolStrip1.ImageScalingSize = New Size(24, 24)
-        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonOpen})
+        ToolStrip1.Items.AddRange(New ToolStripItem() {ToolStripButtonOpen, ToolStripSeparatorFind, ToolStripButtonFind, ToolStripButtonFindNext})
         ToolStrip1.Location = New Point(0, 0)
         ToolStrip1.Name = "ToolStrip1"
         ToolStrip1.Size = New Size(1299, 34)
@@ -46,6 +49,28 @@ Partial Class HexEditorForm
         ToolStripButtonOpen.Name = "ToolStripButtonOpen"
         ToolStripButtonOpen.Size = New Size(91, 29)
         ToolStripButtonOpen.Text = "Open File"
+        '
+        ' ToolStripSeparatorFind
+        '
+        ToolStripSeparatorFind.Name = "ToolStripSeparatorFind"
+        '
+        ' ToolStripButtonFind
+        '
+        ToolStripButtonFind.DisplayStyle = ToolStripItemDisplayStyle.Text
+        ToolStripButtonFind.ImageTransparentColor = Color.Magenta
+        ToolStripButtonFind.Name = "ToolStripButtonFind"
+        ToolStripButtonFind.Size = New Size(60, 29)
+        ToolStripButtonFind.Text = "Find…"
+        ToolStripButtonFind.ToolTipText = "Find bytes / text / UTF-16 (Ctrl+F)"
+        '
+        ' ToolStripButtonFindNext
+        '
+        ToolStripButtonFindNext.DisplayStyle = ToolStripItemDisplayStyle.Text
+        ToolStripButtonFindNext.ImageTransparentColor = Color.Magenta
+        ToolStripButtonFindNext.Name = "ToolStripButtonFindNext"
+        ToolStripButtonFindNext.Size = New Size(85, 29)
+        ToolStripButtonFindNext.Text = "Find Next"
+        ToolStripButtonFindNext.ToolTipText = "Find next match (F3)"
         '
         ' DataGridView1
         '
@@ -88,5 +113,8 @@ Partial Class HexEditorForm
 
     Friend WithEvents ToolStrip1 As ToolStrip
     Friend WithEvents ToolStripButtonOpen As ToolStripButton
+    Friend WithEvents ToolStripSeparatorFind As ToolStripSeparator
+    Friend WithEvents ToolStripButtonFind As ToolStripButton
+    Friend WithEvents ToolStripButtonFindNext As ToolStripButton
     Friend WithEvents DataGridView1 As DataGridView
 End Class
