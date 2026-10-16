@@ -724,6 +724,63 @@ Public Class DisplayForm
                 menu.Items.Add("Show Linked Token", Nothing, AddressOf TokenMenu_ShowLinkedToken)
                 menu.Items.Add("Impersonate & Spawn Child…", Nothing, AddressOf TokenMenu_ImpersonateAndSpawn)
 
+            Case "ManagedRuntime"
+                ' CLR row — split by whether the selected module is a
+                ' dynamic Reflection.Emit assembly (no on-disk file) or a
+                ' PE-backed .NET assembly.  Both share the type / instance
+                ' / heap / stacks tools; only the metadata-dump actions
+                ' are gated to dynamic rows (for PE modules the metadata
+                ' is already accessible from the file via the Modules view).
+                Dim clrRow = Dgv2.CurrentRow
+                Dim clrAsm As ClrRuntimeScanner.AssemblyRow = Nothing
+                If clrRow IsNot Nothing Then
+                    clrAsm = TryCast(clrRow.Tag, ClrRuntimeScanner.AssemblyRow)
+                End If
+
+                If clrAsm IsNot Nothing AndAlso clrAsm.IsDynamic Then
+                    ' Dynamic-only actions — only path that gives operator
+                    ' access to Reflection.Emit output.  Gate on the DAC
+                    ' actually exposing a metadata blob: most dynamic
+                    ' modules (DynamicMethod scratch assembly, RefEmit
+                    ' with AssemblyBuilderAccess.Run) carry no readable
+                    ' blob — the metadata lives in Reflection.Emit's
+                    ' growable writer, not a stable VA region.  Hiding
+                    ' the items beats offering an action that always
+                    ' returns the same "length is zero" message.  "List
+                    ' Types in Module" below works for those cases.
+                    If clrAsm.MetadataAddress <> 0UL AndAlso clrAsm.MetadataLength <> 0UL Then
+                        menu.Items.Add("Dump Metadata Blob to File…", Nothing, AddressOf ClrMenu_DumpMetadataToFile)
+                        menu.Items.Add("View Metadata Blob in Hex Editor", Nothing, AddressOf ClrMenu_ViewMetadataInHex)
+                        menu.Items.Add(New ToolStripSeparator())
+                    End If
+                End If
+
+                ' PE-backed .NET actions — identical to the Modules view
+                ' entries, but reached from the Managed Runtime grid where
+                ' the module path lives on the AssemblyRow tag (column 1
+                ' is Flavor here, not Path, so the shared handlers that
+                ' read Cells(1) can't be reused directly).  Gated on
+                ' having a real on-disk file; dynamic modules fail that
+                ' test naturally.
+                If clrAsm IsNot Nothing AndAlso clrAsm.IsPEFile _
+                    AndAlso Not String.IsNullOrWhiteSpace(clrAsm.ModulePath) _
+                    AndAlso IO.File.Exists(clrAsm.ModulePath) Then
+                    menu.Items.Add("Decompile (.NET)", Nothing, AddressOf ClrMenu_DecompileNet)
+                    menu.Items.Add("View .NET Metadata", Nothing, AddressOf ClrMenu_ViewDotNetMetadata)
+                    menu.Items.Add("Disassemble .text Section", Nothing, AddressOf ClrMenu_DisassembleDotText)
+                    menu.Items.Add(New ToolStripSeparator())
+                End If
+
+                ' Per-module CLR tools — work for any row.
+                menu.Items.Add("List Types in Module", Nothing, AddressOf ClrMenu_ListTypes)
+                menu.Items.Add("GC Heap Instances of This Module's Types", Nothing, AddressOf ClrMenu_EnumerateInstances)
+                menu.Items.Add(New ToolStripSeparator())
+
+                ' Process-wide CLR tools — row-independent.
+                menu.Items.Add("CLR Heap Summary (process-wide)", Nothing, AddressOf ClrMenu_HeapSummary)
+                menu.Items.Add("Enumerate Pinned Objects (process-wide)", Nothing, AddressOf ClrMenu_EnumeratePinned)
+                menu.Items.Add("Managed Call Stacks (all threads)", Nothing, AddressOf ClrMenu_ManagedCallStacks)
+
         End Select
 
         If menu.Items.Count = 0 Then
@@ -4396,6 +4453,9 @@ Public Class DisplayForm
                 Me.Text = $"Managed Runtime — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
+            For Each errMsg In r.Errors
+                AppUtils.Log("CLR", errMsg)
+            Next
 
             ' Dedupe (domain-id, image-base) so an assembly that ClrMD
             ' happens to expose in both AppDomains and SharedDomain
@@ -4409,16 +4469,32 @@ Public Class DisplayForm
                 Dim dedupKey = $"{a.DomainId}:{a.ImageBase:X}:{a.ModulePath}"
                 If a.ImageBase <> 0UL AndAlso Not seen.Add(dedupKey) Then Continue For
 
+                ' Dynamic modules frequently come with AssemblyName="" —
+                ' Reflection.Emit's "Anonymously Hosted DynamicMethods
+                ' Assembly" and the RefEmit_* in-memory manifests often
+                ' present no name at all.  Fall back to the module's DAC
+                ' address so operators can at least tell two unnamed
+                ' dynamics apart in the grid.
+                Dim asmLabel As String
+                If Not String.IsNullOrEmpty(a.AssemblyName) Then
+                    asmLabel = a.AssemblyName
+                ElseIf a.IsDynamic Then
+                    asmLabel = $"(dynamic @ 0x{a.Address:X})"
+                Else
+                    asmLabel = "(unnamed)"
+                End If
+
                 Dim row As New DataGridViewRow()
                 row.CreateCells(Dgv2,
                                 a.RuntimeVersion,
                                 a.RuntimeFlavor,
                                 If(a.DomainId = 0, a.DomainName, $"[{a.DomainId}] {a.DomainName}"),
-                                If(String.IsNullOrEmpty(a.AssemblyName), "(unnamed)", a.AssemblyName),
+                                asmLabel,
                                 If(a.ImageBase = 0UL, "—", $"0x{a.ImageBase:X}"),
                                 If(a.Size = 0UL, "—", $"0x{a.Size:X}"),
                                 If(a.IsDynamic, "Dynamic", If(a.IsPEFile, "PE", "?")),
                                 a.ModulePath)
+                row.Tag = a
                 If a.IsDynamic Then
                     row.DefaultCellStyle.ForeColor = Drawing.Color.DarkGoldenrod
                     row.DefaultCellStyle.Font = dynamicFont
@@ -4441,6 +4517,251 @@ Public Class DisplayForm
             Me.Cursor = Cursors.Default
         End Try
     End Function
+
+    ' Helpers for the ManagedRuntime context menu.
+    Private Function GetSelectedClrRow() As ClrRuntimeScanner.AssemblyRow
+        If Dgv2.CurrentRow Is Nothing Then Return Nothing
+        Return TryCast(Dgv2.CurrentRow.Tag, ClrRuntimeScanner.AssemblyRow)
+    End Function
+
+    ' Result bundle for a ClrMD query — bundling text + err so handlers
+    ' can pass a plain Func across the Task.Run boundary (VB can't close
+    ' a lambda over a ByRef out-parameter the scanner uses).
+    Private Structure ClrQueryResult
+        Public Text As String
+        Public [Error] As String
+    End Structure
+
+    ' Run a ClrMD query off the UI thread and open the result in the
+    ' Scintilla-based text viewer.  Any error from the scanner goes to
+    ' the log so the operator sees why they got an empty page.
+    Private Async Function RunClrTextQueryAsync(title As String,
+                                                query As Func(Of ClrQueryResult)) As Task
+        If Not VerifyProcExists(CurrentProcessId) Then Return
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim res As ClrQueryResult = Await Task.Run(query)
+            If Not String.IsNullOrEmpty(res.Error) Then
+                AppUtils.Log("CLR", $"{title}: {res.Error}")
+            End If
+            If String.IsNullOrEmpty(res.Text) Then
+                MessageBox.Show(Me, If(String.IsNullOrEmpty(res.Error), "No results.", res.Error),
+                                title, MessageBoxButtons.OK, MessageBoxIcon.Information)
+                Return
+            End If
+            Dim tmp = IO.Path.Combine(IO.Path.GetTempPath(),
+                                      $"procAnalyzer-clr-{DateTime.Now:yyyyMMdd-HHmmss}.txt")
+            IO.File.WriteAllText(tmp, res.Text)
+            Dim f As New TextFileEditorForm(tmp, title:=$"{title} — PID {CurrentProcessId}")
+            f.StartPosition = FormStartPosition.Manual
+            f.Location = New Point(Me.Left + 60, Me.Top - 60)
+            f.Show()
+        Catch ex As Exception
+            AppUtils.Log("CLR", $"{title}: {ex.GetType().Name}: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Function
+
+    Private Sub ClrMenu_DumpMetadataToFile(sender As Object, e As EventArgs)
+        Dim a = GetSelectedClrRow()
+        If a Is Nothing Then Return
+        Dim defName As String = If(String.IsNullOrEmpty(a.AssemblyName),
+                                   $"dynamic-{a.Address:X}.metadata.bin",
+                                   IO.Path.GetFileNameWithoutExtension(a.AssemblyName) & ".metadata.bin")
+        Using sfd As New SaveFileDialog()
+            sfd.FileName = defName
+            sfd.Filter = "Metadata blob (*.bin)|*.bin|All files (*.*)|*.*"
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+
+            Dim savePath As String = sfd.FileName
+            Dim pid As Integer = CurrentProcessId
+            Dim addr As ULong = a.Address
+            Me.Cursor = Cursors.WaitCursor
+            Try
+                Dim errMsg As String = ""
+                Dim bytes As Byte() = ClrRuntimeScanner.DumpMetadata(pid, addr, errMsg)
+                If bytes Is Nothing OrElse bytes.Length = 0 Then
+                    AppUtils.Log("CLR", $"Dump metadata: {If(errMsg, "no bytes")}")
+                    Return
+                End If
+                IO.File.WriteAllBytes(savePath, bytes)
+                AppUtils.Log("CLR", $"Wrote {bytes.Length} bytes of metadata to {savePath}")
+            Catch ex As Exception
+                AppUtils.Log("CLR", $"Dump metadata: {ex.GetType().Name}: {ex.Message}")
+            Finally
+                Me.Cursor = Cursors.Default
+            End Try
+        End Using
+    End Sub
+
+    Private Sub ClrMenu_ViewMetadataInHex(sender As Object, e As EventArgs)
+        Dim a = GetSelectedClrRow()
+        If a Is Nothing Then Return
+        Dim pid As Integer = CurrentProcessId
+        Dim addr As ULong = a.Address
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Dim errMsg As String = ""
+            Dim bytes As Byte() = ClrRuntimeScanner.DumpMetadata(pid, addr, errMsg)
+            If bytes Is Nothing OrElse bytes.Length = 0 Then
+                AppUtils.Log("CLR", $"View metadata: {If(errMsg, "no bytes")}")
+                Return
+            End If
+            Dim label As String = If(String.IsNullOrEmpty(a.AssemblyName),
+                                     $"dynamic metadata @ 0x{a.MetadataAddress:X}",
+                                     $"{a.AssemblyName} metadata @ 0x{a.MetadataAddress:X}")
+            Dim f As New HexEditorForm With {
+                .StartPosition = FormStartPosition.Manual,
+                .Location = New Point(Me.Left + 60, Me.Top - 100)
+            }
+            f.Show()
+            f.LoadBytes(bytes, label, CLng(a.MetadataAddress), pid)
+        Catch ex As Exception
+            AppUtils.Log("CLR", $"View metadata: {ex.GetType().Name}: {ex.Message}")
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+    End Sub
+
+    Private Async Sub ClrMenu_ListTypes(sender As Object, e As EventArgs)
+        Dim a = GetSelectedClrRow()
+        If a Is Nothing Then Return
+        Dim pid As Integer = CurrentProcessId
+        Dim addr As ULong = a.Address
+        Dim title As String = $"CLR Types — {If(String.IsNullOrEmpty(a.AssemblyName), $"dynamic @ 0x{addr:X}", a.AssemblyName)}"
+        Await RunClrTextQueryAsync(title,
+            Function()
+                Dim err As String = ""
+                Dim t = ClrRuntimeScanner.ListTypes(pid, addr, err)
+                Return New ClrQueryResult With {.Text = t, .Error = err}
+            End Function)
+    End Sub
+
+    Private Async Sub ClrMenu_EnumerateInstances(sender As Object, e As EventArgs)
+        Dim a = GetSelectedClrRow()
+        If a Is Nothing Then Return
+        Dim pid As Integer = CurrentProcessId
+        Dim addr As ULong = a.Address
+        Dim title As String = $"CLR Instances — {If(String.IsNullOrEmpty(a.AssemblyName), $"dynamic @ 0x{addr:X}", a.AssemblyName)}"
+        Await RunClrTextQueryAsync(title,
+            Function()
+                Dim err As String = ""
+                Dim t = ClrRuntimeScanner.EnumerateInstances(pid, addr, err)
+                Return New ClrQueryResult With {.Text = t, .Error = err}
+            End Function)
+    End Sub
+
+    Private Async Sub ClrMenu_HeapSummary(sender As Object, e As EventArgs)
+        Dim pid As Integer = CurrentProcessId
+        Await RunClrTextQueryAsync("CLR Heap Summary",
+            Function()
+                Dim err As String = ""
+                Dim t = ClrRuntimeScanner.GetHeapSummary(pid, err)
+                Return New ClrQueryResult With {.Text = t, .Error = err}
+            End Function)
+    End Sub
+
+    Private Async Sub ClrMenu_EnumeratePinned(sender As Object, e As EventArgs)
+        Dim pid As Integer = CurrentProcessId
+        Await RunClrTextQueryAsync("CLR Pinned Roots",
+            Function()
+                Dim err As String = ""
+                Dim t = ClrRuntimeScanner.EnumeratePinned(pid, err)
+                Return New ClrQueryResult With {.Text = t, .Error = err}
+            End Function)
+    End Sub
+
+    Private Async Sub ClrMenu_ManagedCallStacks(sender As Object, e As EventArgs)
+        Dim pid As Integer = CurrentProcessId
+        Await RunClrTextQueryAsync("CLR Managed Call Stacks",
+            Function()
+                Dim err As String = ""
+                Dim t = ClrRuntimeScanner.GetManagedCallStacks(pid, err)
+                Return New ClrQueryResult With {.Text = t, .Error = err}
+            End Function)
+    End Sub
+
+    ' --- PE-backed CLR row: Decompile / View Metadata / Disassemble ---
+    ' Mirror ModuleMenu_DecompileNet / _ViewDotNetMetadata and
+    ' SharedMenu_DisassembleDotText but read the path from the
+    ' AssemblyRow tag rather than Cells(1), since this grid's column
+    ' layout is different.  Core work still goes through the same
+    ' ReadDotNetMetadata / DecompilerForm / DisassembleDotText helpers
+    ' so behavior stays identical to the Modules-view entry points.
+    Private Async Sub ClrMenu_DecompileNet(sender As Object, e As EventArgs)
+        Dim a = GetSelectedClrRow()
+        If a Is Nothing OrElse String.IsNullOrWhiteSpace(a.ModulePath) OrElse Not IO.File.Exists(a.ModulePath) Then
+            AppUtils.Log("Display", "Module path unavailable or file missing.")
+            Return
+        End If
+        Dim path = a.ModulePath
+        Me.Cursor = Cursors.WaitCursor
+        Dim meta As ModuleContextFeatures.DotNetMetadata = Nothing
+        Try
+            meta = Await Task.Run(Function() ModuleContextFeatures.ReadDotNetMetadata(path))
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+        If meta Is Nothing OrElse Not meta.IsManaged Then
+            MessageBox.Show(Me,
+                $"{IO.Path.GetFileName(path)} is not a managed .NET assembly.",
+                "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Dim f As New DecompilerForm() With {
+            .StartPosition = FormStartPosition.Manual,
+            .Location = New Point(Me.Left + 60, Me.Top - 100)
+        }
+        f.Show()
+        f.LoadAssembly(path)
+    End Sub
+
+    Private Async Sub ClrMenu_ViewDotNetMetadata(sender As Object, e As EventArgs)
+        Dim a = GetSelectedClrRow()
+        If a Is Nothing OrElse String.IsNullOrWhiteSpace(a.ModulePath) OrElse Not IO.File.Exists(a.ModulePath) Then
+            AppUtils.Log("Display", "Module path unavailable or file missing.")
+            Return
+        End If
+        Dim path = a.ModulePath
+        Me.Cursor = Cursors.WaitCursor
+        Dim m As ModuleContextFeatures.DotNetMetadata = Nothing
+        Try
+            m = Await Task.Run(Function() ModuleContextFeatures.ReadDotNetMetadata(path))
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        Dim sb As New Text.StringBuilder()
+        sb.AppendLine($"File : {path}")
+        sb.AppendLine()
+        If Not String.IsNullOrEmpty(m.ErrorMessage) Then
+            sb.AppendLine($"(Error: {m.ErrorMessage})")
+        Else
+            sb.AppendLine($"Assembly        : {m.AssemblyName} v{m.AssemblyVersion}")
+            sb.AppendLine($"Runtime version : {m.RuntimeVersion}")
+            sb.AppendLine($"Types           : {m.TypeCount}")
+            sb.AppendLine($"Methods         : {m.MethodCount}")
+            sb.AppendLine($"Fields          : {m.FieldCount}")
+            sb.AppendLine()
+            For Each t In m.Types.OrderBy(Function(x) x.FullName)
+                sb.AppendLine($"── {t.FullName}  ({t.Attributes})   methods={t.MethodCount} fields={t.FieldCount}")
+                For Each mn In t.Methods
+                    sb.AppendLine($"     {mn}")
+                Next
+            Next
+        End If
+        ShowValuePreviewPopup($".NET Metadata — {IO.Path.GetFileName(path)}", sb.ToString())
+    End Sub
+
+    Private Async Sub ClrMenu_DisassembleDotText(sender As Object, e As EventArgs)
+        Dim a = GetSelectedClrRow()
+        If a Is Nothing OrElse String.IsNullOrWhiteSpace(a.ModulePath) OrElse Not IO.File.Exists(a.ModulePath) Then
+            AppUtils.Log("Disassemble", "No file path available to disassemble.")
+            Return
+        End If
+        Await DisassembleDotText(a.ModulePath)
+    End Sub
 
     ' =========================================================================
     ' Suspicious executable memory — unified in-memory threat scan.
