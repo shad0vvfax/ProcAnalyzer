@@ -1966,7 +1966,13 @@ Public Class DebuggerForm
     ' code — while ExtendDisasm continues to append past the last decoded
     ' insn on PageDown.
     Private Const DisasmReadSize As Integer = 8192
-    Private Const DisasmMaxInstructions As Integer = 500
+    ' Step-page size for the live debugger view.  Bumped from 500 after
+    ' feedback that long linear basic blocks (crypto rounds, big switch
+    ' tables, inlined memcpy) were running past the first page.  1000
+    ' decoded instructions still fits comfortably in DisasmReadSize at
+    ' typical x86/x64 instruction density (~4 bytes each) and has no
+    ' noticeable repaint cost on step events.
+    Private Const DisasmMaxInstructions As Integer = 1000
 
     Private Sub RefreshDisasm(snap As DebugSession.StopSnapshot,
                                 Optional pcOverride As ULong = 0UL,

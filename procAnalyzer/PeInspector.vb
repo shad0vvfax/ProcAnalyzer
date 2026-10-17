@@ -7097,13 +7097,16 @@ Public Module PeInspector
     ' String extraction
     ' =========================================================
 
-    ' Default cap on how many strings ExtractStrings will collect before it
-    ' stops scanning early. Some files (huge firmware dumps, disk images,
-    ' files that are mostly printable bytes, etc.) can contain millions of
-    ' matches; collecting and returning all of them can make the caller's UI
-    ' appear to freeze. Pass a different value (or 0/negative for "no limit")
-    ' to ExtractStrings if you need different behavior.
-    Public Const DefaultMaxStrings As Integer = 250000
+    ' Sentinel used as the Optional default for the maxStrings parameter —
+    ' VB.NET requires that default to be a compile-time constant, so the
+    ' live cap can't be read directly off AppSettings here.  When a caller
+    ' leaves maxStrings at this value, the extractor resolves it against
+    ' AppSettings.MaxStrings (user-configurable via Includes\settings.json,
+    ' key `max_strings`; built-in default is 250 000).  Any explicit value
+    ' a caller passes wins — 0 or negative means "no limit", positive is
+    ' used verbatim.  Integer.MinValue is used because 0 and negative are
+    ' already meaningful inputs.
+    Public Const UseConfiguredMaxStrings As Integer = Integer.MinValue
 
     ' A single printable string found inside a binary file.
     Public Class StringEntry
@@ -7133,18 +7136,27 @@ Public Module PeInspector
         End Property
     End Class
 
+    ' Resolve the sentinel UseConfiguredMaxStrings against the live
+    ' AppSettings value; any other value is passed through verbatim so
+    ' explicit caller overrides (including 0/negative = "no limit") win.
+    Private Function ResolveMaxStrings(maxStrings As Integer) As Integer
+        If maxStrings = UseConfiguredMaxStrings Then Return AppSettings.MaxStrings
+        Return maxStrings
+    End Function
+
     ' Extracts printable ASCII and UTF-16LE strings from an already-parsed
     ' Works directly on the in-memory byte array so
     ' no extra I/O is needed.
     ' maxStrings caps how many entries will be collected before the scan stops
     ' early (pass 0 or a negative number for no limit). Defaults to
-    ' DefaultMaxStrings to protect callers from pathological files that contain
-    ' an enormous number of matches. Check result.Truncated to see whether the
+    ' AppSettings.MaxStrings (user-configurable via settings.json; built-in
+    ' 250 000) to protect callers from pathological files that contain an
+    ' enormous number of matches. Check result.Truncated to see whether the
     ' cap was hit.
     Public Function ExtractStrings(pe As PeFileInfo,
                                    Optional minLength As Integer = 4,
                                    Optional debugAction As Action(Of String) = Nothing,
-                                   Optional maxStrings As Integer = DefaultMaxStrings) As StringExtractionResult
+                                   Optional maxStrings As Integer = UseConfiguredMaxStrings) As StringExtractionResult
 
         Dim result As New StringExtractionResult()
 
@@ -7160,9 +7172,10 @@ Public Module PeInspector
             Return result
         End If
 
+        Dim effectiveMax As Integer = ResolveMaxStrings(maxStrings)
         Try
-            AppUtils.DebugLog("Strings", $"(PE):scanning {pe.FileBytes.Length} bytes, minLength={minLength}, maxStrings={maxStrings}.", debugAction)
-            result.Truncated = ScanBytesForStrings(pe.FileBytes, minLength, result.Strings, pe, maxStrings)
+            AppUtils.DebugLog("Strings", $"(PE):scanning {pe.FileBytes.Length} bytes, minLength={minLength}, maxStrings={effectiveMax}.", debugAction)
+            result.Truncated = ScanBytesForStrings(pe.FileBytes, minLength, result.Strings, pe, effectiveMax)
             AppUtils.DebugLog("Strings", $"(PE):found {result.Strings.Count} string(s)." & If(result.Truncated, " (truncated at limit)", ""), debugAction)
         Catch ex As Exception
             result.ErrorMessage = $"ExtractStrings: {ex.Message}"
@@ -7176,13 +7189,14 @@ Public Module PeInspector
     ' data files, firmware images, etc.
     ' maxStrings caps how many entries will be collected before the scan stops
     ' early (pass 0 or a negative number for no limit). Defaults to
-    ' DefaultMaxStrings to protect callers from pathological files that contain
-    ' an enormous number of matches. Check result.Truncated to see whether the
+    ' AppSettings.MaxStrings (user-configurable via settings.json; built-in
+    ' 250 000) to protect callers from pathological files that contain an
+    ' enormous number of matches. Check result.Truncated to see whether the
     ' cap was hit.
     Public Function ExtractStrings(filePath As String,
                                    Optional minLength As Integer = 4,
                                    Optional debugAction As Action(Of String) = Nothing,
-                                   Optional maxStrings As Integer = DefaultMaxStrings) As StringExtractionResult
+                                   Optional maxStrings As Integer = UseConfiguredMaxStrings) As StringExtractionResult
 
         Dim result As New StringExtractionResult()
         result.FilePath = filePath
@@ -7194,9 +7208,10 @@ Public Module PeInspector
             End If
 
             Dim data As Byte() = file.ReadAllBytes(filePath)
-            AppUtils.DebugLog("Strings", $"(path):loaded {data.Length} bytes from '{filePath}', minLength={minLength}, maxStrings={maxStrings}.", debugAction)
+            Dim effectiveMax As Integer = ResolveMaxStrings(maxStrings)
+            AppUtils.DebugLog("Strings", $"(path):loaded {data.Length} bytes from '{filePath}', minLength={minLength}, maxStrings={effectiveMax}.", debugAction)
 
-            result.Truncated = ScanBytesForStrings(data, minLength, result.Strings, Nothing, maxStrings)
+            result.Truncated = ScanBytesForStrings(data, minLength, result.Strings, Nothing, effectiveMax)
             AppUtils.DebugLog("Strings", $"(path):found {result.Strings.Count} string(s)." & If(result.Truncated, " (truncated at limit)", ""), debugAction)
 
         Catch ex As Exception
@@ -7219,7 +7234,12 @@ Public Module PeInspector
                                     minLength As Integer,
                                     results As List(Of StringEntry),
                                     pe As PeFileInfo,
-                                    Optional maxStrings As Integer = DefaultMaxStrings) As Boolean
+                                    Optional maxStrings As Integer = UseConfiguredMaxStrings) As Boolean
+
+        ' Private helper — in-process callers pass an already-resolved cap,
+        ' but honor the sentinel too so a future call path can rely on the
+        ' same default without reaching for AppSettings first.
+        If maxStrings = UseConfiguredMaxStrings Then maxStrings = AppSettings.MaxStrings
 
         If minLength < 1 Then minLength = 1
         Dim hasLimit As Boolean = maxStrings > 0

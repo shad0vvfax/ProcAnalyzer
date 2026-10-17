@@ -67,6 +67,12 @@ Public Module AppSettings
 
         <JsonPropertyName("mitre_technique_base")>
         Public Property MitreTechniqueBase As String
+
+        ' Cap on strings PeInspector.ExtractStrings collects before stopping
+        ' early.  Nullable so "key not set" is distinguishable from "set to 0"
+        ' (which the caller treats as "no limit").
+        <JsonPropertyName("max_strings")>
+        Public Property MaxStrings As Integer?
     End Class
 
     Private Const DefaultSymbolServerUrl As String = "https://msdl.microsoft.com/download/symbols"
@@ -75,6 +81,7 @@ Public Module AppSettings
     Private Const DefaultMalwareBazaarApi As String = "https://mb-api.abuse.ch/api/v1/"
     Private Const DefaultIpApiBase As String = "http://ip-api.com/json/"
     Private Const DefaultMitreTechniqueBase As String = "https://attack.mitre.org/techniques/"
+    Private Const DefaultMaxStrings As Integer = 250000
 
     ' ── Load-once state ────────────────────────────────────────────────────
     ' Populated on first access; guarded by the same double-check pattern
@@ -194,6 +201,7 @@ Public Module AppSettings
             result.MalwareBazaarApi = base.MalwareBazaarApi
             result.IpApiBase = base.IpApiBase
             result.MitreTechniqueBase = base.MitreTechniqueBase
+            result.MaxStrings = base.MaxStrings
         End If
         If overlay IsNot Nothing Then
             If Not String.IsNullOrWhiteSpace(overlay.SdkIncludePath) Then result.SdkIncludePath = overlay.SdkIncludePath
@@ -216,6 +224,9 @@ Public Module AppSettings
             If overlay.MalwareBazaarApi IsNot Nothing Then result.MalwareBazaarApi = overlay.MalwareBazaarApi
             If overlay.IpApiBase IsNot Nothing Then result.IpApiBase = overlay.IpApiBase
             If overlay.MitreTechniqueBase IsNot Nothing Then result.MitreTechniqueBase = overlay.MitreTechniqueBase
+            ' 0 and negative are legitimate values ("no limit"), so the test
+            ' is HasValue rather than a positive-threshold check.
+            If overlay.MaxStrings.HasValue Then result.MaxStrings = overlay.MaxStrings
         End If
         Return result
     End Function
@@ -358,6 +369,19 @@ Public Module AppSettings
             EnsureLoaded()
             If _merged.MitreTechniqueBase Is Nothing Then Return DefaultMitreTechniqueBase
             Return _merged.MitreTechniqueBase
+        End Get
+    End Property
+
+    ' Cap on strings PeInspector.ExtractStrings collects before stopping
+    ' early.  Missing/null → built-in default (250 000).  0 or negative in
+    ' the settings file is passed through verbatim and interpreted by the
+    ' extractor as "no limit".  Any positive value overrides the default
+    ' and is used as-is.
+    Public ReadOnly Property MaxStrings As Integer
+        Get
+            EnsureLoaded()
+            If _merged.MaxStrings.HasValue Then Return _merged.MaxStrings.Value
+            Return DefaultMaxStrings
         End Get
     End Property
 

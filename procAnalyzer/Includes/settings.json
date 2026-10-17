@@ -95,5 +95,21 @@
 
     // MITRE ATT&CK technique browser link used in the malware scan
     // report and its HTML export.
-    // "mitre_technique_base": "https://attack.mitre.org/techniques/"
+    // "mitre_technique_base": "https://attack.mitre.org/techniques/",
+
+
+    // ── String extraction cap ───────────────────────────────────────────
+    // Maximum number of printable ASCII / UTF-16LE strings
+    // PeInspector.ExtractStrings will collect before stopping early.
+    // Protects the UI from pathological files (firmware dumps, disk
+    // images, mostly-printable blobs) that contain millions of matches.
+    //
+    //     unset / missing → built-in default (250 000)
+    //     0 or negative   → no limit (scan the whole file)
+    //     any positive N  → cap at N entries
+    //
+    // When the scan stops early, the result is marked Truncated and the
+    // UI shows a "(truncated at limit)" badge next to the count.
+
+    // "max_strings": 250000
 }

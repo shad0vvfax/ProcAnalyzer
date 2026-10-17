@@ -345,7 +345,11 @@ Public Class ShellcodeInputForm
         _lastBytes = bytes
         Dim bitness As Integer = If(CmbBitness.SelectedIndex = 0, 64, 32)
 
-        Dim instrs = PeInspector.DisassembleBytes(bytes, 0UL, bitness, 0L, maxInstructions:=2000)
+        ' 5000 is a generous ceiling for pasted shellcode — covers full
+        ' Metasploit stages and reflective-loader bodies with headroom —
+        ' while still bounding the StringBuilder growth for pathological
+        ' pastes (someone drops in a megabyte of RWX dump by accident).
+        Dim instrs = PeInspector.DisassembleBytes(bytes, 0UL, bitness, 0L, maxInstructions:=5000)
 
         Dim sb As New StringBuilder()
         For Each di In instrs
