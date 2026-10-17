@@ -422,7 +422,11 @@ Public Class BrowserHijackScanForm
                 $"Location: {f.Location}" & vbCrLf & vbCrLf &
                 f.Detail & vbCrLf & vbCrLf &
                 $"How to fix: {f.Remediation}")
-        Catch
+        Catch ex As Exception
+            ' Match every other Try/Catch in this file — a silent swallow
+            ' hid clipboard failures (STA shutdown, locked clipboard,
+            ' remote-session restrictions) from the analyst.
+            AppUtils.Log("BrowserHijack", $"Clipboard copy failed: {ex.Message}")
         End Try
     End Sub
 

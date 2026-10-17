@@ -621,12 +621,10 @@ Public Module BrowserHijackScanner
             ' Notification permissions — the popup-spam vector
             InspectChromiumNotificationPerms(r, br, filePath, root)
 
-            ' Extensions
-            If Not isSecure Then
-                InspectChromiumExtensionsSettings(r, br, filePath, root)
-            Else
-                InspectChromiumExtensionsSettings(r, br, filePath, root)
-            End If
+            ' Extensions — both Preferences and Secure Preferences carry an
+            ' extensions.settings subtree; let the inspector dedupe. (Earlier
+            ' code branched on isSecure but both branches did the same thing.)
+            InspectChromiumExtensionsSettings(r, br, filePath, root)
         End Using
     End Sub
 
@@ -1124,6 +1122,11 @@ Public Module BrowserHijackScanner
     Private Sub CheckDnsSettings(r As ScanResult, log As Action(Of String))
         Dim known = New HashSet(Of String)(_knownPublicDns, StringComparer.OrdinalIgnoreCase)
 
+        ' Collapse to one finding per unique rogue DNS server. Windows commonly
+        ' pushes the same custom DNS onto every active adapter (Ethernet, Wi-Fi,
+        ' VPN TUN), which previously produced three identical rows per server.
+        Dim bySrv As New Dictionary(Of String, List(Of String))(StringComparer.OrdinalIgnoreCase)
+
         For Each nic In NetworkInterface.GetAllNetworkInterfaces()
             If nic.OperationalStatus <> OperationalStatus.Up Then Continue For
             If nic.NetworkInterfaceType = NetworkInterfaceType.Loopback Then Continue For
@@ -1134,15 +1137,29 @@ Public Module BrowserHijackScanner
                 r.Bump("dnsServersInspected")
                 If IsPrivateOrGateway(s) Then Continue For
                 If known.Contains(s) Then Continue For
-                r.Findings.Add(New Finding With {
-                    .Category = "DNS", .Title = $"{nic.Name}: unusual DNS server {s}",
-                    .Severity = Severity.Medium,
-                    .Location = nic.Description,
-                    .Detail = $"Adapter '{nic.Name}' uses DNS {s}, which is neither a private-network resolver nor a well-known public one.",
-                    .Remediation = "Open Windows Settings → Network → adapter properties → DNS server assignment. " &
-                                   "If you didn't intentionally set a custom DNS, revert to automatic."
-                })
+                Dim lst As List(Of String) = Nothing
+                If Not bySrv.TryGetValue(s, lst) Then
+                    lst = New List(Of String)
+                    bySrv(s) = lst
+                End If
+                lst.Add($"{nic.Name} ({nic.Description})")
             Next
+        Next
+
+        For Each kv In bySrv
+            Dim s = kv.Key
+            Dim adapters = kv.Value
+            r.Findings.Add(New Finding With {
+                .Category = "DNS",
+                .Title = $"Unusual DNS server {s} on {adapters.Count} adapter(s)",
+                .Severity = Severity.Medium,
+                .Location = String.Join("; ", adapters.Distinct()),
+                .Detail = $"DNS server {s} is configured on:" & vbCrLf &
+                          String.Join(vbCrLf, adapters.Distinct().Select(Function(a) "  " & a)) & vbCrLf &
+                          "It is neither a private-network resolver nor a well-known public one.",
+                .Remediation = "Open Windows Settings → Network → adapter properties → DNS server assignment. " &
+                               "If you didn't intentionally set a custom DNS, revert to automatic."
+            })
         Next
     End Sub
 
@@ -1353,7 +1370,7 @@ Public Module BrowserHijackScanner
         "Blizzard Entertainment", "Battle.net",
         "libwdi", "USB\VID_",
         "Caido", "Burp Suite", "OWASP ZAP", "Fiddler",
-        "Skytech", "_SFX",
+        "Skytech",
         "Root Agency"
     }
 
@@ -1374,18 +1391,19 @@ Public Module BrowserHijackScanner
         ' CurrentUser\Root (CU inherits system trust). Dedup by thumbprint so
         ' we don't report each cert twice.
         Dim seen As New Dictionary(Of String, CertObservation)(StringComparer.OrdinalIgnoreCase)
-        ' Root: the classic trust anchor set.
-        CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.Root)
-        CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.Root)
-        ' CA: intermediate CAs — a rogue intermediate that chains to nothing
-        ' is still a valid MITM path when the endpoint pins to the intermediate.
-        CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.CertificateAuthority)
-        CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.CertificateAuthority)
-        ' AuthRoot: pending / third-party roots not fully trusted by default,
-        ' but that state can be flipped by policy.
-        CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.AuthRoot)
-        CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.AuthRoot)
-        r.Bump("rootCertsUnique", seen.Count)
+        Try
+            ' Root: the classic trust anchor set.
+            CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.Root)
+            CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.Root)
+            ' CA: intermediate CAs — a rogue intermediate that chains to nothing
+            ' is still a valid MITM path when the endpoint pins to the intermediate.
+            CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.CertificateAuthority)
+            CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.CertificateAuthority)
+            ' AuthRoot: pending / third-party roots not fully trusted by default,
+            ' but that state can be flipped by policy.
+            CollectCertStore(r, seen, StoreLocation.LocalMachine, StoreName.AuthRoot)
+            CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.AuthRoot)
+            r.Bump("rootCertsUnique", seen.Count)
 
         Dim unfamiliar As New List(Of CertObservation)
         For Each obs In seen.Values
@@ -1439,6 +1457,18 @@ Public Module BrowserHijackScanner
                            "game launchers (Blizzard, Riot), USB driver tools (Zadig / libwdi), security-research tools " &
                            "(Burp, Caido, ZAP, Fiddler), and OEM manufacturer certs."
         })
+        Finally
+            ' X509Certificate2 holds an unmanaged CSP handle; iterating all root
+            ' stores produces hundreds of them. Dispose everything we retained
+            ' now that the findings have been built — a prior pass left these to
+            ' the finalizer, which could delay handle release for seconds.
+            For Each obs In seen.Values
+                Try
+                    obs.Cert?.Dispose()
+                Catch
+                End Try
+            Next
+        End Try
     End Sub
 
     Private Sub CollectCertStore(r As ScanResult, seen As Dictionary(Of String, CertObservation),
@@ -1452,6 +1482,14 @@ Public Module BrowserHijackScanner
                     Dim obs As CertObservation = Nothing
                     If seen.TryGetValue(cert.Thumbprint, obs) Then
                         obs.Stores.Add(label)
+                        ' Duplicate across stores — we're already keeping the
+                        ' first observation's cert instance, so release this
+                        ' store's copy immediately instead of accumulating
+                        ' handles the finalizer would otherwise have to close.
+                        Try
+                            cert.Dispose()
+                        Catch
+                        End Try
                     Else
                         Dim newObs As New CertObservation With {.Cert = cert}
                         newObs.Stores.Add(label)
@@ -1530,8 +1568,13 @@ Public Module BrowserHijackScanner
     Private Function IsCommonHomepage(url As String) As Boolean
         If String.IsNullOrEmpty(url) Then Return True
         Dim lower = url.ToLowerInvariant()
+        ' First-pass: exact match for the special-scheme / about:/chrome:/
+        ' sentinels in the list. StartsWith here was too permissive — it
+        ' whitelisted inputs like "about:home-redirect-evil" because they
+        ' happened to begin with a known prefix. Allow a trailing "/" only
+        ' so "chrome://newtab/" matches "chrome://newtab".
         For Each h In _commonHomepageHosts
-            If lower = h OrElse lower.StartsWith(h) Then Return True
+            If lower = h OrElse lower = h & "/" Then Return True
         Next
         Dim host = ExtractHost(lower)
         If String.IsNullOrEmpty(host) Then Return False
@@ -1757,30 +1800,56 @@ Public Module BrowserHijackScanner
     Private Sub InspectHandlerCommand(r As ScanResult, exes As HashSet(Of String),
                                        source As String, cmd As String)
         Dim exePart As String = cmd
+        Dim rest As String = ""
         If cmd.StartsWith("""") Then
             Dim endQ = cmd.IndexOf(""""c, 1)
-            If endQ > 0 Then exePart = cmd.Substring(1, endQ - 1)
+            If endQ > 0 Then
+                exePart = cmd.Substring(1, endQ - 1)
+                rest = cmd.Substring(endQ + 1).Trim()
+            End If
         Else
             Dim sp = cmd.IndexOf(" "c)
-            If sp > 0 Then exePart = cmd.Substring(0, sp)
+            If sp > 0 Then
+                exePart = cmd.Substring(0, sp)
+                rest = cmd.Substring(sp + 1).Trim()
+            End If
         End If
 
         Dim exe = Path.GetFileName(exePart).Trim()
-        If exes.Contains(exe) Then Return    ' Genuine browser exe — expected.
+        If Not exes.Contains(exe) Then
+            ' Anything that isn't a real browser handling http:// or .html is a hijack.
+            r.Findings.Add(New Finding With {
+                .Category = "Handler",
+                .Title = $"URL / file handler doesn't point at a real browser",
+                .Severity = Severity.Critical,
+                .Location = source,
+                .Detail = $"Command: {cmd}",
+                .Remediation = "This registry key decides what runs when you click a web link or open an .html file. " &
+                               "If it isn't a real browser exe, everything you 'open in browser' is being intercepted. " &
+                               "Open Windows Settings → Default apps and reset your web-browser default."
+            })
+            Return
+        End If
 
-        ' Anything else handling http:// or .html is a hijack. Common OS-shipped
-        ' handlers that aren't browsers per se ("htmlfile" mapping to a browser
-        ' via a rundll etc.) are exceedingly rare in practice; err on the side
-        ' of surfacing.
+        ' A real browser exe isn't itself a hijack — but the ARGS can be.
+        ' Registering chrome.exe as the HTTP handler with --proxy-server /
+        ' --load-extension / --user-data-dir injected into the command line
+        ' is a documented hijack technique that this check previously missed
+        ' entirely by shortcut-returning on exe match.
+        If String.IsNullOrWhiteSpace(rest) Then Return
+        Dim flag = _suspiciousAutorunFlags.FirstOrDefault(
+            Function(f) rest.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0)
+        If flag Is Nothing Then Return
+
         r.Findings.Add(New Finding With {
             .Category = "Handler",
-            .Title = $"URL / file handler doesn't point at a real browser",
+            .Title = $"URL / file handler injects {flag} into browser launch",
             .Severity = Severity.Critical,
             .Location = source,
             .Detail = $"Command: {cmd}",
-            .Remediation = "This registry key decides what runs when you click a web link or open an .html file. " &
-                           "If it isn't a real browser exe, everything you 'open in browser' is being intercepted. " &
-                           "Open Windows Settings → Default apps and reset your web-browser default."
+            .Remediation = "The handler points at a real browser exe, but passes an argument that redirects traffic, " &
+                           "sideloads an extension, or weakens sandbox protections — every link you click runs with that switch. " &
+                           "Open Windows Settings → Default apps and reset the browser default; then clear this registry value."
         })
     End Sub
 
@@ -2158,14 +2227,22 @@ Public Module BrowserHijackScanner
                     If dm Is Nothing Then Continue For
                     For Each domain In dm.GetSubKeyNames()
                         r.Bump("zoneMapDomains")
-                        Using dk = dm.OpenSubKey(domain)
-                            InspectZoneMapDomain(r, hive, domain, "", dk)
-                            For Each sub_ In dk.GetSubKeyNames()
-                                Using sk = dk.OpenSubKey(sub_)
-                                    InspectZoneMapDomain(r, hive, domain, sub_, sk)
-                                End Using
-                            Next
-                        End Using
+                        ' Catch per-domain so a single unopenable domain subkey
+                        ' (permission denied / concurrent delete) doesn't abort
+                        ' enumeration of the remaining domains.
+                        Try
+                            Using dk = dm.OpenSubKey(domain)
+                                If dk Is Nothing Then Continue For
+                                InspectZoneMapDomain(r, hive, domain, "", dk)
+                                For Each sub_ In dk.GetSubKeyNames()
+                                    Using sk = dk.OpenSubKey(sub_)
+                                        InspectZoneMapDomain(r, hive, domain, sub_, sk)
+                                    End Using
+                                Next
+                            End Using
+                        Catch exDom As Exception
+                            r.Errors.Add($"zonemap {hive}\{domain}: {exDom.Message}")
+                        End Try
                     Next
                 End Using
             Catch ex As Exception
