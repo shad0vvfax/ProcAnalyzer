@@ -124,7 +124,7 @@ Public Module SuspiciousMemoryScanner
                 ' that are all attributable to the CLR.
                 Dim inConfirmedJitHeap As Boolean =
                     jitHeapRanges IsNot Nothing AndAlso
-                    jitHeapRanges.Any(Function(rng) rg.BaseAddress >= rng.Min AndAlso rg.BaseAddress < rng.Max)
+                    JitRangeContains(jitHeapRanges, rg.BaseAddress)
 
                 If inConfirmedJitHeap Then
                     r.Findings.Add(New Finding With {
@@ -215,9 +215,17 @@ Public Module SuspiciousMemoryScanner
                         .Note = $"{sizeLabel}   first bytes: {head}"
                     })
                 ElseIf loaderSig IsNot Nothing Then
-                    Dim sev = If(isJitHost, "Low", "High")
-                    Dim note = $"{sizeLabel}   first bytes: {head}"
-                    If isJitHost Then note &= "   " & JitHostNote(r) & " — likely JIT stub"
+                    ' A loader-prologue hit inside a managed/V8 host is
+                    ' more suspicious than generic shellcode shape —
+                    ' real CoreCLR and V8 don't emit code that looks
+                    ' like reflective-loader stubs.  Downgrade one step
+                    ' (High → Medium), not two.  The fallback suffix is
+                    ' "host emits JIT at runtime" instead of "likely
+                    ' JIT stub" because V8 trampolines don't look like
+                    ' loader prologues.
+                    Dim sev = If(isJitHost, "Medium", "High")
+                    Dim note = $"{sizeLabel}   first bytes: {head}" &
+                               JitHostAnnotation(r, rg.HeadBytes, "host emits JIT at runtime")
                     r.Findings.Add(New Finding With {
                         .Severity = sev,
                         .SignalName = "Loader",
@@ -230,8 +238,8 @@ Public Module SuspiciousMemoryScanner
                     })
                 ElseIf scSig IsNot Nothing Then
                     Dim sev = If(isJitHost, "Low", "Medium")
-                    Dim note = $"{sizeLabel}   first bytes: {head}"
-                    If isJitHost Then note &= "   " & JitHostNote(r) & " — likely JIT stub"
+                    Dim note = $"{sizeLabel}   first bytes: {head}" &
+                               JitHostAnnotation(r, rg.HeadBytes, "likely JIT stub")
                     r.Findings.Add(New Finding With {
                         .Severity = sev,
                         .SignalName = "Shellcode",
@@ -244,22 +252,8 @@ Public Module SuspiciousMemoryScanner
                     })
                 ElseIf isRwx Then
                     Dim sev = If(isJitHost, "Low", "Medium")
-                    Dim note = $"{sizeLabel}   first bytes: {head}"
-                    ' Positive per-shape attribution.  Order matters:
-                    '   * CoreCLR StubPrecode is uniquely identifiable
-                    '     by its EE FF EE FF 02 00 00 00 sentinel.
-                    '   * V8 emits inline-cache trampoline tables as
-                    '     repeated `E9 rel32 + CC CC CC` blocks.
-                    '   * Otherwise fall back to the generic
-                    '     "JIT host — could be JIT heap" note when a
-                    '     runtime is loaded, or leave it unannotated.
-                    If r.TargetIsManaged AndAlso IsCoreClrStubPrecodeHead(rg.HeadBytes) Then
-                        note &= "   (CoreCLR StubPrecode)"
-                    ElseIf r.TargetIsJitRuntime AndAlso IsV8TrampolineTableHead(rg.HeadBytes) Then
-                        note &= "   (V8 JIT trampoline table)"
-                    ElseIf isJitHost Then
-                        note &= "   " & JitHostNote(r) & " — could be JIT heap"
-                    End If
+                    Dim note = $"{sizeLabel}   first bytes: {head}" &
+                               JitHostAnnotation(r, rg.HeadBytes, "could be JIT heap")
                     r.Findings.Add(New Finding With {
                         .Severity = sev,
                         .SignalName = "RWX",
@@ -284,9 +278,13 @@ Public Module SuspiciousMemoryScanner
             If threads IsNot Nothing Then
                 For Each t In threads
                     If ct.IsCancellationRequested Then Exit For
+                    ' Capture the id outside the Try so the catch's log
+                    ' line is safe if `t` itself is null or faulting.
+                    Dim tid As UInteger = If(t IsNot Nothing, t.ThreadId, 0UI)
                     ' Per-thread Try: a malformed StartAddress string or a
                     ' region-lookup edge case no longer aborts the sweep.
                     Try
+                        If t Is Nothing Then Continue For
                         Dim startVa As ULong
                         If Not TryParseHex(t.StartAddress, startVa) Then Continue For
                         If startVa = 0UL Then Continue For
@@ -318,7 +316,7 @@ Public Module SuspiciousMemoryScanner
                     Catch exT As Exception
                         threadErrors += 1
                         AppUtils.DebugLog("SuspMem",
-                            $"skipped thread TID {t.ThreadId}: {exT.GetType().Name} — {exT.Message}",
+                            $"skipped thread TID {tid}: {exT.GetType().Name} — {exT.Message}",
                             debugAction)
                     End Try
                 Next
@@ -342,7 +340,11 @@ Public Module SuspiciousMemoryScanner
                 Dim pe As PeInspector.PeFileInfo = Nothing
                 Try
                     pe = PeInspector.ParsePe(m.FullPath)
-                Catch
+                Catch exPe As Exception
+                    moduleErrors += 1
+                    AppUtils.DebugLog("SuspMem",
+                        $"ParsePe failed for '{m.Name}': {exPe.GetType().Name} — {exPe.Message}",
+                        debugAction)
                 End Try
                 If pe Is Nothing OrElse Not pe.IsValidPe Then Continue For
 
@@ -380,7 +382,7 @@ Public Module SuspiciousMemoryScanner
                     r.Findings.Add(New Finding With {
                         .Severity = sev,
                         .SignalName = "ImportCombo",
-                        .Address = CULng(m.BaseAddress.ToInt64()),
+                        .Address = IntPtrToULong(m.BaseAddress),
                         .Size = m.Size,
                         .Protect = "-",
                         .ModuleOrThread = m.Name,
@@ -396,13 +398,19 @@ Public Module SuspiciousMemoryScanner
                 End Try
             Next
 
-            Dim highCount = r.Findings.Where(Function(f) f.Severity = "High").Count()
-            Dim medCount = r.Findings.Where(Function(f) f.Severity = "Medium").Count()
-            Dim lowCount = r.Findings.Where(Function(f) f.Severity = "Low").Count()
+            Dim highCount As Integer = 0, medCount As Integer = 0, lowCount As Integer = 0
+            For Each f In r.Findings
+                Select Case f.Severity
+                    Case "High" : highCount += 1
+                    Case "Medium" : medCount += 1
+                    Case "Low" : lowCount += 1
+                End Select
+            Next
             Dim cancelNote As String = If(ct.IsCancellationRequested, " [cancelled]", "")
-            Dim errNote As String = ""
-            If moduleErrors > 0 Then errNote &= $", {moduleErrors} module(s) skipped"
-            If threadErrors > 0 Then errNote &= $", {threadErrors} thread(s) skipped"
+            Dim errParts As New List(Of String)
+            If moduleErrors > 0 Then errParts.Add($"{moduleErrors} module(s) skipped")
+            If threadErrors > 0 Then errParts.Add($"{threadErrors} thread(s) skipped")
+            Dim errNote As String = If(errParts.Count = 0, "", "; " & String.Join(", ", errParts))
             AppUtils.DebugLog("SuspMem",
                 $"complete [PID {pid}]{cancelNote}: {r.RegionsScanned} unbacked RX region(s) scanned, " &
                 $"{r.Findings.Count} finding(s) ({highCount} high, {medCount} medium, {lowCount} low){errNote}",
@@ -504,8 +512,8 @@ Public Module SuspiciousMemoryScanner
                         Dim owning = SuspiciousMemoryEngine.FindModuleFor(modRanges, t.Callback)
                         If owning.HasValue Then
                             Dim name = owning.Value.Name
-                            If name.StartsWith("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
-                               name.StartsWith("clr.dll", StringComparison.OrdinalIgnoreCase) Then
+                            If name.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase) OrElse
+                               name.Equals("clr.dll", StringComparison.OrdinalIgnoreCase) Then
                                 isJitHeap = True
                             End If
                         End If
@@ -540,6 +548,10 @@ Public Module SuspiciousMemoryScanner
 
                 If isJitHeap Then ranges.Add((minA, maxA))
             Next
+            ' Sort ascending by Min so the per-region hit test can binary-
+            ' search instead of walking the list linearly on processes
+            ' with many JIT segments.
+            ranges.Sort(Function(a, b) a.Min.CompareTo(b.Min))
         Catch ex As Exception
             ' Enumerator failures are non-fatal — worst case we don't
             ' downgrade and the operator sees the old "could be JIT" note.
@@ -589,6 +601,52 @@ Public Module SuspiciousMemoryScanner
         If r.TargetIsManaged AndAlso r.TargetIsJitRuntime Then Return "(managed + V8/Chromium host)"
         If r.TargetIsManaged Then Return "(managed target)"
         Return "(V8/Chromium/Node host)"
+    End Function
+
+    ' Positive-shape attribution + JIT-host fallback suffix.  Called by
+    ' the Loader / Shellcode / RWX branches so a V8 trampoline table or
+    ' CoreCLR StubPrecode gets the specific label in every branch rather
+    ' than only on the pure-RWX fallback.  Returns "" when the target is
+    ' not a JIT host and no specific signature matched.
+    Private Function JitHostAnnotation(r As Result, head As Byte(), fallbackSuffix As String) As String
+        If r.TargetIsManaged AndAlso IsCoreClrStubPrecodeHead(head) Then Return "   (CoreCLR StubPrecode)"
+        If r.TargetIsJitRuntime AndAlso IsV8TrampolineTableHead(head) Then Return "   (V8 JIT trampoline table)"
+        If r.TargetIsManaged OrElse r.TargetIsJitRuntime Then
+            Return "   " & JitHostNote(r) & " — " & fallbackSuffix
+        End If
+        Return ""
+    End Function
+
+    ' Treat an IntPtr as its unsigned 64-bit bit pattern.  CULng on a
+    ' signed Int64 with bit 63 set throws OverflowException; the
+    ' BitConverter round-trip is the standard VB.NET way to get the
+    ' unchecked reinterpretation C# gives for free via `unchecked`.
+    Private Function IntPtrToULong(p As IntPtr) As ULong
+        Return BitConverter.ToUInt64(BitConverter.GetBytes(p.ToInt64()), 0)
+    End Function
+
+    ' Binary-search a sorted list of (Min, Max) JIT-heap ranges for one
+    ' that contains `va`.  Ranges are non-overlapping and sorted
+    ' ascending by Min (guaranteed by BuildCoreClrJitHeapRanges' final
+    ' Sort), so the greatest Min ≤ va is either the hit or there isn't
+    ' one.
+    Private Function JitRangeContains(ranges As List(Of (Min As ULong, [Max] As ULong)),
+                                       va As ULong) As Boolean
+        If ranges Is Nothing OrElse ranges.Count = 0 Then Return False
+        Dim lo As Integer = 0
+        Dim hi As Integer = ranges.Count - 1
+        Dim candidate As Integer = -1
+        While lo <= hi
+            Dim mid As Integer = CInt((CLng(lo) + CLng(hi)) \ 2L)
+            If ranges(mid).Min <= va Then
+                candidate = mid
+                lo = mid + 1
+            Else
+                hi = mid - 1
+            End If
+        End While
+        If candidate < 0 Then Return False
+        Return va < ranges(candidate).Max
     End Function
 
     ' Binary-search the sorted exec-region list for the single region
