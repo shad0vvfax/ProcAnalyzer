@@ -203,6 +203,11 @@ Public Module ProcessEnvironmentReader
                 End If
             Next
 
+            ' UTF-16 needs byte pairs; a partial-copy RPM can return an
+            ' odd gotBytes which would make Encoding.Unicode.GetString
+            ' throw on the fallback path. Round down to a whole code unit.
+            If (end_ And 1) <> 0 Then end_ -= 1
+
             Dim text = Encoding.Unicode.GetString(buf, 0, end_)
             For Each entry In text.Split(ChrW(0))
                 If String.IsNullOrEmpty(entry) Then Continue For

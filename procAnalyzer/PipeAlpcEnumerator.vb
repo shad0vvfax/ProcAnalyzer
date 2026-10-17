@@ -349,6 +349,15 @@ Public Module PipeAlpcEnumerator
                     Dim endOfFileLo As Integer = Marshal.ReadInt32(entryPtr, 40)   ' EndOfFile.LowPart
                     Dim allocSizeLo As Integer = Marshal.ReadInt32(entryPtr, 48)   ' AllocationSize.LowPart
                     Dim nameLen As Integer = Marshal.ReadInt32(entryPtr, 60)       ' FileNameLength (bytes)
+                    ' Bound the name read against the slot the kernel claimed
+                    ' for this record. nextOff = 0 means "last entry in the
+                    ' batch", in which case the slot is everything up to
+                    ' bufSize. Clamping defends against a corrupt record
+                    ' whose nameLen would otherwise walk past the native
+                    ' buffer we allocated.
+                    Dim entryEnd As Integer = If(nextOff > 0, offset + nextOff, bufSize)
+                    Dim maxNameBytes As Integer = Math.Max(0, entryEnd - offset - 64)
+                    If nameLen < 0 OrElse nameLen > maxNameBytes Then nameLen = maxNameBytes
                     Dim nameChars As Integer = nameLen \ 2
                     Dim name As String = If(nameChars > 0,
                                             Marshal.PtrToStringUni(IntPtr.Add(entryPtr, 64), nameChars),

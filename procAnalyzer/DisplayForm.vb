@@ -86,6 +86,20 @@ Public Class DisplayForm
         End Get
     End Property
 
+    ' Italic companion to FlaggedRowBoldFont — used by the Managed Runtime
+    ' view to visually distinguish Reflection.Emit / dynamic modules from
+    ' the on-disk PE assemblies around them.  Same lifetime story:
+    ' allocated lazily, held for the lifetime of the form.
+    Private _dynamicRowItalicFont As Drawing.Font
+    Private ReadOnly Property DynamicRowItalicFont As Drawing.Font
+        Get
+            If _dynamicRowItalicFont Is Nothing Then
+                _dynamicRowItalicFont = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Italic)
+            End If
+            Return _dynamicRowItalicFont
+        End Get
+    End Property
+
     ' Attached to each export row via DataGridViewRow.Tag so the reverser
     ' can recover the still-mangled name (cell 0 gets replaced with either
     ' the demangled display string or a resolved signature) and the export's
@@ -2679,7 +2693,7 @@ Public Class DisplayForm
 
     ' System-wide view: every named pipe server visible in \\.\pipe\.
     Public Async Function ViewSystemNamedPipes(pid As Integer) As Task
-        Me.Text = "System Named Pipes (\\.\pipe\)"
+        Me.Text = "System Named Pipes (\\.\pipe\)  [enumerating...]"
         Me.CurrentProcessId = pid
         Me.CurrentViewMode = "SystemPipes"
 
@@ -2712,8 +2726,18 @@ Public Class DisplayForm
                                            Return PipeAlpcEnumerator.EnumerateSystemNamedPipes(debugAction)
                                        End Function)
 
+            ' System-wide enum touches every pipe on the machine; on a busy
+            ' host that's seconds of work.  Bail cleanly if we lost the
+            ' race to a form close.
+            If Me.IsDisposed Then Return
+
             Dim rows As New List(Of DataGridViewRow)
+            Dim busyCount As Integer = 0
             For Each p In pipes
+                If Not String.IsNullOrEmpty(p.Note) AndAlso
+                   p.Note.StartsWith("busy pipe", StringComparison.Ordinal) Then
+                    busyCount += 1
+                End If
                 Dim row As New DataGridViewRow()
                 row.CreateCells(Dgv2,
                                 p.Name,
@@ -2736,11 +2760,16 @@ Public Class DisplayForm
                 Me.Dgv2.ResumeLayout()
             End Try
 
+            Dim busyNote As String = If(busyCount > 0, $" ({busyCount} busy)", "")
+            Me.Text = $"System Named Pipes (\\.\pipe\)  |  {pipes.Count} pipe(s){busyNote}"
             AppUtils.Log("PipeAlpc", $"Found {pipes.Count} named pipe(s) in \\.\pipe\.")
         Catch ex As Exception
             AppUtils.Log("PipeAlpc", $"Error enumerating system named pipes: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = "System Named Pipes (\\.\pipe\)  |  enumeration failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -3777,7 +3806,7 @@ Public Class DisplayForm
     Public Async Function ViewTokenInfo(pid As Integer) As Task
         If Not VerifyProcExists(pid) Then Return
 
-        Me.Text = $"Token Info for PID: {pid}"
+        Me.Text = $"Token Info — PID {pid}  [reading...]"
         Me.CurrentProcessId = pid
         Me.CurrentViewMode = "Token"
 
@@ -3789,6 +3818,10 @@ Public Class DisplayForm
         Me.Cursor = Cursors.WaitCursor
         Try
             Dim info = Await Task.Run(Function() HandleEnumerator.GetProcessTokenInfo(pid, _log))
+
+            ' Form may have closed under us during a slow PPL-target probe.
+            If Me.IsDisposed Then Return
+
             Dim rowList As New List(Of DataGridViewRow)
 
             Dim addRow As Action(Of String, String) = Sub(field As String, value As String)
@@ -3819,10 +3852,24 @@ Public Class DisplayForm
             Finally
                 Me.Dgv2.ResumeLayout()
             End Try
+
+            If info.Success Then
+                Dim enabledCount = info.Privileges.Where(Function(p) p.Enabled).Count()
+                Me.Text = $"Token Info — PID {pid}  |  {info.Domain}\{info.UserName}  |  {info.IntegrityLevel}  |  {enabledCount} / {info.Privileges.Count} privilege(s) enabled"
+                AppUtils.DebugLog("Token",
+                    $"complete [PID {pid}]: {info.Domain}\{info.UserName} ({info.IntegrityLevel}), " &
+                    $"{info.Privileges.Count} privilege(s), {enabledCount} enabled",
+                    _log)
+            Else
+                Me.Text = $"Token Info — PID {pid}  |  {info.ErrorMessage}"
+            End If
         Catch ex As Exception
             AppUtils.Log("Token", $"ViewTokenInfo error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Token Info — PID {pid}  |  read failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -3956,6 +4003,10 @@ Public Class DisplayForm
         Me.Cursor = Cursors.WaitCursor
         Try
             Dim r = Await Task.Run(Function() ProcessEnvironmentReader.Read(pid))
+
+            ' Form may have closed under us during a slow PPL-target read.
+            If Me.IsDisposed Then Return
+
             If Not r.Succeeded Then
                 Me.Text = $"Environment Block — PID {pid} ({procName})  |  {r.Message}"
                 _environmentEntries = Nothing
@@ -3981,9 +4032,11 @@ Public Class DisplayForm
             Me.Text = $"Environment Block — PID {pid} ({procName})  |  {r.Entries.Count} variables"
         Catch ex As Exception
             AppUtils.Log("Environment", $"ViewEnvironmentBlock error: {ex.Message}")
-            Me.Text = $"Environment Block — PID {pid} ({procName})  |  {ex.Message}"
+            If Not Me.IsDisposed Then
+                Me.Text = $"Environment Block — PID {pid} ({procName})  |  read failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -4134,7 +4187,12 @@ Public Class DisplayForm
         Me.Cursor = Cursors.WaitCursor
         Try
             Dim r = Await Task.Run(Function() ProcessSecurityInfo.Query(pid))
+
+            ' Guard against both the form being disposed AND the user
+            ' switching to a different view mode mid-flight.
+            If Me.IsDisposed Then Return
             If Me.CurrentViewMode <> viewToken Then Return
+
             If Not r.Succeeded Then
                 Me.Text = $"Security / Containment — PID {pid}  |  query failed: {r.Message}"
                 Return
@@ -4145,7 +4203,6 @@ Public Class DisplayForm
             ' a hunter: active PPL and the critical-process flag.  Decide
             ' at add time rather than looping back over the created rows
             ' and re-reading cell values we just set.
-            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
             Dim add As Action(Of String, String) =
                 Sub(f, v)
                     Dim row As New DataGridViewRow()
@@ -4153,7 +4210,9 @@ Public Class DisplayForm
                     Dim highlight = (f = "Protection Type" AndAlso v <> "None") OrElse
                                     (f = "Critical (bugcheck on terminate)" AndAlso v = "Yes")
                     If highlight Then
-                        row.DefaultCellStyle.Font = boldFont
+                        ' Reuse the cached bold font (same convention as the
+                        ' other State / Threat Scans views).
+                        row.DefaultCellStyle.Font = FlaggedRowBoldFont
                         row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
                     End If
                     rows.Add(row)
@@ -4193,13 +4252,15 @@ Public Class DisplayForm
             Dim pkgSuffix = If(String.IsNullOrEmpty(r.PackageFullName), "", "  |  packaged")
             Me.Text = $"Security / Containment — PID {pid}{protSuffix}{critSuffix}{pkgSuffix}"
         Catch ex As Exception
+            AppUtils.Log("SecurityInfo", $"ViewSecurityInfo error: {ex.Message}")
             ' Always surface the failure in the title too — otherwise the
             ' "[querying...]" placeholder sticks around and the operator
             ' has no visible signal that the probe died.
-            Me.Text = $"Security / Containment — PID {pid}  |  error: {ex.Message}"
-            AppUtils.Log("SecurityInfo", $"ViewSecurityInfo error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Security / Containment — PID {pid}  |  query failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -4221,6 +4282,8 @@ Public Class DisplayForm
         Try
             Dim results = Await Task.Run(Function() MitigationsProbe.ProbeMitigations(pid, _log))
 
+            If Me.IsDisposed Then Return
+
             If results.Count = 0 Then
                 Me.Text = $"Process Mitigations — PID {pid}  |  could not open process (protected? insufficient privileges?)"
                 Return
@@ -4237,7 +4300,10 @@ Public Class DisplayForm
                 End If
                 If m.InjectionConcern Then
                     r.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    r.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+                    ' Reuse the cached bold font — the previous code allocated
+                    ' a new GDI Font per concerning row, which was the biggest
+                    ' handle-leak offender in the State menu's views.
+                    r.DefaultCellStyle.Font = FlaggedRowBoldFont
                     concernCount += 1
                 End If
                 rowList.Add(r)
@@ -4257,8 +4323,11 @@ Public Class DisplayForm
             End If
         Catch ex As Exception
             AppUtils.Log("Mitigations", $"ViewMitigations error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Process Mitigations — PID {pid}  |  query failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -4587,6 +4656,11 @@ Public Class DisplayForm
         Me.Cursor = Cursors.WaitCursor
         Try
             Dim r = Await Task.Run(Function() ClrRuntimeScanner.Scan(pid))
+
+            ' ClrMD attach + DAC load + PSS snapshot can take seconds on
+            ' a managed-heavy process; the form may have closed under us.
+            If Me.IsDisposed Then Return
+
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
                 AppUtils.Log("CLR", $"{r.ErrorMessage}")
                 Me.Text = $"Managed Runtime — PID {pid}  |  {r.ErrorMessage}"
@@ -4602,7 +4676,6 @@ Public Class DisplayForm
             ' those legitimately don't collide.
             Dim seen As New HashSet(Of String)()
             Dim rowList As New List(Of DataGridViewRow)
-            Dim dynamicFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Italic)
             Dim dynamicCount = 0
             For Each a In r.Rows
                 Dim dedupKey = $"{a.DomainId}:{a.ImageBase:X}:{a.ModulePath}"
@@ -4636,7 +4709,9 @@ Public Class DisplayForm
                 row.Tag = a
                 If a.IsDynamic Then
                     row.DefaultCellStyle.ForeColor = Drawing.Color.DarkGoldenrod
-                    row.DefaultCellStyle.Font = dynamicFont
+                    ' Reuse the cached italic font (same convention as the
+                    ' other State / Threat Scans views use for Bold).
+                    row.DefaultCellStyle.Font = DynamicRowItalicFont
                     dynamicCount += 1
                 End If
                 rowList.Add(row)
@@ -4652,8 +4727,11 @@ Public Class DisplayForm
             Me.Text = $"Managed Runtime — PID {pid}  |  {r.RuntimeCount} runtime(s)  |  {r.DomainCount} domain(s)  |  {rowList.Count} assemblies  |  {dynamicCount} dynamic"
         Catch ex As Exception
             AppUtils.Log("CLR", $"error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Managed Runtime — PID {pid}  |  attach failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -6093,7 +6171,7 @@ Public Class DisplayForm
     Public Async Function ViewWindowList(pid As Integer) As Task
         If Not VerifyProcExists(pid) Then Return
 
-        Me.Text = $"Windows for PID: {pid}"
+        Me.Text = $"Windows — PID {pid}  [enumerating...]"
         Me.CurrentProcessId = pid
         Me.CurrentViewMode = "Windows"
 
@@ -6112,6 +6190,12 @@ Public Class DisplayForm
         Me.Cursor = Cursors.WaitCursor
         Try
             Dim windows = Await Task.Run(Function() HandleEnumerator.EnumerateProcessWindows(pid, _log))
+
+            ' Enumeration touches EnumWindows + a bounded message-only
+            ' walk; cheap, but non-zero on busy desktops. Guard against a
+            ' close-race if the user already dismissed this view.
+            If Me.IsDisposed Then Return
+
             Dim rowList As New List(Of DataGridViewRow)
             For Each w In windows
                 Dim r As New DataGridViewRow()
@@ -6147,8 +6231,11 @@ Public Class DisplayForm
             Me.Text = $"Windows — PID {pid}  |  {windows.Count} window(s)  ({topLevel} top-level, {msgOnly} message-only)"
         Catch ex As Exception
             AppUtils.Log("Windows", $"ViewWindowList error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Windows — PID {pid}  |  enumeration failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -6205,6 +6292,12 @@ Public Class DisplayForm
                     Return r
                 End Function)
 
+            ' A full Heap32 walk can run for tens of seconds on a browser-
+            ' scale target; the form may have closed in the meantime.
+            ' Without this guard the AddHandler / VirtualMode / RowCount
+            ' lines below throw ObjectDisposedException on a dead Dgv2.
+            If Me.IsDisposed Then Return
+
             Dim blocks = heapResult.Blocks
 
             ' VirtualMode: no per-row CreateCells, no 50k DataGridViewRow allocations.
@@ -6226,8 +6319,11 @@ Public Class DisplayForm
             End If
         Catch ex As Exception
             AppUtils.Log("Heap", $"ViewHeap error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Heap Blocks — PID {pid}  |  enumeration failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
