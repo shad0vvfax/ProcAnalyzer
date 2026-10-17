@@ -553,6 +553,9 @@ Public Module RpcProcessWalker
     Public Const DecoderKindAssociation As String = "association"
     Public Const DecoderKindObject As String = "object"
     Public Const DecoderKindThread As String = "thread"
+    Public Const DecoderKindAddress As String = "address"
+    Public Const DecoderKindTransport As String = "transport"
+    Public Const DecoderKindFirewall As String = "firewall"
 
     ' Container kinds understood by the unified WalkContainer entry point.
     ' SimpleDict is the classic PVOID*/Size/Used array; ListEntry follows a
@@ -560,11 +563,16 @@ Public Module RpcProcessWalker
     ' HashDirectory reads an array of LIST_ENTRY* buckets and walks each
     ' non-sentinel bucket's chain; CriticalSection is a leaf inspection —
     ' single "entry" that decodes an RTL_CRITICAL_SECTION in place.
+    ' Scalar reads a ULONG/ULONG64 at a VA — for the Async*Calls* counters.
+    ' RpcServerInterface decodes the documented RPC_SERVER_INTERFACE struct
+    ' embedded at a VA — for GlobalMgmtInterface.
     Public Enum ContainerKind
         SimpleDict
         ListEntry
         HashDirectory
         CriticalSection
+        Scalar
+        RpcServerInterface
     End Enum
 
     Public Function WalkSimpleDict(pid As Integer,
@@ -669,6 +677,19 @@ Public Module RpcProcessWalker
                 Return result
             End If
 
+            ' Validated on real svchost: TransportTable and FwRtIfDict read
+            ' Size=Used=0 (so the Used-vs-Size and Array checks pass) but
+            ' SizeIncrement is a stray heap pointer / huge value bleeding
+            ' in from the next field — because the struct at this VA is a
+            ' different shape (fixed-size array / unused region).  A real
+            ' SIMPLE_DICT's SizeIncrement is a small growth stride (we've
+            ' never seen > 32 in practice); anything above a few hundred
+            ' is almost certainly not this struct.
+            If result.Size = 0UI AndAlso result.Used = 0UI AndAlso result.SizeIncrement > 1024UI Then
+                result.SanityNote = $"Size=Used=0 and SizeIncrement=0x{result.SizeIncrement:X} is implausibly large (looks like a stray pointer / bleed-in from the next field); this VA is probably not a SIMPLE_DICT"
+                Return result
+            End If
+
             result.LooksSane = True
 
             Dim toRead = CInt(Math.Min(CULng(result.Used), CULng(Math.Min(maxEntries, SimpleDictMaxWalkEntries))))
@@ -763,6 +784,10 @@ Public Module RpcProcessWalker
                 Return WalkHashDirectory(pid, rootVa, decoderKind, maxEntries, log)
             Case ContainerKind.CriticalSection
                 Return InspectCriticalSection(pid, rootVa, log)
+            Case ContainerKind.Scalar
+                Return InspectScalar(pid, rootVa, log)
+            Case ContainerKind.RpcServerInterface
+                Return InspectRpcServerInterface(pid, rootVa, log)
             Case Else
                 Dim r As New SimpleDict() With {.Kind = kind, .SourceVa = rootVa}
                 r.SanityNote = $"unknown container kind: {kind}"
@@ -1092,6 +1117,216 @@ Public Module RpcProcessWalker
         Return result
     End Function
 
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Scalar leaf inspector — for the Async*Calls* ULONG counters.
+    ' Reads 16 bytes at the VA and surfaces both u32 and u64 interpretations
+    ' so the operator can tell at a glance whether the counter is a 32-bit
+    ' or 64-bit field.  All four Async* counters have been 32-bit on every
+    ' build we've seen; the u64 line is a sanity check, not a format pick.
+    ' ─────────────────────────────────────────────────────────────────────
+    Public Function InspectScalar(pid As Integer, va As ULong, Optional log As Action(Of String) = Nothing) As SimpleDict
+        Dim result As New SimpleDict() With {.Kind = ContainerKind.Scalar, .SourceVa = va}
+        If pid <= 0 OrElse va = 0UL Then
+            result.SanityNote = "invalid pid or VA"
+            Return result
+        End If
+        LogIfSet(log, $"InspectScalar: pid={pid} va=0x{va:X16}")
+
+        Dim hProc = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            result.ReadError = $"OpenProcess failed ({Marshal.GetLastWin32Error()})"
+            Return result
+        End If
+        Try
+            Dim err As String = Nothing
+            result.SourcePeek = TryReadBytes(hProc, va, 16, err)
+            If result.SourcePeek Is Nothing Then
+                result.ReadError = err
+                LogIfSet(log, $"  read failed: {err}")
+                Return result
+            End If
+
+            Dim u32 = BitConverter.ToUInt32(result.SourcePeek, 0)
+            Dim u64 = BitConverter.ToUInt64(result.SourcePeek, 0)
+            Dim entry As New SimpleDictEntry() With {
+                .Index = 0,
+                .SlotVa = va,
+                .EntryPtr = va,
+                .Kind = "SCALAR",
+                .SlotPeek = result.SourcePeek
+            }
+            entry.TypedDetails.Add(("u32 @+0x0", $"{u32:N0} (0x{u32:X8})"))
+            entry.TypedDetails.Add(("u64 @+0x0", $"{u64:N0} (0x{u64:X16})"))
+            entry.TypedSummary = $"u32={u32:N0}  u64={u64:N0}"
+            If u64 > &HFFFFFFFFUL Then
+                entry.TypedNotes.Add("high 32 bits non-zero — field may genuinely be 64-bit, or the ULONG next in .data has non-zero value")
+            End If
+            result.Entries.Add(entry)
+            result.LooksSane = True
+            result.Used = 1UI
+            result.Size = 1UI
+            LogIfSet(log, $"InspectScalar: u32={u32}  u64={u64}")
+        Finally
+            CloseHandle(hProc)
+        End Try
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' RPC_SERVER_INTERFACE leaf inspector — for GlobalMgmtInterface.
+    '
+    ' Layout is publicly documented in <rpcdcep.h>:
+    '   +0x00   ULONG   Length
+    '   +0x04   RPC_SYNTAX_IDENTIFIER InterfaceId     {GUID(16) + ver(4)}
+    '   +0x18   RPC_SYNTAX_IDENTIFIER TransferSyntax  {GUID(16) + ver(4)}
+    '   +0x2C   (x64 pad 4 bytes to align DispatchTable)
+    '   +0x30/+0x2C   PRPC_DISPATCH_TABLE DispatchTable
+    '   +0x38/+0x30   ULONG RpcProtseqEndpointCount
+    '   +0x40/+0x34   PRPC_PROTSEQ_ENDPOINT RpcProtseqEndpoint
+    '   +0x48/+0x38   PVOID DefaultManagerEpv
+    '   +0x50/+0x3C   PVOID InterpreterInfo
+    '   +0x58/+0x40   ULONG Flags
+    ' Total: 0x5C (x64) / 0x44 (x86).
+    ' ─────────────────────────────────────────────────────────────────────
+    Public Function InspectRpcServerInterface(pid As Integer, va As ULong, Optional log As Action(Of String) = Nothing) As SimpleDict
+        Dim result As New SimpleDict() With {.Kind = ContainerKind.RpcServerInterface, .SourceVa = va}
+        If pid <= 0 OrElse va = 0UL Then
+            result.SanityNote = "invalid pid or VA"
+            Return result
+        End If
+        LogIfSet(log, $"InspectRpcServerInterface: pid={pid} va=0x{va:X16}")
+
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim hProc = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            result.ReadError = $"OpenProcess failed ({Marshal.GetLastWin32Error()})"
+            Return result
+        End If
+        Try
+            Dim size = If(isWow64, &H44, &H5C)
+            Dim err As String = Nothing
+            result.SourcePeek = TryReadBytes(hProc, va, size, err)
+            If result.SourcePeek Is Nothing Then
+                result.ReadError = err
+                LogIfSet(log, $"  read failed: {err}")
+                Return result
+            End If
+
+            Dim entry As New SimpleDictEntry() With {
+                .Index = 0,
+                .SlotVa = va,
+                .EntryPtr = va,
+                .Kind = "RPC_SERVER_INTERFACE",
+                .SlotPeek = result.SourcePeek
+            }
+            DecodeRpcServerInterfaceBytes(result.SourcePeek, entry.TypedDetails, entry.TypedNotes, isWow64)
+            entry.TypedSummary = String.Join("  ",
+                entry.TypedDetails.Take(3).Select(Function(kv) $"{kv.Name}={kv.Value}"))
+            result.Entries.Add(entry)
+            result.LooksSane = True
+            result.Used = 1UI
+            result.Size = 1UI
+            LogIfSet(log, $"InspectRpcServerInterface: done — {entry.TypedSummary}")
+        Finally
+            CloseHandle(hProc)
+        End Try
+        Return result
+    End Function
+
+    ' Decode an RPC_SERVER_INTERFACE at the start of the buffer.  Length,
+    ' interface/transfer syntax GUIDs with versions, and the five tail
+    ' pointers go into `details`; obvious mismatches (Length doesn't match
+    ' the struct size for this arch) go into `notes`.
+    Friend Sub DecodeRpcServerInterfaceBytes(bytes As Byte(),
+                                              details As List(Of (Name As String, Value As String)),
+                                              notes As List(Of String),
+                                              Optional isWow64 As Boolean = False)
+        Dim ptrHex = If(isWow64, "X8", "X16")
+        Dim expectedLen = If(isWow64, &H44, &H5C)
+        If bytes.Length < expectedLen Then
+            notes.Add($"buffer too short ({bytes.Length}) for RPC_SERVER_INTERFACE (need {expectedLen} on {If(isWow64, "x86", "x64")})")
+            Return
+        End If
+
+        Dim length = BitConverter.ToUInt32(bytes, 0)
+        details.Add(("Length @+0x0", $"{length} (0x{length:X})"))
+
+        ' Validated against real svchost (PID 1356) on Win 10.0.26200:
+        ' modern rpcrt4's "GlobalManagementInterface" symbol does NOT point
+        ' at an embedded RPC_SERVER_INTERFACE — the first 4 bytes decode as
+        ' the low 32 of a heap pointer, not a 0x5C Length.  So when Length
+        ' is implausible, skip the field dump entirely rather than printing
+        ' pointer bytes as "InterfaceId v607.0".  The sanity gates: must be
+        ' == expectedLen, or at least within 0x40..0x100 and not look like
+        ' the low word of a pointer (anything > 0x1000 is suspicious).
+        Dim lengthLooksSane = (length = CUInt(expectedLen)) OrElse
+                              (length >= &H40UI AndAlso length <= &H100UI)
+        If Not lengthLooksSane Then
+            notes.Add($"Length=0x{length:X} is implausible for RPC_SERVER_INTERFACE on {If(isWow64, "x86", "x64")} (expected 0x{expectedLen:X}, ±0x40 tolerance). This VA is NOT a plain embedded RPC_SERVER_INTERFACE — it may be a pointer-wrapper, a different struct, or an opaque handle.  Skipping the field dump; inspect the raw bytes to identify the real shape.")
+            Return
+        End If
+
+        ' InterfaceId
+        Dim ifaceGuid = TryReadGuidFromBytes(bytes, &H4)
+        Dim ifaceMajor = BitConverter.ToUInt16(bytes, &H14)
+        Dim ifaceMinor = BitConverter.ToUInt16(bytes, &H16)
+        If ifaceGuid.HasValue Then
+            Dim guidText = ifaceGuid.Value.ToString("D").ToUpperInvariant()
+            Dim named = RpcWellKnownUuids.LookupWithSource(ifaceGuid.Value)
+            Dim valStr = $"{guidText} v{ifaceMajor}.{ifaceMinor}"
+            If Not String.IsNullOrEmpty(named.Name) Then
+                valStr &= $"  — {named.Name} ({named.Source})"
+            End If
+            details.Add(("InterfaceId @+0x4", valStr))
+        End If
+
+        ' TransferSyntax (expect NDR20 8A885D04-1CEB-11C9-9FE8-08002B104860
+        ' or NDR64 71710533-BEBA-4937-8319-B5DBEF9CCC36)
+        Dim xferGuid = TryReadGuidFromBytes(bytes, &H18)
+        Dim xferMajor = BitConverter.ToUInt16(bytes, &H28)
+        Dim xferMinor = BitConverter.ToUInt16(bytes, &H2A)
+        If xferGuid.HasValue Then
+            Dim guidText = xferGuid.Value.ToString("D").ToUpperInvariant()
+            Dim named = RpcWellKnownUuids.LookupWithSource(xferGuid.Value)
+            Dim valStr = $"{guidText} v{xferMajor}.{xferMinor}"
+            If Not String.IsNullOrEmpty(named.Name) Then
+                valStr &= $"  — {named.Name} ({named.Source})"
+            ElseIf guidText.StartsWith("8A885D04") Then
+                valStr &= "  — NDR20"
+            ElseIf guidText.StartsWith("71710533") Then
+                valStr &= "  — NDR64"
+            End If
+            details.Add(("TransferSyntax @+0x18", valStr))
+        End If
+
+        Dim dispOff = If(isWow64, &H2C, &H30)
+        Dim countOff = If(isWow64, &H30, &H38)
+        Dim endpointOff = If(isWow64, &H34, &H40)
+        Dim epvOff = If(isWow64, &H38, &H48)
+        Dim interpOff = If(isWow64, &H3C, &H50)
+        Dim flagsOff = If(isWow64, &H40, &H58)
+
+        Dim dispatch = ArchReadPtrFromBytes(bytes, dispOff, isWow64)
+        details.Add(($"DispatchTable @+0x{dispOff:X}", $"0x{dispatch.ToString(ptrHex)}{FormatModuleTag(dispatch)}"))
+
+        Dim endpointCount = BitConverter.ToUInt32(bytes, countOff)
+        details.Add(($"RpcProtseqEndpointCount @+0x{countOff:X}", $"{endpointCount}"))
+
+        Dim endpointPtr = ArchReadPtrFromBytes(bytes, endpointOff, isWow64)
+        details.Add(($"RpcProtseqEndpoint @+0x{endpointOff:X}", $"0x{endpointPtr.ToString(ptrHex)}{FormatModuleTag(endpointPtr)}"))
+
+        Dim epv = ArchReadPtrFromBytes(bytes, epvOff, isWow64)
+        details.Add(($"DefaultManagerEpv @+0x{epvOff:X}", $"0x{epv.ToString(ptrHex)}{FormatModuleTag(epv)}"))
+
+        Dim interp = ArchReadPtrFromBytes(bytes, interpOff, isWow64)
+        details.Add(($"InterpreterInfo @+0x{interpOff:X}", $"0x{interp.ToString(ptrHex)}{FormatModuleTag(interp)}"))
+
+        If bytes.Length >= flagsOff + 4 Then
+            Dim flags = BitConverter.ToUInt32(bytes, flagsOff)
+            details.Add(($"Flags @+0x{flagsOff:X}", $"0x{flags:X8}"))
+        End If
+    End Sub
+
     ' Decode a RTL_CRITICAL_SECTION at the start of the buffer.  Layout
     ' width scales with pointer size:
     '   x64 (40 bytes): DebugInfo(8) LockCount(4) RecursionCount(4)
@@ -1179,6 +1414,9 @@ Public Module RpcProcessWalker
             Case DecoderKindAssociation : DecodeAssociationEntry(hProc, entry, log)
             Case DecoderKindObject : DecodeObjectEntry(hProc, entry, log)
             Case DecoderKindThread : DecodeThreadRecord(hProc, entry, log)
+            Case DecoderKindAddress : DecodeAddressEntry(hProc, entry, log)
+            Case DecoderKindTransport : DecodeTransportEntry(hProc, entry, log)
+            Case DecoderKindFirewall : DecodeFirewallEntry(hProc, entry, log)
             Case Else
                 entry.TypedNotes.Add($"unknown decoderKind '{kind}'")
                 LogIfSet(log, $"  slot#{entry.Index}: unknown decoderKind '{kind}'")
@@ -1634,6 +1872,229 @@ Public Module RpcProcessWalker
         End If
         If isWow64 Then
             entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated); if strings/UUID all fail, offsets may be off — check raw hex")
+        End If
+    End Sub
+
+    ' AddressList entry — RPC_ADDRESS, a C++ class.  Layout is not publicly
+    ' documented, so this decoder is heuristic:
+    '   • first pointer is treated as a vtable candidate (tagged against
+    '     the module list — real RPC_ADDRESS vtables live in rpcrt4's .rdata)
+    '   • scan pointer-aligned offsets up to +0x70 for embedded
+    '     UNICODE_STRINGs that resolve to printable wide text (protseq,
+    '     endpoint, network address are the usual fields)
+    '   • also try bare PWSTR interpretation at early offsets for records
+    '     that store short strings without a UNICODE_STRING wrapper.
+    ' Up to 4 found strings are surfaced so the operator can match them
+    ' against expected protseq/endpoint shapes.
+    Private Sub DecodeAddressEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        entry.Kind = "RPC_ADDRESS*"
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim ptrSize = ArchPtrSize(isWow64)
+        Dim ptrHex = If(isWow64, "X8", "X16")
+
+        If entry.EntryPtr = 0UL Then
+            entry.TypedNotes.Add("null slot")
+            Return
+        End If
+        If Not IsPlausibleUserAddress(entry.EntryPtr) Then
+            entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr.ToString(ptrHex)} not a plausible VA")
+            Return
+        End If
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < ptrSize * 2 Then
+            entry.TypedNotes.Add("no payload peek available")
+            Return
+        End If
+
+        Dim vtable = ArchReadPtrFromBytes(entry.Peek, 0, isWow64)
+        entry.TypedDetails.Add(("VA", $"0x{entry.EntryPtr.ToString(ptrHex)}"))
+        entry.TypedDetails.Add(("Vtable (guess)", $"0x{vtable.ToString(ptrHex)}{FormatModuleTag(vtable)}"))
+
+        Dim usSize = If(isWow64, 8, 16)
+        Dim strs As New List(Of (Off As Integer, Text As String))()
+        Dim scanEnd = Math.Min(entry.Peek.Length - usSize, &H70)
+        Dim off As Integer = ptrSize
+        While off <= scanEnd AndAlso strs.Count < 4
+            Dim s = TryReadEmbeddedUnicodeString(hProc, entry.Peek, off, isWow64, log)
+            If s IsNot Nothing Then
+                strs.Add((off, s))
+            End If
+            off += ptrSize
+        End While
+
+        ' Bare PWSTR fallback for short strings not wrapped in UNICODE_STRING.
+        Dim bareOff = ptrSize
+        While bareOff <= Math.Min(entry.Peek.Length - ptrSize, &H40) AndAlso strs.Count < 4
+            If Not strs.Any(Function(h) h.Off = bareOff) Then
+                Dim p = ArchReadPtrFromBytes(entry.Peek, bareOff, isWow64)
+                If IsPlausibleUserAddress(p) Then
+                    Dim s = TryReadShortWideString(hProc, p, 32, log)
+                    If Not String.IsNullOrEmpty(s) AndAlso s.Length >= 3 Then
+                        strs.Add((bareOff, $"""{s}"" (PWSTR)"))
+                    End If
+                End If
+            End If
+            bareOff += ptrSize
+        End While
+
+        For Each hit In strs
+            entry.TypedDetails.Add(($"String @+0x{hit.Off:X}", hit.Text))
+        Next
+
+        Dim summary As New List(Of String)()
+        summary.Add($"addr=0x{entry.EntryPtr.ToString(ptrHex)}")
+        summary.Add($"vtable=0x{vtable.ToString(ptrHex)}")
+        If strs.Count > 0 Then
+            summary.Add($"strs={strs.Count}:{strs.First().Text}")
+        End If
+        entry.TypedSummary = String.Join("  ", summary)
+
+        If Not IsPlausibleUserAddress(vtable) Then
+            entry.TypedNotes.Add("vtable slot doesn't look like a code pointer — may not be an RPC_ADDRESS")
+        End If
+        If strs.Count = 0 Then
+            entry.TypedNotes.Add("no readable strings in first 0x70 bytes — struct may use different offsets or carry no inline strings")
+        End If
+        If isWow64 Then
+            entry.TypedNotes.Add("x86 decoder — same heuristic as x64 (pointer-shrunk; unvalidated)")
+        End If
+    End Sub
+
+    ' TransportTable entry — transport-provider record keyed by protseq
+    ' ("ncacn_ip_tcp", "ncalrpc", …).  Same undocumented territory as
+    ' RPC_ADDRESS; the signature we scan for here is a near-top PWSTR
+    ' starting with "nca", which is distinctive enough to confirm the
+    ' record type when it hits.  Any plausible-VA code pointers in the
+    ' first 0x80 bytes are counted — transports carry a function-pointer
+    ' table and a module handle, so a non-zero count is a soft confirm.
+    Private Sub DecodeTransportEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        entry.Kind = "TRANSPORT_INTERFACE*"
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim ptrSize = ArchPtrSize(isWow64)
+        Dim ptrHex = If(isWow64, "X8", "X16")
+
+        If entry.EntryPtr = 0UL Then
+            entry.TypedNotes.Add("null slot")
+            Return
+        End If
+        If Not IsPlausibleUserAddress(entry.EntryPtr) Then
+            entry.TypedNotes.Add($"entry pointer 0x{entry.EntryPtr.ToString(ptrHex)} not a plausible VA")
+            Return
+        End If
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < ptrSize * 2 Then
+            entry.TypedNotes.Add("no payload peek available")
+            Return
+        End If
+
+        entry.TypedDetails.Add(("VA", $"0x{entry.EntryPtr.ToString(ptrHex)}"))
+
+        Dim protseq As String = Nothing
+        Dim protseqOff As Integer = -1
+        Dim strings As New List(Of (Off As Integer, Text As String))()
+        Dim scanEnd = Math.Min(entry.Peek.Length - ptrSize, &H60)
+        Dim off As Integer = 0
+        While off <= scanEnd AndAlso strings.Count < 4
+            Dim p = ArchReadPtrFromBytes(entry.Peek, off, isWow64)
+            If IsPlausibleUserAddress(p) Then
+                Dim s = TryReadShortWideString(hProc, p, 32, log)
+                If Not String.IsNullOrEmpty(s) AndAlso s.Length >= 4 Then
+                    strings.Add((off, s))
+                    If protseq Is Nothing AndAlso s.StartsWith("nca", StringComparison.OrdinalIgnoreCase) Then
+                        protseq = s
+                        protseqOff = off
+                    End If
+                End If
+            End If
+            off += ptrSize
+        End While
+
+        For Each hit In strings
+            Dim label = If(hit.Off = protseqOff, $"Protseq @+0x{hit.Off:X}", $"String @+0x{hit.Off:X}")
+            entry.TypedDetails.Add((label, $"""{hit.Text}"""))
+        Next
+
+        CountPlausibleCodePointers(entry.Peek, 0, Math.Min(entry.Peek.Length, &H80), entry, isWow64)
+
+        Dim summary As New List(Of String)()
+        summary.Add($"xport=0x{entry.EntryPtr.ToString(ptrHex)}")
+        If protseq IsNot Nothing Then
+            summary.Add($"protseq=""{protseq}""")
+        ElseIf strings.Count > 0 Then
+            summary.Add($"strs={strings.Count}:""{strings.First().Text}""")
+        End If
+        entry.TypedSummary = String.Join("  ", summary)
+
+        If strings.Count = 0 Then
+            entry.TypedNotes.Add("no readable strings in first 0x60 bytes — struct may use different offsets")
+        ElseIf protseq Is Nothing Then
+            entry.TypedNotes.Add("no 'nca…' protseq name found — may be an auxiliary record (e.g. transport loader state)")
+        End If
+        If isWow64 Then
+            entry.TypedNotes.Add("x86 decoder — same heuristic as x64 (unvalidated)")
+        End If
+    End Sub
+
+    ' FwRtIfDict / pFirewallTable entry — firewall-filtered interface
+    ' record.  The identifying field is an RPC_IF_ID: GUID(16) + USHORT
+    ' MajorVersion + USHORT MinorVersion.  We scan pointer-aligned offsets
+    ' up to +0x40 for the first plausible GUID, report its interface IID
+    ' (named when RpcWellKnownUuids has it) and version, and leave the
+    ' rest of the record as raw hex for the operator to review.
+    Private Sub DecodeFirewallEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        entry.Kind = "FW_INTERFACE"
+        Dim isWow64 = IsCurrentTargetWow64()
+        Dim ptrSize = ArchPtrSize(isWow64)
+        Dim ptrHex = If(isWow64, "X8", "X16")
+
+        If entry.Peek Is Nothing OrElse entry.Peek.Length < 20 Then
+            entry.TypedNotes.Add("no payload peek available (need at least 20 bytes for RPC_IF_ID)")
+            Return
+        End If
+
+        entry.TypedDetails.Add(("VA", $"0x{entry.EntryPtr.ToString(ptrHex)}"))
+
+        Dim uuidHit As String = Nothing
+        Dim uuidName As String = Nothing
+        Dim uuidOff As Integer = -1
+        Dim versionText As String = Nothing
+        Dim scanEnd = Math.Min(entry.Peek.Length - 20, &H40)
+        Dim step4 = ptrSize
+        For probeOff As Integer = 0 To scanEnd Step step4
+            Dim g = TryReadGuidFromBytes(entry.Peek, probeOff)
+            If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
+                Dim major = BitConverter.ToUInt16(entry.Peek, probeOff + 16)
+                Dim minor = BitConverter.ToUInt16(entry.Peek, probeOff + 18)
+                ' Reject obviously-wrong version halves (negative-shaped MSB
+                ' set in both halves is nearly always pointer bytes bleeding
+                ' into the version field).
+                If major = &HFFFF AndAlso minor = &HFFFF Then Continue For
+                uuidHit = g.Value.ToString("D").ToUpperInvariant()
+                uuidOff = probeOff
+                versionText = $"v{major}.{minor}"
+                Dim named = RpcWellKnownUuids.LookupWithSource(g.Value)
+                Dim valStr = $"{uuidHit} {versionText}"
+                If Not String.IsNullOrEmpty(named.Name) Then
+                    uuidName = named.Name
+                    valStr &= $"  — {named.Name} ({named.Source})"
+                End If
+                entry.TypedDetails.Add(($"IF_ID @+0x{probeOff:X}", valStr))
+                Exit For
+            End If
+        Next
+
+        Dim summary As New List(Of String)()
+        summary.Add($"fw=0x{entry.EntryPtr.ToString(ptrHex)}")
+        If uuidHit IsNot Nothing Then
+            summary.Add(If(uuidName IsNot Nothing,
+                           $"iid={uuidName} {versionText}",
+                           $"uuid={uuidHit} {versionText}@+0x{uuidOff:X}"))
+        End If
+        entry.TypedSummary = String.Join("  ", summary)
+
+        If uuidHit Is Nothing Then
+            entry.TypedNotes.Add("no plausible IF_ID GUID in first 0x40 bytes — may be a different firewall record layout, or an empty slot")
+        End If
+        If isWow64 Then
+            entry.TypedNotes.Add("x86 decoder — same scan heuristic as x64")
         End If
     End Sub
 

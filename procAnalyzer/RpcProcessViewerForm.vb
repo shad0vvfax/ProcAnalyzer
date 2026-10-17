@@ -607,12 +607,21 @@ Public Class RpcProcessViewerForm
                            Kind As String,
                            RootOffset As ULong,
                            UseDeref As Boolean)() {
+            ("AddressList", RpcProcessWalker.ContainerKind.SimpleDict, "pointer", pvoidStride, RpcProcessWalker.DecoderKindAddress, 0UL, False),
             ("AssociationDict", RpcProcessWalker.ContainerKind.SimpleDict, "pointer", pvoidStride, RpcProcessWalker.DecoderKindAssociation, 0UL, False),
             If(att.IsWow64,
                 ("ObjectTable", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, CType(Nothing, String), 0UL, True),
                 ("ObjectTable", RpcProcessWalker.ContainerKind.HashDirectory, "pointer", 8, RpcProcessWalker.DecoderKindObject, &H18UL, True)),
+            ("TransportTable", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", pvoidStride, RpcProcessWalker.DecoderKindTransport, 0UL, False),
             ("ProviderList", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", providerStride, RpcProcessWalker.DecoderKindProvider, 0UL, False),
             ("ThreadListHead", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, RpcProcessWalker.DecoderKindThread, 0UL, False),
+            ("GlobalMgmtInterface", RpcProcessWalker.ContainerKind.RpcServerInterface, "embedded", 0, CType(Nothing, String), 0UL, False),
+            ("FwRtIfDict", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", pvoidStride, RpcProcessWalker.DecoderKindFirewall, 0UL, False),
+            ("pFirewallTable", RpcProcessWalker.ContainerKind.SimpleDict, "pointer", pvoidStride, RpcProcessWalker.DecoderKindFirewall, 0UL, False),
+            ("AsyncCallsMade", RpcProcessWalker.ContainerKind.Scalar, "embedded", 0, CType(Nothing, String), 0UL, False),
+            ("AsyncCallsReceived", RpcProcessWalker.ContainerKind.Scalar, "embedded", 0, CType(Nothing, String), 0UL, False),
+            ("AsyncPipeCallsMade", RpcProcessWalker.ContainerKind.Scalar, "embedded", 0, CType(Nothing, String), 0UL, False),
+            ("AsyncPipeCallsReceived", RpcProcessWalker.ContainerKind.Scalar, "embedded", 0, CType(Nothing, String), 0UL, False),
             ("AddressListLock", RpcProcessWalker.ContainerKind.CriticalSection, "pointer", 8, Nothing, 0UL, False)
         }
         For Each plan In walkPlan
@@ -691,6 +700,10 @@ Public Class RpcProcessViewerForm
                 sb.AppendLine($"Sentinel=0x{dict.ArrayPtr:X16}  BucketsScanned={dict.Size}  NonEmptyBuckets={dict.Used}  LooksSane={dict.LooksSane}")
             Case RpcProcessWalker.ContainerKind.CriticalSection
                 sb.AppendLine("(leaf: RTL_CRITICAL_SECTION — see decoded entry below)")
+            Case RpcProcessWalker.ContainerKind.Scalar
+                sb.AppendLine("(leaf: ULONG counter — see decoded entry below)")
+            Case RpcProcessWalker.ContainerKind.RpcServerInterface
+                sb.AppendLine("(leaf: RPC_SERVER_INTERFACE — see decoded entry below)")
         End Select
         If Not dict.LooksSane AndAlso Not String.IsNullOrEmpty(dict.SanityNote) Then
             sb.AppendLine($"SanityNote: {dict.SanityNote}")
@@ -841,6 +854,35 @@ Public Class RpcProcessViewerForm
             Case "AddressListLock"
                 ' Leaf inspection — decode the RTL_CRITICAL_SECTION in place.
                 container = RpcProcessWalker.ContainerKind.CriticalSection
+                rootVa = g.TargetVa
+            Case "AddressList"
+                container = RpcProcessWalker.ContainerKind.SimpleDict
+                interpretation = "pointer"
+                stride = If(isWow64, 4, 8)   ' plain PVOID slot → RPC_ADDRESS*
+                decoder = RpcProcessWalker.DecoderKindAddress
+            Case "TransportTable"
+                container = RpcProcessWalker.ContainerKind.SimpleDict
+                interpretation = "embedded"
+                stride = If(isWow64, 4, 8)
+                decoder = RpcProcessWalker.DecoderKindTransport
+            Case "FwRtIfDict"
+                container = RpcProcessWalker.ContainerKind.SimpleDict
+                interpretation = "embedded"
+                stride = If(isWow64, 4, 8)
+                decoder = RpcProcessWalker.DecoderKindFirewall
+            Case "pFirewallTable"
+                container = RpcProcessWalker.ContainerKind.SimpleDict
+                interpretation = "pointer"
+                stride = If(isWow64, 4, 8)
+                decoder = RpcProcessWalker.DecoderKindFirewall
+            Case "GlobalMgmtInterface"
+                ' Embedded RPC_SERVER_INTERFACE struct — leaf inspection.
+                container = RpcProcessWalker.ContainerKind.RpcServerInterface
+                rootVa = g.TargetVa
+            Case "AsyncCallsMade", "AsyncCallsReceived",
+                 "AsyncPipeCallsMade", "AsyncPipeCallsReceived"
+                ' Plain ULONG counters — leaf scalar read.
+                container = RpcProcessWalker.ContainerKind.Scalar
                 rootVa = g.TargetVa
             Case Else
                 _lblStatus.Text = $"No typed decoder for {g.Label} — opening generic walker instead."

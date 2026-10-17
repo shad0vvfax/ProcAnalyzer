@@ -68,6 +68,10 @@ Public Class RpcDictViewerForm
                 titleSuffix = $"hash directory, decoder={If(decoderKind, "(none)")}"
             Case RpcProcessWalker.ContainerKind.CriticalSection
                 titleSuffix = "RTL_CRITICAL_SECTION"
+            Case RpcProcessWalker.ContainerKind.Scalar
+                titleSuffix = "ULONG scalar"
+            Case RpcProcessWalker.ContainerKind.RpcServerInterface
+                titleSuffix = "RPC_SERVER_INTERFACE"
             Case Else
                 titleSuffix = If(String.IsNullOrEmpty(decoderKind), interpretation, $"{interpretation}, decoder={decoderKind}, stride={entryStride}")
         End Select
@@ -232,6 +236,10 @@ Public Class RpcDictViewerForm
                 sb.AppendLine($"Empty-bucket sentinel = 0x{dict.ArrayPtr:X16}   Buckets scanned = {dict.Size:N0}   Non-empty buckets = {dict.Used:N0}")
             Case RpcProcessWalker.ContainerKind.CriticalSection
                 sb.AppendLine("(leaf: RTL_CRITICAL_SECTION — see entry below for decoded fields)")
+            Case RpcProcessWalker.ContainerKind.Scalar
+                sb.AppendLine("(leaf: ULONG scalar — see entry below for u32/u64 values)")
+            Case RpcProcessWalker.ContainerKind.RpcServerInterface
+                sb.AppendLine("(leaf: RPC_SERVER_INTERFACE — see entry below for decoded fields)")
         End Select
         If Not dict.LooksSane Then
             sb.AppendLine()
