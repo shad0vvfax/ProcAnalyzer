@@ -4080,43 +4080,51 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colField", .HeaderText = "Field", .Width = 240})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .Width = 500})
 
+        ' Snapshot the view mode before the await so a mid-flight view
+        ' switch (operator clicks another view item while Query is still
+        ' running) doesn't dump SecurityInfo rows into a grid that's
+        ' since been reformatted for something else.
+        Dim viewToken = Me.CurrentViewMode
+
         Me.Cursor = Cursors.WaitCursor
         Try
             Dim r = Await Task.Run(Function() ProcessSecurityInfo.Query(pid))
+            If Me.CurrentViewMode <> viewToken Then Return
             If Not r.Succeeded Then
                 Me.Text = $"Security / Containment — PID {pid}  |  query failed: {r.Message}"
                 Return
             End If
 
             Dim rows As New List(Of DataGridViewRow)
+            ' Highlight the fields that are almost always noteworthy for
+            ' a hunter: active PPL and the critical-process flag.  Decide
+            ' at add time rather than looping back over the created rows
+            ' and re-reading cell values we just set.
+            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
             Dim add As Action(Of String, String) =
                 Sub(f, v)
                     Dim row As New DataGridViewRow()
                     row.CreateCells(Dgv2, f, v)
+                    Dim highlight = (f = "Protection Type" AndAlso v <> "None") OrElse
+                                    (f = "Critical (bugcheck on terminate)" AndAlso v = "Yes")
+                    If highlight Then
+                        row.DefaultCellStyle.Font = boldFont
+                        row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
+                    End If
                     rows.Add(row)
                 End Sub
 
             add("Protection Type", r.ProtectionTypeName)
             add("Protection Signer", If(String.IsNullOrEmpty(r.ProtectionSignerName), "—", r.ProtectionSignerName))
-            If r.ProtectionAudit Then add("Protection Audit Bit", "Yes")
+            ' Always emit the audit-bit row so operators can distinguish
+            ' "audit bit present and clear" from "field never queried" —
+            ' the previous conditional add made the field vanish on False.
+            add("Protection Audit Bit", If(r.ProtectionAudit, "Yes", "No"))
             add("Critical (bugcheck on terminate)", If(r.IsCritical, "Yes", "No"))
             add("In Job Object", If(r.IsInJob, "Yes (limits not queryable from outside)", "No"))
             add("Package Full Name", If(String.IsNullOrEmpty(r.PackageFullName), "—", r.PackageFullName))
             add("Package Family Name", If(String.IsNullOrEmpty(r.PackageFamilyName), "—", r.PackageFamilyName))
             add("AppUserModel ID", If(String.IsNullOrEmpty(r.AppUserModelId), "—", r.AppUserModelId))
-
-            ' Bold rows that are almost always noteworthy for a hunter:
-            ' active PPL / critical flag / any package identity at all.
-            For Each row In rows
-                Dim field = row.Cells(0).Value?.ToString()
-                Dim val = row.Cells(1).Value?.ToString()
-                Dim highlight = (field = "Protection Type" AndAlso val <> "None") OrElse
-                                (field = "Critical (bugcheck on terminate)" AndAlso val = "Yes")
-                If highlight Then
-                    row.DefaultCellStyle.Font = New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
-                    row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                End If
-            Next
 
             Me.Dgv2.SuspendLayout()
             Try
@@ -4125,11 +4133,25 @@ Public Class DisplayForm
                 Me.Dgv2.ResumeLayout()
             End Try
 
-            Dim protSuffix = If(r.ProtectionTypeName = "None", "", $"  |  {r.ProtectionTypeName}/{r.ProtectionSignerName}")
+            ' Build the title suffix.  Guard the signer separately so a
+            ' future Query() that returns a non-"None" type with an empty
+            ' signer doesn't produce a stray trailing slash.
+            Dim protSuffix As String
+            If r.ProtectionTypeName = "None" Then
+                protSuffix = ""
+            ElseIf String.IsNullOrEmpty(r.ProtectionSignerName) Then
+                protSuffix = $"  |  {r.ProtectionTypeName}"
+            Else
+                protSuffix = $"  |  {r.ProtectionTypeName}/{r.ProtectionSignerName}"
+            End If
             Dim critSuffix = If(r.IsCritical, "  |  CRITICAL", "")
             Dim pkgSuffix = If(String.IsNullOrEmpty(r.PackageFullName), "", "  |  packaged")
             Me.Text = $"Security / Containment — PID {pid}{protSuffix}{critSuffix}{pkgSuffix}"
         Catch ex As Exception
+            ' Always surface the failure in the title too — otherwise the
+            ' "[querying...]" placeholder sticks around and the operator
+            ' has no visible signal that the probe died.
+            Me.Text = $"Security / Containment — PID {pid}  |  error: {ex.Message}"
             AppUtils.Log("SecurityInfo", $"ViewSecurityInfo error: {ex.Message}")
         Finally
             Me.Cursor = Cursors.Default
