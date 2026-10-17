@@ -19,6 +19,20 @@ Public Class SyscallViewerForm
     Private _rescanCts As CancellationTokenSource = Nothing
     Private _disasmForm As DisassemblerForm = Nothing
 
+    ' Cached bold font for hooked-row styling. ApplyFilterAndBind runs on
+    ' every keystroke in the filter box, every source toggle, every
+    ' hooked-only click — allocating a new GDI Font per hooked row per
+    ' refresh was leaking handles. Instantiated lazily so the DGV font is
+    ' fully initialized by the time we clone it, and disposed in OnFormClosed.
+    Private _hookedRowFont As Drawing.Font = Nothing
+
+    Private Function GetHookedRowFont() As Drawing.Font
+        If _hookedRowFont Is Nothing Then
+            _hookedRowFont = New Drawing.Font(DgvSyscalls.Font, Drawing.FontStyle.Bold)
+        End If
+        Return _hookedRowFont
+    End Function
+
     ' WithEvents wires handlers up the moment a field is assigned, so setting
     ' ComboBox.SelectedIndex during InitForm fires SelectedIndexChanged before
     ' LblStatus / DgvSyscalls exist. This flag suppresses those early fires.
@@ -190,6 +204,23 @@ Public Class SyscallViewerForm
         MyBase.OnFormClosing(e)
     End Sub
 
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Release the final CTS + cached font. A long-running viewer that
+        ' triggered many rescans used to leak the CTS until GC caught up
+        ' and the bold Font held a GDI handle until finalization.
+        Try
+            _rescanCts?.Dispose()
+        Catch
+        End Try
+        _rescanCts = Nothing
+        Try
+            _hookedRowFont?.Dispose()
+        Catch
+        End Try
+        _hookedRowFont = Nothing
+        MyBase.OnFormClosed(e)
+    End Sub
+
     ' ── Toolbar handlers ──────────────────────────────────────────────────────
 
     Private Async Sub BtnRescan_Click(sender As Object, e As EventArgs) Handles BtnRescan.Click
@@ -223,8 +254,19 @@ Public Class SyscallViewerForm
     ' ── Scan pipeline ─────────────────────────────────────────────────────────
 
     Private Async Function RescanAsync() As Task
-        _rescanCts?.Cancel()
+        ' Cancel + dispose the previous CTS before replacing. The previous
+        ' code only called .Cancel() and let the stale CTS get collected —
+        ' a form that did many filter-driven rescans leaked one CTS per
+        ' rescan until GC caught up.
+        Dim previousCts = _rescanCts
         _rescanCts = New CancellationTokenSource()
+        If previousCts IsNot Nothing Then
+            Try
+                previousCts.Cancel()
+            Catch
+            End Try
+            previousCts.Dispose()
+        End If
         Dim token = _rescanCts.Token
 
         Dim moduleLabel As String = CStr(CmbModule.SelectedItem)
@@ -259,7 +301,11 @@ Public Class SyscallViewerForm
                                table = XExeAndXDll.BuildSyscallTable(pid, resolvedModule, AddressOf AppUtils.Log, preferPath)
                            End Sub)
 
-            If token.IsCancellationRequested Then Return
+            ' BuildSyscallTable has no cancellation of its own, so the
+            ' Task.Run runs to completion even when the user closed the
+            ' form or kicked off a newer rescan. Bail without touching
+            ' any Dgv / control state if we lost the race.
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
             _fullTable = If(table, New List(Of XExeAndXDll.SyscallEntry)())
             ApplyFilterAndBind()
 
@@ -271,11 +317,15 @@ Public Class SyscallViewerForm
                 SetStatus($"{_fullTable.Count} syscall(s) parsed from disk.", Drawing.Color.ForestGreen)
             End If
         Catch ex As Exception
-            SetStatus($"Scan failed: {ex.Message}", Drawing.Color.Firebrick)
+            If Not Me.IsDisposed Then
+                SetStatus($"Scan failed: {ex.Message}", Drawing.Color.Firebrick)
+            End If
             AppUtils.Log("Syscall", $"scan error: {ex}")
         Finally
-            BtnRescan.Enabled = True
-            Me.Cursor = Cursors.Default
+            If Not Me.IsDisposed Then
+                BtnRescan.Enabled = True
+                Me.Cursor = Cursors.Default
+            End If
         End Try
     End Function
 
@@ -318,7 +368,7 @@ Public Class SyscallViewerForm
                 row.Tag = r
                 If r.IsHooked Then
                     row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    row.DefaultCellStyle.Font = New Drawing.Font(DgvSyscalls.Font, Drawing.FontStyle.Bold)
+                    row.DefaultCellStyle.Font = GetHookedRowFont()
                 End If
                 newRows.Add(row)
             Next

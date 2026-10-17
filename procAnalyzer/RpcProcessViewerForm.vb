@@ -254,6 +254,11 @@ Public Class RpcProcessViewerForm
             sb.AppendLine($"Enumeration threw: {ex.GetType().Name}: {ex.Message}")
         End Try
 
+        ' Symbol enumeration takes seconds on a cold cache; the form may
+        ' have closed under us. Match the guard pattern used by the log
+        ' callback in RunAttach.
+        If Me.IsDisposed Then Return
+
         CodeEditor.AppendLog(_logPane, sb.ToString())
         _btnDumpSymbols.Enabled = True
         _lblStatus.Text = "Symbol dump complete."
@@ -333,12 +338,19 @@ Public Class RpcProcessViewerForm
             ' repaint while we wait.
             att = Await Task.Run(Function() RpcProcessWalker.AttachAndProbe(_pid, Nothing, log))
         Catch ex As Exception
+            ' Form may have closed while a 10–30s cold-cache PDB download
+            ' was in flight; AttachAndProbe has no cancellation of its own
+            ' and runs to completion on the pool. Bail cleanly if we lost
+            ' the race rather than touching disposed controls.
+            If Me.IsDisposed Then Return
             StopAttachTimer()
             _txtHeader.Text = $"Attach threw: {ex.GetType().Name}: {ex.Message}"
             _lblStatus.Text = "Attach failed."
             _btnReattach.Enabled = True
             Return
         End Try
+
+        If Me.IsDisposed Then Return
 
         StopAttachTimer()
         _lastAttachment = att
@@ -565,14 +577,24 @@ Public Class RpcProcessViewerForm
                                BuildFullReport(sb, att)
                                File.WriteAllText(outPath, sb.ToString())
                            End Sub)
+            ' Full report walks every known container and can take several
+            ' seconds; the form may have closed by the time Task.Run returns.
+            If Me.IsDisposed Then
+                AppUtils.Log("RpcWalker", $"Full report written after form close: {outPath}")
+                Return
+            End If
             _lblStatus.Text = $"Report written: {outPath}"
             AppUtils.Log("RpcWalker", $"Full report written: {outPath}")
             CodeEditor.AppendLog(_logPane, Environment.NewLine & $"── report saved → {outPath} ──" & Environment.NewLine)
         Catch ex As Exception
-            _lblStatus.Text = $"Report failed: {ex.Message}"
+            If Not Me.IsDisposed Then
+                _lblStatus.Text = $"Report failed: {ex.Message}"
+            End If
             AppUtils.Log("RpcWalker", $"Report failed: {ex.GetType().Name}: {ex.Message}")
         Finally
-            _btnDumpReport.Enabled = True
+            If Not Me.IsDisposed Then
+                _btnDumpReport.Enabled = True
+            End If
         End Try
     End Sub
 

@@ -47,6 +47,10 @@ Imports System.Runtime.InteropServices
 Public Module SehViewer
 
     Private Const PROCESS_QUERY_INFORMATION As UInteger = &H400UI
+    ' LIMITED is enough for the VM reads we do here and lets us open PPL /
+    ' low-integrity targets that would refuse the stricter flag. Keep
+    ' QUERY_INFORMATION as a fallback in case LIMITED is somehow unavailable.
+    Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
     Private Const PROCESS_VM_READ As UInteger = &H10UI
 
     ' Classic DYNAMIC_FUNCTION_TABLE offsets (winnt.h; Win7 → Win11 24H2 x64):
@@ -161,7 +165,8 @@ Public Module SehViewer
     ' Public entry point
     ' ─────────────────────────────────────────────────────────────────────
     Public Function EnumerateDynamicFunctionTables(pid As Integer,
-                                                    Optional debugAction As Action(Of String) = Nothing) As SehTableResult
+                                                    Optional debugAction As Action(Of String) = Nothing,
+                                                    Optional ct As Threading.CancellationToken = Nothing) As SehTableResult
         Dim result As New SehTableResult()
 
         If IntPtr.Size <> 8 Then
@@ -198,7 +203,12 @@ Public Module SehViewer
 
         result.TableHeadVa = _rtlpDynamicFunctionTableVa
 
-        Dim hProc = OpenProcess(PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        ' LIMITED first for broader PPL / low-integrity target coverage;
+        ' fall back to QUERY_INFORMATION if LIMITED is somehow refused.
+        Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            hProc = OpenProcess(PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        End If
         If hProc = IntPtr.Zero Then
             Dim err = Marshal.GetLastWin32Error()
             result.ErrorMessage = $"OpenProcess({pid}) failed: {New Win32Exception(err).Message} (err {err})"
@@ -206,7 +216,7 @@ Public Module SehViewer
         End If
 
         Try
-            WalkList(hProc, _rtlpDynamicFunctionTableVa, result.Tables, debugAction)
+            WalkList(hProc, _rtlpDynamicFunctionTableVa, result.Tables, debugAction, ct)
 
             ' RtlInstallFunctionTableCallback stores its Callback via
             ' RtlEncodeSystemPointer — same scheme as a vectored exception
@@ -240,6 +250,14 @@ Public Module SehViewer
             CloseHandle(hProc)
         End Try
 
+        Dim byType = result.Tables.GroupBy(Function(t) TypeCodeName(t.TypeCode)).
+                                    OrderBy(Function(g) g.Key).
+                                    Select(Function(g) $"{g.Count()}× {g.Key}").ToList()
+        Dim typeHistogram As String = If(byType.Count = 0, "(none)", String.Join(", ", byType))
+        Dim cancelNote As String = If(ct.IsCancellationRequested, " [cancelled]", "")
+        AppUtils.DebugLog("SEH",
+            $"complete [PID {pid}]{cancelNote}: {result.Tables.Count} table(s) — {typeHistogram}",
+            debugAction)
         Return result
     End Function
 
@@ -331,7 +349,7 @@ Public Module SehViewer
     ' Cheap: bounded to a few thousand nodes.
     Private Function VerifyHeadFindsProbe(candidate As ULong, debugAction As Action(Of String)) As Boolean
         Dim probes As New List(Of SehTableEntry)
-        WalkList(_selfHandle, candidate, probes, Nothing)
+        WalkList(_selfHandle, candidate, probes, Nothing, Nothing)
         Return probes.Any(Function(t) t.MinimumAddress = PROBE_MIN_ADDRESS)
     End Function
 
@@ -397,7 +415,8 @@ Public Module SehViewer
     ' so a node's address equals its Links address.
     ' ─────────────────────────────────────────────────────────────────────
     Private Sub WalkList(hProc As IntPtr, headVa As ULong, out As List(Of SehTableEntry),
-                          debugAction As Action(Of String))
+                          debugAction As Action(Of String),
+                          ct As Threading.CancellationToken)
         Const MaxNodes As Integer = 4096
 
         Dim headBytes(15) As Byte
@@ -411,7 +430,7 @@ Public Module SehViewer
         Dim node As ULong = firstFlink
         Dim idx As Integer = 0
         Dim entryBuf(DFT_SIZE - 1) As Byte
-        While node <> 0UL AndAlso node <> headVa AndAlso idx < MaxNodes
+        While node <> 0UL AndAlso node <> headVa AndAlso idx < MaxNodes AndAlso Not ct.IsCancellationRequested
             If Not ReadBytes(hProc, New IntPtr(CLng(node)), entryBuf) Then
                 AppUtils.DebugLog("SEH", $"read of node 0x{node:X} failed; aborting walk.", debugAction)
                 Return

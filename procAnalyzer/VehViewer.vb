@@ -38,6 +38,11 @@ Imports Iced.Intel
 Public Module VehViewer
 
     Private Const PROCESS_QUERY_INFORMATION As UInteger = &H400UI
+    ' LIMITED is enough for ProcessBasicInformation + the VM reads we do;
+    ' the stricter QUERY_INFORMATION flag used to make PPL / low-integrity
+    ' targets refuse the OpenProcess for no gain. Keep QUERY_INFORMATION
+    ' as a fallback for environments where LIMITED is somehow unavailable.
+    Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
     Private Const PROCESS_VM_READ As UInteger = &H10UI
 
     ' ProcessBasicInformation is the info class that returns PebBaseAddress
@@ -298,7 +303,8 @@ Public Module VehViewer
     ' Public entry point
     ' ─────────────────────────────────────────────────────────────────────
     Public Function EnumerateVeh(pid As Integer,
-                                 Optional debugAction As Action(Of String) = Nothing) As VehResult
+                                 Optional debugAction As Action(Of String) = Nothing,
+                                 Optional ct As Threading.CancellationToken = Nothing) As VehResult
         Dim result As New VehResult()
 
         If IntPtr.Size <> 8 Then
@@ -359,7 +365,13 @@ Public Module VehViewer
         AppUtils.DebugLog("VEH", $"VEH list entry at 0x{vehHead:X}, VCH list entry at 0x{vchHead:X}", debugAction)
 
         ' 3. Open target with just what we need for read + cookie query.
-        Dim hProc = OpenProcess(PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        ' Try LIMITED first — works on more targets (PPL, low-integrity)
+        ' and is sufficient for ProcessBasicInformation + VM reads. Fall
+        ' back to the stricter flag if an environment ever rejects it.
+        Dim hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            hProc = OpenProcess(PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        End If
         If hProc = IntPtr.Zero Then
             Dim err = Marshal.GetLastWin32Error()
             result.ErrorMessage = $"OpenProcess({pid}) failed: {New Win32Exception(err).Message} (err {err})"
@@ -382,21 +394,27 @@ Public Module VehViewer
             '    of the circular list; read Flink from it to get the first
             '    real node (or Flink loops back to itself for an empty list).
             Dim vehBuf(15) As Byte
-            If ReadBytes(hProc, New IntPtr(CLng(vehHead)), vehBuf) Then
+            If Not ct.IsCancellationRequested AndAlso ReadBytes(hProc, New IntPtr(CLng(vehHead)), vehBuf) Then
                 Dim flink = BitConverter.ToUInt64(vehBuf, 0)
-                WalkList(hProc, flink, vehHead, "Exception", result.ProcessCookie, result.Handlers, debugAction)
+                WalkList(hProc, flink, vehHead, "Exception", result.ProcessCookie, result.Handlers, debugAction, ct)
             End If
-            If vchHead <> 0UL Then
+            If vchHead <> 0UL AndAlso Not ct.IsCancellationRequested Then
                 Dim vchBuf(15) As Byte
                 If ReadBytes(hProc, New IntPtr(CLng(vchHead)), vchBuf) Then
                     Dim flink = BitConverter.ToUInt64(vchBuf, 0)
-                    WalkList(hProc, flink, vchHead, "Continue", result.ProcessCookie, result.Handlers, debugAction)
+                    WalkList(hProc, flink, vchHead, "Continue", result.ProcessCookie, result.Handlers, debugAction, ct)
                 End If
             End If
         Finally
             CloseHandle(hProc)
         End Try
 
+        Dim vehCount = result.Handlers.Where(Function(h) h.Kind = "Exception").Count()
+        Dim vchCount = result.Handlers.Where(Function(h) h.Kind = "Continue").Count()
+        Dim cancelNote As String = If(ct.IsCancellationRequested, " [cancelled]", "")
+        AppUtils.DebugLog("VEH",
+            $"complete [PID {pid}]{cancelNote}: {result.Handlers.Count} handler(s) ({vehCount} VEH, {vchCount} VCH)",
+            debugAction)
         Return result
     End Function
 
@@ -406,13 +424,14 @@ Public Module VehViewer
     Private Sub WalkList(hProc As IntPtr, firstFlink As ULong, headEntryVa As ULong,
                          kind As String, cookie As UInteger,
                          out As List(Of VehEntry),
-                         debugAction As Action(Of String))
+                         debugAction As Action(Of String),
+                         ct As Threading.CancellationToken)
         Const MaxNodes As Integer = 256
         ' Buffer sized to cover the largest offset we might read plus 8.
         Dim bufSize As Integer = Math.Max(_entryHandlerOffset, _entryRefCountOffset) + 8
         Dim node As ULong = firstFlink
         Dim idx As Integer = 0
-        While node <> 0UL AndAlso node <> headEntryVa AndAlso idx < MaxNodes
+        While node <> 0UL AndAlso node <> headEntryVa AndAlso idx < MaxNodes AndAlso Not ct.IsCancellationRequested
             Dim entryBuf(bufSize - 1) As Byte
             If Not ReadBytes(hProc, New IntPtr(CLng(node)), entryBuf) Then
                 AppUtils.DebugLog("VEH", $"read of node 0x{node:X} failed; aborting {kind} walk.", debugAction)

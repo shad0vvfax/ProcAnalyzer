@@ -4284,12 +4284,23 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLoad", .HeaderText = "InLoadOrder", .Width = 100})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colMem", .HeaderText = "InMemoryOrder", .Width = 110})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colInit", .HeaderText = "InInitOrder", .Width = 100})
-        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTh", .HeaderText = "Toolhelp", .Width = 90})
+        ' "External" rather than "Toolhelp": the underlying source is
+        ' Toolhelp with a psapi (EnumProcessModulesEx) fallback for
+        ' packaged / AppContainer targets where Toolhelp refuses. The
+        ' column reflects whichever one answered.
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTh", .HeaderText = "External", .Width = 90})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPath", .HeaderText = "Path", .Width = 500})
+
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
 
         Me.Cursor = Cursors.WaitCursor
         Try
-            Dim r = Await Task.Run(Function() PebLdrWalker.Walk(pid))
+            Dim token = cts.Token
+            Dim r = Await Task.Run(Function() PebLdrWalker.Walk(pid, _log, token))
+
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
 
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
                 AppUtils.Log("PebLdrWalk", $"{r.ErrorMessage}")
@@ -4304,7 +4315,6 @@ Public Class DisplayForm
             Dim naOrTick = Function(available As Boolean, present As Boolean) _
                 If(Not available, "n/a", If(present, "✓", "—"))
 
-            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
             Dim rowList As New List(Of DataGridViewRow)
             Dim suspiciousCount = 0
             For Each ent In r.Entries
@@ -4320,7 +4330,9 @@ Public Class DisplayForm
                                 ent.FullName)
                 If r.IsSuspicious(ent) Then
                     row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    row.DefaultCellStyle.Font = boldFont
+                    ' Reuse the cached bold font (same convention as the
+                    ' other Threat Scans / Runtime Internals views).
+                    row.DefaultCellStyle.Font = FlaggedRowBoldFont
                     suspiciousCount += 1
                 End If
                 rowList.Add(row)
@@ -4337,15 +4349,20 @@ Public Class DisplayForm
             If Not r.LoadOrderAvailable Then unavailable.Add("InLoadOrder")
             If Not r.MemoryOrderAvailable Then unavailable.Add("InMemoryOrder")
             If Not r.InitOrderAvailable Then unavailable.Add("InInitOrder")
-            If Not r.ToolhelpAvailable Then unavailable.Add("Toolhelp")
+            If Not r.ToolhelpAvailable Then unavailable.Add("External")
             Dim unavailNote = If(unavailable.Count > 0,
                                  $"  |  unavailable: {String.Join(", ", unavailable)} (elevate to enable)",
                                  "")
             Me.Text = $"PEB LDR Walk — PID {pid}  |  {r.Entries.Count} module(s)  |  {suspiciousCount} list-inconsistency{unavailNote}"
         Catch ex As Exception
             AppUtils.Log("PebLdrWalk", $"error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"PEB LDR Walk — PID {pid}  |  walk failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -5010,10 +5027,25 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDec", .HeaderText = "Decoded Handler", .Width = 150})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colWhere", .HeaderText = "Location", .Width = 500})
 
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
+
         Me.Cursor = Cursors.WaitCursor
         Try
+            Dim token = cts.Token
+            ' Enumeration AND the module-range snapshot both go off-thread —
+            ' SnapshotTargetModules iterates Process.Modules, which can
+            ' block for ~100ms on a Chromium-scale target.
             Dim r As VehViewer.VehResult = Nothing
-            Await Task.Run(Sub() r = VehViewer.EnumerateVeh(pid, _log))
+            Dim mods As List(Of ModuleRange) = Nothing
+            Await Task.Run(
+                Sub()
+                    r = VehViewer.EnumerateVeh(pid, _log, token)
+                    mods = SnapshotTargetModules(pid)
+                End Sub)
+
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
 
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
                 AppUtils.Log("VEH", $"{r.ErrorMessage}")
@@ -5021,12 +5053,30 @@ Public Class DisplayForm
                 Return
             End If
 
-            Dim mods = SnapshotTargetModules(pid)
             Dim rowList As New List(Of DataGridViewRow)
-            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            Dim flagged As Integer = 0
+            Dim loaderExtCount As Integer = 0
 
             For Each h In r.Handlers
                 Dim location = LocateAddressInModules(h.DecodedHandler, mods)
+                Dim locText As String = location.Text
+                Dim outsideModules As Boolean = location.OutsideModules
+
+                ' Same loader-pdata-extension classifier the SEH view uses —
+                ' VEH handlers legitimately land in these pages too (CFG
+                ' dispatchers, retpoline trampolines, delay-import thunks).
+                ' Without this check, every one of them lit up as a Firebrick
+                ' "non-image" false positive on healthy GUARD_CF processes.
+                If outsideModules Then
+                    Dim owner = ClassifyLoaderPdataExtension(h.DecodedHandler,
+                                                              h.DecodedHandler + 1UL, mods)
+                    If Not String.IsNullOrEmpty(owner) Then
+                        locText = $"(loader .pdata ext of {owner})"
+                        outsideModules = False
+                        loaderExtCount += 1
+                    End If
+                End If
+
                 Dim row As New DataGridViewRow()
                 row.CreateCells(Dgv2,
                                 h.Index.ToString(),
@@ -5035,10 +5085,13 @@ Public Class DisplayForm
                                 $"0x{h.NodeAddress:X}",
                                 $"0x{h.EncodedHandler:X}",
                                 $"0x{h.DecodedHandler:X}",
-                                location.Text)
-                If location.OutsideModules Then
+                                locText)
+                If outsideModules Then
                     row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    row.DefaultCellStyle.Font = boldFont
+                    ' Reuse the cached bold font (same convention as the
+                    ' other Runtime Internals / Threat Scans views).
+                    row.DefaultCellStyle.Font = FlaggedRowBoldFont
+                    flagged += 1
                 End If
                 rowList.Add(row)
             Next
@@ -5050,12 +5103,17 @@ Public Class DisplayForm
                 Me.Dgv2.ResumeLayout()
             End Try
 
-            Dim flagged = rowList.Where(Function(rr) rr.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick).Count()
-            Me.Text = $"Vectored Exception Handlers — PID {pid}  |  {r.Handlers.Count} handler(s)  |  {flagged} non-image  |  Cookie=0x{r.ProcessCookie:X}  |  VehHead=0x{r.VehListEntryVa:X}  |  VchHead=0x{r.VchListEntryVa:X}"
+            Dim extNote As String = If(loaderExtCount > 0, $" ({loaderExtCount} loader-ext)", "")
+            Me.Text = $"Vectored Exception Handlers — PID {pid}  |  {r.Handlers.Count} handler(s)  |  {flagged} non-image{extNote}  |  Cookie=0x{r.ProcessCookie:X}  |  VehHead=0x{r.VehListEntryVa:X}  |  VchHead=0x{r.VchListEntryVa:X}"
         Catch ex As Exception
             AppUtils.Log("VEH", $"error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Vectored Exception Handlers — PID {pid}  |  enumeration failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -5115,10 +5173,24 @@ Public Class DisplayForm
             .Width = 500
         })
 
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
+
         Me.Cursor = Cursors.WaitCursor
         Try
+            Dim token = cts.Token
+            ' Enumeration AND the module-range snapshot both go off-thread —
+            ' same pattern we standardized for the VEH view.
             Dim r As SehViewer.SehTableResult = Nothing
-            Await Task.Run(Sub() r = SehViewer.EnumerateDynamicFunctionTables(pid, _log))
+            Dim mods As List(Of ModuleRange) = Nothing
+            Await Task.Run(
+                Sub()
+                    r = SehViewer.EnumerateDynamicFunctionTables(pid, _log, token)
+                    mods = SnapshotTargetModules(pid)
+                End Sub)
+
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
 
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
                 AppUtils.Log("SEH", $"tables: {r.ErrorMessage}")
@@ -5126,10 +5198,9 @@ Public Class DisplayForm
                 Return
             End If
 
-            _sehModulesSnapshot = SnapshotTargetModules(pid)
-            Dim mods = _sehModulesSnapshot
+            _sehModulesSnapshot = mods
             Dim rowList As New List(Of DataGridViewRow)
-            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+            Dim flaggedCount As Integer = 0
 
             For Each t In r.Tables
                 Dim location = LocateAddressInModules(t.MinimumAddress, mods)
@@ -5219,7 +5290,10 @@ Public Class DisplayForm
                 '      own DLL's code).
                 If location.OutsideModules OrElse callbackOutsideModules Then
                     row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    row.DefaultCellStyle.Font = boldFont
+                    ' Reuse the cached bold font (same convention as the
+                    ' other Runtime Internals / Threat Scans views).
+                    row.DefaultCellStyle.Font = FlaggedRowBoldFont
+                    flaggedCount += 1
                 End If
                 rowList.Add(row)
             Next
@@ -5231,16 +5305,20 @@ Public Class DisplayForm
                 Me.Dgv2.ResumeLayout()
             End Try
 
-            Dim flagged = rowList.Where(Function(rr) rr.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick).Count()
             ' ListHead lives in the pre-suffix portion so the JIT filter's
             ' RefreshSehTitleFromVisibility (which strips everything after the
             ' first " | ") preserves it across toggles.  Otherwise the head
             ' VA would vanish on the first filter click.
-            Me.Text = $"SEH Function Tables — PID {pid} (ListHead=0x{r.TableHeadVa:X})  |  {r.Tables.Count} table(s)  |  {flagged} non-image"
+            Me.Text = $"SEH Function Tables — PID {pid} (ListHead=0x{r.TableHeadVa:X})  |  {r.Tables.Count} table(s)  |  {flaggedCount} non-image"
         Catch ex As Exception
             AppUtils.Log("SEH", $"tables error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"SEH Function Tables — PID {pid}  |  enumeration failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 

@@ -215,7 +215,9 @@ Public Module PebLdrWalker
         End Function
     End Class
 
-    Public Function Walk(pid As Integer) As Result
+    Public Function Walk(pid As Integer,
+                         Optional debugAction As Action(Of String) = Nothing,
+                         Optional ct As Threading.CancellationToken = Nothing) As Result
         Dim r As New Result
         If pid <= 0 Then
             r.ErrorMessage = "Invalid PID."
@@ -306,6 +308,20 @@ Public Module PebLdrWalker
             End If
 
             r.Entries = byBase.Values.OrderBy(Function(e) e.BaseAddress).ToList()
+
+            Dim suspicious = r.Entries.Where(Function(e) r.IsSuspicious(e)).Count()
+            Dim unavailable As New List(Of String)
+            If Not r.LoadOrderAvailable Then unavailable.Add("InLoadOrder")
+            If Not r.MemoryOrderAvailable Then unavailable.Add("InMemoryOrder")
+            If Not r.InitOrderAvailable Then unavailable.Add("InInitOrder")
+            If Not r.ToolhelpAvailable Then unavailable.Add("External")
+            Dim unavailNote As String =
+                If(unavailable.Count = 0, "", $", unavailable: {String.Join(",", unavailable)}")
+            Dim cancelNote As String = If(ct.IsCancellationRequested, " [cancelled]", "")
+            AppUtils.DebugLog("PebLdrWalk",
+                $"complete [PID {pid}]{cancelNote}: {r.Entries.Count} module(s), " &
+                $"{suspicious} list-inconsistency{unavailNote}",
+                debugAction)
             Return r
         Catch ex As Exception
             r.ErrorMessage = $"Exception: {ex.Message}"
@@ -382,6 +398,19 @@ Public Module PebLdrWalker
         ' doubly-linked list, so we stop when we come back to head.
         Dim listHead As IntPtr = IntPtr.Add(pebLdr, listOffsetInPebLdr)
         Dim first = ReadPtrN(h, listHead, isWow)
+        ' A legitimately empty LDR list has Flink pointing back at the
+        ' head itself; a zero Flink only happens when the RPM read fails
+        ' (ReadPtrN can't distinguish a read error from a literal-zero
+        ' pointer). Treat the zero case as "unavailable" so the suspicious-
+        ' check doesn't flag every Toolhelp-visible module as "unlinked
+        ' from the PEB lists" on PPL / partially-readable targets where
+        ' only the LDR struct itself is reachable.
+        If first = IntPtr.Zero Then
+            If String.IsNullOrEmpty(err.ErrorMessage) Then
+                err.ErrorMessage = $"LDR list head Flink unreadable (err {Marshal.GetLastWin32Error()})"
+            End If
+            Return False
+        End If
         Dim cursor = first
         Dim safety = 0
 
