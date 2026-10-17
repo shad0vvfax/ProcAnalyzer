@@ -53,6 +53,14 @@ Public Module AmsiEtwPatchScanner
         Public Property LiveBytes As String = ""
         Public Property DiskBytes As String = ""
         Public Property IsPatched As Boolean
+
+        ' Resolved jump target for trampoline-shaped patches
+        ' (jmp rel32 / jmp short / push imm32 ; ret / mov rax,imm64 ; jmp rax).
+        ' Zero when the patch isn't a trampoline or we couldn't decode it.
+        ' TargetModule stays empty when the VA doesn't land inside a loaded
+        ' module (unmapped shellcode page, newly-allocated RWX region).
+        Public Property TargetVa As ULong
+        Public Property TargetModule As String = ""
     End Class
 
     Public Class Result
@@ -74,7 +82,9 @@ Public Module AmsiEtwPatchScanner
         ("ntdll.dll", "EtwNotificationRegister")
     }
 
-    Public Function Scan(pid As Integer) As Result
+    Public Function Scan(pid As Integer,
+                         Optional debugAction As Action(Of String) = Nothing,
+                         Optional ct As Threading.CancellationToken = Nothing) As Result
         Dim r As New Result()
         If pid <= 0 Then
             r.ErrorMessage = "Invalid PID."
@@ -87,8 +97,20 @@ Public Module AmsiEtwPatchScanner
             Return r
         End If
 
+        Dim moduleErrors As Integer = 0
+
         Try
             Dim loaded = ProcessModuleSnapshot.Enumerate(pid, hProc)
+
+            ' Pre-build a sorted (base, end, name) table so trampoline-target
+            ' lookup — "this JMP lands inside clr.dll" — is a cheap linear
+            ' scan rather than re-enumerating modules per hooked row.
+            Dim moduleRanges As New List(Of (Base As Long, [End] As Long, Name As String))()
+            For Each mi In loaded
+                Dim b As Long = mi.BaseAddress.ToInt64()
+                moduleRanges.Add((b, b + CLng(mi.Size), mi.Name))
+            Next
+            moduleRanges.Sort(Function(a, b) a.Base.CompareTo(b.Base))
 
             ' A WoW64 target has BOTH bitnesses of certain KnownDLLs
             ' loaded — the 32-bit ntdll (SysWOW64) that its own code
@@ -129,40 +151,61 @@ Public Module AmsiEtwPatchScanner
                 Dim tagBitness As Boolean = targetIsWow AndAlso matches.Count > 1
 
                 For Each modInfo In matches
-                    Dim is32Bit As Boolean = modInfo.BaseAddress.ToInt64() < &H100000000L
-                    Dim diskPath As String = FixWow64RedirectedPath(modInfo.FullPath, is32Bit)
+                    If ct.IsCancellationRequested Then Exit For
 
-                    Dim pe As PeInspector.PeFileInfo = Nothing
+                    ' Per-module Try so an unparseable 32-bit SysWOW64 copy
+                    ' of ntdll doesn't abort the whole scan — the other
+                    ' module instances (and the amsi.dll group) still get
+                    ' processed.
                     Try
-                        If File.Exists(diskPath) Then
-                            pe = PeInspector.ParsePe(diskPath)
+                        Dim is32Bit As Boolean = modInfo.BaseAddress.ToInt64() < &H100000000L
+                        Dim diskPath As String = FixWow64RedirectedPath(modInfo.FullPath, is32Bit)
+
+                        Dim pe As PeInspector.PeFileInfo = Nothing
+                        Try
+                            If File.Exists(diskPath) Then
+                                pe = PeInspector.ParsePe(diskPath)
+                            End If
+                        Catch
+                            pe = Nothing
+                        End Try
+
+                        Dim labelSuffix = If(tagBitness, If(is32Bit, " (x86)", " (x64)"), "")
+
+                        If pe Is Nothing OrElse Not pe.IsValidPe OrElse pe.ExportDirectory Is Nothing Then
+                            For Each t In grp
+                                r.Findings.Add(New PatchFinding With {
+                                    .ModuleName = t.Module_ & labelSuffix,
+                                    .FunctionName = t.Func,
+                                    .Status = "(cannot parse on-disk PE)",
+                                    .PatchType = "-"
+                                })
+                            Next
+                            Continue For
                         End If
-                    Catch
-                        pe = Nothing
-                    End Try
 
-                    Dim labelSuffix = If(tagBitness, If(is32Bit, " (x86)", " (x64)"), "")
-
-                    If pe Is Nothing OrElse Not pe.IsValidPe OrElse pe.ExportDirectory Is Nothing Then
                         For Each t In grp
-                            r.Findings.Add(New PatchFinding With {
-                                .ModuleName = t.Module_ & labelSuffix,
-                                .FunctionName = t.Func,
-                                .Status = "(cannot parse on-disk PE)",
-                                .PatchType = "-"
-                            })
+                            Dim finding = CheckOne(hProc, modInfo, pe, t.Func, moduleRanges)
+                            finding.ModuleName = t.Module_ & labelSuffix
+                            r.Findings.Add(finding)
                         Next
-                        Continue For
-                    End If
-
-                    For Each t In grp
-                        Dim finding = CheckOne(hProc, modInfo, pe, t.Func)
-                        finding.ModuleName = t.Module_ & labelSuffix
-                        r.Findings.Add(finding)
-                    Next
+                    Catch exMod As Exception
+                        moduleErrors += 1
+                        AppUtils.DebugLog("AmsiEtwPatch",
+                            $"skipped module instance '{modInfo.Name}' @ 0x{modInfo.BaseAddress.ToInt64():X}: " &
+                            $"{exMod.GetType().Name} — {exMod.Message}",
+                            debugAction)
+                    End Try
                 Next
             Next
 
+            Dim patched = r.Findings.Where(Function(f) f.IsPatched).Count()
+            Dim clean_ = r.Findings.Where(Function(f) f.Status = "Clean" OrElse f.Status.StartsWith("Clean")).Count()
+            Dim cancelNote As String = If(ct.IsCancellationRequested, " [cancelled]", "")
+            Dim modErrNote As String = If(moduleErrors > 0, $", {moduleErrors} module(s) skipped on error", "")
+            AppUtils.DebugLog("AmsiEtwPatch",
+                $"complete [PID {pid}]{cancelNote}: {r.Findings.Count} row(s), " &
+                $"{patched} patched, {clean_} clean{modErrNote}", debugAction)
             Return r
         Finally
             CloseHandle(hProc)
@@ -193,7 +236,9 @@ Public Module AmsiEtwPatchScanner
     Private Function IsWow64Process(hProc As IntPtr, ByRef wow64Process As Boolean) As Boolean
     End Function
 
-    Private Function CheckOne(hProc As IntPtr, modInfo As ProcessModuleSnapshot.ModuleRecord, pe As PeInspector.PeFileInfo, funcName As String) As PatchFinding
+    Private Function CheckOne(hProc As IntPtr, modInfo As ProcessModuleSnapshot.ModuleRecord,
+                               pe As PeInspector.PeFileInfo, funcName As String,
+                               moduleRanges As List(Of (Base As Long, [End] As Long, Name As String))) As PatchFinding
         Dim f As New PatchFinding With {
             .ModuleName = modInfo.Name,
             .FunctionName = funcName
@@ -227,14 +272,28 @@ Public Module AmsiEtwPatchScanner
         ' other reloc type in the .reloc directory (ABSOLUTE padding,
         ' HIGH/LOW/HIGHADJ for 16-bit hosts, ARM variants) doesn't
         ' rewrite bytes at load time in x86/x64 user-mode code.
-        Dim baseDelta As Long = CLng(modInfo.BaseAddress.ToInt64()) - CLng(pe.OptionalHeader.ImageBase)
+        '
+        ' PE32+ ImageBase is UINT64 and in exotic images can have the
+        ' top bit set; CLng() would throw under VB's default overflow
+        ' checks. Reinterpret through BitConverter so the arithmetic
+        ' wraps correctly regardless of sign.
+        Dim imageBaseSigned As Long =
+            BitConverter.ToInt64(BitConverter.GetBytes(pe.OptionalHeader.ImageBase), 0)
+        Dim baseDelta As Long = modInfo.BaseAddress.ToInt64() - imageBaseSigned
         If baseDelta <> 0L AndAlso pe.BaseRelocations IsNot Nothing Then
             ApplyRelocsToWindow(diskBytes, exp.FunctionRva, pe.BaseRelocations, baseDelta)
         End If
 
         Dim liveBytes(CheckBytes - 1) As Byte
         Dim got As IntPtr = IntPtr.Zero
-        If Not ReadProcessMemory(hProc, New IntPtr(CLng(va)), liveBytes, New IntPtr(CheckBytes), got) OrElse got.ToInt32() < CheckBytes Then
+        ' Same bit-reinterpret trick for the live-read address: for a VA
+        ' with the top bit set, CLng(va) would throw. In practice user-mode
+        ' addresses on Windows never set this bit, but a malformed PE could
+        ' produce an arithmetically-large VA from base+exportRva, and we'd
+        ' rather fail the ReadProcessMemory call than take the scan down.
+        Dim vaSigned As Long =
+            BitConverter.ToInt64(BitConverter.GetBytes(va), 0)
+        If Not ReadProcessMemory(hProc, New IntPtr(vaSigned), liveBytes, New IntPtr(CheckBytes), got) OrElse got.ToInt32() < CheckBytes Then
             f.Status = $"(RPM failed, err {Marshal.GetLastWin32Error()})"
             f.PatchType = "-"
             Return f
@@ -271,7 +330,58 @@ Public Module AmsiEtwPatchScanner
         f.IsPatched = True
         f.Status = "Modified"
         f.PatchType = Classify(liveBytes)
+
+        ' For trampoline-shaped patches, decode the jump target and look
+        ' up which module (if any) hosts it — the primary question the
+        ' analyst wants answered is "who patched this?", and the module
+        ' name is the quickest way to spot that it's a legitimate EDR
+        ' (clr.dll / amsi.dll — self-hooks) vs. an injected trampoline
+        ' landing in an unmapped RWX page or an unfamiliar module.
+        Dim tgt As ULong = ResolveTrampolineTarget(liveBytes, va)
+        If tgt <> 0UL Then
+            f.TargetVa = tgt
+            f.TargetModule = LookupModuleForAddress(moduleRanges,
+                BitConverter.ToInt64(BitConverter.GetBytes(tgt), 0))
+            If String.IsNullOrEmpty(f.TargetModule) Then f.TargetModule = "<unmapped>"
+        End If
+
         Return f
+    End Function
+
+    ' Returns the absolute address a trampoline-shaped patch jumps to, or
+    ' 0 when the live bytes aren't a jump we can decode. Mirrors the
+    ' shapes handled by Classify above.
+    Private Function ResolveTrampolineTarget(bytes As Byte(), funcVa As ULong) As ULong
+        If bytes Is Nothing OrElse bytes.Length = 0 Then Return 0UL
+        ' jmp rel32  (E9 xx xx xx xx)
+        If bytes(0) = &HE9 AndAlso bytes.Length >= 5 Then
+            Dim rel As Integer = BitConverter.ToInt32(bytes, 1)
+            Return CULng(CLng(funcVa) + 5L + CLng(rel))
+        End If
+        ' jmp short  (EB xx)
+        If bytes(0) = &HEB AndAlso bytes.Length >= 2 Then
+            Dim rel As Integer = CInt(CSByte(bytes(1)))
+            Return CULng(CLng(funcVa) + 2L + CLng(rel))
+        End If
+        ' push imm32 ; ret   (68 ii ii ii ii C3)
+        If bytes.Length >= 6 AndAlso bytes(0) = &H68 AndAlso bytes(5) = &HC3 Then
+            Return CULng(BitConverter.ToUInt32(bytes, 1))
+        End If
+        ' mov rax, imm64 ; jmp rax  (48 B8 ii×8 FF E0)
+        If bytes.Length >= 12 AndAlso bytes(0) = &H48 AndAlso bytes(1) = &HB8 AndAlso
+           bytes(10) = &HFF AndAlso bytes(11) = &HE0 Then
+            Return BitConverter.ToUInt64(bytes, 2)
+        End If
+        Return 0UL
+    End Function
+
+    Private Function LookupModuleForAddress(
+            ranges As List(Of (Base As Long, [End] As Long, Name As String)),
+            va As Long) As String
+        For Each r In ranges
+            If va >= r.Base AndAlso va < r.End Then Return r.Name
+        Next
+        Return ""
     End Function
 
     ' Detect the specific "32-bit ntdll syscall stub" shape and confirm

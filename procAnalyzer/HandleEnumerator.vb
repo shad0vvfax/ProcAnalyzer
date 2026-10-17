@@ -5439,7 +5439,8 @@ Public Module HandleEnumerator
     End Class
 
     Public Function CheckModuleIntegrity(processId As Integer,
-                                          Optional debugAction As Action(Of String) = Nothing) As List(Of ModuleIntegrityResult)
+                                          Optional debugAction As Action(Of String) = Nothing,
+                                          Optional ct As Threading.CancellationToken = Nothing) As List(Of ModuleIntegrityResult)
         Dim results As New List(Of ModuleIntegrityResult)()
 
         Dim snap As IntPtr = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE Or TH32CS_SNAPMODULE32, CUInt(processId))
@@ -5473,19 +5474,37 @@ Public Module HandleEnumerator
             CloseHandle(snap)
         End Try
 
+        Dim cancelled As Boolean = False
         Try
             Dim bag As New ConcurrentBag(Of ModuleIntegrityResult)()
             Dim opts As New ParallelOptions With {
-                .MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount)
+                .MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount),
+                .CancellationToken = ct
             }
-            Parallel.ForEach(modules, opts,
-                Sub(m) bag.Add(CheckOneModule(m, hProcess)))
+            Try
+                Parallel.ForEach(modules, opts,
+                    Sub(m)
+                        ' Honour cancellation at the start of each unit —
+                        ' PE parsing + RPM for a single module can take
+                        ' tens of ms, worth short-circuiting on close.
+                        opts.CancellationToken.ThrowIfCancellationRequested()
+                        bag.Add(CheckOneModule(m, hProcess))
+                    End Sub)
+            Catch ocex As OperationCanceledException
+                cancelled = True
+            End Try
             results.AddRange(bag)
         Finally
             CloseHandle(hProcess)
         End Try
 
-        AppUtils.DebugLog("ModIntegrity", $"CheckModuleIntegrity: {results.Count} module(s) checked", debugAction)
+        Dim tampered = results.Where(Function(x) x.IsTampered).Count()
+        Dim loaderPatched = results.Where(Function(x) Not x.IsTampered AndAlso x.LoaderPatchedBytes > 0).Count()
+        Dim cancelNote As String = If(cancelled, " [cancelled]", "")
+        AppUtils.DebugLog("ModIntegrity",
+            $"CheckModuleIntegrity{cancelNote}: {results.Count} of {modules.Count} module(s) checked, " &
+            $"{tampered} tampered, {loaderPatched} loader-patched (clean)",
+            debugAction)
         Return results
     End Function
 

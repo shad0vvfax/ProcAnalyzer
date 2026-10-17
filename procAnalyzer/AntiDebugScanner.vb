@@ -149,7 +149,9 @@ Public Module AntiDebugScanner
     ' Low-severity rows and drown the actually-informative PEB / main-image
     ' hits.  Callers that want the raw view can flip the toggle on.
     Public Function Scan(pid As Integer,
-                          Optional includeSystemImports As Boolean = False) As Result
+                          Optional includeSystemImports As Boolean = False,
+                          Optional debugAction As Action(Of String) = Nothing,
+                          Optional ct As Threading.CancellationToken = Nothing) As Result
         Dim r As New Result()
         If pid <= 0 Then
             r.ErrorMessage = "Invalid PID."
@@ -162,6 +164,8 @@ Public Module AntiDebugScanner
             Return r
         End If
 
+        Dim moduleErrors As Integer = 0
+        Dim modulesInspected As Integer = 0
         Try
             ReadLiveDebugState(hProc, r)
 
@@ -179,24 +183,44 @@ Public Module AntiDebugScanner
             End If
 
             For Each m In modules
-                Dim path = m.FullPath
-                If String.IsNullOrEmpty(path) OrElse Not File.Exists(path) Then Continue For
-                Dim isSystem = IsSystemPath(path)
-
-                ' Skip system-DLL imports outright unless the caller asked for them.
-                If isSystem AndAlso Not includeSystemImports Then Continue For
-
-                Dim pe As PeInspector.PeFileInfo = Nothing
+                If ct.IsCancellationRequested Then Exit For
+                ' Per-module Try — a bad PE on disk no longer aborts the
+                ' remaining modules the way it used to.
                 Try
-                    pe = PeInspector.ParsePe(path)
-                Catch
-                End Try
-                If pe Is Nothing OrElse Not pe.IsValidPe Then Continue For
+                    Dim path = m.FullPath
+                    If String.IsNullOrEmpty(path) OrElse Not File.Exists(path) Then Continue For
+                    Dim isSystem = IsSystemPath(path)
 
-                Dim isMainImage = String.Equals(m.Name, mainImageName, StringComparison.OrdinalIgnoreCase)
-                ScanImportsInto(r.Findings, pe, m.Name, isSystem, isMainImage)
+                    ' Skip system-DLL imports outright unless the caller asked for them.
+                    If isSystem AndAlso Not includeSystemImports Then Continue For
+
+                    Dim pe As PeInspector.PeFileInfo = Nothing
+                    Try
+                        pe = PeInspector.ParsePe(path)
+                    Catch
+                    End Try
+                    If pe Is Nothing OrElse Not pe.IsValidPe Then Continue For
+
+                    Dim isMainImage = String.Equals(m.Name, mainImageName, StringComparison.OrdinalIgnoreCase)
+                    ScanImportsInto(r.Findings, pe, m.Name, isSystem, isMainImage)
+                    modulesInspected += 1
+                Catch exMod As Exception
+                    moduleErrors += 1
+                    AppUtils.DebugLog("AntiDebug",
+                        $"skipped module '{m.Name}': {exMod.GetType().Name} — {exMod.Message}",
+                        debugAction)
+                End Try
             Next
 
+            Dim highCount = r.Findings.Where(Function(f) f.Severity = "High").Count()
+            Dim medCount = r.Findings.Where(Function(f) f.Severity = "Medium").Count()
+            Dim lowCount = r.Findings.Where(Function(f) f.Severity = "Low").Count()
+            Dim cancelNote As String = If(ct.IsCancellationRequested, " [cancelled]", "")
+            Dim modErrNote As String = If(moduleErrors > 0, $", {moduleErrors} module(s) skipped on error", "")
+            AppUtils.DebugLog("AntiDebug",
+                $"complete [PID {pid}]{cancelNote}: {modulesInspected} module(s) inspected, " &
+                $"{r.Findings.Count} finding(s) ({highCount} high, {medCount} medium, {lowCount} low){modErrNote}",
+                debugAction)
             Return r
         Finally
             CloseHandle(hProc)
@@ -231,6 +255,16 @@ Public Module AntiDebugScanner
                 .Detail = "PEB.BeingDebugged",
                 .Note = If(r.BeingDebugged, "TRUE — a debugger is attached (or the flag was left set)", "FALSE — no ring-3 debugger attached")
             })
+        Else
+            ' RPM failures used to disappear silently; surface them so a
+            ' PPL-protected or exiting target doesn't look like a clean scan.
+            r.Findings.Add(New Finding With {
+                .Severity = "Low",
+                .Category = "PEB State",
+                .ModuleName = "PEB",
+                .Detail = "PEB.BeingDebugged",
+                .Note = $"(could not read — Win32 error {Marshal.GetLastWin32Error()})"
+            })
         End If
 
         ' NtGlobalFlag (dword) — the debug-heap flags are the tell.
@@ -247,6 +281,14 @@ Public Module AntiDebugScanner
                 .Note = If(isDebugHeap,
                            $"0x{r.NtGlobalFlag:X8} — debug-heap flags set (FLG_HEAP_* = 0x70) — process was launched under a debugger",
                            $"0x{r.NtGlobalFlag:X8}")
+            })
+        Else
+            r.Findings.Add(New Finding With {
+                .Severity = "Low",
+                .Category = "PEB State",
+                .ModuleName = "PEB",
+                .Detail = "PEB.NtGlobalFlag",
+                .Note = $"(could not read — Win32 error {Marshal.GetLastWin32Error()})"
             })
         End If
 
@@ -278,6 +320,27 @@ Public Module AntiDebugScanner
                     .Note = $"0x{r.DebugObjectHandle:X} — kernel debug object handle present"
                 })
             End If
+        End If
+
+        ' ProcessDebugFlags — returns a ULONG where bit 0 is NoDebugInherit.
+        ' When this flag is CLEARED (value = 0), child processes CAN'T be
+        ' debugged through the normal inherit path — a well-known anti-attach
+        ' trick is calling ZwSetInformationProcess to clear the flag. The
+        ' DEFAULT state (value = 1) means normal debuggability.
+        Dim dbgFlags As IntPtr = IntPtr.Zero
+        st = NtQueryInformationProcess_Ptr(hProc, ProcessDebugFlags, dbgFlags, IntPtr.Size, retLen)
+        If st = 0 Then
+            r.DebugFlags = CUInt(dbgFlags.ToInt64() And &HFFFFFFFFL)
+            Dim debuggable As Boolean = (r.DebugFlags And 1UI) <> 0UI
+            r.Findings.Add(New Finding With {
+                .Severity = If(debuggable, "Low", "Medium"),
+                .Category = "PEB State",
+                .ModuleName = "-",
+                .Detail = "ProcessDebugFlags",
+                .Note = If(debuggable,
+                           $"0x{r.DebugFlags:X} — NoDebugInherit cleared (default; child processes inherit debuggability)",
+                           $"0x{r.DebugFlags:X} — NoDebugInherit SET — classic anti-attach / anti-debug persistence")
+            })
         End If
     End Sub
 

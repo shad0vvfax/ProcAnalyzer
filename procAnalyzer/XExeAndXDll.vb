@@ -8015,7 +8015,8 @@ Public Module XExeAndXDll
     ' modules; the x86 equivalents are only checked for x86 modules.
     Public Function ScanForHooks(processId As Integer,
                                   Optional debugAction As Action(Of String) = Nothing,
-                                  Optional includeClean As Boolean = True) As List(Of HookResult)
+                                  Optional includeClean As Boolean = True,
+                                  Optional ct As Threading.CancellationToken = Nothing) As List(Of HookResult)
         Dim results As New List(Of HookResult)()
 
         Const TH32CS_SNAPMODULE_FLAGS As UInteger = &H8UI Or &H10UI
@@ -8028,8 +8029,9 @@ Public Module XExeAndXDll
         Dim access As UInteger = PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION
         Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
         If hProcess = IntPtr.Zero Then
+            Dim gle As Integer = Marshal.GetLastWin32Error()
             CloseHandle(snap)
-            AppUtils.DebugLog("HookScan", $"OpenProcess failed", debugAction)
+            AppUtils.DebugLog("HookScan", $"OpenProcess failed (err {gle})", debugAction)
             Return results
         End If
 
@@ -8069,15 +8071,23 @@ Public Module XExeAndXDll
         End Try
         moduleRanges.Sort(Function(a, b) a.Base.CompareTo(b.Base))
 
+        Dim moduleErrors As Integer = 0
         Try
             Dim modEntry As New MODULEENTRY32()
             modEntry.dwSize = CUInt(Marshal.SizeOf(modEntry))
 
             If Module32First(snap, modEntry) Then
                 Do
+                    If ct.IsCancellationRequested Then Exit Do
+
                     Dim remoteBase As Long = modEntry.modBaseAddr.ToInt64()
                     Dim modName As String = IO.Path.GetFileName(modEntry.szModule)
                     Dim diskPath As String = modEntry.szExePath
+
+                    ' Each module gets its own Try — a single ParsePe/RPM/
+                    ' reloc-apply blow-up used to kill the whole scan and
+                    ' leave later modules unscanned. Now we log and move on.
+                    Try
 
                     If Not IO.File.Exists(diskPath) Then Continue Do
 
@@ -8095,7 +8105,17 @@ Public Module XExeAndXDll
                     ' differently from disk unless we replay the same fixups the
                     ' loader applied.  Without this, an x86 scan flags virtually
                     ' every function in every rebased system DLL.
-                    Dim baseDelta As Long = remoteBase - CLng(pe.OptionalHeader.ImageBase)
+                    '
+                    ' PE32+ ImageBase is a 64-bit UNSIGNED field and in exotic
+                    ' images can have the top bit set — a direct CLng() throws
+                    ' OverflowException under VB's default overflow checks and
+                    ' used to take the whole scan down. Reinterpret the bits
+                    ' through BitConverter so an ImageBase > Int64.MaxValue is
+                    ' just a large negative signed value, which still gives
+                    ' arithmetically correct wrap-around when we compute delta.
+                    Dim imageBaseSigned As Long =
+                        BitConverter.ToInt64(BitConverter.GetBytes(pe.OptionalHeader.ImageBase), 0)
+                    Dim baseDelta As Long = remoteBase - imageBaseSigned
                     Dim relocRvas() As UInteger = Nothing
                     Dim relocKinds() As Byte = Nothing
                     If baseDelta <> 0L AndAlso pe.BaseRelocations IsNot Nothing Then
@@ -8237,6 +8257,13 @@ Public Module XExeAndXDll
                             .TargetModule = tgtModName
                         })
                     Next
+
+                    Catch exMod As Exception
+                        moduleErrors += 1
+                        AppUtils.DebugLog("HookScan",
+                            $"skipped module '{modName}': {exMod.GetType().Name} — {exMod.Message}",
+                            debugAction)
+                    End Try
                 Loop While Module32Next(snap, modEntry)
             End If
         Finally
@@ -8246,12 +8273,11 @@ Public Module XExeAndXDll
 
         ' Dedupe Nt*/Zw* pairs — they alias to the same VA in user-mode ntdll,
         ' so the scan produces two identical rows per syscall. Group by
-        ' (module, VA) and pick the row whose function name is the shortest —
-        ' that keeps "NtOpenProcess" over "ZwOpenProcess" (both 13 chars ->
-        ' first-seen wins), but more importantly a name over a "#Ord123"
-        ' fallback. When both names differ, join them ("NtOpenProcess /
-        ' ZwOpenProcess") so the report still tells the operator what got
-        ' hooked without doubling the row count.
+        ' (module, VA): first iteration order wins the slot, and any
+        ' subsequent name that differs gets joined ("NtOpenProcess /
+        ' ZwOpenProcess") with the Nt- form rendered first regardless of
+        ' which one appeared in the export table first. Keeps the report
+        ' honest without doubling the row count.
         Dim deduped As New List(Of HookResult)(results.Count)
         Dim byVa As New Dictionary(Of String, HookResult)(StringComparer.Ordinal)
         For Each h In results
@@ -8275,11 +8301,26 @@ Public Module XExeAndXDll
         Next
 
         Dim dedupedHooked = deduped.Where(Function(r) r.IsHooked).Count()
-        AppUtils.DebugLog("HookScan", $"complete [{procName} PID {processId}]: " &
+        ' Histogram the hook types so a bulk-scan log row says what kinds
+        ' of trampolines are present at a glance ("2× Inline-JMP32, 1×
+        ' MOVABS-JMP") instead of just a count — the type is the single
+        ' most useful discriminator between benign EDR hooks and injected
+        ' trampolines, and it's already computed per row.
+        Dim histogram As String = "(none)"
+        If dedupedHooked > 0 Then
+            histogram = String.Join(", ",
+                deduped.Where(Function(r) r.IsHooked).
+                        GroupBy(Function(r) r.HookType).
+                        OrderByDescending(Function(g) g.Count()).
+                        Select(Function(g) $"{g.Count()}× {g.Key}"))
+        End If
+        Dim cancelNote As String = If(ct.IsCancellationRequested, " [cancelled]", "")
+        Dim modErrNote As String = If(moduleErrors > 0, $", {moduleErrors} module(s) skipped on error", "")
+        AppUtils.DebugLog("HookScan", $"complete [{procName} PID {processId}]{cancelNote}: " &
                           $"{deduped.Count} rows ({results.Count - deduped.Count} Nt/Zw pairs merged), " &
-                          $"{dedupedHooked} hooked; " &
+                          $"{dedupedHooked} hooked ({histogram}); " &
                           $"{totalExports} exports enumerated, " &
-                          $"{forwarderSkipped} forwarders / {dataExportSkipped} data-exports skipped", debugAction)
+                          $"{forwarderSkipped} forwarders / {dataExportSkipped} data-exports skipped{modErrNote}", debugAction)
         Return deduped
     End Function
 

@@ -60,7 +60,9 @@ Public Module SuspiciousMemoryScanner
     Private Function CloseHandle(h As IntPtr) As Boolean
     End Function
 
-    Public Function Scan(pid As Integer) As Result
+    Public Function Scan(pid As Integer,
+                         Optional debugAction As Action(Of String) = Nothing,
+                         Optional ct As Threading.CancellationToken = Nothing) As Result
         Dim r As New Result
         If pid <= 0 Then
             r.ErrorMessage = "Invalid PID."
@@ -73,6 +75,8 @@ Public Module SuspiciousMemoryScanner
             Return r
         End If
 
+        Dim moduleErrors As Integer = 0
+        Dim threadErrors As Integer = 0
         Try
             Dim modules = ProcessModuleSnapshot.Enumerate(pid, hProc)
             r.TargetIsManaged = ProcessModuleSnapshot.IsManagedProcess(modules)
@@ -93,7 +97,7 @@ Public Module SuspiciousMemoryScanner
             ' positive attribution instead of the generic "could be JIT".
             Dim jitHeapRanges As List(Of (Min As ULong, [Max] As ULong)) = Nothing
             If r.TargetIsManaged Then
-                jitHeapRanges = BuildCoreClrJitHeapRanges(pid, moduleRanges)
+                jitHeapRanges = BuildCoreClrJitHeapRanges(pid, moduleRanges, debugAction)
             End If
 
             ' Combined downgrade flag: any JIT-host runtime (CLR or V8)
@@ -104,6 +108,7 @@ Public Module SuspiciousMemoryScanner
             Dim regions = SuspiciousMemoryEngine.EnumerateExecRegions(pid, hProc)
 
             For Each rg In regions
+                If ct.IsCancellationRequested Then Exit For
                 If Not rg.IsPrivate OrElse rg.IsBackedByModule Then Continue For
 
                 Dim signals = SuspiciousMemoryEngine.Classify(rg.HeadBytes)
@@ -278,27 +283,44 @@ Public Module SuspiciousMemoryScanner
             Dim threads = HandleEnumerator.EnumerateThreadsNative(pid)
             If threads IsNot Nothing Then
                 For Each t In threads
-                    Dim startVa As ULong
-                    If Not TryParseHex(t.StartAddress, startVa) Then Continue For
-                    If startVa = 0UL Then Continue For
+                    If ct.IsCancellationRequested Then Exit For
+                    ' Per-thread Try: a malformed StartAddress string or a
+                    ' region-lookup edge case no longer aborts the sweep.
+                    Try
+                        Dim startVa As ULong
+                        If Not TryParseHex(t.StartAddress, startVa) Then Continue For
+                        If startVa = 0UL Then Continue For
 
-                    ' Look for the containing region in our exec-region
-                    ' snapshot.  If it's module-backed we ignore — the
-                    ' start address is a normal loader thread.
-                    Dim host = regions.FirstOrDefault(Function(rgn) startVa >= rgn.BaseAddress AndAlso startVa < rgn.BaseAddress + rgn.Size)
-                    If host Is Nothing OrElse host.IsBackedByModule Then Continue For
+                        ' Look for the containing region in our exec-region
+                        ' snapshot.  If it's module-backed we ignore — the
+                        ' start address is a normal loader thread.
+                        '
+                        ' EnumerateExecRegions walks VirtualQueryEx in
+                        ' ascending address order, so `regions` is sorted
+                        ' by BaseAddress — binary-search instead of a
+                        ' linear FirstOrDefault to keep the per-thread
+                        ' cost O(log R) on processes with hundreds of
+                        ' threads × hundreds of RX regions.
+                        Dim host = FindContainingRegion(regions, startVa)
+                        If host Is Nothing OrElse host.IsBackedByModule Then Continue For
 
-                    Dim waitPart = If(String.IsNullOrEmpty(t.WaitReasonName), "", $"   wait={t.WaitReasonName}")
-                    r.Findings.Add(New Finding With {
-                        .Severity = "High",
-                        .SignalName = "Thread",
-                        .Address = startVa,
-                        .Size = 0UL,
-                        .Protect = SuspiciousMemoryEngine.ProtName(host.Protect),
-                        .ModuleOrThread = $"TID {t.ThreadId}",
-                        .Detail = $"start address in unbacked {SuspiciousMemoryEngine.ProtName(host.Protect)} region",
-                        .Note = $"thread not backed by any loaded module{waitPart}"
-                    })
+                        Dim waitPart = If(String.IsNullOrEmpty(t.WaitReasonName), "", $"   wait={t.WaitReasonName}")
+                        r.Findings.Add(New Finding With {
+                            .Severity = "High",
+                            .SignalName = "Thread",
+                            .Address = startVa,
+                            .Size = 0UL,
+                            .Protect = SuspiciousMemoryEngine.ProtName(host.Protect),
+                            .ModuleOrThread = $"TID {t.ThreadId}",
+                            .Detail = $"start address in unbacked {SuspiciousMemoryEngine.ProtName(host.Protect)} region",
+                            .Note = $"thread not backed by any loaded module{waitPart}"
+                        })
+                    Catch exT As Exception
+                        threadErrors += 1
+                        AppUtils.DebugLog("SuspMem",
+                            $"skipped thread TID {t.ThreadId}: {exT.GetType().Name} — {exT.Message}",
+                            debugAction)
+                    End Try
                 Next
             End If
 
@@ -308,6 +330,12 @@ Public Module SuspiciousMemoryScanner
             ' or four uncommon APIs in the same non-system module is a
             ' good tell for Ekko / Foliage / Zilean-derived beacons.
             For Each m In modules
+                If ct.IsCancellationRequested Then Exit For
+                ' Per-module Try: a corrupt PE / unreadable path no longer
+                ' aborts the whole import-combo pass. ParsePe already has
+                ' its own inner Try, but CheckSleepObfCombo touches the
+                ' import tables and can still blow up on a malformed one.
+                Try
                 If String.IsNullOrEmpty(m.FullPath) OrElse Not File.Exists(m.FullPath) Then Continue For
                 If ProcessModuleSnapshot.IsSystemPath(m.FullPath) Then Continue For
 
@@ -360,8 +388,25 @@ Public Module SuspiciousMemoryScanner
                         .Note = note
                     })
                 End If
+                Catch exMod As Exception
+                    moduleErrors += 1
+                    AppUtils.DebugLog("SuspMem",
+                        $"skipped module '{m.Name}' during import-combo pass: {exMod.GetType().Name} — {exMod.Message}",
+                        debugAction)
+                End Try
             Next
 
+            Dim highCount = r.Findings.Where(Function(f) f.Severity = "High").Count()
+            Dim medCount = r.Findings.Where(Function(f) f.Severity = "Medium").Count()
+            Dim lowCount = r.Findings.Where(Function(f) f.Severity = "Low").Count()
+            Dim cancelNote As String = If(ct.IsCancellationRequested, " [cancelled]", "")
+            Dim errNote As String = ""
+            If moduleErrors > 0 Then errNote &= $", {moduleErrors} module(s) skipped"
+            If threadErrors > 0 Then errNote &= $", {threadErrors} thread(s) skipped"
+            AppUtils.DebugLog("SuspMem",
+                $"complete [PID {pid}]{cancelNote}: {r.RegionsScanned} unbacked RX region(s) scanned, " &
+                $"{r.Findings.Count} finding(s) ({highCount} high, {medCount} medium, {lowCount} low){errNote}",
+                debugAction)
             Return r
         Finally
             CloseHandle(hProc)
@@ -436,7 +481,8 @@ Public Module SuspiciousMemoryScanner
     ' region that falls inside any returned range is confirmably CLR
     ' JIT allocation, not shellcode.
     Private Function BuildCoreClrJitHeapRanges(pid As Integer,
-                                                modRanges As List(Of SuspiciousMemoryEngine.ModuleRange)) _
+                                                modRanges As List(Of SuspiciousMemoryEngine.ModuleRange),
+                                                debugAction As Action(Of String)) _
                                             As List(Of (Min As ULong, [Max] As ULong))
         Dim ranges As New List(Of (Min As ULong, [Max] As ULong))
         Try
@@ -494,9 +540,16 @@ Public Module SuspiciousMemoryScanner
 
                 If isJitHeap Then ranges.Add((minA, maxA))
             Next
-        Catch
+        Catch ex As Exception
             ' Enumerator failures are non-fatal — worst case we don't
             ' downgrade and the operator sees the old "could be JIT" note.
+            ' Previously this was a bare empty catch; log once so a
+            ' persistent failure (e.g. PPL-protected target) is visible
+            ' in the debug stream instead of silently disabling the
+            ' positive JIT attribution.
+            AppUtils.DebugLog("SuspMem",
+                $"CoreCLR JIT-heap enumeration failed: {ex.GetType().Name} — {ex.Message}",
+                debugAction)
         End Try
         Return ranges
     End Function
@@ -536,6 +589,34 @@ Public Module SuspiciousMemoryScanner
         If r.TargetIsManaged AndAlso r.TargetIsJitRuntime Then Return "(managed + V8/Chromium host)"
         If r.TargetIsManaged Then Return "(managed target)"
         Return "(V8/Chromium/Node host)"
+    End Function
+
+    ' Binary-search the sorted exec-region list for the single region
+    ' whose [BaseAddress, BaseAddress+Size) interval contains `va`.
+    ' Returns Nothing when the VA is in a gap, or outside the lowest/
+    ' highest region. Assumes `regions` is sorted ascending by
+    ' BaseAddress (guaranteed by EnumerateExecRegions, which walks
+    ' VirtualQueryEx in order).
+    Private Function FindContainingRegion(regions As List(Of SuspiciousMemoryEngine.RegionInfo),
+                                           va As ULong) As SuspiciousMemoryEngine.RegionInfo
+        If regions Is Nothing OrElse regions.Count = 0 Then Return Nothing
+        Dim lo As Integer = 0
+        Dim hi As Integer = regions.Count - 1
+        ' Find the greatest index whose BaseAddress ≤ va (upper bound - 1).
+        Dim candidate As Integer = -1
+        While lo <= hi
+            Dim mid As Integer = CInt((CLng(lo) + CLng(hi)) \ 2L)
+            If regions(mid).BaseAddress <= va Then
+                candidate = mid
+                lo = mid + 1
+            Else
+                hi = mid - 1
+            End If
+        End While
+        If candidate < 0 Then Return Nothing
+        Dim r = regions(candidate)
+        If va < r.BaseAddress + r.Size Then Return r
+        Return Nothing
     End Function
 
     ' 4 KiB private RWX pages that sit immediately adjacent to (or one

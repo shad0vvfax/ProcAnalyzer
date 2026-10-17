@@ -3845,9 +3845,25 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTarget", .HeaderText = "Target", .Width = 200})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colBytes", .HeaderText = "First Bytes", .Width = 310})
 
+        ' Per-scan cancellation: closing the form while a hook scan is in
+        ' flight signals the token so the inner module loop exits early
+        ' instead of running to completion and then trying to render on a
+        ' disposed form. Handler is removed in Finally so repeated scans
+        ' don't accumulate subscriptions.
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
+
         Me.Cursor = Cursors.WaitCursor
         Try
-            Dim results = Await Task.Run(Function() XExeAndXDll.ScanForHooks(pid, _log, includeClean:=False))
+            Dim token = cts.Token
+            Dim results = Await Task.Run(
+                Function() XExeAndXDll.ScanForHooks(pid, _log, includeClean:=False, ct:=token))
+
+            ' If the user closed (or started another view on) the form while
+            ' the scan was running, bail without touching Dgv2 — otherwise
+            ' the next lines throw ObjectDisposedException on a dead form.
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
 
             Dim sorted = results.OrderByDescending(Function(r) r.IsHooked) _
                                 .ThenBy(Function(r) r.ModuleName) _
@@ -3882,8 +3898,16 @@ Public Class DisplayForm
             Me.Text = $"Hook Scan — PID {pid}  |  {hookCount} hooked / {results.Count} exports scanned"
         Catch ex As Exception
             AppUtils.Log("HookScan", $"ViewHookScan error: {ex.Message}")
+            ' Replace the "[scanning...]" header so the window doesn't
+            ' permanently claim it is still working. Guard against the
+            ' form having been disposed under us.
+            If Not Me.IsDisposed Then
+                Me.Text = $"Hook Scan — PID {pid}  |  scan failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -3992,15 +4016,30 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colField", .HeaderText = "Field", .Width = 200})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colValue", .HeaderText = "Value", .Width = 500})
 
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
+
         Me.Cursor = Cursors.WaitCursor
         Try
+            Dim token = cts.Token
             _authenticodeResult = Await Task.Run(Function() MalwareScanner.CheckAuthenticode(path, _log))
+
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
+
             PopulateAuthenticodeGrid(_authenticodeResult, procName)
+            AppUtils.DebugLog("Authenticode",
+                $"complete [{IO.Path.GetFileName(path)}]: status={_authenticodeResult.SignatureStatus}",
+                _log)
         Catch ex As Exception
             AppUtils.Log("Authenticode", $"ViewAuthenticode error: {ex.Message}")
-            Me.Text = $"Authenticode — {IO.Path.GetFileName(path)}  |  {ex.Message}"
+            If Not Me.IsDisposed Then
+                Me.Text = $"Authenticode — {IO.Path.GetFileName(path)}  |  check failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -4042,14 +4081,20 @@ Public Class DisplayForm
         Next
         If explanation.Length > 0 Then add("Notes", explanation.ToString())
 
-        Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
+        ' Use the ScanResult.IsSignatureTrusted predicate instead of a raw
+        ' "val <> 'Valid'" check — the catalog path emits "Valid (catalog)"
+        ' for in-box Microsoft binaries and used to light up as risky here,
+        ' which was backwards.
+        Dim statusIsRisky As Boolean = Not r.IsSignatureTrusted
         For Each row In rows
             Dim field = row.Cells(0).Value?.ToString()
             Dim val = If(row.Cells(1).Value?.ToString(), "")
-            Dim risky = (field = "Status" AndAlso val <> "Valid") OrElse
+            Dim risky = (field = "Status" AndAlso statusIsRisky) OrElse
                         (field = "Self-Signed" AndAlso val = "Yes")
             If risky Then
-                row.DefaultCellStyle.Font = boldFont
+                ' Reuse the cached bold font (same convention as the other
+                ' Threat Scans views).
+                row.DefaultCellStyle.Font = FlaggedRowBoldFont
                 row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
             End If
         Next
@@ -4321,34 +4366,57 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVA", .HeaderText = "VA", .Width = 150})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 100})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPatch", .HeaderText = "Patch Pattern", .Width = 240})
+        Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colTarget", .HeaderText = "Target", .Width = 200})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLive", .HeaderText = "Live Bytes", .Width = 320})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDisk", .HeaderText = "Disk Bytes", .Width = 320})
 
+        ' Per-scan cancellation + disposed-form guard — same pattern as
+        ' ViewHookScan. The scan itself is fast, but closing the form
+        ' mid-scan used to leave the Dgv2 render running against a
+        ' dead control.
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
+
         Me.Cursor = Cursors.WaitCursor
         Try
-            Dim r = Await Task.Run(Function() AmsiEtwPatchScanner.Scan(pid))
+            Dim token = cts.Token
+            Dim r = Await Task.Run(Function() AmsiEtwPatchScanner.Scan(pid, _log, token))
+
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
+
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
                 AppUtils.Log("AmsiEtwPatch", $"{r.ErrorMessage}")
                 Me.Text = $"AMSI / ETW-TI Patch Scan — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
 
-            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
             Dim rowList As New List(Of DataGridViewRow)
             Dim patchedCount = 0
             For Each f In r.Findings
                 Dim row As New DataGridViewRow()
+                Dim tgtLabel As String = ""
+                If f.TargetVa <> 0UL Then
+                    tgtLabel = $"0x{f.TargetVa:X}"
+                    If Not String.IsNullOrEmpty(f.TargetModule) Then
+                        tgtLabel &= $"  ({f.TargetModule})"
+                    End If
+                End If
                 row.CreateCells(Dgv2,
                                 f.ModuleName,
                                 f.FunctionName,
                                 If(f.VA = 0UL, "-", $"0x{f.VA:X}"),
                                 f.Status,
                                 f.PatchType,
+                                tgtLabel,
                                 f.LiveBytes,
                                 f.DiskBytes)
                 If f.IsPatched Then
                     row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                    row.DefaultCellStyle.Font = boldFont
+                    ' Reuse the cached bold font instead of allocating a
+                    ' new GDI font every scan (same convention as the
+                    ' Hook Scan view).
+                    row.DefaultCellStyle.Font = FlaggedRowBoldFont
                     patchedCount += 1
                 End If
                 rowList.Add(row)
@@ -4363,8 +4431,15 @@ Public Class DisplayForm
             Me.Text = $"AMSI / ETW-TI Patch Scan — PID {pid}  |  {patchedCount} patched / {r.Findings.Count} checked"
         Catch ex As Exception
             AppUtils.Log("AmsiEtwPatch", $"error: {ex.Message}")
+            ' Replace the "[scanning...]" header so the window doesn't
+            ' permanently claim it is still working.
+            If Not Me.IsDisposed Then
+                Me.Text = $"AMSI / ETW-TI Patch Scan — PID {pid}  |  scan failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -4387,9 +4462,19 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDetail", .HeaderText = "Detail", .Width = 300})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNote", .HeaderText = "Note", .Width = 500})
 
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
+
         Me.Cursor = Cursors.WaitCursor
         Try
-            Dim r = Await Task.Run(Function() AntiDebugScanner.Scan(pid))
+            Dim token = cts.Token
+            Dim r = Await Task.Run(
+                Function() AntiDebugScanner.Scan(pid, includeSystemImports:=False,
+                                                 debugAction:=_log, ct:=token))
+
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
+
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
                 AppUtils.Log("AntiDebug", $"{r.ErrorMessage}")
                 Me.Text = $"Anti-Debug Scan — PID {pid}  |  {r.ErrorMessage}"
@@ -4398,15 +4483,23 @@ Public Class DisplayForm
 
             ' Order: PEB rows first (state matters most), then High → Medium
             ' → Low imports, non-system modules first inside each severity.
-            Dim sev = New Dictionary(Of String, Integer) From {{"High", 0}, {"Medium", 1}, {"Low", 2}}
+            ' TryGetValue defensively — if the scanner ever emits a severity
+            ' outside the hard-coded set, the row ends up at the bottom
+            ' instead of crashing the render.
+            Dim sev = New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase) From
+                {{"High", 0}, {"Medium", 1}, {"Low", 2}}
+            Dim sevRank = Function(sv As String) As Integer
+                              Dim rank As Integer
+                              If sev.TryGetValue(If(sv, ""), rank) Then Return rank
+                              Return Integer.MaxValue
+                          End Function
             Dim ordered = r.Findings.OrderBy(Function(f) If(f.Category = "PEB State", 0, 1)) _
-                                    .ThenBy(Function(f) sev(f.Severity)) _
+                                    .ThenBy(Function(f) sevRank(f.Severity)) _
                                     .ThenBy(Function(f) f.IsSystemModule) _
                                     .ThenBy(Function(f) f.ModuleName, StringComparer.OrdinalIgnoreCase) _
                                     .ThenBy(Function(f) f.Detail, StringComparer.OrdinalIgnoreCase) _
                                     .ToList()
 
-            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
             Dim rowList As New List(Of DataGridViewRow)
             Dim highCount = 0, medCount = 0
             For Each f In ordered
@@ -4421,7 +4514,9 @@ Public Class DisplayForm
                 Select Case f.Severity
                     Case "High"
                         row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                        row.DefaultCellStyle.Font = boldFont
+                        ' Reuse the cached bold font (same convention as the
+                        ' Hook Scan + AMSI/ETW views).
+                        row.DefaultCellStyle.Font = FlaggedRowBoldFont
                         highCount += 1
                     Case "Medium"
                         row.DefaultCellStyle.ForeColor = Drawing.Color.DarkGoldenrod
@@ -4439,8 +4534,13 @@ Public Class DisplayForm
             Me.Text = $"Anti-Debug Scan — PID {pid}  |  {highCount} high  |  {medCount} medium  |  {r.Findings.Count} total findings"
         Catch ex As Exception
             AppUtils.Log("AntiDebug", $"error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Anti-Debug Scan — PID {pid}  |  scan failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -4809,21 +4909,37 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colDetail", .HeaderText = "Detail", .Width = 320})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNote", .HeaderText = "Note", .Width = 500})
 
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
+
         Me.Cursor = Cursors.WaitCursor
         Try
-            Dim r = Await Task.Run(Function() SuspiciousMemoryScanner.Scan(pid))
+            Dim token = cts.Token
+            Dim r = Await Task.Run(Function() SuspiciousMemoryScanner.Scan(pid, _log, token))
+
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
+
             If Not String.IsNullOrEmpty(r.ErrorMessage) Then
                 AppUtils.Log("SuspMem", $"{r.ErrorMessage}")
                 Me.Text = $"Suspicious Executable Memory — PID {pid}  |  {r.ErrorMessage}"
                 Return
             End If
 
-            Dim sev = New Dictionary(Of String, Integer) From {{"High", 0}, {"Medium", 1}, {"Low", 2}}
-            Dim ordered = r.Findings.OrderBy(Function(f) sev(f.Severity)) _
+            ' Defensive severity sort: unknown severities drop to the bottom
+            ' via Integer.MaxValue instead of throwing KeyNotFoundException
+            ' and killing the entire render (same pattern as ViewAntiDebugScan).
+            Dim sev = New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase) From
+                {{"High", 0}, {"Medium", 1}, {"Low", 2}}
+            Dim sevRank = Function(sv As String) As Integer
+                              Dim rank As Integer
+                              If sev.TryGetValue(If(sv, ""), rank) Then Return rank
+                              Return Integer.MaxValue
+                          End Function
+            Dim ordered = r.Findings.OrderBy(Function(f) sevRank(f.Severity)) _
                                     .ThenBy(Function(f) f.Address) _
                                     .ToList()
 
-            Dim boldFont As New Drawing.Font(Dgv2.Font, Drawing.FontStyle.Bold)
             Dim rowList As New List(Of DataGridViewRow)
             Dim highCount = 0, medCount = 0
             For Each f In ordered
@@ -4839,7 +4955,9 @@ Public Class DisplayForm
                 Select Case f.Severity
                     Case "High"
                         row.DefaultCellStyle.ForeColor = Drawing.Color.Firebrick
-                        row.DefaultCellStyle.Font = boldFont
+                        ' Reuse the cached bold font (same convention as
+                        ' the other Threat Scans views).
+                        row.DefaultCellStyle.Font = FlaggedRowBoldFont
                         highCount += 1
                     Case "Medium"
                         row.DefaultCellStyle.ForeColor = Drawing.Color.DarkGoldenrod
@@ -4858,8 +4976,13 @@ Public Class DisplayForm
             Me.Text = $"Suspicious Executable Memory — PID {pid}  |  {highCount} high  |  {medCount} medium  |  {r.RegionsScanned} unbacked RX region(s) scanned{managedNote}"
         Catch ex As Exception
             AppUtils.Log("SuspMem", $"error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Suspicious Executable Memory — PID {pid}  |  scan failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -6142,9 +6265,17 @@ Public Class DisplayForm
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colLoader", .HeaderText = "Loader-Patched", .Width = 110})
         Me.Dgv2.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colNote", .HeaderText = "Note", .Width = 320})
 
+        Dim cts As New Threading.CancellationTokenSource()
+        Dim onClosing As FormClosingEventHandler = Sub(s, e) cts.Cancel()
+        AddHandler Me.FormClosing, onClosing
+
         Me.Cursor = Cursors.WaitCursor
         Try
-            Dim results = Await Task.Run(Function() HandleEnumerator.CheckModuleIntegrity(pid, _log))
+            Dim token = cts.Token
+            Dim results = Await Task.Run(
+                Function() HandleEnumerator.CheckModuleIntegrity(pid, _log, token))
+
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
 
             ' Store the sorted list — context-menu handlers look up by
             ' ModuleName so order doesn't matter for them.
@@ -6163,8 +6294,13 @@ Public Class DisplayForm
             Me.Text = $"Module Integrity — PID {pid}  |  {tampered} tampered / {_integrityResults.Count} modules"
         Catch ex As Exception
             AppUtils.Log("ModIntegrity", $"error: {ex.Message}")
+            If Not Me.IsDisposed Then
+                Me.Text = $"Module Integrity — PID {pid}  |  scan failed (see log)"
+            End If
         Finally
-            Me.Cursor = Cursors.Default
+            RemoveHandler Me.FormClosing, onClosing
+            cts.Dispose()
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
         End Try
     End Function
 
@@ -7025,21 +7161,27 @@ Public Class DisplayForm
     ' the cached ScanResult from the initial offline pass, then
     ' repopulates the grid so the caller sees the new Status + a fresh
     ' "Revocation" note among the findings.
-    Private Sub AuthenticodeMenu_CheckRevocation(sender As Object, e As EventArgs)
+    ' In-flight guard so a second click of the context-menu item (which
+    ' rebuilds between opens) can't start a second CRL/OCSP round-trip
+    ' before the first one returns. The scanner's RemoveAll(Revocation)
+    ' already keeps findings from stacking, but we still don't want two
+    ' live network calls fighting over the cached ScanResult.
+    Private _revocationCheckInFlight As Boolean = False
+
+    Private Async Sub AuthenticodeMenu_CheckRevocation(sender As Object, e As EventArgs)
         If _authenticodeResult Is Nothing Then
             AppUtils.Log("Revocation", "Check: no Authenticode result loaded.")
             Return
         End If
-        Me.Cursor = Cursors.WaitCursor
-        Try
-            MalwareScanner.CheckCertificateRevocationForResult(_authenticodeResult, AddressOf AppUtils.Log)
-        Finally
-            Me.Cursor = Cursors.Default
-        End Try
-        ' The revocation-check result's Findings now contain a
-        ' Revocation category entry that the grid rebuilder will
-        ' surface in the Notes row.  Preserve the "Process" cell we
-        ' populated earlier by extracting it before the rebuild.
+        If _revocationCheckInFlight Then
+            AppUtils.Log("Revocation", "Check already in progress — ignoring second request.")
+            Return
+        End If
+
+        ' Snapshot the Process cell up front — the earlier version read
+        ' it AFTER the (synchronous) network call. Doing it before the
+        ' await means the grid rebuild has a stable procName even if the
+        ' user drives the Dgv2 elsewhere during the wait.
         Dim procName As String = ""
         For Each row As DataGridViewRow In Dgv2.Rows
             If String.Equals(TryCast(row.Cells(0).Value, String), "Process", StringComparison.Ordinal) Then
@@ -7047,7 +7189,29 @@ Public Class DisplayForm
                 Exit For
             End If
         Next
-        PopulateAuthenticodeGrid(_authenticodeResult, procName)
+
+        _revocationCheckInFlight = True
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            ' CRL/OCSP is a live network round-trip and can block for
+            ' seconds. Running synchronously on the UI thread used to
+            ' freeze the whole app; move it off-thread. The scanner's
+            ' internal exception handling converts failures into a
+            ' Revocation finding, so Task.Run itself doesn't throw.
+            Await Task.Run(
+                Sub() MalwareScanner.CheckCertificateRevocationForResult(_authenticodeResult, AddressOf AppUtils.Log))
+
+            If Me.IsDisposed Then Return
+            PopulateAuthenticodeGrid(_authenticodeResult, procName)
+            AppUtils.DebugLog("Revocation",
+                $"complete [{IO.Path.GetFileName(_authenticodeResult.FilePath)}]: status={_authenticodeResult.SignatureStatus}",
+                _log)
+        Catch ex As Exception
+            AppUtils.Log("Revocation", $"check failed: {ex.Message}")
+        Finally
+            _revocationCheckInFlight = False
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
+        End Try
     End Sub
 
     ' MemRegion view: reads the selected region and scans for a user-
