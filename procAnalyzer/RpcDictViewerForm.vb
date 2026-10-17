@@ -45,6 +45,13 @@ Public Class RpcDictViewerForm
 
     Private _lastDict As RpcProcessWalker.SimpleDict
 
+    ' Elapsed-time ticker so the status bar updates while the walker runs.
+    ' First-attach walks against a cold PDB cache can take 10–30s because
+    ' every unique callback / vtable VA fires a SymFromAddr lookup; without
+    ' this feedback the form looks frozen.
+    Private _elapsedTimer As Timer
+    Private _walkStartUtc As DateTime
+
     Public Sub New(pid As Integer,
                    label As String,
                    rootVa As ULong,
@@ -72,6 +79,8 @@ Public Class RpcDictViewerForm
                 titleSuffix = "ULONG scalar"
             Case RpcProcessWalker.ContainerKind.RpcServerInterface
                 titleSuffix = "RPC_SERVER_INTERFACE"
+            Case RpcProcessWalker.ContainerKind.FixedArray
+                titleSuffix = $"fixed array, stride={entryStride}, decoder={If(decoderKind, "(none)")}"
             Case Else
                 titleSuffix = If(String.IsNullOrEmpty(decoderKind), interpretation, $"{interpretation}, decoder={decoderKind}, stride={entryStride}")
         End Select
@@ -170,30 +179,46 @@ Public Class RpcDictViewerForm
         CodeEditor.ClearLog(_logPane)
         _txtHeader.Text = $"Walking {_label} at 0x{_rootVa:X16} ({_interpretation}, stride={_entryStride}, decoder={If(_decoderKind, "(none)")})…"
         _lblStatus.Text = "Walking…"
+        StartElapsedTimer()
 
-        Dim logSb As New StringBuilder()
-        Dim log As Action(Of String) = Sub(msg) logSb.AppendLine(msg)
+        ' Live log action: marshal each walker-emitted line to the UI
+        ' thread and append to the log pane as it happens.  Without this
+        ' the log is silent until the walk returns — on cold-PDB walks
+        ' that's 10+ seconds of apparent lockup.
+        Dim log As Action(Of String) = Sub(msg)
+                                           Try
+                                               If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
+                                               Me.BeginInvoke(Sub()
+                                                                  If Me.IsDisposed Then Return
+                                                                  CodeEditor.AppendLog(_logPane, msg & Environment.NewLine)
+                                                              End Sub)
+                                           Catch
+                                               ' Form torn down mid-walk — swallow; the Task.Run keeps going
+                                               ' but there's nothing to render into.
+                                           End Try
+                                       End Sub
 
         Dim dict As RpcProcessWalker.SimpleDict = Nothing
         Try
             dict = Await Task.Run(Function() RpcProcessWalker.WalkContainer(
                 _pid, _containerKind, _rootVa, _interpretation, _entryStride, _decoderKind, 256, log))
         Catch ex As Exception
+            StopElapsedTimer()
             _txtHeader.Text = $"WalkSimpleDict threw: {ex.GetType().Name}: {ex.Message}"
             _lblStatus.Text = "Walk failed."
             _btnRefresh.Enabled = True
-            CodeEditor.AppendLog(_logPane, logSb.ToString())
             Return
         End Try
 
+        StopElapsedTimer()
         _lastDict = dict
         RenderHeader(dict)
         RenderEntries(dict)
-        CodeEditor.AppendLog(_logPane, logSb.ToString())
         _btnRefresh.Enabled = True
 
+        Dim elapsed = (DateTime.UtcNow - _walkStartUtc).TotalSeconds
         If dict.LooksSane Then
-            _lblStatus.Text = $"{dict.Entries.Count:N0} of {dict.Used:N0} slots walked (Size={dict.Size:N0}, stride={_entryStride})."
+            _lblStatus.Text = $"{dict.Entries.Count:N0} of {dict.Used:N0} slots walked (Size={dict.Size:N0}, stride={_entryStride}).  Took {elapsed:0.0}s."
         ElseIf dict.ReadError IsNot Nothing Then
             _lblStatus.Text = $"Read failure: {dict.ReadError}"
         Else
@@ -202,8 +227,58 @@ Public Class RpcDictViewerForm
 
         If _entriesGrid.Rows.Count > 0 Then
             _entriesGrid.CurrentCell = _entriesGrid.Rows(0).Cells(0)
-            RenderHexForSelectedEntry()
         End If
+        ' Always render the hex pane — the no-selection branch inside this
+        ' method falls back to showing the SourcePeek + sanity banner, so
+        ' empty-grid walks (NULL deref, "not a SIMPLE_DICT" sanity fail)
+        ' get the raw-hex view the top banner promises.
+        RenderHexForSelectedEntry()
+    End Sub
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Elapsed-time ticker — updates the status bar every 500ms so the user
+    ' can see the walker is still working, with escalating hints about
+    ' symbol downloads once the wait crosses noticeable thresholds.
+    ' ─────────────────────────────────────────────────────────────────────
+    Private Sub StartElapsedTimer()
+        _walkStartUtc = DateTime.UtcNow
+        If _elapsedTimer Is Nothing Then
+            _elapsedTimer = New Timer() With {.Interval = 500}
+            AddHandler _elapsedTimer.Tick, AddressOf OnElapsedTick
+        End If
+        _elapsedTimer.Start()
+    End Sub
+
+    Private Sub StopElapsedTimer()
+        If _elapsedTimer IsNot Nothing Then _elapsedTimer.Stop()
+    End Sub
+
+    Private Sub OnElapsedTick(sender As Object, e As EventArgs)
+        If Me.IsDisposed Then
+            _elapsedTimer.Stop()
+            Return
+        End If
+        Dim elapsed = (DateTime.UtcNow - _walkStartUtc).TotalSeconds
+        Dim msg As String
+        If elapsed < 3.0 Then
+            msg = $"Walking…  ({elapsed:0.0}s)"
+        ElseIf elapsed < 10.0 Then
+            msg = $"Walking…  ({elapsed:0.0}s)  symbol lookups may be slow on a cold PDB cache"
+        ElseIf elapsed < 30.0 Then
+            msg = $"Walking…  ({elapsed:0.0}s)  likely downloading rpcrt4.pdb from symsrv — first attach can take 10–30s"
+        Else
+            msg = $"Walking…  ({elapsed:0.0}s)  taking unusually long; check the log pane for the last line, or close this window to abort"
+        End If
+        _lblStatus.Text = msg
+    End Sub
+
+    Protected Overrides Sub Dispose(disposing As Boolean)
+        If disposing AndAlso _elapsedTimer IsNot Nothing Then
+            _elapsedTimer.Stop()
+            _elapsedTimer.Dispose()
+            _elapsedTimer = Nothing
+        End If
+        MyBase.Dispose(disposing)
     End Sub
 
     Private Sub RenderHeader(dict As RpcProcessWalker.SimpleDict)
@@ -226,6 +301,9 @@ Public Class RpcDictViewerForm
         End If
 
         sb.AppendLine($"Root VA:        0x{_rootVa:X16}   (container: {dict.Kind}{If(dict.LooksSane, "", " [ASSUMED — sanity FAILED]")}, decoder: {If(_decoderKind, "(none)")})")
+        If Not String.IsNullOrEmpty(dict.Verdict) Then
+            sb.AppendLine($"VERDICT:        {dict.Verdict}")
+        End If
         sb.AppendLine($"Struct at:      0x{dict.SourceVa:X16}")
         Select Case dict.Kind
             Case RpcProcessWalker.ContainerKind.SimpleDict
@@ -240,6 +318,8 @@ Public Class RpcDictViewerForm
                 sb.AppendLine("(leaf: ULONG scalar — see entry below for u32/u64 values)")
             Case RpcProcessWalker.ContainerKind.RpcServerInterface
                 sb.AppendLine("(leaf: RPC_SERVER_INTERFACE — see entry below for decoded fields)")
+            Case RpcProcessWalker.ContainerKind.FixedArray
+                sb.AppendLine($"Fixed array @ 0x{dict.SourceVa:X16}   Records read = {dict.Used:N0}   Stride = {dict.SizeIncrement} bytes")
         End Select
         If Not dict.LooksSane Then
             sb.AppendLine()
@@ -254,6 +334,21 @@ Public Class RpcDictViewerForm
     End Sub
 
     Private Sub RenderEntries(dict As RpcProcessWalker.SimpleDict)
+        ' Defensive: when the Shown event races with form disposal (e.g.
+        ' the operator closes the window before the walk's Task.Run
+        ' completes), the DataGridView can end up with Columns.Count = 0.
+        ' Rebuilding the schema here is cheaper than crashing on
+        ' Rows.Add's "No row can be added…" exception.
+        If _entriesGrid.IsDisposed Then Return
+        If _entriesGrid.Columns.Count = 0 Then
+            _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colIdx", .HeaderText = "Idx", .Width = 50})
+            _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSlot", .HeaderText = "Slot VA", .Width = 170})
+            _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colPtr", .HeaderText = "Entry Ptr", .Width = 170})
+            _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colKind", .HeaderText = "Kind", .Width = 140})
+            _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSummary", .HeaderText = "Typed Summary / Notes", .Width = 420})
+            _entriesGrid.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 160})
+            AppUtils.Log("RpcDictViewer", "RenderEntries: grid had 0 columns; rebuilt schema")
+        End If
         _entriesGrid.Rows.Clear()
         If dict.Entries Is Nothing Then Return
         For Each e In dict.Entries

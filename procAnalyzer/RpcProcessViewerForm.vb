@@ -41,6 +41,12 @@ Public Class RpcProcessViewerForm
     ' user changes the selection without re-attaching.
     Private _lastAttachment As RpcProcessWalker.RpcProcessAttachment
 
+    ' Elapsed-time ticker for the initial attach — gives the user feedback
+    ' during the first cold PDB download (10–30s on fresh install) and
+    ' later during symbol-cache misses.
+    Private _attachTimer As Timer
+    Private _attachStartUtc As DateTime
+
     Public Sub New(pid As Integer)
         _pid = pid
         Me.Text = $"RPC Process Walker — PID {pid} (phase 2a)"
@@ -304,9 +310,22 @@ Public Class RpcProcessViewerForm
         CodeEditor.ClearLog(_logPane)
         CodeEditor.SetText(_hexPane, "")
         _lblStatus.Text = $"Working on PID {_pid}…"
+        StartAttachTimer()
 
-        Dim logSb As New StringBuilder()
-        Dim log As Action(Of String) = Sub(msg) logSb.AppendLine(msg)
+        ' Live log — marshal each line to the UI thread so the log pane
+        ' fills as the attach progresses (symbol cache probe, module
+        ' enumeration, per-symbol lookups) instead of staying silent
+        ' until the whole blocking Task.Run returns.
+        Dim log As Action(Of String) = Sub(msg)
+                                           Try
+                                               If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
+                                               Me.BeginInvoke(Sub()
+                                                                  If Me.IsDisposed Then Return
+                                                                  CodeEditor.AppendLog(_logPane, msg & Environment.NewLine)
+                                                              End Sub)
+                                           Catch
+                                           End Try
+                                       End Sub
 
         Dim att As RpcProcessWalker.RpcProcessAttachment = Nothing
         Try
@@ -314,15 +333,16 @@ Public Class RpcProcessViewerForm
             ' repaint while we wait.
             att = Await Task.Run(Function() RpcProcessWalker.AttachAndProbe(_pid, Nothing, log))
         Catch ex As Exception
+            StopAttachTimer()
             _txtHeader.Text = $"Attach threw: {ex.GetType().Name}: {ex.Message}"
             _lblStatus.Text = "Attach failed."
             _btnReattach.Enabled = True
             Return
         End Try
 
+        StopAttachTimer()
         _lastAttachment = att
         RenderAttachment(att)
-        CodeEditor.AppendLog(_logPane, logSb.ToString())
         _btnReattach.Enabled = True
 
         ' Only enable the walk / dump actions when we actually attached and
@@ -612,7 +632,7 @@ Public Class RpcProcessViewerForm
             If(att.IsWow64,
                 ("ObjectTable", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, CType(Nothing, String), 0UL, True),
                 ("ObjectTable", RpcProcessWalker.ContainerKind.HashDirectory, "pointer", 8, RpcProcessWalker.DecoderKindObject, &H18UL, True)),
-            ("TransportTable", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", pvoidStride, RpcProcessWalker.DecoderKindTransport, 0UL, False),
+            ("TransportTable", RpcProcessWalker.ContainerKind.FixedArray, "embedded", 16, RpcProcessWalker.DecoderKindTransport, 0UL, False),
             ("ProviderList", RpcProcessWalker.ContainerKind.SimpleDict, "embedded", providerStride, RpcProcessWalker.DecoderKindProvider, 0UL, False),
             ("ThreadListHead", RpcProcessWalker.ContainerKind.ListEntry, "pointer", 8, RpcProcessWalker.DecoderKindThread, 0UL, False),
             ("GlobalMgmtInterface", RpcProcessWalker.ContainerKind.RpcServerInterface, "embedded", 0, CType(Nothing, String), 0UL, False),
@@ -690,6 +710,9 @@ Public Class RpcProcessViewerForm
         Dim log As Action(Of String) = Sub(msg) logLines.Add(msg)
         Dim dict = RpcProcessWalker.WalkContainer(_pid, container, rootVa, interp, stride, kind, 256, log)
 
+        If Not String.IsNullOrEmpty(dict.Verdict) Then
+            sb.AppendLine($"VERDICT:   {dict.Verdict}")
+        End If
         sb.AppendLine($"Struct at: 0x{dict.SourceVa:X16}")
         Select Case dict.Kind
             Case RpcProcessWalker.ContainerKind.SimpleDict
@@ -704,6 +727,8 @@ Public Class RpcProcessViewerForm
                 sb.AppendLine("(leaf: ULONG counter — see decoded entry below)")
             Case RpcProcessWalker.ContainerKind.RpcServerInterface
                 sb.AppendLine("(leaf: RPC_SERVER_INTERFACE — see decoded entry below)")
+            Case RpcProcessWalker.ContainerKind.FixedArray
+                sb.AppendLine($"Records={dict.Used}  Stride={dict.SizeIncrement} bytes  LooksSane={dict.LooksSane}")
         End Select
         If Not dict.LooksSane AndAlso Not String.IsNullOrEmpty(dict.SanityNote) Then
             sb.AppendLine($"SanityNote: {dict.SanityNote}")
@@ -861,10 +886,13 @@ Public Class RpcProcessViewerForm
                 stride = If(isWow64, 4, 8)   ' plain PVOID slot → RPC_ADDRESS*
                 decoder = RpcProcessWalker.DecoderKindAddress
             Case "TransportTable"
-                container = RpcProcessWalker.ContainerKind.SimpleDict
-                interpretation = "embedded"
-                stride = If(isWow64, 4, 8)
+                ' Fixed-size array of 16-byte transport-registration records
+                ' {u32 ProtocolId, u32 Id2, PVOID Callback} — validated
+                ' against real svchost PID 1356.  Not a SIMPLE_DICT.
+                container = RpcProcessWalker.ContainerKind.FixedArray
+                stride = 16
                 decoder = RpcProcessWalker.DecoderKindTransport
+                rootVa = g.TargetVa
             Case "FwRtIfDict"
                 container = RpcProcessWalker.ContainerKind.SimpleDict
                 interpretation = "embedded"
@@ -893,6 +921,52 @@ Public Class RpcProcessViewerForm
             .Location = New Point(Me.Left + 40, Me.Top + 40)
         }
         f.Show()
+    End Sub
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Attach elapsed-time ticker — status bar updates every 500ms while
+    ' the initial attach runs, with escalating hints about the PDB
+    ' download so the user knows a long wait is normal, not a hang.
+    ' ─────────────────────────────────────────────────────────────────────
+    Private Sub StartAttachTimer()
+        _attachStartUtc = DateTime.UtcNow
+        If _attachTimer Is Nothing Then
+            _attachTimer = New Timer() With {.Interval = 500}
+            AddHandler _attachTimer.Tick, AddressOf OnAttachTick
+        End If
+        _attachTimer.Start()
+    End Sub
+
+    Private Sub StopAttachTimer()
+        If _attachTimer IsNot Nothing Then _attachTimer.Stop()
+    End Sub
+
+    Private Sub OnAttachTick(sender As Object, e As EventArgs)
+        If Me.IsDisposed Then
+            _attachTimer.Stop()
+            Return
+        End If
+        Dim elapsed = (DateTime.UtcNow - _attachStartUtc).TotalSeconds
+        Dim msg As String
+        If elapsed < 3.0 Then
+            msg = $"Working on PID {_pid}…  ({elapsed:0.0}s)"
+        ElseIf elapsed < 10.0 Then
+            msg = $"Working on PID {_pid}…  ({elapsed:0.0}s)  resolving rpcrt4 symbols"
+        ElseIf elapsed < 45.0 Then
+            msg = $"Working on PID {_pid}…  ({elapsed:0.0}s)  likely downloading rpcrt4.pdb from symsrv — 10–30s is normal on a cold cache"
+        Else
+            msg = $"Working on PID {_pid}…  ({elapsed:0.0}s)  taking unusually long — check the log pane for symsrv errors, or close and retry"
+        End If
+        _lblStatus.Text = msg
+    End Sub
+
+    Protected Overrides Sub Dispose(disposing As Boolean)
+        If disposing AndAlso _attachTimer IsNot Nothing Then
+            _attachTimer.Stop()
+            _attachTimer.Dispose()
+            _attachTimer = Nothing
+        End If
+        MyBase.Dispose(disposing)
     End Sub
 
 End Class

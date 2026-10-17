@@ -143,6 +143,13 @@ Public Module RpcProcessWalker
         ' HashDirectory / CriticalSection.  Lets the UI phrase the header
         ' correctly regardless of which walker ran.
         Public Property Kind As ContainerKind = ContainerKind.SimpleDict
+
+        ' One-line verdict rendered at the top of each walk section — a
+        ' human-readable "what the walker thinks it found".  Populated by
+        ' every walker/inspector before returning.  Lets the operator read
+        ' the pass/fail answer first, before scrolling past dozens of
+        ' entries and raw-hex rows.
+        Public Property Verdict As String = String.Empty
     End Class
 
     Public Class SimpleDictEntry
@@ -186,6 +193,33 @@ Public Module RpcProcessWalker
     ' field is acceptable because each walk runs single-threaded end-to-end.
     Private _currentTargetModules As List(Of ProcessModuleSnapshot.ModuleRecord) = Nothing
     Private _currentTargetWow64 As Boolean = False
+
+    ' Per-session cache for FormatModuleSymbol: va -> formatted
+    ' "modname!symbol+0xDisp" (or "modname+0xoffset" when symbol
+    ' resolution fails, or "" when the VA isn't in any loaded module).
+    ' Cleared at every AttachAndProbe so a fresh target starts clean.
+    ' SymbolResolver.LookupSymbolAtRva is relatively expensive (SymInit +
+    ' SymLoadModuleEx per call) so this cache is important when the same
+    ' callback VA shows up in multiple decoder entries.
+    Private _symbolTagCache As New Dictionary(Of ULong, String)()
+
+    ' Known heap-fill / debug-fill / past-array noise patterns.  When a
+    ' struct's bytes repeat one of these for the first 16 bytes it's
+    ' almost certainly freed, uninitialised, or past-the-array-end — the
+    ' decoder should bail out and emit a [DEAD] marker instead of parsing
+    ' the bytes as a real record.  Patterns are 4-byte LE repeating
+    ' sequences — the ones Windows's debug CRT and the MSVC compiler use.
+    Private ReadOnly _deadMagicPatterns As (Pattern As Byte(), Name As String)() = {
+        (New Byte() {&HCC, &HCC, &HCC, &HCC}, "0xCCCCCCCC (uninit stack / debug fill)"),
+        (New Byte() {&HCD, &HCD, &HCD, &HCD}, "0xCDCDCDCD (uninit heap)"),
+        (New Byte() {&HFE, &HEE, &HFE, &HEE}, "0xFEEEFEEE (freed heap)"),
+        (New Byte() {&HFD, &HFD, &HFD, &HFD}, "0xFDFDFDFD (heap tail guard)"),
+        (New Byte() {&HAB, &HAB, &HAB, &HAB}, "0xABABABAB (heap tail LFH)"),
+        (New Byte() {&HBA, &HAD, &HF0, &HD}, "0xBAADF00D (uninit LocalAlloc)"),
+        (New Byte() {&HDE, &HAD, &HBE, &HEF}, "0xDEADBEEF (freed marker)"),
+        (New Byte() {&HDE, &HAD, &HDE, &HAD}, "0xDEADDEAD (DeadLand)"),
+        (New Byte() {&HEF, &HBE, &HAD, &HDE}, "0xEFBEADDE (byte-swapped 0xDEADBEEF)")
+    }
 
     ' ─────────────────────────────────────────────────────────────────────
     ' P/Invoke
@@ -244,6 +278,7 @@ Public Module RpcProcessWalker
                                    Optional symbolSets As IEnumerable(Of (Label As String, Candidates As String())) = Nothing,
                                    Optional debugAction As Action(Of String) = Nothing) As RpcProcessAttachment
         Dim att As New RpcProcessAttachment() With {.Pid = pid}
+        _symbolTagCache.Clear()
         Try
             att.ProcessName = Process.GetProcessById(pid).ProcessName
         Catch
@@ -573,6 +608,7 @@ Public Module RpcProcessWalker
         CriticalSection
         Scalar
         RpcServerInterface
+        FixedArray
     End Enum
 
     Public Function WalkSimpleDict(pid As Integer,
@@ -617,6 +653,18 @@ Public Module RpcProcessWalker
         ' mean "plain PVOID slot".
 
         Try
+            ' Pre-populate SourcePeek with 128 bytes at the ROOT VA so the
+            ' banner's "see raw hex below" advice always has something to
+            ' show, even on the early-return paths (NULL deref, bad VA).
+            ' Overwritten below with the dict-struct bytes when the walker
+            ' makes it past the deref.
+            Dim preErr As String = Nothing
+            result.SourceVa = rootVa
+            result.SourcePeek = TryReadBytes(hProc, rootVa, 128, preErr)
+            If result.SourcePeek Is Nothing Then
+                LogIfSet(log, $"  root-VA pre-peek failed: {preErr}")
+            End If
+
             Dim dictVa As ULong = rootVa
             If String.Equals(interpretation, "pointer", StringComparison.OrdinalIgnoreCase) Then
                 Dim ptrErr As String = Nothing
@@ -626,25 +674,29 @@ Public Module RpcProcessWalker
                     Return result
                 End If
                 If deref = 0UL Then
-                    result.SanityNote = "pointer at root is NULL — dict is empty or never initialised"
+                    result.SanityNote = "pointer at root is NULL — dict is empty or never initialised (hex below is the root VA, which holds the NULL pointer)"
                     Return result
                 End If
                 If Not IsPlausibleUserAddress(deref) Then
-                    result.SanityNote = $"dereferenced pointer 0x{deref:X16} is not a plausible user-space VA"
+                    result.SanityNote = $"dereferenced pointer 0x{deref:X16} is not a plausible user-space VA (hex below is the root VA, which holds the bad pointer)"
                     Return result
                 End If
                 dictVa = deref
             End If
             result.SourceVa = dictVa
 
-            ' Peek 128 bytes at the struct — surfaced by the UI regardless of
-            ' whether the SIMPLE_DICT parse works, so a non-dict struct
-            ' (hash-table / LIST_ENTRY / custom container) is still visible
-            ' as raw hex instead of an empty pane.
+            ' Peek 128 bytes at the dict struct — surfaced by the UI
+            ' regardless of whether the SIMPLE_DICT parse works, so a
+            ' non-dict struct (hash-table / LIST_ENTRY / custom container)
+            ' is still visible as raw hex instead of an empty pane.
+            ' Only overwrite the pre-populated root-VA peek on success —
+            ' keep the root bytes visible if this dict-struct read fails.
             Dim wideErr As String = Nothing
-            result.SourcePeek = TryReadBytes(hProc, dictVa, 128, wideErr)
-            If result.SourcePeek Is Nothing Then
-                LogIfSet(log, $"  SourceVa peek failed: {wideErr}")
+            Dim dictBytes = TryReadBytes(hProc, dictVa, 128, wideErr)
+            If dictBytes IsNot Nothing Then
+                result.SourcePeek = dictBytes
+            Else
+                LogIfSet(log, $"  SourceVa peek failed: {wideErr} — keeping root-VA peek")
             End If
 
             ' Header read — 16 bytes on x86, 24 on x64.
@@ -739,6 +791,7 @@ Public Module RpcProcessWalker
                 result.Entries.Add(entry)
             Next
             LogIfSet(log, $"WalkSimpleDict: done, {result.Entries.Count} entries collected.")
+            result.Verdict = BuildSimpleDictVerdict(result, decoderKind)
         Finally
             CloseHandle(hProc)
         End Try
@@ -788,6 +841,12 @@ Public Module RpcProcessWalker
                 Return InspectScalar(pid, rootVa, log)
             Case ContainerKind.RpcServerInterface
                 Return InspectRpcServerInterface(pid, rootVa, log)
+            Case ContainerKind.FixedArray
+                ' entryStride is the record width (bytes); maxEntries caps
+                ' how many records to read.  interpretation is ignored —
+                ' the walker always reads rootVa as the array's embedded
+                ' start address (the common shape in rpcrt4's .data).
+                Return WalkFixedArray(pid, rootVa, entryStride, maxEntries, decoderKind, log)
             Case Else
                 Dim r As New SimpleDict() With {.Kind = kind, .SourceVa = rootVa}
                 r.SanityNote = $"unknown container kind: {kind}"
@@ -902,6 +961,7 @@ Public Module RpcProcessWalker
             result.Used = CUInt(result.Entries.Count)
             result.Size = result.Used
             LogIfSet(log, $"WalkListEntry: done, {result.Entries.Count} entries collected.")
+            result.Verdict = BuildListEntryVerdict(result, headFlink, headVa)
         Finally
             CloseHandle(hProc)
         End Try
@@ -1062,6 +1122,7 @@ Public Module RpcProcessWalker
             result.Used = CUInt(nonEmpty)
             result.LooksSane = True
             LogIfSet(log, $"WalkHashDirectory: {result.Entries.Count} entries across {nonEmpty} non-empty buckets (of {maxBuckets} scanned)")
+            result.Verdict = BuildHashDirVerdict(result, maxBuckets, sentinel, nullSlots)
         Finally
             CloseHandle(hProc)
         End Try
@@ -1106,11 +1167,33 @@ Public Module RpcProcessWalker
             DecodeCriticalSectionBytes(result.SourcePeek, entry.TypedDetails, entry.TypedNotes, isWow64)
             entry.TypedSummary = String.Join("  ",
                 entry.TypedDetails.Take(3).Select(Function(kv) $"{kv.Name}={kv.Value}"))
+
+            ' Invariants: a real RTL_CRITICAL_SECTION has DebugInfo = -1
+            ' (RTL_CRITICAL_SECTION_FLAG_NO_DEBUG_INFO sentinel) or a valid
+            ' heap pointer; LockCount is >= -1 (never-locked = -1).  All-zero
+            ' bytes mean "never initialised" which is a legit state but
+            ' useful to call out.
+            Dim ptr = ArchPtrSize(isWow64)
+            Dim debugInfo = ArchReadPtrFromBytes(result.SourcePeek, 0, isWow64)
+            Dim lockCount = BitConverter.ToInt32(result.SourcePeek, ptr)
+            Dim sentinel = If(isWow64, CULng(&HFFFFFFFFUI), &HFFFFFFFFFFFFFFFFUL)
+            Dim debugLooksOk = (debugInfo = sentinel) OrElse (debugInfo = 0UL) OrElse IsPlausibleUserAddress(debugInfo)
+            AssertInvariant(entry, debugLooksOk,
+                            "DebugInfo is sentinel / NULL / plausible VA",
+                            $"0x{debugInfo:X}",
+                            $"0x{debugInfo:X} is none of -1, NULL, or a user VA")
+            AssertInvariant(entry, lockCount >= -1,
+                            "LockCount >= -1",
+                            $"{lockCount}",
+                            $"{lockCount} is less than -1 — field may be wrong offset")
+
             result.Entries.Add(entry)
             result.LooksSane = True
             result.Used = 1UI
             result.Size = 1UI
             LogIfSet(log, $"InspectCriticalSection: done — {entry.TypedSummary}")
+            Dim lockNote = entry.TypedNotes.FirstOrDefault()
+            result.Verdict = $"RTL_CRITICAL_SECTION leaf — {If(String.IsNullOrEmpty(lockNote), entry.TypedSummary, lockNote)}"
         Finally
             CloseHandle(hProc)
         End Try
@@ -1166,6 +1249,7 @@ Public Module RpcProcessWalker
             result.Used = 1UI
             result.Size = 1UI
             LogIfSet(log, $"InspectScalar: u32={u32}  u64={u64}")
+            result.Verdict = $"ULONG scalar — u32={u32:N0}  u64={u64:N0}"
         Finally
             CloseHandle(hProc)
         End Try
@@ -1222,11 +1306,141 @@ Public Module RpcProcessWalker
             DecodeRpcServerInterfaceBytes(result.SourcePeek, entry.TypedDetails, entry.TypedNotes, isWow64)
             entry.TypedSummary = String.Join("  ",
                 entry.TypedDetails.Take(3).Select(Function(kv) $"{kv.Name}={kv.Value}"))
+
+            ' Invariants: when the Length matched the expected RPC_SERVER_INTERFACE
+            ' size, inspect the TransferSyntax GUID — it must be NDR20 or
+            ' NDR64 on every real interface we've ever seen.  When Length
+            ' didn't match, DecodeRpcServerInterfaceBytes already added the
+            ' loud "implausible Length" note; we re-surface that as [FAIL].
+            Dim expectedLen = If(isWow64, &H44, &H5C)
+            If result.SourcePeek.Length >= 4 Then
+                Dim lenVal = BitConverter.ToUInt32(result.SourcePeek, 0)
+                AssertInvariant(entry, lenVal = CUInt(expectedLen),
+                                $"Length matches expected 0x{expectedLen:X}",
+                                $"0x{lenVal:X}",
+                                $"got 0x{lenVal:X}, want 0x{expectedLen:X} — not a plain embedded RPC_SERVER_INTERFACE")
+            End If
+            If result.SourcePeek.Length >= &H28 Then
+                Dim xferGuid = TryReadGuidFromBytes(result.SourcePeek, &H18)
+                If xferGuid.HasValue Then
+                    Dim xferText = xferGuid.Value.ToString("D").ToUpperInvariant()
+                    Dim isNdr20 = xferText.StartsWith("8A885D04", StringComparison.OrdinalIgnoreCase)
+                    Dim isNdr64 = xferText.StartsWith("71710533", StringComparison.OrdinalIgnoreCase)
+                    AssertInvariant(entry, isNdr20 OrElse isNdr64,
+                                    "TransferSyntax is NDR20 or NDR64",
+                                    If(isNdr20, "NDR20", If(isNdr64, "NDR64", "")),
+                                    $"got {xferText} — unknown transfer syntax")
+                End If
+            End If
+
             result.Entries.Add(entry)
             result.LooksSane = True
             result.Used = 1UI
             result.Size = 1UI
             LogIfSet(log, $"InspectRpcServerInterface: done — {entry.TypedSummary}")
+            Dim badLen = entry.TypedNotes.Any(Function(n) n.Contains("implausible"))
+            result.Verdict = If(badLen,
+                                "RPC_SERVER_INTERFACE leaf — WRONG SHAPE (Length doesn't match expected 0x5C/0x44; see note)",
+                                "RPC_SERVER_INTERFACE leaf — Length matches expected")
+        Finally
+            CloseHandle(hProc)
+        End Try
+        Return result
+    End Function
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' FixedArray walker — reads N contiguous records of a given stride.
+    ' Used for globals whose shape is a static array of fixed-size records
+    ' rather than a SIMPLE_DICT / LIST_ENTRY (e.g. TransportTable, a 32-byte
+    ' transport-registration record × N).  No header, no size field — the
+    ' caller supplies the record stride and a max-entries cap, and the
+    ' walker reads `stride * maxEntries` bytes in one RPM call, splits them
+    ' into per-entry SlotPeeks, and dispatches the decoder per entry.
+    '
+    ' Entries are kept even when they look like empty slots (all-zero or
+    ' no decoder output) so the operator can see the full array shape and
+    ' confirm the record count visually.
+    ' ─────────────────────────────────────────────────────────────────────
+    Public Function WalkFixedArray(pid As Integer,
+                                   rootVa As ULong,
+                                   recordStride As Integer,
+                                   Optional maxEntries As Integer = 16,
+                                   Optional decoderKind As String = Nothing,
+                                   Optional log As Action(Of String) = Nothing) As SimpleDict
+        Dim result As New SimpleDict() With {.Kind = ContainerKind.FixedArray, .SourceVa = rootVa}
+        If pid <= 0 OrElse rootVa = 0UL Then
+            result.SanityNote = "invalid pid or root VA"
+            Return result
+        End If
+        If recordStride <= 0 OrElse recordStride > 1024 Then
+            result.SanityNote = $"recordStride {recordStride} out of range [1..1024]"
+            Return result
+        End If
+        If maxEntries <= 0 Then maxEntries = 16
+        ' Cap total read at 2KB — prevents overrun into adjacent globals
+        ' when the caller passes a generic big maxEntries (e.g. 256) that
+        ' wasn't tuned for this record stride.  2KB covers 64 × 32-byte
+        ' records, more than enough for every array we care about.
+        If recordStride * maxEntries > 2048 Then
+            maxEntries = 2048 \ recordStride
+        End If
+        LogIfSet(log, $"WalkFixedArray: pid={pid} rootVa=0x{rootVa:X16} stride={recordStride} maxEntries={maxEntries} decoder={If(decoderKind, "(none)")}")
+
+        Dim hProc = OpenProcess(PROCESS_VM_READ Or PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(pid))
+        If hProc = IntPtr.Zero Then
+            result.ReadError = $"OpenProcess failed ({Marshal.GetLastWin32Error()})"
+            Return result
+        End If
+
+        Dim isWow64 = IsCurrentTargetWow64()
+        Try
+            Dim total = recordStride * maxEntries
+            Dim err As String = Nothing
+            Dim bytes = TryReadBytes(hProc, rootVa, total, err)
+            If bytes Is Nothing Then
+                result.ReadError = err
+                LogIfSet(log, $"  read failed: {err}")
+                Return result
+            End If
+
+            ' Peek: up to the first 128 bytes of the array for the UI's
+            ' "struct raw" pane.
+            Dim peekLen = Math.Min(128, bytes.Length)
+            Dim sp(peekLen - 1) As Byte
+            Array.Copy(bytes, 0, sp, 0, peekLen)
+            result.SourcePeek = sp
+
+            For i As Integer = 0 To maxEntries - 1
+                Dim slotOff = i * recordStride
+                Dim slotVa = rootVa + CULng(slotOff)
+                Dim rec(recordStride - 1) As Byte
+                Array.Copy(bytes, slotOff, rec, 0, recordStride)
+                Dim entry As New SimpleDictEntry() With {
+                    .Index = i,
+                    .SlotVa = slotVa,
+                    .EntryPtr = slotVa,
+                    .SlotPeek = rec,
+                    .Peek = rec
+                }
+
+                If Not String.IsNullOrEmpty(decoderKind) Then
+                    Try
+                        DispatchDecoder(decoderKind, hProc, entry, log)
+                    Catch ex As Exception
+                        entry.TypedNotes.Add($"decoder threw: {ex.GetType().Name}: {ex.Message}")
+                        LogIfSet(log, $"  rec #{i}: decoder threw: {ex.Message}")
+                    End Try
+                End If
+                result.Entries.Add(entry)
+            Next
+
+            result.ArrayPtr = rootVa
+            result.Size = CUInt(maxEntries)
+            result.Used = CUInt(result.Entries.Count)
+            result.SizeIncrement = CUInt(recordStride)
+            result.LooksSane = True
+            LogIfSet(log, $"WalkFixedArray: {result.Entries.Count} records read.")
+            result.Verdict = BuildFixedArrayVerdict(result, decoderKind)
         Finally
             CloseHandle(hProc)
         End Try
@@ -1408,7 +1622,49 @@ Public Module RpcProcessWalker
     ' and any warning is added to entry.TypedNotes so the UI can render it
     ' honestly.  Change confidence: LOW.  Update as more evidence lands.
 
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Per-field invariant helpers.  Each decoder emits a short block of
+    ' PASS / FAIL / WARN rows at the end of its TypedDetails list so the
+    ' operator can confirm the decode is sensible without hand-eyeballing
+    ' the hex.  Rows show up as "[PASS] Vtable in a loaded module" etc.
+    ' ─────────────────────────────────────────────────────────────────────
+    Private Sub AddPass(entry As SimpleDictEntry, name As String, Optional detail As String = "")
+        entry.TypedDetails.Add(($"[PASS] {name}", detail))
+    End Sub
+
+    Private Sub AddFail(entry As SimpleDictEntry, name As String, Optional detail As String = "")
+        entry.TypedDetails.Add(($"[FAIL] {name}", detail))
+    End Sub
+
+    Private Sub AddWarn(entry As SimpleDictEntry, name As String, Optional detail As String = "")
+        entry.TypedDetails.Add(($"[WARN] {name}", detail))
+    End Sub
+
+    ' Convenience: pass when `cond` holds; fail with `failDetail` otherwise.
+    Private Sub AssertInvariant(entry As SimpleDictEntry, cond As Boolean, name As String,
+                                 Optional passDetail As String = "",
+                                 Optional failDetail As String = "")
+        If cond Then
+            AddPass(entry, name, passDetail)
+        Else
+            AddFail(entry, name, failDetail)
+        End If
+    End Sub
+
     Private Sub DispatchDecoder(kind As String, hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
+        ' Dead-fill short-circuit: when the entry's bytes are a known
+        ' debug / freed-heap / past-array noise pattern, emit a [DEAD]
+        ' marker and skip the real decoder — otherwise it would parse
+        ' garbage bytes into bogus field values.
+        Dim deadBuf = If(entry.Peek, entry.SlotPeek)
+        Dim deadFill = DetectDeadFill(deadBuf)
+        If deadFill IsNot Nothing Then
+            entry.Kind = $"DEAD ({kind})"
+            entry.TypedSummary = $"[DEAD] {deadFill}"
+            entry.TypedNotes.Add($"struct contents are {deadFill} — freed, uninitialised, or past-array-end; decoder skipped")
+            LogIfSet(log, $"  slot#{entry.Index}: DEAD fill detected ({deadFill})")
+            Return
+        End If
         Select Case kind.ToLowerInvariant()
             Case DecoderKindProvider : DecodeProviderEntry(hProc, entry, log)
             Case DecoderKindAssociation : DecodeAssociationEntry(hProc, entry, log)
@@ -1561,6 +1817,28 @@ Public Module RpcProcessWalker
         End If
         If nameText IsNot Nothing Then parts.Add($"name=""{nameText}""@+0x{nameOffFound:X}")
         entry.TypedSummary = String.Join("  ", parts)
+
+        ' Invariants: a thread record's LIST_ENTRY must have plausible Flink
+        ' and Blink; the UUID (when present) should ideally be well-known;
+        ' State should be a small value (observed 0..0x1F for live threads,
+        ' up to 0x340030 for setup records).
+        AssertInvariant(entry, IsPlausibleUserAddress(flink), "Flink is a plausible user VA",
+                        $"0x{flink.ToString(ptrHex)}", $"0x{flink.ToString(ptrHex)} is not")
+        AssertInvariant(entry, IsPlausibleUserAddress(blink), "Blink is a plausible user VA",
+                        $"0x{blink.ToString(ptrHex)}", $"0x{blink.ToString(ptrHex)} is not")
+        If uuidText IsNot Nothing Then
+            If uuidName IsNot Nothing Then
+                AddPass(entry, "UUID resolves to a well-known IID", uuidName)
+            Else
+                AddWarn(entry, "UUID present but not in RpcWellKnownUuids", uuidText)
+            End If
+        Else
+            AddWarn(entry, "no UUID found at common offsets")
+        End If
+        If stateOffFound >= 0 Then
+            AssertInvariant(entry, stateValue < &H1000000UI, "State value fits in 24 bits",
+                            $"{stateValue} (0x{stateValue:X})", $"{stateValue} looks oversized")
+        End If
     End Sub
 
     ' Extract a UTF-16LE ASCII run starting at `offset`, up to `maxChars`
@@ -1653,6 +1931,8 @@ Public Module RpcProcessWalker
                 entry.TypedSummary &= $"  name=""{s}"""
                 CountPlausibleCodePointers(payloadBytes, slotSize, 96, entry, isWow64)
                 If isWow64 Then entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated)")
+                AddPass(entry, "Payload is a plausible user VA", $"0x{payload.ToString(ptrHex)}")
+                AddPass(entry, "Payload UNICODE_STRING is readable", $"""{s}""")
                 Return
             End If
         End If
@@ -1662,16 +1942,23 @@ Public Module RpcProcessWalker
         ' the first field isn't a UNICODE_STRING at all.
         Dim firstPtr = ArchReadPtrFromBytes(payloadBytes, 0, isWow64)
         entry.TypedDetails.Add(($"Payload[0..{ArchPtrSize(isWow64)}]", $"0x{firstPtr.ToString(ptrHex)}"))
+        Dim fallbackStr As String = Nothing
         If IsPlausibleUserAddress(firstPtr) Then
-            Dim s2 = TryReadShortWideString(hProc, firstPtr, 32, log)
-            If Not String.IsNullOrEmpty(s2) Then
-                entry.TypedDetails.Add(($"Payload[0..{ArchPtrSize(isWow64)}] as WSTR", $"""{s2}"""))
-                entry.TypedSummary &= $"  name~""{s2}"""
+            fallbackStr = TryReadShortWideString(hProc, firstPtr, 32, log)
+            If Not String.IsNullOrEmpty(fallbackStr) Then
+                entry.TypedDetails.Add(($"Payload[0..{ArchPtrSize(isWow64)}] as WSTR", $"""{fallbackStr}"""))
+                entry.TypedSummary &= $"  name~""{fallbackStr}"""
             End If
         End If
 
         CountPlausibleCodePointers(payloadBytes, ArchPtrSize(isWow64), 120, entry, isWow64)
         If isWow64 Then entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated); verify against payload raw bytes")
+        AddPass(entry, "Payload is a plausible user VA", $"0x{payload.ToString(ptrHex)}")
+        If Not String.IsNullOrEmpty(fallbackStr) Then
+            AddWarn(entry, "Payload has no UNICODE_STRING, PWSTR-fallback hit", $"""{fallbackStr}""")
+        Else
+            AddWarn(entry, "Payload has no readable UNICODE_STRING / PWSTR")
+        End If
     End Sub
 
     ' Count how many pointer-aligned pointers in the given byte-window look
@@ -1737,6 +2024,16 @@ Public Module RpcProcessWalker
         If isWow64 Then
             entry.TypedNotes.Add("x86 decoder — pointer-shrunk from x64 (unvalidated); verify vtable falls in a module")
         End If
+
+        ' Invariants: a real LRPC_CASSOCIATION has a C++ vtable at +0x00
+        ' which MUST live in a loaded module (its .rdata section).  A
+        ' vtable that doesn't classify to any module is a strong "this
+        ' isn't an association" signal.
+        AssertInvariant(entry, IsPlausibleUserAddress(vtable), "Vtable is a plausible user VA",
+                        $"0x{vtable.ToString(ptrHex)}", $"0x{vtable.ToString(ptrHex)} fails VA sanity")
+        Dim vtableModTag = ClassifyPointerAsModuleOffset(vtable)
+        AssertInvariant(entry, Not String.IsNullOrEmpty(vtableModTag), "Vtable in a loaded module",
+                        vtableModTag, $"0x{vtable.ToString(ptrHex)} is not in any module's range")
     End Sub
 
     ' ObjectTable entry — a real rpcrt4-internal object record (not a
@@ -1873,6 +2170,31 @@ Public Module RpcProcessWalker
         If isWow64 Then
             entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated); if strings/UUID all fail, offsets may be off — check raw hex")
         End If
+
+        ' Invariants: an object record carries up to two callback/vtable
+        ' pointers plus up to two UNICODE_STRING names.  A real record has
+        ' at least one of each; a LOADED_MODULE record has both callbacks
+        ' pointing into a loaded module.
+        Dim cb1Tag = ClassifyPointerAsModuleOffset(v1)
+        Dim cb2Tag = ClassifyPointerAsModuleOffset(v2)
+        AssertInvariant(entry, IsPlausibleUserAddress(v1) OrElse v1 = 0UL,
+                        "Callback1 is a plausible user VA (or null)",
+                        $"0x{v1.ToString(ptrHex)}", $"0x{v1.ToString(ptrHex)} fails VA sanity")
+        If v1 <> 0UL Then
+            AssertInvariant(entry, Not String.IsNullOrEmpty(cb1Tag), "Callback1 in a loaded module",
+                            cb1Tag, $"0x{v1.ToString(ptrHex)} is not in any module")
+        End If
+        If isModule Then
+            AddPass(entry, "Classified as LOADED_MODULE (FullPath endsWith ShortName)",
+                    $"{s2} @ 0x{v1.ToString(ptrHex)}")
+        Else
+            Dim hasName = (str1 IsNot Nothing) OrElse (str2 IsNot Nothing)
+            Dim hasUuid = (uuidHit IsNot Nothing)
+            AssertInvariant(entry, hasName OrElse hasUuid,
+                            "Record has at least one UNICODE_STRING or UUID",
+                            If(hasName, "name present", "UUID present"),
+                            "no identifying name/UUID found at expected offsets")
+        End If
     End Sub
 
     ' AddressList entry — RPC_ADDRESS, a C++ class.  Layout is not publicly
@@ -1957,6 +2279,17 @@ Public Module RpcProcessWalker
         If isWow64 Then
             entry.TypedNotes.Add("x86 decoder — same heuristic as x64 (pointer-shrunk; unvalidated)")
         End If
+
+        ' Invariants: a real RPC_ADDRESS has a C++ vtable at +0 and
+        ' typically carries at least one inline UNICODE_STRING/PWSTR
+        ' (protseq name, endpoint, or network address).
+        Dim vtableModTag = ClassifyPointerAsModuleOffset(vtable)
+        AssertInvariant(entry, IsPlausibleUserAddress(vtable), "Vtable is a plausible user VA",
+                        $"0x{vtable.ToString(ptrHex)}", $"0x{vtable.ToString(ptrHex)} fails VA sanity")
+        AssertInvariant(entry, Not String.IsNullOrEmpty(vtableModTag), "Vtable in a loaded module",
+                        vtableModTag, $"0x{vtable.ToString(ptrHex)} is not in any module")
+        AssertInvariant(entry, strs.Count > 0, "At least one readable string in first 0x70 bytes",
+                        $"{strs.Count} strings", "none readable")
     End Sub
 
     ' TransportTable entry — transport-provider record keyed by protseq
@@ -1967,11 +2300,31 @@ Public Module RpcProcessWalker
     ' first 0x80 bytes are counted — transports carry a function-pointer
     ' table and a module handle, so a non-zero count is a soft confirm.
     Private Sub DecodeTransportEntry(hProc As IntPtr, entry As SimpleDictEntry, log As Action(Of String))
-        entry.Kind = "TRANSPORT_INTERFACE*"
         Dim isWow64 = IsCurrentTargetWow64()
         Dim ptrSize = ArchPtrSize(isWow64)
         Dim ptrHex = If(isWow64, "X8", "X16")
 
+        ' FixedArray mode: TransportTable's observed shape on real svchost
+        ' (PID 1356, Win 10.0.26200) is a static array of 16-byte records:
+        '   +0x00  u32   ProtocolId  (7=ncalrpc, 9, 15=0xF, 17=0x11,
+        '                             31=0x1F — small internal indices)
+        '   +0x04  u32   Flags/Id2
+        '   +0x08  PVOID TransportCallback (into rpcrt4 .text, or NULL
+        '                                   for an unregistered slot)
+        ' Many consecutive records at the same ID appear in the real data
+        ' (e.g. four 1F/09/NULL rows in a row) — likely one record per
+        ' endpoint on that protseq, not a single-record-per-protseq table.
+        ' SlotPeek is exactly 16 bytes in FixedArray mode, so we can detect
+        ' this shape by length and dispatch to the slot decoder.
+        If entry.SlotPeek IsNot Nothing AndAlso entry.SlotPeek.Length = 16 Then
+            DecodeTransportFixedSlot(entry, isWow64, ptrHex)
+            Return
+        End If
+
+        ' SimpleDict mode: entry.EntryPtr is a RPC_TRANSPORT_INTERFACE*
+        ' pointer and entry.Peek is 128 bytes read at that pointer.  Scan
+        ' for a protseq name.
+        entry.Kind = "TRANSPORT_INTERFACE*"
         If entry.EntryPtr = 0UL Then
             entry.TypedNotes.Add("null slot")
             Return
@@ -2032,6 +2385,95 @@ Public Module RpcProcessWalker
             entry.TypedNotes.Add("x86 decoder — same heuristic as x64 (unvalidated)")
         End If
     End Sub
+
+    ' Decode a TransportTable fixed-array slot — 32-byte record.  See the
+    ' layout comment in DecodeTransportEntry for field offsets.  An all-zero
+    ' record is reported as EMPTY so the operator can see unused slots.
+    Private Sub DecodeTransportFixedSlot(entry As SimpleDictEntry, isWow64 As Boolean, ptrHex As String)
+        Dim bytes = entry.SlotPeek
+        Dim allZero As Boolean = True
+        For Each b In bytes
+            If b <> 0 Then
+                allZero = False
+                Exit For
+            End If
+        Next
+        If allZero Then
+            entry.Kind = "TRANSPORT_SLOT (empty)"
+            entry.TypedSummary = "empty slot"
+            Return
+        End If
+
+        entry.Kind = "TRANSPORT_SLOT"
+        Dim id1 = BitConverter.ToUInt32(bytes, &H0)
+        Dim id2 = BitConverter.ToUInt32(bytes, &H4)
+        Dim callback = ArchReadPtrFromBytes(bytes, &H8, isWow64)
+
+        entry.TypedDetails.Add(("Slot VA", $"0x{entry.SlotVa.ToString(ptrHex)}"))
+        entry.TypedDetails.Add(($"ProtocolId @+0x0", $"{id1} (0x{id1:X})  {ProtseqIdToName(id1)}"))
+        entry.TypedDetails.Add(($"Id2/Flags @+0x4", $"{id2} (0x{id2:X})"))
+        If callback <> 0UL Then
+            entry.TypedDetails.Add(($"Callback @+0x8", $"0x{callback.ToString(ptrHex)}{FormatModuleTag(callback)}"))
+        Else
+            entry.TypedDetails.Add(($"Callback @+0x8", "NULL (unregistered)"))
+        End If
+
+        Dim name = ProtseqIdToName(id1)
+        Dim summary As New List(Of String)()
+        summary.Add($"id={id1}")
+        If Not String.IsNullOrEmpty(name) AndAlso Not name.StartsWith("(") Then
+            summary.Add($"({name})")
+        End If
+        If callback <> 0UL Then
+            summary.Add($"cb=0x{callback.ToString(ptrHex)}")
+        Else
+            summary.Add("cb=NULL")
+        End If
+        entry.TypedSummary = String.Join("  ", summary)
+
+        If callback <> 0UL AndAlso Not IsPlausibleUserAddress(callback) Then
+            entry.TypedNotes.Add($"callback 0x{callback.ToString(ptrHex)} not a plausible VA — slot may be a different shape")
+        End If
+
+        ' Invariants: a real transport slot has a known small ProtocolId
+        ' and either a NULL callback (unregistered) or a callback that
+        ' falls inside rpcrt4's .text section (where TransportXxxLoad
+        ' lives on every build we've seen).
+        Dim knownProtseq = Not String.IsNullOrEmpty(name) AndAlso Not name.StartsWith("(")
+        AssertInvariant(entry, knownProtseq OrElse id1 = 0UI,
+                        "ProtocolId is a known protseq ID (or 0 = empty)",
+                        name, $"{id1} is outside the known-ID set — may be past the array end")
+        If callback <> 0UL Then
+            Dim cbTag = ClassifyPointerAsModuleOffset(callback)
+            Dim cbInRpcrt4 = Not String.IsNullOrEmpty(cbTag) AndAlso cbTag.StartsWith("RPCRT4", StringComparison.OrdinalIgnoreCase)
+            AssertInvariant(entry, cbInRpcrt4, "Callback lives in rpcrt4.dll",
+                            cbTag, $"{If(String.IsNullOrEmpty(cbTag), $"0x{callback.ToString(ptrHex)} not in any module", $"{cbTag} (expected rpcrt4)")}")
+        Else
+            AddPass(entry, "Callback is NULL (unregistered slot)")
+        End If
+    End Sub
+
+    ' Known RPC protseq / transport internal IDs observed on real svchost.
+    ' Values below are the ones that appeared in the TransportTable dump —
+    ' others may exist on different builds.  Returned string is " (name)"
+    ' or "" for unknown IDs so the caller can concatenate directly.
+    Private Function ProtseqIdToName(id As UInteger) As String
+        Select Case id
+            Case 7UI : Return "ncalrpc"
+            Case 9UI : Return "ncacn_ip_tcp"
+            Case 11UI : Return "ncadg_ip_udp"
+            Case 12UI : Return "ncacn_np"
+            Case 13UI : Return "ncacn_spx"
+            Case 14UI : Return "ncacn_nb_tcp"
+            Case 15UI : Return "ncacn_http"
+            Case 16UI : Return "ncacn_nb_ipx"
+            Case 17UI : Return "ncacn_nb_nb"
+            Case 20UI : Return "ncacn_at_dsp"
+            Case 25UI : Return "ncacn_vns_spp"
+            Case 31UI : Return "ncacn_hvsocket"
+            Case Else : Return $"(unknown id {id})"
+        End Select
+    End Function
 
     ' FwRtIfDict / pFirewallTable entry — firewall-filtered interface
     ' record.  The identifying field is an RPC_IF_ID: GUID(16) + USHORT
@@ -2095,6 +2537,29 @@ Public Module RpcProcessWalker
         End If
         If isWow64 Then
             entry.TypedNotes.Add("x86 decoder — same scan heuristic as x64")
+        End If
+
+        ' Invariants: a real firewall interface record carries an RPC_IF_ID
+        ' (GUID + Major + Minor).  Major versions should be in a sensible
+        ' small range (observed <= 10 across every public IDL I've seen);
+        ' Minor is similar.
+        AssertInvariant(entry, uuidHit IsNot Nothing, "IF_ID GUID found in first 0x40 bytes",
+                        If(uuidHit, "none"), "no plausible GUID found")
+        If uuidHit IsNot Nothing Then
+            ' versionText is "vMajor.Minor" — reparse to check magnitudes.
+            Dim parts = versionText.TrimStart("v"c).Split("."c)
+            Dim major As Integer = 0, minor As Integer = 0
+            Integer.TryParse(parts(0), major)
+            If parts.Length > 1 Then Integer.TryParse(parts(1), minor)
+            AssertInvariant(entry, major < 100 AndAlso minor < 1000,
+                            "IF_ID version magnitudes are sensible (major<100, minor<1000)",
+                            versionText,
+                            $"{versionText} looks oversized — may be pointer bytes bleeding into the version field")
+            If uuidName IsNot Nothing Then
+                AddPass(entry, "IF_ID resolves to a well-known IID", uuidName)
+            Else
+                AddWarn(entry, "IF_ID GUID not in RpcWellKnownUuids", uuidHit)
+            End If
         End If
     End Sub
 
@@ -2252,17 +2717,189 @@ Public Module RpcProcessWalker
         If log IsNot Nothing Then log(msg)
     End Sub
 
-    ' Format helper: appends `  (modname+0xoffset)` when the VA falls in
-    ' one of the target's loaded modules, otherwise returns "".
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Per-walk verdict builders.  Each produces a one-line summary rendered
+    ' at the top of the walk section so the operator can read the pass/fail
+    ' answer before scrolling past the entries + raw-hex.
+    ' ─────────────────────────────────────────────────────────────────────
+    Private Function BuildSimpleDictVerdict(result As SimpleDict, decoderKind As String) As String
+        If Not result.LooksSane Then
+            Return $"SIMPLE_DICT [FAILED]: {If(result.SanityNote, If(result.ReadError, "unknown failure"))}"
+        End If
+        Dim decoded = result.Entries.Where(Function(e) Not String.IsNullOrEmpty(e.TypedSummary) AndAlso Not e.TypedSummary.StartsWith("[DEAD]")).Count()
+        Dim dead = result.Entries.Where(Function(e) e.TypedSummary IsNot Nothing AndAlso e.TypedSummary.StartsWith("[DEAD]")).Count()
+        Dim parts As New List(Of String)()
+        parts.Add($"SIMPLE_DICT [sane]")
+        parts.Add($"Size={result.Size} Used={result.Used}")
+        If result.Entries.Count > 0 Then
+            parts.Add($"{decoded}/{result.Entries.Count} decoded")
+            If dead > 0 Then parts.Add($"{dead} [DEAD]")
+        End If
+        Return String.Join("  ", parts)
+    End Function
+
+    Private Function BuildListEntryVerdict(result As SimpleDict, headFlink As ULong, headVa As ULong) As String
+        If Not String.IsNullOrEmpty(result.ReadError) Then
+            Return $"LIST_ENTRY [FAILED]: {result.ReadError}"
+        End If
+        If headFlink = headVa Then
+            Return "LIST_ENTRY [sane, empty]: Flink loops back to head"
+        End If
+        Dim decoded = result.Entries.Where(Function(e) Not String.IsNullOrEmpty(e.TypedSummary) AndAlso Not e.TypedSummary.StartsWith("[DEAD]")).Count()
+        Dim dead = result.Entries.Where(Function(e) e.TypedSummary IsNot Nothing AndAlso e.TypedSummary.StartsWith("[DEAD]")).Count()
+        Dim parts As New List(Of String)()
+        parts.Add("LIST_ENTRY [sane]")
+        parts.Add($"{result.Entries.Count} walked")
+        parts.Add($"{decoded} decoded")
+        If dead > 0 Then parts.Add($"{dead} [DEAD]")
+        Return String.Join("  ", parts)
+    End Function
+
+    Private Function BuildHashDirVerdict(result As SimpleDict, maxBuckets As Integer, sentinel As ULong, nullSlots As Integer) As String
+        If Not String.IsNullOrEmpty(result.ReadError) Then
+            Return $"HashDir [FAILED]: {result.ReadError}"
+        End If
+        Dim decoded = result.Entries.Where(Function(e) Not String.IsNullOrEmpty(e.TypedSummary) AndAlso Not e.TypedSummary.StartsWith("[DEAD]")).Count()
+        Dim dead = result.Entries.Where(Function(e) e.TypedSummary IsNot Nothing AndAlso e.TypedSummary.StartsWith("[DEAD]")).Count()
+        Dim parts As New List(Of String)()
+        parts.Add("HashDir [sane]")
+        parts.Add($"{result.Used}/{maxBuckets} non-empty buckets")
+        parts.Add($"{result.Entries.Count} chain entries ({decoded} decoded)")
+        If dead > 0 Then parts.Add($"{dead} [DEAD]")
+        If sentinel <> 0UL Then parts.Add($"sentinel=0x{sentinel:X16}")
+        Return String.Join("  ", parts)
+    End Function
+
+    Private Function BuildFixedArrayVerdict(result As SimpleDict, decoderKind As String) As String
+        If Not String.IsNullOrEmpty(result.ReadError) Then
+            Return $"FixedArray [FAILED]: {result.ReadError}"
+        End If
+        Dim emptyCount = result.Entries.Where(Function(e) e.Kind IsNot Nothing AndAlso e.Kind.Contains("(empty)")).Count()
+        Dim dead = result.Entries.Where(Function(e) e.TypedSummary IsNot Nothing AndAlso e.TypedSummary.StartsWith("[DEAD]")).Count()
+        Dim decoded = result.Entries.Where(Function(e) Not String.IsNullOrEmpty(e.TypedSummary) AndAlso
+                                                       Not e.TypedSummary.StartsWith("[DEAD]") AndAlso
+                                                       Not (e.Kind IsNot Nothing AndAlso e.Kind.Contains("(empty)"))).Count()
+
+        ' TransportTable-specific fingerprint: enumerate the known protseqs
+        ' that landed and surface them.  Lets a quick glance confirm the
+        ' decoder caught the real transports vs picked up random noise.
+        Dim fingerprint As String = Nothing
+        If String.Equals(decoderKind, DecoderKindTransport, StringComparison.OrdinalIgnoreCase) Then
+            Dim named = result.Entries _
+                .Where(Function(e) e.TypedDetails IsNot Nothing) _
+                .SelectMany(Function(e) e.TypedDetails.Where(Function(kv) kv.Name.StartsWith("ProtocolId"))) _
+                .Select(Function(kv) kv.Value) _
+                .Where(Function(v) v.Contains("nca")) _
+                .Distinct() _
+                .Select(Function(v)
+                            Dim idx = v.IndexOf("nca", StringComparison.Ordinal)
+                            Return If(idx >= 0, v.Substring(idx), v)
+                        End Function) _
+                .ToList()
+            If named.Count > 0 Then
+                fingerprint = $"protseqs: {String.Join(", ", named)}"
+            End If
+        End If
+
+        Dim parts As New List(Of String)()
+        parts.Add($"FixedArray(stride={result.SizeIncrement})")
+        parts.Add($"{result.Entries.Count} records")
+        parts.Add($"{decoded} decoded")
+        parts.Add($"{emptyCount} empty")
+        If dead > 0 Then parts.Add($"{dead} [DEAD]")
+        If fingerprint IsNot Nothing Then parts.Add(fingerprint)
+        Return String.Join("  ", parts)
+    End Function
+
+    ' Format helper: appends `  (modname!symbol+0xDisp)` when the VA
+    ' falls in a loaded module AND its PDB resolves to a symbol; falls
+    ' back to `  (modname+0xoffset)` when only the module is known;
+    ' returns "" when the VA isn't in any loaded module.  Backed by a
+    ' per-session cache since many decoder entries resolve to the same
+    ' handful of callback / vtable VAs.
     Private Function FormatModuleTag(va As ULong) As String
-        Dim tag = ClassifyPointerAsModuleOffset(va)
+        Dim tag = FormatModuleSymbol(va)
         Return If(String.IsNullOrEmpty(tag), "", $"  ({tag})")
+    End Function
+
+    ' PDB-aware pointer classifier.  First falls back to module+offset
+    ' (via ClassifyPointerAsModuleOffset); then, if the module has a
+    ' FullPath on disk, asks SymbolResolver.LookupSymbolAtRva to turn
+    ' the RVA into a symbol name.  Cached per VA so repeated resolutions
+    ' are free.  Returns bare "" when the VA isn't in any module.
+    Private Function FormatModuleSymbol(va As ULong) As String
+        If _currentTargetModules Is Nothing OrElse va = 0UL Then Return String.Empty
+        Dim cached As String = Nothing
+        If _symbolTagCache.TryGetValue(va, cached) Then Return cached
+
+        Dim m As ProcessModuleSnapshot.ModuleRecord = Nothing
+        Dim rva As ULong = 0UL
+        For Each mod_ In _currentTargetModules
+            Dim base = CULng(mod_.BaseAddress.ToInt64())
+            If base = 0UL Then Continue For
+            Dim size = CULng(mod_.Size)
+            If va >= base AndAlso va < base + size Then
+                m = mod_
+                rva = va - base
+                Exit For
+            End If
+        Next
+        If m Is Nothing Then
+            _symbolTagCache(va) = String.Empty
+            Return String.Empty
+        End If
+
+        Dim moduleOffset = $"{m.Name}+0x{rva:X}"
+        Dim symbolName As String = Nothing
+        Dim displacement As ULong = 0UL
+        Dim modulePath = m.FullPath
+
+        ' WOW64 target: the module's reported FullPath is the 32-bit DLL's
+        ' redirected path (System32).  For the current target's rpcrt4 we
+        ' already overrode this to the explicit SysWOW64 path at attach,
+        ' but other modules still have the redirected path.  Trying the
+        ' explicit SysWOW64 path first is cheap and correct.
+        If _currentTargetWow64 AndAlso Not String.IsNullOrEmpty(modulePath) AndAlso
+           modulePath.IndexOf("\System32\", StringComparison.OrdinalIgnoreCase) >= 0 Then
+            Dim wowPath = modulePath.Replace("\System32\", "\SysWOW64\")
+            If IO.File.Exists(wowPath) Then modulePath = wowPath
+        End If
+
+        Dim resolved As String = moduleOffset
+        If Not String.IsNullOrEmpty(modulePath) AndAlso IO.File.Exists(modulePath) Then
+            Try
+                If SymbolResolver.LookupSymbolAtRva(modulePath, rva, symbolName, displacement) AndAlso
+                   Not String.IsNullOrEmpty(symbolName) Then
+                    ' Displacement sanity gate: SymFromAddr sometimes
+                    ' returns the nearest-after-us symbol when there's no
+                    ' symbol at-or-before the queried RVA (e.g. a lookup
+                    ' at the module base).  The negative offset wraps to
+                    ' near-ULong.MaxValue when returned as unsigned.
+                    ' Reject matches whose displacement is bigger than any
+                    ' sensible function body (1 MB) and fall back to the
+                    ' plain module+offset tag.
+                    If displacement <= &H100000UL Then
+                        resolved = If(displacement = 0UL,
+                                      $"{m.Name}!{symbolName}",
+                                      $"{m.Name}!{symbolName}+0x{displacement:X}")
+                    End If
+                End If
+            Catch
+                ' Fall through to module+offset — PDB may be missing or
+                ' DbgHelp may have failed; the fallback is still useful.
+            End Try
+        End If
+
+        _symbolTagCache(va) = resolved
+        Return resolved
     End Function
 
     ' Classify a target-space VA against the cached module list.  Returns
     ' `<modname>+0x<offset>` when `va` falls inside a loaded module's
     ' [base .. base+size) range, or empty string when it doesn't (heap
     ' addresses, unloaded modules, or when the module list wasn't captured).
+    ' Kept as a separate entry point for callers that only want the cheap
+    ' module-level classification without the PDB symbol lookup.
     Private Function ClassifyPointerAsModuleOffset(va As ULong) As String
         If _currentTargetModules Is Nothing OrElse va = 0UL Then Return String.Empty
         Dim uva = va
@@ -2275,6 +2912,25 @@ Public Module RpcProcessWalker
             End If
         Next
         Return String.Empty
+    End Function
+
+    ' Dead-fill detection: when the first 16 bytes of a buffer are a
+    ' repeating known debug/heap/freed pattern, the buffer is almost
+    ' certainly not a real struct.  Returns the pattern name, or Nothing
+    ' when no pattern matches.
+    Friend Function DetectDeadFill(bytes As Byte()) As String
+        If bytes Is Nothing OrElse bytes.Length < 16 Then Return Nothing
+        For Each p In _deadMagicPatterns
+            Dim allMatch As Boolean = True
+            For i As Integer = 0 To 15
+                If bytes(i) <> p.Pattern(i Mod 4) Then
+                    allMatch = False
+                    Exit For
+                End If
+            Next
+            If allMatch Then Return p.Name
+        Next
+        Return Nothing
     End Function
 
     ' Cheap heuristic for "this looks like a user-space VA on x64 Windows".
