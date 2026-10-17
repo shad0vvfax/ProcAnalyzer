@@ -217,12 +217,18 @@ Public Class RpcDictViewerForm
         _btnRefresh.Enabled = True
 
         Dim elapsed = (DateTime.UtcNow - _walkStartUtc).TotalSeconds
-        If dict.LooksSane Then
-            _lblStatus.Text = $"{dict.Entries.Count:N0} of {dict.Used:N0} slots walked (Size={dict.Size:N0}, stride={_entryStride}).  Took {elapsed:0.0}s."
+        ' Prefer the container-kind-aware Verdict for the status line —
+        ' the old SIMPLE_DICT-shaped "{Entries.Count} of {Used} slots"
+        ' template produced nonsense for HashDirectory / LIST_ENTRY /
+        ' FixedArray walks where those three numbers mean different things.
+        If Not String.IsNullOrEmpty(dict.Verdict) Then
+            _lblStatus.Text = $"{dict.Verdict}  ·  took {elapsed:0.0}s"
         ElseIf dict.ReadError IsNot Nothing Then
-            _lblStatus.Text = $"Read failure: {dict.ReadError}"
+            _lblStatus.Text = $"Read failure: {dict.ReadError}  ·  took {elapsed:0.0}s"
+        ElseIf Not dict.LooksSane Then
+            _lblStatus.Text = $"Not a {dict.Kind}: {dict.SanityNote}  ·  took {elapsed:0.0}s"
         Else
-            _lblStatus.Text = $"Not a SIMPLE_DICT: {dict.SanityNote}"
+            _lblStatus.Text = $"Walk complete.  Took {elapsed:0.0}s."
         End If
 
         If _entriesGrid.Rows.Count > 0 Then
