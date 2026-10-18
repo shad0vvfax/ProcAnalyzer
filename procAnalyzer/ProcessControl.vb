@@ -15,6 +15,7 @@ Public Module ProcessControl
     Private Const PROCESS_SUSPEND_RESUME As UInteger = &H800UI
     Private Const PROCESS_SET_INFORMATION As UInteger = &H200UI
     Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
+    Private Const PROCESS_TERMINATE As UInteger = &H1UI
 
     ' PROCESSINFOCLASS.ProcessIoPriority (from phnt/ntpsapi.h).  Value is a
     ' single ULONG holding an IO_PRIORITY_HINT (0..4; 4 = Critical is not
@@ -52,6 +53,14 @@ Public Module ProcessControl
 
     <DllImport("ntdll.dll")>
     Private Function NtResumeProcess(hProc As IntPtr) As Integer
+    End Function
+
+    ' Named Win32TerminateProcess to avoid colliding with the module's
+    ' own Public Terminate() wrapper below (which is the preferred entry
+    ' point for callers — handles OpenProcess + CloseHandle + mapping to
+    ' Result).  Exit code 1 matches what Process.Kill uses by default.
+    <DllImport("kernel32.dll", EntryPoint:="TerminateProcess", SetLastError:=True)>
+    Private Function Win32TerminateProcess(hProc As IntPtr, exitCode As UInteger) As Boolean
     End Function
 
     <DllImport("kernel32.dll", SetLastError:=True)>
@@ -118,6 +127,20 @@ Public Module ProcessControl
                               Dim status = NtResumeProcess(h)
                               If status < 0 Then Return Result.Fail($"NtResumeProcess NTSTATUS 0x{status:X8}")
                               Return Result.Ok("Resumed")
+                          End Function)
+    End Function
+
+    ' Kills the target with Win32 TerminateProcess + the minimum
+    ' PROCESS_TERMINATE access right.  Exit code 1 matches the implicit
+    ' value Process.Kill uses so the behavior visible to anyone waiting on
+    ' the handle is unchanged from the previous Process.Kill() path.
+    ' Caller is still responsible for pre-flighting the critical-process
+    ' bugcheck gate — this wrapper is the mechanism only.
+    Public Function Terminate(pid As Integer, Optional exitCode As UInteger = 1UI) As Result
+        Return WithHandle(pid, PROCESS_TERMINATE,
+                          Function(h)
+                              If Win32TerminateProcess(h, exitCode) Then Return Result.Ok("Terminated")
+                              Return Result.Fail($"TerminateProcess Win32 error {Marshal.GetLastWin32Error()}")
                           End Function)
     End Function
 

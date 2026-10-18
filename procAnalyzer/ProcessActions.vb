@@ -507,6 +507,16 @@ Friend Module ProcessActions
 
     Friend Sub SuspendProcess(pid As Integer, procName As String, owner As Form)
         If pid <= 0 Then Return
+
+        ' Suspending a critical-flagged process (lsass, csrss, wininit, …)
+        ' hangs the session on the next credential prompt / session action
+        ' and in some paths escalates to CRITICAL_PROCESS_DIED. Query the
+        ' flag cheaply and demand explicit confirmation.
+        If IsCriticalProcessUnsafe(pid, procName, owner,
+            "suspend",
+            "Suspending a critical system process can hang the machine or trigger CRITICAL_PROCESS_DIED (BSOD). " &
+            "The only recovery is a hard reset.") Then Return
+
         Dim r = ProcessControl.Suspend(pid)
         If r.Succeeded Then
             AppUtils.Log("ProcessCtl", $"PID {pid} ({procName}) suspended.")
@@ -514,6 +524,41 @@ Friend Module ProcessActions
             AppUtils.Log("ProcessCtl", $"Failed to suspend PID {pid} ({procName}): {r.Message}")
         End If
     End Sub
+
+    ' Shared critical-process gate for Suspend / Terminate. Returns True
+    ' when the caller should abort (either because the process is marked
+    ' critical and the user cancelled, or because the probe itself failed
+    ' and we're erring on the safe side after an explicit cancel). Returns
+    ' False when it's safe to proceed. The probe is best-effort — a
+    ' process we can't open isn't necessarily critical, so a failed probe
+    ' falls through silently to the action.
+    Private Function IsCriticalProcessUnsafe(pid As Integer, procName As String,
+                                              owner As Form,
+                                              actionVerb As String,
+                                              consequenceText As String) As Boolean
+        Try
+            Dim info = ProcessSecurityInfo.Query(pid)
+            If info IsNot Nothing AndAlso info.Succeeded AndAlso info.IsCritical Then
+                Dim resp = MessageBox.Show(owner,
+                    $"PID {pid} ({procName}) is marked as a CRITICAL system process." & vbCrLf & vbCrLf &
+                    consequenceText & vbCrLf & vbCrLf &
+                    $"Really {actionVerb} this process?",
+                    $"Confirm {actionVerb} on CRITICAL process",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Stop, MessageBoxDefaultButton.Button2)
+                If resp <> DialogResult.Yes Then
+                    AppUtils.Log("ProcessCtl",
+                        $"PID {pid} ({procName}) is critical — user cancelled {actionVerb}.")
+                    Return True
+                End If
+            End If
+        Catch ex As Exception
+            ' Probe failure is best-effort; log and fall through so a
+            ' broken probe doesn't block legitimate actions.
+            AppUtils.Log("ProcessCtl",
+                $"IsCritical probe failed for PID {pid} ({procName}): {ex.Message}")
+        End Try
+        Return False
+    End Function
 
     Friend Sub ResumeProcess(pid As Integer, procName As String, owner As Form)
         If pid <= 0 Then Return
@@ -581,7 +626,12 @@ Friend Module ProcessActions
         Dim dlgW As Integer = CInt(Math.Round(360 * dpiScale))
         Dim dlgH As Integer = CInt(Math.Round(460 * dpiScale))
 
-        Dim dlg As New Form() With {
+        ' Wrapping dlg in Using releases the whole control tree on close —
+        ' ShowDialog does NOT auto-dispose, and the previous code leaked a
+        ' Form + CheckedListBox + 64 toggled Items per open.  The Consolas
+        ' Font is also tracked in its own Using (Font isn't a Component,
+        ' so WinForms won't dispose it when the control it's set on dies).
+        Using dlg As New Form() With {
             .Text = $"Processor Affinity — PID {pid} ({procName})",
             .Size = New Size(dlgW, dlgH),
             .MinimumSize = New Size(dlgW, dlgH),
@@ -590,101 +640,104 @@ Friend Module ProcessActions
             .MaximizeBox = False,
             .MinimizeBox = False
         }
+            Using cpuFont As New Font("Consolas", 9.0!)
 
-        Dim tbl As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 1,
-            .RowCount = 3,
-            .Padding = New Padding(8)
-        }
-        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
-        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-        dlg.Controls.Add(tbl)
+                Dim tbl As New TableLayoutPanel() With {
+                    .Dock = DockStyle.Fill,
+                    .ColumnCount = 1,
+                    .RowCount = 3,
+                    .Padding = New Padding(8)
+                }
+                tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+                tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+                tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
+                tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+                dlg.Controls.Add(tbl)
 
-        Dim lbl As New Label() With {
-            .Dock = DockStyle.Fill,
-            .AutoSize = True,
-            .Text = "Select the CPUs this process may run on.  Disabled CPUs are not part of the process's processor group."
-        }
-        tbl.Controls.Add(lbl, 0, 0)
+                Dim lbl As New Label() With {
+                    .Dock = DockStyle.Fill,
+                    .AutoSize = True,
+                    .Text = "Select the CPUs this process may run on.  Disabled CPUs are not part of the process's processor group."
+                }
+                tbl.Controls.Add(lbl, 0, 0)
 
-        Dim clb As New CheckedListBox() With {
-            .Dock = DockStyle.Fill,
-            .CheckOnClick = True,
-            .Font = New Font("Consolas", 9.0!),
-            .IntegralHeight = False
-        }
-        For i As Integer = 0 To 63
-            Dim bit = 1UL << i
-            If (sysMask And bit) = 0UL Then Continue For
-            Dim idx = clb.Items.Add($"CPU {i}", (procMask And bit) <> 0UL)
-        Next
-        tbl.Controls.Add(clb, 0, 1)
+                Dim clb As New CheckedListBox() With {
+                    .Dock = DockStyle.Fill,
+                    .CheckOnClick = True,
+                    .Font = cpuFont,
+                    .IntegralHeight = False
+                }
+                For i As Integer = 0 To 63
+                    Dim bit = 1UL << i
+                    If (sysMask And bit) = 0UL Then Continue For
+                    Dim idx = clb.Items.Add($"CPU {i}", (procMask And bit) <> 0UL)
+                Next
+                tbl.Controls.Add(clb, 0, 1)
 
-        Dim btnAll As New Button() With {.Text = "All", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
-        Dim btnNone As New Button() With {.Text = "None", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
-        Dim btnOk As New Button() With {.Text = "OK", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(4, 0, 4, 0)}
-        Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
+                Dim btnAll As New Button() With {.Text = "All", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
+                Dim btnNone As New Button() With {.Text = "None", .AutoSize = True, .Margin = New Padding(0, 0, 4, 0)}
+                Dim btnOk As New Button() With {.Text = "OK", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(4, 0, 4, 0)}
+                Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
 
-        AddHandler btnAll.Click, Sub()
-                                     For i As Integer = 0 To clb.Items.Count - 1
-                                         clb.SetItemChecked(i, True)
-                                     Next
-                                 End Sub
-        AddHandler btnNone.Click, Sub()
-                                      For i As Integer = 0 To clb.Items.Count - 1
-                                          clb.SetItemChecked(i, False)
-                                      Next
-                                  End Sub
+                AddHandler btnAll.Click, Sub()
+                                             For i As Integer = 0 To clb.Items.Count - 1
+                                                 clb.SetItemChecked(i, True)
+                                             Next
+                                         End Sub
+                AddHandler btnNone.Click, Sub()
+                                              For i As Integer = 0 To clb.Items.Count - 1
+                                                  clb.SetItemChecked(i, False)
+                                              Next
+                                          End Sub
 
-        Dim btnBar As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 5,
-            .RowCount = 1,
-            .AutoSize = True,
-            .AutoSizeMode = AutoSizeMode.GrowAndShrink
-        }
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' All
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' None
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))   ' spacer
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' OK
-        btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' Cancel
-        btnBar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-        btnBar.Controls.Add(btnAll, 0, 0)
-        btnBar.Controls.Add(btnNone, 1, 0)
-        btnBar.Controls.Add(btnOk, 3, 0)
-        btnBar.Controls.Add(btnCancel, 4, 0)
+                Dim btnBar As New TableLayoutPanel() With {
+                    .Dock = DockStyle.Fill,
+                    .ColumnCount = 5,
+                    .RowCount = 1,
+                    .AutoSize = True,
+                    .AutoSizeMode = AutoSizeMode.GrowAndShrink
+                }
+                btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' All
+                btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' None
+                btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))   ' spacer
+                btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' OK
+                btnBar.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))     ' Cancel
+                btnBar.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+                btnBar.Controls.Add(btnAll, 0, 0)
+                btnBar.Controls.Add(btnNone, 1, 0)
+                btnBar.Controls.Add(btnOk, 3, 0)
+                btnBar.Controls.Add(btnCancel, 4, 0)
 
-        tbl.Controls.Add(btnBar, 0, 2)
+                tbl.Controls.Add(btnBar, 0, 2)
 
-        dlg.AcceptButton = btnOk
-        dlg.CancelButton = btnCancel
+                dlg.AcceptButton = btnOk
+                dlg.CancelButton = btnCancel
 
-        If dlg.ShowDialog(owner) <> DialogResult.OK Then Return
+                If dlg.ShowDialog(owner) <> DialogResult.OK Then Return
 
-        Dim newMask As ULong = 0UL
-        Dim listIdx = 0
-        For i As Integer = 0 To 63
-            Dim bit = 1UL << i
-            If (sysMask And bit) = 0UL Then Continue For
-            If clb.GetItemChecked(listIdx) Then newMask = newMask Or bit
-            listIdx += 1
-        Next
+                Dim newMask As ULong = 0UL
+                Dim listIdx = 0
+                For i As Integer = 0 To 63
+                    Dim bit = 1UL << i
+                    If (sysMask And bit) = 0UL Then Continue For
+                    If clb.GetItemChecked(listIdx) Then newMask = newMask Or bit
+                    listIdx += 1
+                Next
 
-        If newMask = 0UL Then
-            MessageBox.Show(owner, "At least one CPU must remain enabled.", "Invalid Affinity",
-                            MessageBoxButtons.OK, MessageBoxIcon.Warning)
-            Return
-        End If
+                If newMask = 0UL Then
+                    MessageBox.Show(owner, "At least one CPU must remain enabled.", "Invalid Affinity",
+                                    MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                    Return
+                End If
 
-        Dim rr = ProcessControl.SetAffinity(pid, newMask)
-        If rr.Succeeded Then
-            AppUtils.Log("Affinity", $"PID {pid} ({procName}) affinity → 0x{newMask:X}")
-        Else
-            AppUtils.Log("Affinity", $"Failed to set affinity on PID {pid} ({procName}): {rr.Message}")
-        End If
+                Dim rr = ProcessControl.SetAffinity(pid, newMask)
+                If rr.Succeeded Then
+                    AppUtils.Log("Affinity", $"PID {pid} ({procName}) affinity → 0x{newMask:X}")
+                Else
+                    AppUtils.Log("Affinity", $"Failed to set affinity on PID {pid} ({procName}): {rr.Message}")
+                End If
+            End Using
+        End Using
     End Sub
 
     Friend Sub TerminateProcess(pid As Integer, procName As String, owner As Form)
@@ -698,14 +751,26 @@ Friend Module ProcessActions
             "Confirm Process Termination", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
         If result <> DialogResult.Yes Then Return
 
-        Try
-            Using p = Process.GetProcessById(pid)
-                p.Kill()
-                AppUtils.Log("ProcessCtl", $"Process {pid} terminated successfully")
-            End Using
-        Catch ex As Exception
-            AppUtils.Log("ProcessCtl", $"ERROR terminating process {pid}: {ex.Message}")
-        End Try
+        ' Second gate: killing a critical-flagged process (lsass, csrss,
+        ' wininit, services, …) triggers CRITICAL_PROCESS_DIED (BugCheck
+        ' 0xF4) and bluescreens the entire machine. Query the flag and
+        ' demand a second explicit confirmation before issuing the kill.
+        If IsCriticalProcessUnsafe(pid, procName, owner,
+            "terminate",
+            "Terminating a critical system process triggers CRITICAL_PROCESS_DIED (BSOD 0xF4) " &
+            "— the entire machine will crash and reboot immediately.") Then Return
+
+        ' Route through ProcessControl.Terminate — same handle-scoping and
+        ' Result-envelope pattern every other action in this menu uses.
+        ' Previously this one path called Process.Kill() directly, which
+        ' needed PROCESS_TERMINATE anyway but reached it via the managed
+        ' Process wrapper and skipped the shared error-reporting shape.
+        Dim r = ProcessControl.Terminate(pid)
+        If r.Succeeded Then
+            AppUtils.Log("ProcessCtl", $"PID {pid} ({procName}) terminated.")
+        Else
+            AppUtils.Log("ProcessCtl", $"Failed to terminate PID {pid} ({procName}): {r.Message}")
+        End If
     End Sub
 
     Friend Sub ShowProcessTree(pid As Integer, owner As Form)
