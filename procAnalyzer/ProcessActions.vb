@@ -37,24 +37,113 @@ Friend Module ProcessActions
         End Using
     End Function
 
-    ' Empty / whitespace input maps to Nothing so downstream CreateProcessW gets
-    ' a NULL lpCommandLine (documented — derives cmdline from lpApplicationName).
-    Private Function PromptCommandLine(exeName As String) As String
-        Dim entered = Microsoft.VisualBasic.Interaction.InputBox(
-            $"Command-line arguments for {exeName} (leave blank for none):",
-            "Command Line", "")
-        Return If(String.IsNullOrWhiteSpace(entered), Nothing, entered)
+    ' Return envelope for the command-line prompt. The legacy
+    ' Microsoft.VisualBasic.Interaction.InputBox returned "" for BOTH
+    ' cancel and empty input, which meant cancelling the args prompt
+    ' silently fell through to the confirmation dialog instead of
+    ' aborting the whole inject. Separating Cancelled from Value makes
+    ' both intents explicit at the call site.
+    Private Structure CommandLinePromptResult
+        Public Cancelled As Boolean
+        Public Value As String      ' Nothing when the operator left it blank
+    End Structure
+
+    ' Custom input dialog for the inject command-line prompt.  Replaces
+    ' Microsoft.VisualBasic.Interaction.InputBox for two reasons:
+    '   1. InputBox returns "" for both Cancel AND empty input, so
+    '      cancelling the prompt couldn't abort the whole inject.
+    '   2. InputBox has no owner-form parameter; it attaches to the
+    '      foreground window at the moment of invocation, which is
+    '      wrong when a background window happens to grab focus.
+    ' Empty / whitespace input maps to Nothing so downstream CreateProcessW
+    ' gets a NULL lpCommandLine (documented — derives cmdline from
+    ' lpApplicationName).
+    Private Function PromptCommandLine(exeName As String, owner As Form) As CommandLinePromptResult
+        Dim dpiScale As Single = If(owner IsNot Nothing, owner.DeviceDpi / 96.0!, 1.0!)
+        Dim dlgW = CInt(Math.Round(460 * dpiScale))
+        Dim dlgH = CInt(Math.Round(140 * dpiScale))
+
+        Using dlg As New Form() With {
+            .Text = "Command Line",
+            .Size = New Size(dlgW, dlgH),
+            .MinimumSize = New Size(dlgW, dlgH),
+            .StartPosition = FormStartPosition.CenterParent,
+            .FormBorderStyle = FormBorderStyle.FixedDialog,
+            .MaximizeBox = False,
+            .MinimizeBox = False
+        }
+            Dim tbl As New TableLayoutPanel() With {
+                .Dock = DockStyle.Fill,
+                .ColumnCount = 1,
+                .RowCount = 3,
+                .Padding = New Padding(10)
+            }
+            tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+            tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+            tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+            tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+            dlg.Controls.Add(tbl)
+
+            Dim lbl As New Label() With {
+                .Dock = DockStyle.Fill,
+                .AutoSize = True,
+                .Text = $"Command-line arguments for {exeName} (leave blank for none):"
+            }
+            tbl.Controls.Add(lbl, 0, 0)
+
+            Dim txt As New TextBox() With {
+                .Dock = DockStyle.Fill,
+                .Margin = New Padding(0, 4, 0, 4)
+            }
+            tbl.Controls.Add(txt, 0, 1)
+
+            Dim btnRow As New TableLayoutPanel() With {
+                .Dock = DockStyle.Fill,
+                .ColumnCount = 3,
+                .RowCount = 1,
+                .AutoSize = True
+            }
+            btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+            btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+            btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+            btnRow.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+
+            Dim btnOk As New Button() With {.Text = "OK", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(0, 0, 6, 0)}
+            Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
+            btnRow.Controls.Add(New Label(), 0, 0)   ' spacer
+            btnRow.Controls.Add(btnOk, 1, 0)
+            btnRow.Controls.Add(btnCancel, 2, 0)
+            tbl.Controls.Add(btnRow, 0, 2)
+
+            dlg.AcceptButton = btnOk
+            dlg.CancelButton = btnCancel
+
+            If dlg.ShowDialog(owner) <> DialogResult.OK Then
+                Return New CommandLinePromptResult With {.Cancelled = True}
+            End If
+            Dim entered = txt.Text
+            Return New CommandLinePromptResult With {
+                .Cancelled = False,
+                .Value = If(String.IsNullOrWhiteSpace(entered), Nothing, entered)
+            }
+        End Using
     End Function
 
     ' Runs `work` on the thread pool with a WaitCursor on `owner`, then logs
     ' either the success message or a "<failLabel> failed: <msg>" line.  The
     ' Task.Run wrapper keeps the UI thread responsive while long-running
     ' injections (thread hijack polls up to 15 s) do their work.
+    '
+    ' Both Cursor touches are IsDisposed-guarded — a form close during the
+    ' multi-second inject would otherwise throw ObjectDisposedException
+    ' through the UI SynchronizationContext when the Finally runs.
     Private Async Function RunInjectAsync(owner As Form,
                                           failLabel As String,
                                           work As Func(Of InjectionResult),
                                           successFmt As Func(Of InjectionResult, String)) As Task
-        owner.Cursor = Cursors.WaitCursor
+        Dim ownerAlive As Func(Of Boolean) =
+            Function() owner IsNot Nothing AndAlso Not owner.IsDisposed
+        If ownerAlive() Then owner.Cursor = Cursors.WaitCursor
         Try
             Dim result = Await Task.Run(work)
             If result.Succeeded Then
@@ -63,14 +152,57 @@ Friend Module ProcessActions
                 AppUtils.Log("ProcessAction", $"{failLabel} failed: {result.Message}")
             End If
         Finally
-            owner.Cursor = Cursors.Default
+            If ownerAlive() Then owner.Cursor = Cursors.Default
         End Try
+    End Function
+
+    ' Live-process pre-check for the PID-targeted inject paths. Fast-fails
+    ' with a friendly message when the selected PID has already exited,
+    ' rather than letting the operator walk through file-pick + confirm
+    ' only to see a raw Win32 error from inside the inject. Returns False
+    ' when it's safe to proceed, True when the caller should abort.
+    ' A probe failure on a protected target falls through — the real
+    ' error will surface from the inject path, which has the authoritative
+    ' access-rights view anyway.
+    Private Function IsTargetPidStale(pid As Integer, procName As String,
+                                      owner As Form,
+                                      actionLabel As String) As Boolean
+        If pid <= 0 Then Return False
+        Try
+            Using p = Process.GetProcessById(pid)
+                If p.HasExited Then
+                    AppUtils.Log("ProcessAction",
+                        $"{actionLabel}: PID {pid} ({procName}) has exited — aborting.")
+                    MessageBox.Show(owner,
+                        $"PID {pid} ({procName}) has already exited.",
+                        actionLabel, MessageBoxButtons.OK, MessageBoxIcon.Information)
+                    Return True
+                End If
+            End Using
+        Catch ex As ArgumentException
+            AppUtils.Log("ProcessAction",
+                $"{actionLabel}: no process with PID {pid} — aborting.")
+            MessageBox.Show(owner,
+                $"No process with PID {pid} is currently running.  The process list may be stale; refresh and try again.",
+                actionLabel, MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return True
+        Catch
+            ' Probe failure on a protected target — don't block; let the
+            ' inject's own OpenProcess produce the authoritative error.
+        End Try
+        Return False
     End Function
 
     ' Combines PickFile + optional command-line prompt + confirmation dialog +
     ' RunInjectAsync.  `inject` receives (path, cmdLine) — cmdLine is Nothing
     ' when promptForCommandLine is False or the user left the prompt empty.
+    '
+    ' pid/procName are used for an up-front live-process check — stale PIDs
+    ' fail fast with a friendly message rather than walking the operator
+    ' through pick + confirm only to see a raw Win32 error.
     Private Async Function PickAndInjectAsync(owner As Form,
+                                              pid As Integer,
+                                              procName As String,
                                               dialogTitle As String,
                                               filter As String,
                                               initialDir As String,
@@ -82,6 +214,8 @@ Friend Module ProcessActions
                                               inject As Func(Of String, String, InjectionResult),
                                               successFmt As Func(Of InjectionResult, String),
                                               failLabel As String) As Task
+        If IsTargetPidStale(pid, procName, owner, confirmTitle) Then Return
+
         ' NB: locals and lambda params must NOT be named `path` — VB is
         ' case-insensitive, so `path` shadows `System.IO.Path` and breaks
         ' `Path.GetFileName(...)` at compile time.
@@ -89,7 +223,14 @@ Friend Module ProcessActions
         If filePath Is Nothing Then Return
 
         Dim cmdLine As String = Nothing
-        If promptForCommandLine Then cmdLine = PromptCommandLine(Path.GetFileName(filePath))
+        If promptForCommandLine Then
+            Dim prompt = PromptCommandLine(Path.GetFileName(filePath), owner)
+            ' Cancel on the args prompt now aborts the whole inject —
+            ' previously an empty return conflated "cancelled" with
+            ' "no args" and silently continued through to the confirm.
+            If prompt.Cancelled Then Return
+            cmdLine = prompt.Value
+        End If
 
         ' Show the resolved command line inside the confirmation so the operator
         ' can catch typos before the injection actually fires.
@@ -108,7 +249,7 @@ Friend Module ProcessActions
 
     Friend Function InjectDll(pid As Integer, procName As String, owner As Form,
                               debugAction As Action(Of String)) As Task
-        Return PickAndInjectAsync(owner,
+        Return PickAndInjectAsync(owner, pid, procName,
             dialogTitle:="Select DLL to Inject",
             filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
             initialDir:=Nothing,
@@ -127,7 +268,7 @@ Friend Module ProcessActions
     ' next alertable wait.
     Friend Function InjectDllViaApc(pid As Integer, procName As String, owner As Form,
                                     debugAction As Action(Of String)) As Task
-        Return PickAndInjectAsync(owner,
+        Return PickAndInjectAsync(owner, pid, procName,
             dialogTitle:="Select DLL to Inject via APC",
             filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
             initialDir:=Nothing,
@@ -149,7 +290,7 @@ Friend Module ProcessActions
     ' DLL bitness to match the ProcAnalyzer host.
     Friend Function InjectDllViaWindowsHook(pid As Integer, procName As String, owner As Form,
                                             debugAction As Action(Of String)) As Task
-        Return PickAndInjectAsync(owner,
+        Return PickAndInjectAsync(owner, pid, procName,
             dialogTitle:="Select DLL to Inject via SetWindowsHookEx",
             filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
             initialDir:=Nothing,
@@ -171,7 +312,7 @@ Friend Module ProcessActions
     ' operation is less reversible (no ejection support).
     Friend Function InjectDllManualMap(pid As Integer, procName As String, owner As Form,
                                        debugAction As Action(Of String)) As Task
-        Return PickAndInjectAsync(owner,
+        Return PickAndInjectAsync(owner, pid, procName,
             dialogTitle:="Select DLL to Manual-Map",
             filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
             initialDir:=Nothing,
@@ -193,7 +334,7 @@ Friend Module ProcessActions
     ' checkbox alongside the cmdline prompt.
     Friend Function InjectExe(pid As Integer, procName As String, owner As Form,
                               debugAction As Action(Of String)) As Task
-        Return PickAndInjectAsync(owner,
+        Return PickAndInjectAsync(owner, pid, procName,
             dialogTitle:="Select EXE to Spawn via Target Process",
             filter:="Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
             initialDir:=Nothing,
@@ -210,7 +351,7 @@ Friend Module ProcessActions
 
     Friend Function InjectExeParentSpoof(pid As Integer, procName As String, owner As Form,
                                          debugAction As Action(Of String)) As Task
-        Return PickAndInjectAsync(owner,
+        Return PickAndInjectAsync(owner, pid, procName,
             dialogTitle:="Select EXE to Spawn (Parent Spoof as target process)",
             filter:="Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
             initialDir:=Nothing,
@@ -227,7 +368,7 @@ Friend Module ProcessActions
 
     Friend Function InjectExeThreadHijack(pid As Integer, procName As String, owner As Form,
                                           debugAction As Action(Of String)) As Task
-        Return PickAndInjectAsync(owner,
+        Return PickAndInjectAsync(owner, pid, procName,
             dialogTitle:="Select EXE to Spawn via Thread Hijack",
             filter:="Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
             initialDir:=Nothing,
