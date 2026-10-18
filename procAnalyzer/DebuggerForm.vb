@@ -1831,9 +1831,17 @@ Public Class DebuggerForm
 
             If _focusTid = 0UI Then Return
 
-            Dim frames = _session.WalkThreadStack(_focusTid)
+            ' Bounded dbghelp-lock wait: a full stack walk inside dbghelp
+            ' can block for 20+ seconds if the prewarm thread is parsing a
+            ' fat PDB (combase etc.).  Give up after 500ms — a legit walk
+            ' even on a deep 60-frame stack with warm symbols finishes
+            ' inside that — and show the same "(no frames)" placeholder
+            ' we show for an exited thread.  The user can click the row
+            ' again after prewarm completes.
+            Dim frames = _session.WalkThreadStack(_focusTid,
+                                                   lockTimeoutMs:=500)
             If frames Is Nothing OrElse frames.Count = 0 Then
-                DgvCallStack.Rows.Add("", "", "(no frames — thread may have exited or symbols unavailable)", "")
+                DgvCallStack.Rows.Add("", "", "(no frames — thread exited, symbols unavailable, or still loading)", "")
                 Return
             End If
 
@@ -2267,7 +2275,11 @@ Public Class DebuggerForm
         Next
 
         Dim targetVA As Long = CLng(ins.TargetRva) + baseOffset
-        Dim label As String = _session.TrySymbolize(New IntPtr(targetVA))
+        ' Bounded dbghelp lock wait: this runs once per decoded branch
+        ' operand (potentially ~50 calls per RefreshDisasm).  Steady-state
+        ' resolution is sub-millisecond; the 20 ms cap keeps the disasm
+        ' refresh snappy even if prewarm is contending for the lock.
+        Dim label As String = _session.TrySymbolize(New IntPtr(targetVA), lockTimeoutMs:=20)
         If String.IsNullOrEmpty(label) Then Return ops
         Return If(commentPart.Length = 0, label, label & " " & commentPart)
     End Function

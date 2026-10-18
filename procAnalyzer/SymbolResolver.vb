@@ -3192,18 +3192,32 @@ Public Module SymbolResolver
     ' can't be obtained.  Fast in steady state (in-memory hash lookup); the
     ' first call against a given module may block briefly while DbgHelp
     ' downloads the PDB — that's a one-time cost per session per module.
+    ' lockTimeoutMs: how long to wait for the dbghelp serialisation lock
+    ' before giving up and returning False.  -1 (Timeout.Infinite) matches
+    ' the old SyncLock semantics and is the right default for background
+    ' work (prewarm, stack walks, trace rendering) that must get a correct
+    ' answer.  Callers that render into the UI on a stop (DebugSession's
+    ' FormatAddr) pass a short bounded timeout so a long prewarm (combase.pdb
+    ' can hold the lock for 20+ seconds) doesn't freeze the stop-handler;
+    ' they already have a module+offset fallback for the False return.
     Public Function SymbolizeAddress(hSym As IntPtr, address As ULong,
                                       ByRef symbolName As String,
                                       ByRef displacement As ULong,
-                                      ByRef moduleBase As ULong) As Boolean
+                                      ByRef moduleBase As ULong,
+                                      Optional lockTimeoutMs As Integer = Timeout.Infinite) As Boolean
         symbolName = ""
         displacement = 0UL
         moduleBase = 0UL
         If hSym = IntPtr.Zero OrElse address = 0UL Then Return False
 
-        SyncLock _dbgHelpLock
+        Dim locked As Boolean = False
+        Try
+            Monitor.TryEnter(_dbgHelpLock, lockTimeoutMs, locked)
+            If Not locked Then Return False
             Return SymFromAddrRaw(hSym, address, symbolName, displacement, moduleBase)
-        End SyncLock
+        Finally
+            If locked Then Monitor.Exit(_dbgHelpLock)
+        End Try
     End Function
 
     Public Function GetLineForAddress(hSym As IntPtr, address As ULong,
@@ -3228,9 +3242,16 @@ Public Module SymbolResolver
 
     ' Return the short module name (e.g. "ntdll.dll") for an already-loaded
     ' module base.  Empty string if the base isn't known to the session.
-    Public Function GetModuleShortName(hSym As IntPtr, baseAddr As ULong) As String
+    ' lockTimeoutMs: same semantics as SymbolizeAddress — -1 for the old
+    ' blocking behaviour, or a short bound for UI-side callers that have
+    ' a fallback for the "" return.
+    Public Function GetModuleShortName(hSym As IntPtr, baseAddr As ULong,
+                                        Optional lockTimeoutMs As Integer = Timeout.Infinite) As String
         If hSym = IntPtr.Zero OrElse baseAddr = 0UL Then Return ""
-        SyncLock _dbgHelpLock
+        Dim locked As Boolean = False
+        Try
+            Monitor.TryEnter(_dbgHelpLock, lockTimeoutMs, locked)
+            If Not locked Then Return ""
             Dim mi As New IMAGEHLP_MODULEW64() With {
                 .SizeOfStruct = CUInt(Marshal.SizeOf(GetType(IMAGEHLP_MODULEW64)))
             }
@@ -3239,7 +3260,9 @@ Public Module SymbolResolver
             If String.IsNullOrEmpty(s) Then Return ""
             ' ModuleName has no extension; append .dll unless it already looks like the exe.
             Return s
-        End SyncLock
+        Finally
+            If locked Then Monitor.Exit(_dbgHelpLock)
+        End Try
     End Function
 
     ' Walk the given thread's stack and return one StackFrameInfo per frame,
@@ -3251,11 +3274,19 @@ Public Module SymbolResolver
     ' invoke this only when the debug session is stopped so all threads are
     ' already suspended — we still Suspend/Resume defensively.
     ' Returns an empty list on failure; never throws.
+    ' lockTimeoutMs: how long to wait for the dbghelp lock before giving
+    ' up and returning an empty list.  -1 (Timeout.Infinite) is the right
+    ' default for background work (trace rendering, offline analysis).
+    ' The UI stop-handler passes a short bound so a long prewarm doesn't
+    ' freeze the Call Stack pane; its empty-list fallback is the same
+    ' "(no frames)" placeholder it already shows for a dead thread, and
+    ' the user can refresh after prewarm finishes.
     Public Function WalkThreadStack(hSym As IntPtr, hProcess As IntPtr, threadId As UInteger,
                                      Optional maxFrames As Integer = 64,
                                      Optional debugAction As Action(Of String) = Nothing,
                                      Optional is32 As Boolean = False,
-                                     Optional resolveSymbols As Boolean = True) As List(Of StackFrameInfo)
+                                     Optional resolveSymbols As Boolean = True,
+                                     Optional lockTimeoutMs As Integer = Timeout.Infinite) As List(Of StackFrameInfo)
         Dim frames As New List(Of StackFrameInfo)()
         If hSym = IntPtr.Zero OrElse hProcess = IntPtr.Zero Then Return frames
 
@@ -3323,7 +3354,13 @@ Public Module SymbolResolver
                     machine = IMAGE_FILE_MACHINE_AMD64
                 End If
 
-                SyncLock _dbgHelpLock
+                Dim lockHeld As Boolean = False
+                Try
+                    Monitor.TryEnter(_dbgHelpLock, lockTimeoutMs, lockHeld)
+                    If Not lockHeld Then
+                        AppUtils.DebugLog("StackWalk", $"dbghelp lock not acquired within {lockTimeoutMs}ms (prewarm busy?); walk skipped for TID {threadId}", debugAction)
+                        Return frames
+                    End If
                     EnsureWalkerCallbacks()
                     If _pFnTableAccess = IntPtr.Zero OrElse _pFnGetModBase = IntPtr.Zero Then
                         AppUtils.DebugLog("StackWalk", $"callback pointers unresolved (TableAccess=0x{_pFnTableAccess.ToInt64():X}, GetModBase=0x{_pFnGetModBase.ToInt64():X}); walk will stop at frame 0", debugAction)
@@ -3410,7 +3447,9 @@ Public Module SymbolResolver
                         frames.Add(frame)
                         idx += 1
                     Loop
-                End SyncLock
+                Finally
+                    If lockHeld Then Monitor.Exit(_dbgHelpLock)
+                End Try
             Finally
                 ResumeThread_(hThread)
             End Try

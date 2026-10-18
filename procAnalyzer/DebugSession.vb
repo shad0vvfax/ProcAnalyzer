@@ -1409,7 +1409,12 @@ Public Class DebugSession
         Dim name As String = Nothing
         Dim disp As ULong = 0UL
         Dim modBase As ULong = 0UL
-        If Not SymbolResolver.SymbolizeAddress(_symHandle, v, name, disp, modBase) Then Return 0UL
+        ' Bounded dbghelp lock wait — this feeds the disasm anchor on the
+        ' stop-handler path; if prewarm is holding the lock the caller
+        ' already handles 0 (decode starts at the raw address instead of
+        ' the function start).  150 ms matches the FormatAddr budget.
+        If Not SymbolResolver.SymbolizeAddress(_symHandle, v, name, disp, modBase,
+                                               lockTimeoutMs:=150) Then Return 0UL
         If String.IsNullOrEmpty(name) Then Return 0UL
         If disp > &H100000UL Then Return 0UL
         Return v - disp
@@ -1573,9 +1578,19 @@ Public Class DebugSession
             Dim symName As String = Nothing
             Dim disp As ULong = 0UL
             Dim modBase As ULong = 0UL
-            If SymbolResolver.SymbolizeAddress(_symHandle, CULng(v), symName, disp, modBase) _
+            ' 150 ms is deep into warm-cache steady-state (SymFromAddr on
+            ' an already-loaded module returns in ~0.1-2 ms) with enough
+            ' headroom for an opportunistic cold-module SymLoadModuleEx
+            ' on local disk (~100-500 ms for a small-to-medium PDB).  If
+            ' we can't get the dbghelp lock inside that window the prewarm
+            ' thread is parsing a fat PDB (combase etc.) and the fallback
+            ' below (module+offset from _modules) is good enough to not
+            ' freeze the stop-handler for 20+ seconds.
+            If SymbolResolver.SymbolizeAddress(_symHandle, CULng(v), symName, disp, modBase,
+                                               lockTimeoutMs:=150) _
                AndAlso Not String.IsNullOrEmpty(symName) Then
-                Dim modShort = SymbolResolver.GetModuleShortName(_symHandle, modBase)
+                Dim modShort = SymbolResolver.GetModuleShortName(_symHandle, modBase,
+                                                                  lockTimeoutMs:=150)
                 Dim modPart = If(String.IsNullOrEmpty(modShort), "", modShort & "!")
                 If disp = 0UL Then
                     Return $"{modPart}{symName}"
@@ -1622,15 +1637,18 @@ Public Class DebugSession
     ' bare hex call/jmp targets ("call 0x7FFB..." → "call ntdll!Rtl…").
     ' Returns "" when no symbol match is found so the caller can leave the
     ' original operand text alone.
-    Public Function TrySymbolize(addr As IntPtr) As String
+    Public Function TrySymbolize(addr As IntPtr,
+                                   Optional lockTimeoutMs As Integer = Threading.Timeout.Infinite) As String
         If _symHandle = IntPtr.Zero OrElse addr = IntPtr.Zero Then Return ""
         Dim v As ULong = CULng(addr.ToInt64())
         Dim symName As String = Nothing
         Dim disp As ULong = 0UL
         Dim modBase As ULong = 0UL
-        If Not SymbolResolver.SymbolizeAddress(_symHandle, v, symName, disp, modBase) Then Return ""
+        If Not SymbolResolver.SymbolizeAddress(_symHandle, v, symName, disp, modBase,
+                                               lockTimeoutMs:=lockTimeoutMs) Then Return ""
         If String.IsNullOrEmpty(symName) Then Return ""
-        Dim modShort = SymbolResolver.GetModuleShortName(_symHandle, modBase)
+        Dim modShort = SymbolResolver.GetModuleShortName(_symHandle, modBase,
+                                                          lockTimeoutMs:=lockTimeoutMs)
         Dim modPart = If(String.IsNullOrEmpty(modShort), "", modShort & "!")
         Return If(disp = 0UL, $"{modPart}{symName}", $"{modPart}{symName}+0x{disp:X}")
     End Function
@@ -1641,14 +1659,19 @@ Public Class DebugSession
     ' track bitness themselves.  Safe to call while the debug session is
     ' stopped — threads are already suspended by the loop, the walker's
     ' additional Suspend/Resume is a defensive no-op in that state.
-    Public Function WalkThreadStack(threadId As UInteger, Optional maxFrames As Integer = 64) As List(Of SymbolResolver.StackFrameInfo)
+    Public Function WalkThreadStack(threadId As UInteger,
+                                     Optional maxFrames As Integer = 64,
+                                     Optional lockTimeoutMs As Integer = Threading.Timeout.Infinite) As List(Of SymbolResolver.StackFrameInfo)
         If _symHandle = IntPtr.Zero OrElse _hProcess = IntPtr.Zero Then Return New List(Of SymbolResolver.StackFrameInfo)()
         Dim is32 As Boolean = False
         Try
             is32 = XExeAndXDll.IsRemoteProcess32Bit(CInt(Pid))
         Catch
         End Try
-        Dim frames = SymbolResolver.WalkThreadStack(_symHandle, _hProcess, threadId, maxFrames, AddressOf SymDiagLog, is32)
+        Dim frames = SymbolResolver.WalkThreadStack(_symHandle, _hProcess, threadId, maxFrames,
+                                                     AddressOf SymDiagLog, is32,
+                                                     resolveSymbols:=True,
+                                                     lockTimeoutMs:=lockTimeoutMs)
 
         ' Fallback: DbgHelp occasionally loses track of specific modules
         ' (observed with tightly-packed system stubs like davclnt.dll in the
