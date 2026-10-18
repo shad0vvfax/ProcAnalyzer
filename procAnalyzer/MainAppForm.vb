@@ -492,6 +492,43 @@ Public Class MainAppForm
         ShowChildForm(editor)
     End Sub
 
+    ' More… → App Settings → Save Log to File — writes the current contents
+    ' of the Scintilla debug-log view to a user-chosen text file.  The log is
+    ' displayed with LF line endings (Scintilla's EolMode default); we
+    ' normalise to CRLF on write so the file opens cleanly in Notepad.
+    Private Sub ToolStripMenuItemSaveLog_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemSaveLog.Click
+        If _dbgLog Is Nothing Then Return
+
+        Dim contents As String = _dbgLog.Text
+        If String.IsNullOrEmpty(contents) Then
+            AppUtils.Log("MainApp", "Save Log: log view is empty — nothing to write.")
+            Return
+        End If
+
+        Using sfd As New SaveFileDialog() With {
+            .Title = "Save Log to File",
+            .Filter = "Text Files (*.txt)|*.txt|Log Files (*.log)|*.log|All Files (*.*)|*.*",
+            .DefaultExt = "log",
+            .AddExtension = True,
+            .FileName = $"procanalyzer_log_{DateTime.Now:yyyyMMdd_HHmmss}.log",
+            .OverwritePrompt = True
+        }
+            If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+
+            Try
+                Dim normalised = contents.Replace(vbCrLf, vbLf).Replace(vbLf, vbCrLf)
+                IO.File.WriteAllText(sfd.FileName, normalised, System.Text.Encoding.UTF8)
+                AppUtils.Log("MainApp", $"Saved debug log to {sfd.FileName} ({normalised.Length} chars).")
+            Catch ex As Exception
+                AppUtils.Log("MainApp", $"ERROR saving log: {ex.GetType.FullName}: {ex.Message}")
+                MessageBox.Show(Me,
+                    $"Failed to write log file:{vbCrLf}{ex.Message}",
+                    "Save Log", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            End Try
+        End Using
+    End Sub
+
     ' In-app diagnostic — asks every live DisassemblerForm to log its own
     ' heap breakdown and prefaces the dump with the global GC totals. This
     ' is "look at our own managed heap, not a target process's native heap"
