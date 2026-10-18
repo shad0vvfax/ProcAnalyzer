@@ -18,10 +18,15 @@ Imports System.Runtime.InteropServices
 ' host, which we do not ship.
 Public Module ProcessDumper
 
-    ' Access rights.  PROCESS_QUERY_INFORMATION is required for the
-    ' PEB/thread enumeration MiniDumpWriteDump does internally; VM_READ
-    ' lets dbghelp copy module memory into the dump.
+    ' Access rights.  MSDN still documents PROCESS_QUERY_INFORMATION as
+    ' required, but on Windows 8.1+ the thread/PEB enumeration MiniDumpWriteDump
+    ' does internally lives behind calls that LIMITED-INFORMATION already
+    ' satisfies — the stricter flag is only actually needed for a handful
+    ' of less-common MINIDUMP_TYPE paths that read SIDs/ACLs out of the
+    ' token.  Try LIMITED first for broader PPL / low-integrity target
+    ' coverage; fall back to QUERY_INFORMATION if LIMITED is refused.
     Private Const PROCESS_QUERY_INFORMATION As UInteger = &H400UI
+    Private Const PROCESS_QUERY_LIMITED_INFORMATION As UInteger = &H1000UI
     Private Const PROCESS_VM_READ As UInteger = &H10UI
 
     ' MINIDUMP_TYPE flags (dbghelp.h) — exposed as constants so the UI
@@ -84,12 +89,24 @@ Public Module ProcessDumper
         ' the P/Invoke bind to whichever copy Windows loads for this
         ' process — either the bundled one from Includes\ (if SymbolResolver
         ' has been touched earlier) or the system copy from System32.
-        Dim h = OpenProcess(PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        '
+        ' LIMITED first for broader PPL / low-integrity target coverage;
+        ' fall back to QUERY_INFORMATION if LIMITED is refused.  Modern
+        ' dbghelp works with LIMITED for the common dump types, which is
+        ' what the UI defaults to.  Exotic token-reading paths that still
+        ' require QUERY_INFORMATION will surface a Win32 error 5 from
+        ' MiniDumpWriteDump itself — the handle is already open at that
+        ' point, so there's no way to retry transparently from here.
+        Dim h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        If h = IntPtr.Zero Then
+            h = OpenProcess(PROCESS_QUERY_INFORMATION Or PROCESS_VM_READ, False, CUInt(pid))
+        End If
         If h = IntPtr.Zero Then
             r.Message = $"OpenProcess Win32 error {Marshal.GetLastWin32Error()}"
             Return r
         End If
 
+        Dim wroteDump As Boolean = False
         Try
             Using fs As New FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None)
                 Dim hFile = fs.SafeFileHandle.DangerousGetHandle()
@@ -99,12 +116,28 @@ Public Module ProcessDumper
                     Return r
                 End If
                 fs.Flush(True)
+                wroteDump = True
             End Using
         Catch ex As Exception
             r.Message = $"WriteDump exception: {ex.Message}"
             Return r
         Finally
             CloseHandle(h)
+            ' FileStream(FileMode.Create) touches disk BEFORE MiniDumpWriteDump
+            ' runs, so a failure here leaves an empty or partially-written .dmp
+            ' at the user-chosen path. Previous code just left it there, which
+            ' is confusing: the user comes back later, sees the file, and can't
+            ' tell whether the dump actually worked. Clean up the partial on
+            ' failure so a retry starts from a clean path.
+            If Not wroteDump Then
+                Try
+                    If File.Exists(filePath) Then File.Delete(filePath)
+                Catch
+                    ' Best-effort — if the deletion itself fails (file locked,
+                    ' permission revoked), the user still sees the failed-dump
+                    ' message in r.Message; don't drown that in a secondary.
+                End Try
+            End If
         End Try
 
         Try

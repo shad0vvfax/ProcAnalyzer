@@ -371,6 +371,34 @@ Friend Module ProcessActions
     Friend Sub ShowMiniDumpDialog(pid As Integer, procName As String, owner As Form)
         If pid <= 0 Then Return
 
+        ' Fail fast if the PID is already gone before we walk the user
+        ' through the SaveFileDialog + checkbox dance. Process.GetProcessById
+        ' throws ArgumentException when nothing with that PID exists, and
+        ' HasExited catches the race between selection and dump.
+        Try
+            Using p = Process.GetProcessById(pid)
+                If p.HasExited Then
+                    AppUtils.Log("MiniDump", $"PID {pid} ({procName}) has exited — refusing to open MiniDump dialog.")
+                    MessageBox.Show(owner,
+                        $"PID {pid} ({procName}) has already exited.",
+                        "MiniDump", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                    Return
+                End If
+            End Using
+        Catch ex As ArgumentException
+            AppUtils.Log("MiniDump", $"No process with PID {pid} — refusing to open MiniDump dialog.")
+            MessageBox.Show(owner,
+                $"No process with PID {pid} is currently running.  The process list may be stale; refresh and try again.",
+                "MiniDump", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        Catch
+            ' Any other query failure (access denied on HasExited for a
+            ' protected target, for example) — don't block the dialog;
+            ' let the actual OpenProcess inside WriteDump produce the
+            ' authoritative error. We just want to catch the "stale PID"
+            ' case cheaply up front.
+        End Try
+
         Dim safeName = String.Concat((If(procName, "process")).
                                      Where(Function(c) Not IO.Path.GetInvalidFileNameChars().Contains(c)))
         Dim defaultName = $"{safeName}_{pid}_{DateTime.Now:yyyyMMdd_HHmmss}.dmp"
@@ -392,7 +420,11 @@ Friend Module ProcessActions
         Dim dlgW = CInt(Math.Round(420 * dpiScale))
         Dim dlgH = CInt(Math.Round(320 * dpiScale))
 
-        Dim dlg As New Form() With {
+        Dim dumpType As UInteger
+        ' Wrapping dlg in Using releases the whole control tree on close —
+        ' ShowDialog does not auto-dispose, and the previous code leaked a
+        ' Form + TableLayoutPanels + 7 CheckBoxes + 2 Buttons per open.
+        Using dlg As New Form() With {
             .Text = $"MiniDump Options — PID {pid}",
             .Size = New Size(dlgW, dlgH),
             .MinimumSize = New Size(dlgW, dlgH),
@@ -401,90 +433,90 @@ Friend Module ProcessActions
             .MaximizeBox = False,
             .MinimizeBox = False
         }
+            Dim tbl As New TableLayoutPanel() With {
+                .Dock = DockStyle.Fill,
+                .ColumnCount = 1,
+                .RowCount = 3,
+                .Padding = New Padding(10)
+            }
+            tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+            tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+            tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
+            tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+            dlg.Controls.Add(tbl)
 
-        Dim tbl As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 1,
-            .RowCount = 3,
-            .Padding = New Padding(10)
-        }
-        tbl.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-        tbl.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
-        tbl.RowStyles.Add(New RowStyle(SizeType.AutoSize))
-        dlg.Controls.Add(tbl)
+            Dim lbl As New Label() With {
+                .Dock = DockStyle.Fill,
+                .AutoSize = True,
+                .Text = $"Output: {outputPath}" & vbCrLf &
+                        "Pick which MINIDUMP_TYPE flags to include:"
+            }
+            tbl.Controls.Add(lbl, 0, 0)
 
-        Dim lbl As New Label() With {
-            .Dock = DockStyle.Fill,
-            .AutoSize = True,
-            .Text = $"Output: {outputPath}" & vbCrLf &
-                    "Pick which MINIDUMP_TYPE flags to include:"
-        }
-        tbl.Controls.Add(lbl, 0, 0)
+            ' Full-memory dumps of large processes can be hundreds of MB —
+            ' we default to a balanced "workable in WinDbg" set (memory,
+            ' handles, thread info) rather than an everything-on preset.
+            Dim cbFullMem As New CheckBox() With {.Text = "WithFullMemory (dump every readable page)", .Checked = True, .AutoSize = True}
+            Dim cbHandles As New CheckBox() With {.Text = "WithHandleData (kernel handles)", .Checked = True, .AutoSize = True}
+            Dim cbThreadInfo As New CheckBox() With {.Text = "WithThreadInfo (context, TEB, times)", .Checked = True, .AutoSize = True}
+            Dim cbUnloaded As New CheckBox() With {.Text = "WithUnloadedModules", .Checked = False, .AutoSize = True}
+            Dim cbToken As New CheckBox() With {.Text = "WithTokenInformation", .Checked = False, .AutoSize = True}
+            Dim cbFullMemInfo As New CheckBox() With {.Text = "WithFullMemoryInfo (region protections)", .Checked = True, .AutoSize = True}
+            Dim cbIgnoreInaccessible As New CheckBox() With {.Text = "IgnoreInaccessibleMemory (skip unreadable pages)", .Checked = True, .AutoSize = True}
 
-        ' Full-memory dumps of large processes can be hundreds of MB —
-        ' we default to a balanced "workable in WinDbg" set (memory,
-        ' handles, thread info) rather than an everything-on preset.
-        Dim cbFullMem As New CheckBox() With {.Text = "WithFullMemory (dump every readable page)", .Checked = True, .AutoSize = True}
-        Dim cbHandles As New CheckBox() With {.Text = "WithHandleData (kernel handles)", .Checked = True, .AutoSize = True}
-        Dim cbThreadInfo As New CheckBox() With {.Text = "WithThreadInfo (context, TEB, times)", .Checked = True, .AutoSize = True}
-        Dim cbUnloaded As New CheckBox() With {.Text = "WithUnloadedModules", .Checked = False, .AutoSize = True}
-        Dim cbToken As New CheckBox() With {.Text = "WithTokenInformation", .Checked = False, .AutoSize = True}
-        Dim cbFullMemInfo As New CheckBox() With {.Text = "WithFullMemoryInfo (region protections)", .Checked = True, .AutoSize = True}
-        Dim cbIgnoreInaccessible As New CheckBox() With {.Text = "IgnoreInaccessibleMemory (skip unreadable pages)", .Checked = True, .AutoSize = True}
+            Dim flow As New FlowLayoutPanel() With {
+                .Dock = DockStyle.Fill,
+                .FlowDirection = FlowDirection.TopDown,
+                .AutoScroll = True,
+                .WrapContents = False
+            }
+            flow.Controls.Add(cbFullMem)
+            flow.Controls.Add(cbHandles)
+            flow.Controls.Add(cbThreadInfo)
+            flow.Controls.Add(cbFullMemInfo)
+            flow.Controls.Add(cbUnloaded)
+            flow.Controls.Add(cbToken)
+            flow.Controls.Add(cbIgnoreInaccessible)
+            tbl.Controls.Add(flow, 0, 1)
 
-        Dim flow As New FlowLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .FlowDirection = FlowDirection.TopDown,
-            .AutoScroll = True,
-            .WrapContents = False
-        }
-        flow.Controls.Add(cbFullMem)
-        flow.Controls.Add(cbHandles)
-        flow.Controls.Add(cbThreadInfo)
-        flow.Controls.Add(cbFullMemInfo)
-        flow.Controls.Add(cbUnloaded)
-        flow.Controls.Add(cbToken)
-        flow.Controls.Add(cbIgnoreInaccessible)
-        tbl.Controls.Add(flow, 0, 1)
+            ' TableLayoutPanel with a stretcher first cell keeps the buttons
+            ' anchored to the right edge without the FlowLayoutPanel
+            ' AutoSize quirk that shifted them off-baseline in the earlier
+            ' build.  Uniform Margin on both buttons — an unset Margin
+            ' defaults to Padding(3,3,3,3) and would drop one button ~3px.
+            Dim btnRow As New TableLayoutPanel() With {
+                .Dock = DockStyle.Fill,
+                .ColumnCount = 3,
+                .RowCount = 1,
+                .AutoSize = True,
+                .Margin = New Padding(0, 6, 0, 0)
+            }
+            btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+            btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+            btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
+            btnRow.RowStyles.Add(New RowStyle(SizeType.AutoSize))
 
-        ' TableLayoutPanel with a stretcher first cell keeps the buttons
-        ' anchored to the right edge without the FlowLayoutPanel
-        ' AutoSize quirk that shifted them off-baseline in the earlier
-        ' build.  Uniform Margin on both buttons — an unset Margin
-        ' defaults to Padding(3,3,3,3) and would drop one button ~3px.
-        Dim btnRow As New TableLayoutPanel() With {
-            .Dock = DockStyle.Fill,
-            .ColumnCount = 3,
-            .RowCount = 1,
-            .AutoSize = True,
-            .Margin = New Padding(0, 6, 0, 0)
-        }
-        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
-        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        btnRow.ColumnStyles.Add(New ColumnStyle(SizeType.AutoSize))
-        btnRow.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+            Dim btnOk As New Button() With {.Text = "Dump", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(0, 0, 6, 0)}
+            Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
+            btnRow.Controls.Add(New Label(), 0, 0)   ' spacer takes the 100%-percent column
+            btnRow.Controls.Add(btnOk, 1, 0)
+            btnRow.Controls.Add(btnCancel, 2, 0)
+            tbl.Controls.Add(btnRow, 0, 2)
 
-        Dim btnOk As New Button() With {.Text = "Dump", .AutoSize = True, .DialogResult = DialogResult.OK, .Margin = New Padding(0, 0, 6, 0)}
-        Dim btnCancel As New Button() With {.Text = "Cancel", .AutoSize = True, .DialogResult = DialogResult.Cancel, .Margin = New Padding(0, 0, 0, 0)}
-        btnRow.Controls.Add(New Label(), 0, 0)   ' spacer takes the 100%-percent column
-        btnRow.Controls.Add(btnOk, 1, 0)
-        btnRow.Controls.Add(btnCancel, 2, 0)
-        tbl.Controls.Add(btnRow, 0, 2)
+            dlg.AcceptButton = btnOk
+            dlg.CancelButton = btnCancel
 
-        dlg.AcceptButton = btnOk
-        dlg.CancelButton = btnCancel
+            If dlg.ShowDialog(owner) <> DialogResult.OK Then Return
 
-        If dlg.ShowDialog(owner) <> DialogResult.OK Then Return
-
-        Dim dumpType As UInteger = ProcessDumper.MiniDumpNormal
-        If cbFullMem.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithFullMemory
-        If cbHandles.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithHandleData
-        If cbThreadInfo.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithThreadInfo
-        If cbFullMemInfo.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithFullMemoryInfo
-        If cbUnloaded.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithUnloadedModules
-        If cbToken.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithTokenInformation
-        If cbIgnoreInaccessible.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpIgnoreInaccessibleMemory
+            dumpType = ProcessDumper.MiniDumpNormal
+            If cbFullMem.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithFullMemory
+            If cbHandles.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithHandleData
+            If cbThreadInfo.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithThreadInfo
+            If cbFullMemInfo.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithFullMemoryInfo
+            If cbUnloaded.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithUnloadedModules
+            If cbToken.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpWithTokenInformation
+            If cbIgnoreInaccessible.Checked Then dumpType = dumpType Or ProcessDumper.MiniDumpIgnoreInaccessibleMemory
+        End Using
 
         ' MiniDumpWriteDump against a busy process with WithFullMemory
         ' set can block for several seconds — run it off the UI thread.
@@ -493,14 +525,21 @@ Friend Module ProcessActions
 
         Task.Run(Function() ProcessDumper.WriteDump(pid, outputPath, dumpType)).
              ContinueWith(Sub(t)
-                              owner.Cursor = Cursors.Default
+                              ' A multi-second full-memory dump may outlive the
+                              ' owner form; guard every control touch so a
+                              ' close-race doesn't surface as a scheduler
+                              ' exception.
+                              Dim ownerAlive = owner IsNot Nothing AndAlso Not owner.IsDisposed
+                              If ownerAlive Then owner.Cursor = Cursors.Default
                               Dim r = t.Result
                               If r.Succeeded Then
                                   AppUtils.Log("MiniDump", $"OK — {r.BytesWritten:N0} bytes → {r.FilePath}")
                               Else
                                   AppUtils.Log("MiniDump", $"FAILED — {r.Message}")
-                                  MessageBox.Show(owner, r.Message, "MiniDump Failed",
-                                                  MessageBoxButtons.OK, MessageBoxIcon.Error)
+                                  If ownerAlive Then
+                                      MessageBox.Show(owner, r.Message, "MiniDump Failed",
+                                                      MessageBoxButtons.OK, MessageBoxIcon.Error)
+                                  End If
                               End If
                           End Sub, TaskScheduler.FromCurrentSynchronizationContext())
     End Sub
