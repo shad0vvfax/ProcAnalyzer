@@ -132,36 +132,57 @@ Public Class MsgCaptureForm
     End Sub
 
     Private Sub OnStart(sender As Object, e As EventArgs)
-        _btnStart.Enabled = False
-        _chkAllThreads.Enabled = False
-        _lblStatus.Text = "Compiling msg_capture.cpp + injecting…"
-        Application.DoEvents()
-        Dim tidToHook As UInteger = If(_chkAllThreads.Checked, 0UI, _hintTid)
-        _session = MsgCaptureSession.StartCapture(_pid, tidToHook, AddressOf AppUtils.Log)
-        If _session Is Nothing Then
-            _lblStatus.Text = "Start failed — see log."
-            _btnStart.Enabled = True
-            _chkAllThreads.Enabled = True
-            Return
-        End If
-        _btnStop.Enabled = True
-        Dim installs = MsgCaptureSession.ReadInstallCounts(_session)
-        _lblStatus.Text =
-            $"Capturing — WH_CALLWNDPROC on {installs.CallWndHooks}/{installs.ThreadsSeen} threads, " &
-            $"WH_GETMESSAGE on {installs.GetMsgHooks}/{installs.ThreadsSeen}."
-        _pollTimer.Start()
+        Try
+            _btnStart.Enabled = False
+            _chkAllThreads.Enabled = False
+            _lblStatus.Text = "Compiling msg_capture.cpp + injecting…"
+            Application.DoEvents()
+            Dim tidToHook As UInteger = If(_chkAllThreads.Checked, 0UI, _hintTid)
+            _session = MsgCaptureSession.StartCapture(_pid, tidToHook, AddressOf AppUtils.Log)
+            If _session Is Nothing Then
+                _lblStatus.Text = "Start failed — see log."
+                _btnStart.Enabled = True
+                _chkAllThreads.Enabled = True
+                Return
+            End If
+            _btnStop.Enabled = True
+            Dim installs = MsgCaptureSession.ReadInstallCounts(_session)
+            _lblStatus.Text =
+                $"Capturing — WH_CALLWNDPROC on {installs.CallWndHooks}/{installs.ThreadsSeen} threads, " &
+                $"WH_GETMESSAGE on {installs.GetMsgHooks}/{installs.ThreadsSeen}."
+            _pollTimer.Start()
+        Catch ex As Exception
+            AppUtils.Log($"[MsgCapture] OnStart failed: {ex.Message}")
+            If Not Me.IsDisposed Then
+                _lblStatus.Text = $"Start failed: {ex.Message}"
+                _btnStart.Enabled = True
+                _chkAllThreads.Enabled = True
+                _btnStop.Enabled = False
+            End If
+        End Try
     End Sub
 
     Private Sub OnStop(sender As Object, e As EventArgs)
-        _pollTimer.Stop()
-        If _session IsNot Nothing Then
-            MsgCaptureSession.StopCapture(_session, AddressOf AppUtils.Log)
-            _session = Nothing
-        End If
-        _btnStop.Enabled = False
-        _btnStart.Enabled = True
-        _chkAllThreads.Enabled = True
-        _lblStatus.Text = $"Stopped — {_events.Count} messages captured."
+        Try
+            _pollTimer.Stop()
+            If _session IsNot Nothing Then
+                MsgCaptureSession.StopCapture(_session, AddressOf AppUtils.Log)
+                _session = Nothing
+            End If
+            _btnStop.Enabled = False
+            _btnStart.Enabled = True
+            _chkAllThreads.Enabled = True
+            _lblStatus.Text = $"Stopped — {_events.Count} messages captured."
+        Catch ex As Exception
+            AppUtils.Log($"[MsgCapture] OnStop failed: {ex.Message}")
+            If Not Me.IsDisposed Then
+                _session = Nothing
+                _btnStop.Enabled = False
+                _btnStart.Enabled = True
+                _chkAllThreads.Enabled = True
+                _lblStatus.Text = $"Stop failed: {ex.Message}"
+            End If
+        End Try
     End Sub
 
     Private Sub OnClear(sender As Object, e As EventArgs)
@@ -173,8 +194,15 @@ Public Class MsgCaptureForm
     End Sub
 
     Private Sub OnPoll(sender As Object, e As EventArgs)
-        If _session Is Nothing Then Return
+        If _session Is Nothing OrElse Me.IsDisposed Then Return
+        Try
+            OnPollCore()
+        Catch ex As Exception
+            AppUtils.Log($"[MsgCapture] OnPoll tick failed: {ex.Message}")
+        End Try
+    End Sub
 
+    Private Sub OnPollCore()
         ' Drain the kernel-visible ring in full every tick — the target's
         ' writer_index doesn't wait for us, and if we let events pile up
         ' beyond the on-target 4096-slot ring they'll be overwritten in
@@ -256,6 +284,14 @@ Public Class MsgCaptureForm
             MsgCaptureSession.StopCapture(_session, AddressOf AppUtils.Log)
             _session = Nothing
         End If
+    End Sub
+
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        Try
+            _pollTimer.Dispose()
+        Catch
+        End Try
+        MyBase.OnFormClosed(e)
     End Sub
 
     ' Fixed-capacity ring backing the VirtualMode DGV.  Wrapping the

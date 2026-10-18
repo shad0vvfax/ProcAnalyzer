@@ -425,77 +425,105 @@ Public Class ApiTraceForm
     End Function
 
     Private Async Sub OnStart(sender As Object, e As EventArgs)
-        Dim bitmap = CollectCheckedApiBitmap()
-        If bitmap = 0UI Then
-            MessageBox.Show(Me, "Pick at least one API to trace.", "API Tracer")
-            Return
-        End If
-
-        _btnStart.Enabled = False
-        _btnApis.Enabled = False
-        _lblStatus.Text = "Compiling + injecting…"
-        Me.Cursor = Cursors.WaitCursor
-
-        Dim pid = _pid
-        Dim bm = bitmap
-        Dim s As ApiTracer.TraceSession = Nothing
+        ' Async Sub top-level Try: a throw from SnapshotModules /
+        ' OpenProcess / post-await state updates would otherwise escape
+        ' to the UI SynchronizationContext as unhandled.
         Try
-            s = Await Task.Run(Function() ApiTracer.StartTracing(pid, bm, AddressOf AppUtils.Log))
+            Dim bitmap = CollectCheckedApiBitmap()
+            If bitmap = 0UI Then
+                MessageBox.Show(Me, "Pick at least one API to trace.", "API Tracer")
+                Return
+            End If
+
+            _btnStart.Enabled = False
+            _btnApis.Enabled = False
+            _lblStatus.Text = "Compiling + injecting…"
+            Me.Cursor = Cursors.WaitCursor
+
+            Dim pid = _pid
+            Dim bm = bitmap
+            Dim s As ApiTracer.TraceSession = Nothing
+            Try
+                s = Await Task.Run(Function() ApiTracer.StartTracing(pid, bm, AddressOf AppUtils.Log))
+            Catch ex As Exception
+                AppUtils.Log("ApiTrace", $"StartTracing threw: {ex.Message}")
+            End Try
+
+            If Me.IsDisposed Then Return
+            Me.Cursor = Cursors.Default
+
+            If s Is Nothing Then
+                _btnStart.Enabled = True
+                _btnApis.Enabled = True
+                _lblStatus.Text = "Start failed — see log."
+                Return
+            End If
+
+            _session = s
+            ' Access rights breakdown:
+            '   PROCESS_SYNCHRONIZE              — WaitForSingleObject for exit-watch
+            '   PROCESS_QUERY_LIMITED_INFORMATION — EnumProcessModulesEx / GetModuleFileNameExW
+            '   PROCESS_VM_READ                  — EnumProcessModulesEx also needs this
+            '                                      (v1 shipped without and modules silently
+            '                                      returned empty, breaking symbolication)
+            _hTarget = OpenProcess(
+                PROCESS_SYNCHRONIZE Or PROCESS_QUERY_LIMITED_INFORMATION Or NativeMethods.PROCESS_VM_READ,
+                False, CUInt(pid))
+            If _hTarget = IntPtr.Zero Then
+                AppUtils.Log("ApiTrace", $"could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); auto-stop on target exit and RetAddr symbolication will not work.")
+            End If
+            ' Snapshot loaded modules for RetAddr symbolication.
+            SnapshotModules()
+            _btnStop.Enabled = True
+            _lblStatus.Text = $"Tracing… namespace={s.Namespace_}"
+            _pollTimer.Start()
         Catch ex As Exception
-            AppUtils.Log("ApiTrace", $"StartTracing threw: {ex.Message}")
+            AppUtils.Log("ApiTrace", $"OnStart threw: {ex.GetType().Name}: {ex.Message}")
+            If Not Me.IsDisposed Then
+                _lblStatus.Text = $"Start failed: {ex.Message}"
+                _btnStart.Enabled = True
+                _btnApis.Enabled = True
+                Me.Cursor = Cursors.Default
+            End If
         End Try
-
-        Me.Cursor = Cursors.Default
-
-        If s Is Nothing Then
-            _btnStart.Enabled = True
-            _btnApis.Enabled = True
-            _lblStatus.Text = "Start failed — see log."
-            Return
-        End If
-
-        _session = s
-        ' Access rights breakdown:
-        '   PROCESS_SYNCHRONIZE              — WaitForSingleObject for exit-watch
-        '   PROCESS_QUERY_LIMITED_INFORMATION — EnumProcessModulesEx / GetModuleFileNameExW
-        '   PROCESS_VM_READ                  — EnumProcessModulesEx also needs this
-        '                                      (v1 shipped without and modules silently
-        '                                      returned empty, breaking symbolication)
-        _hTarget = OpenProcess(
-            PROCESS_SYNCHRONIZE Or PROCESS_QUERY_LIMITED_INFORMATION Or NativeMethods.PROCESS_VM_READ,
-            False, CUInt(pid))
-        If _hTarget = IntPtr.Zero Then
-            AppUtils.Log("ApiTrace", $"could not open PID {pid} for exit-watch (err {Marshal.GetLastWin32Error()}); auto-stop on target exit and RetAddr symbolication will not work.")
-        End If
-        ' Snapshot loaded modules for RetAddr symbolication.
-        SnapshotModules()
-        _btnStop.Enabled = True
-        _lblStatus.Text = $"Tracing… namespace={s.Namespace_}"
-        _pollTimer.Start()
     End Sub
 
     Private Async Sub OnStop(sender As Object, e As EventArgs)
-        _pollTimer.Stop()
-        _btnStop.Enabled = False
-        _lblStatus.Text = "Stopping…"
-        Me.Cursor = Cursors.WaitCursor
-
-        Dim s = _session
-        _session = Nothing
         Try
-            Await Task.Run(Sub() ApiTracer.StopTracing(s, AddressOf AppUtils.Log))
-        Catch ex As Exception
-            AppUtils.Log("ApiTrace", $"StopTracing threw: {ex.Message}")
-        End Try
+            _pollTimer.Stop()
+            _btnStop.Enabled = False
+            _lblStatus.Text = "Stopping…"
+            Me.Cursor = Cursors.WaitCursor
 
-        Me.Cursor = Cursors.Default
-        If _hTarget <> IntPtr.Zero Then
-            CloseHandle(_hTarget)
-            _hTarget = IntPtr.Zero
-        End If
-        _btnStart.Enabled = True
-        _btnApis.Enabled = True
-        _lblStatus.Text = $"Stopped. Rows: {_totalRows}"
+            Dim s = _session
+            _session = Nothing
+            Try
+                Await Task.Run(Sub() ApiTracer.StopTracing(s, AddressOf AppUtils.Log))
+            Catch ex As Exception
+                AppUtils.Log("ApiTrace", $"StopTracing threw: {ex.Message}")
+            End Try
+
+            ' StopTracing can run for seconds (ejects the DLL + closes
+            ' the shared ring); the form may have closed during the await.
+            If Me.IsDisposed Then
+                If _hTarget <> IntPtr.Zero Then
+                    CloseHandle(_hTarget)
+                    _hTarget = IntPtr.Zero
+                End If
+                Return
+            End If
+
+            Me.Cursor = Cursors.Default
+            If _hTarget <> IntPtr.Zero Then
+                CloseHandle(_hTarget)
+                _hTarget = IntPtr.Zero
+            End If
+            _btnStart.Enabled = True
+            _btnApis.Enabled = True
+            _lblStatus.Text = $"Stopped. Rows: {_totalRows}"
+        Catch ex As Exception
+            AppUtils.Log("ApiTrace", $"OnStop threw: {ex.GetType().Name}: {ex.Message}")
+        End Try
     End Sub
 
     Private Sub OnClear(sender As Object, e As EventArgs)
@@ -614,6 +642,12 @@ Public Class ApiTraceForm
     End Function
 
     Private Sub OnPoll(sender As Object, e As EventArgs)
+        ' Timer-tick top-level Try — exceptions escaping here would
+        ' surface as Application.ThreadException through the UI message
+        ' pump.  Transient failures (unmanaged ring parse, DGV race,
+        ' handle-map concurrent-modify) are swallowed with a log line
+        ' and the next tick carries on.
+        Try
         Dim s = _session
         If s Is Nothing Then Return
 
@@ -708,6 +742,9 @@ Public Class ApiTraceForm
         ' one the user has selected.  Re-render the detail pane so it stays
         ' in sync with the row the DGV is actually painting there now.
         OnDgvSelectionChanged(Nothing, EventArgs.Empty)
+        Catch ex As Exception
+            AppUtils.Log("ApiTrace", $"OnPoll threw: {ex.GetType().Name}: {ex.Message}")
+        End Try
     End Sub
 
     Private Sub OnCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
@@ -1033,5 +1070,17 @@ Public Class ApiTraceForm
             CloseHandle(_hTarget)
             _hTarget = IntPtr.Zero
         End If
+    End Sub
+
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' System.Windows.Forms.Timer is a Component but we never added
+        ' it to Me.Components, so WinForms' auto-dispose doesn't reach
+        ' it. Release the OS timer handle explicitly (same shape as the
+        ' ETW / ConsoleBuffer / DeltaTracker forms).
+        Try
+            _pollTimer.Dispose()
+        Catch
+        End Try
+        MyBase.OnFormClosed(e)
     End Sub
 End Class

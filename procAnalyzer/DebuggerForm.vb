@@ -1539,6 +1539,7 @@ Public Class DebuggerForm
         ' already suspended by the debug loop during a stop, so the
         ' nested SuspendThread inside GetThreadRegisters is a no-op cost.
         _threadRipCts?.Cancel()
+        _threadRipCts?.Dispose()
         Dim cts As New Threading.CancellationTokenSource()
         _threadRipCts = cts
         Dim ct = cts.Token
@@ -2527,6 +2528,17 @@ Public Class DebuggerForm
         Try
             _session.SendDetach()
             _session.WaitForDetach(750)
+        Catch
+        End Try
+        Try
+            _threadRipCts?.Cancel()
+            _threadRipCts?.Dispose()
+            _threadRipCts = Nothing
+        Catch
+        End Try
+        Try
+            _modulesContextMenu?.Dispose()
+            _modulesContextMenu = Nothing
         Catch
         End Try
         MyBase.OnFormClosing(e)

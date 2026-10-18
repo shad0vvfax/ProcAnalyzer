@@ -261,26 +261,36 @@ Public Class DeltaTrackerForm
     End Sub
 
     Private Async Sub StartTracker()
-        ' Open the process handle FIRST so we fail fast (with a
-        ' human-readable message) on protected / gone targets instead
-        ' of arming a timer that would immediately exit-detect.
-        _hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(_pid))
-        If _hProc = IntPtr.Zero Then
-            _lblStatus.Text = $"Cannot open PID {_pid} (err {Marshal.GetLastWin32Error()}) — target may be protected or has exited."
-            Return
-        End If
-        _prevHandles = Nothing
-        _prevThreads = Nothing
-        _prevModules = Nothing
-        _handleFailStreak = 0
-        _threadFailStreak = 0
-        _moduleFailStreak = 0
-        _timer.Interval = ParseInterval()
-        _timer.Start()
-        _running = True
-        _btnStartStop.Text = "Stop"
-        _lblStatus.Text = $"Tracking every {_timer.Interval} ms…"
-        Await TickOnceAsync(baseline:=True)
+        ' Async Sub swallows exceptions into the SynchronizationContext
+        ' as unhandled — wrap top-level so a throw in the baseline tick
+        ' doesn't vanish silently or crash the UI.
+        Try
+            ' Open the process handle FIRST so we fail fast (with a
+            ' human-readable message) on protected / gone targets instead
+            ' of arming a timer that would immediately exit-detect.
+            _hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, CUInt(_pid))
+            If _hProc = IntPtr.Zero Then
+                _lblStatus.Text = $"Cannot open PID {_pid} (err {Marshal.GetLastWin32Error()}) — target may be protected or has exited."
+                Return
+            End If
+            _prevHandles = Nothing
+            _prevThreads = Nothing
+            _prevModules = Nothing
+            _handleFailStreak = 0
+            _threadFailStreak = 0
+            _moduleFailStreak = 0
+            _timer.Interval = ParseInterval()
+            _timer.Start()
+            _running = True
+            _btnStartStop.Text = "Stop"
+            _lblStatus.Text = $"Tracking every {_timer.Interval} ms…"
+            Await TickOnceAsync(baseline:=True)
+        Catch ex As Exception
+            AppUtils.Log("DeltaTracker", $"StartTracker threw: {ex.GetType().Name}: {ex.Message}")
+            If Not Me.IsDisposed Then
+                _lblStatus.Text = $"Start failed: {ex.Message}"
+            End If
+        End Try
     End Sub
 
     Private Sub StopTracker()
@@ -317,7 +327,15 @@ Public Class DeltaTrackerForm
         ' A queued Tick can deliver after the form starts tearing down
         ' — bail before touching any control.
         If Me.IsDisposed Then Return
-        Await TickOnceAsync(baseline:=False)
+        ' Async Sub = fire-and-forget: any uncaught exception from
+        ' TickOnceAsync surfaces to the UI SynchronizationContext as
+        ' unhandled.  Wrap so a transient enum failure doesn't take
+        ' the whole process down.
+        Try
+            Await TickOnceAsync(baseline:=False)
+        Catch ex As Exception
+            AppUtils.Log("DeltaTracker", $"Tick threw: {ex.GetType().Name}: {ex.Message}")
+        End Try
     End Sub
 
     ' Take a snapshot for every enabled axis off-thread; fold the
@@ -547,6 +565,11 @@ Public Class DeltaTrackerForm
 
 
     Private Sub AppendRow(ts As String, cat As String, chg As String, detail As String)
+        ' Form may close mid-tick, between the outer IsDisposed check
+        ' in TickOnceAsync and the AppendRow loop that calls us.  All
+        ' three control touches below throw on a disposed Dgv.
+        If Me.IsDisposed Then Return
+
         ' Sticky auto-scroll: only follow the tail when the user is
         ' already parked at the bottom.  If they scrolled up to look
         ' at an older event, the next tick won't yank them back.

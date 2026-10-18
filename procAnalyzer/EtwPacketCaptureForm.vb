@@ -333,12 +333,21 @@ Public Class EtwPacketCaptureForm
             .AddExtension = True
         }
             If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
+            ' Try/Finally the cursor change — ExportDgvToJsonFile can throw
+            ' on IO failures (full disk, denied, long path), and leaving
+            ' the hourglass stuck confused the operator about whether the
+            ' app had hung.
             Me.Cursor = Cursors.WaitCursor
-            Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
-            Me.Cursor = Cursors.Default
-            AppUtils.Log("NetTrace", If(ok,
-                $"Exported {_dgv.RowCount} row(s) to {sfd.FileName}",
-                $"Export failed writing {sfd.FileName}"))
+            Try
+                Dim ok = AppUtils.ExportDgvToJsonFile(sfd.FileName, _dgv, Me.Text)
+                AppUtils.Log("NetTrace", If(ok,
+                    $"Exported {_dgv.RowCount} row(s) to {sfd.FileName}",
+                    $"Export failed writing {sfd.FileName}"))
+            Catch ex As Exception
+                AppUtils.Log("NetTrace", $"Export failed: {ex.Message}")
+            Finally
+                If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
+            End Try
         End Using
     End Sub
 
@@ -474,5 +483,17 @@ Public Class EtwPacketCaptureForm
         _drainTimer.Stop()
         StopSessionIfAny()
         CloseTargetHandle()
+    End Sub
+
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' System.Windows.Forms.Timer is a Component but we never added it
+        ' to Me.Components, so WinForms' auto-dispose doesn't reach it.
+        ' Release the OS timer handle explicitly, same shape as the
+        ' ConsoleBuffer and DeltaTracker forms.
+        Try
+            _drainTimer.Dispose()
+        Catch
+        End Try
+        MyBase.OnFormClosed(e)
     End Sub
 End Class

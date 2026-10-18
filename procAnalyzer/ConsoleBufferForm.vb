@@ -117,10 +117,29 @@ Public Class ConsoleBufferForm
 
         AddHandler _btnStartStop.Click, AddressOf OnStartStop
         AddHandler _btnSnapshot.Click, Sub(s, e) DoOneCapture()
-        AddHandler _btnCopy.Click, Sub(s, e) If Not String.IsNullOrEmpty(_txt.Text) Then Clipboard.SetText(_txt.Text)
+        ' Clipboard.SetText can throw under RDP / Citrix / locked clipboard
+        ' races; wrap to keep an unhandled exception off the UI pump.
+        AddHandler _btnCopy.Click, Sub(s, e)
+                                       If String.IsNullOrEmpty(_txt.Text) Then Return
+                                       Try
+                                           Clipboard.SetText(_txt.Text)
+                                       Catch ex As Exception
+                                           AppUtils.Log("ConsoleBuffer", $"Clipboard copy failed: {ex.Message}")
+                                       End Try
+                                   End Sub
         AddHandler _btnSave.Click, AddressOf OnSave
         AddHandler _cbInterval.SelectedIndexChanged, Sub(s, e) If _running Then _timer.Interval = ParseInterval()
-        AddHandler Me.FormClosed, Sub(s, e) StopLive()
+        AddHandler Me.FormClosed, Sub(s, e)
+                                      StopLive()
+                                      ' System.Windows.Forms.Timer is a Component
+                                      ' but we never added it to Me.Components, so
+                                      ' WinForms' auto-dispose doesn't reach it.
+                                      ' Release the OS timer handle explicitly.
+                                      Try
+                                          _timer.Dispose()
+                                      Catch
+                                      End Try
+                                  End Sub
     End Sub
 
     Private Function ParseInterval() As Integer
@@ -218,8 +237,18 @@ Public Class ConsoleBufferForm
             sfd.Filter = "Text (*.txt)|*.txt|All files (*.*)|*.*"
             sfd.FileName = $"conbuf_pid{_pid}_{DateTime.Now:yyyyMMdd_HHmmss}.txt"
             If sfd.ShowDialog(Me) <> DialogResult.OK Then Return
-            File.WriteAllText(sfd.FileName, _txt.Text)
-            AppUtils.Log("ConsoleBuffer", $"saved → {sfd.FileName}")
+            ' File.WriteAllText can throw on full disk, read-only path,
+            ' permission denied, path too long, etc. Catch so an IO error
+            ' lands in the log + status bar instead of as an unhandled
+            ' exception on the UI thread.
+            Try
+                File.WriteAllText(sfd.FileName, _txt.Text)
+                AppUtils.Log("ConsoleBuffer", $"saved → {sfd.FileName}")
+                _lblStatus.Text = $"Saved to {sfd.FileName}"
+            Catch ex As Exception
+                AppUtils.Log("ConsoleBuffer", $"save failed: {ex.Message}")
+                _lblStatus.Text = $"Save failed: {ex.Message}"
+            End Try
         End Using
     End Sub
 

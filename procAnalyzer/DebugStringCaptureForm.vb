@@ -176,28 +176,50 @@ Public Class DebugStringCaptureForm
 
     Private Sub StopCapture()
         If _cts IsNot Nothing Then
-            _cts.Cancel()
+            Dim prev = _cts
             _cts = Nothing
+            Try
+                prev.Cancel()
+            Catch
+            End Try
+            ' Previous version only null'd _cts, which leaked the CTS until
+            ' GC. Dispose on every Start/Stop cycle so a long session
+            ' with repeated captures doesn't accumulate them.
+            prev.Dispose()
         End If
         SetStatus("Stopped.", Drawing.Color.DimGray)
-        If InvokeRequired Then
-            Invoke(Sub()
-                       BtnStart.Enabled = True
-                       BtnStop.Enabled = False
-                   End Sub)
-        Else
-            BtnStart.Enabled = True
-            BtnStop.Enabled = False
-        End If
+        ' Form may already have closed if StopCapture is called from the
+        ' capture loop's tail after Finally.
+        If Me.IsDisposed Then Return
+        Try
+            If InvokeRequired Then
+                Invoke(Sub()
+                           If Me.IsDisposed Then Return
+                           BtnStart.Enabled = True
+                           BtnStop.Enabled = False
+                       End Sub)
+            Else
+                BtnStart.Enabled = True
+                BtnStop.Enabled = False
+            End If
+        Catch
+            ' Invoke can throw ObjectDisposedException on a form that
+            ' finishes closing between the IsDisposed check and the
+            ' marshaled call — swallow; nothing to update anyway.
+        End Try
     End Sub
 
     Private Sub SetStatus(msg As String, color As Drawing.Color)
-        If InvokeRequired Then
-            Invoke(Sub() SetStatus(msg, color))
-            Return
-        End If
-        LblStatus.Text = msg
-        LblStatus.ForeColor = color
+        If Me.IsDisposed Then Return
+        Try
+            If InvokeRequired Then
+                Invoke(Sub() SetStatus(msg, color))
+                Return
+            End If
+            LblStatus.Text = msg
+            LblStatus.ForeColor = color
+        Catch
+        End Try
     End Sub
 
     ' ── Capture loop (background thread) ─────────────────────────────────────
@@ -327,11 +349,22 @@ Public Class DebugStringCaptureForm
     End Sub
 
     Private Sub AppendLog(msg As String)
-        If InvokeRequired Then
-            Invoke(Sub() AppendLog(msg))
-            Return
-        End If
-        CodeEditor.AppendLog(TxtLog, msg & vbCrLf)
+        ' Capture-loop runs on a background thread and can keep posting
+        ' briefly after the form starts closing. IsDisposed check + try
+        ' around Invoke keeps the final "Capture stopped" line from
+        ' crashing the thread pool on a dead form.
+        If Me.IsDisposed Then Return
+        Try
+            If InvokeRequired Then
+                Invoke(Sub()
+                           If Me.IsDisposed Then Return
+                           CodeEditor.AppendLog(TxtLog, msg & vbCrLf)
+                       End Sub)
+                Return
+            End If
+            CodeEditor.AppendLog(TxtLog, msg & vbCrLf)
+        Catch
+        End Try
     End Sub
 
 End Class
