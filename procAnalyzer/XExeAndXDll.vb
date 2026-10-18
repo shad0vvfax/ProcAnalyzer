@@ -915,7 +915,18 @@ Public Module XExeAndXDll
 
             Select Case waitResult
                 Case WAIT_TIMEOUT
+                    ' TerminateThread signals the thread but the kernel's
+                    ' teardown has a small outstanding-IO window during
+                    ' which the thread may still be inside LoadLibraryW
+                    ' reading the dllPath string. If Finally frees that
+                    ' string before teardown completes, LoadLibrary
+                    ' dereferences freed memory inside the target.
+                    ' TerminateThread is nominally synchronous on modern
+                    ' Windows, but a short second wait closes the window
+                    ' robustly. Up to 100ms is still bounded enough that
+                    ' a wedged target doesn't make this blocking.
                     TerminateThread(hThread, 0UI)
+                    WaitForSingleObject(hThread, 100UI)
                     Return InjectionResult.Fail(
                         $"Remote thread timed out after {timeoutMs} ms. " &
                         "The target process may be frozen or DllMain is blocking.")
@@ -2744,8 +2755,19 @@ Public Module XExeAndXDll
             ' x86 layout: hProcess(4) hThread(4) dwProcessId(4) dwThreadId(4)
             Dim piBytes(piSize - 1) As Byte
             Dim bytesRead As Integer = 0
-            Rpm(hProcess, remotePiAddr, piBytes, piSize, bytesRead)
             Dim pidOffset As Integer = If(is32, 8, 16)
+            ' Previous version ignored Rpm's return value — on a transient
+            ' failure (target just terminated, protection raised mid-call),
+            ' piBytes stayed zero-initialized and we reported "spawned PID:
+            ' 0" even though CreateProcessW itself had succeeded. Surface
+            ' the real read failure instead.
+            If Not Rpm(hProcess, remotePiAddr, piBytes, piSize, bytesRead) OrElse
+               bytesRead < pidOffset + 4 Then
+                Return InjectionResult.Fail(
+                    $"CreateProcessW succeeded in target but could not read back PROCESS_INFORMATION " &
+                    $"(RPM read {bytesRead}/{piSize} bytes).",
+                    Marshal.GetLastWin32Error())
+            End If
             Dim spawnedPid As UInteger = BitConverter.ToUInt32(piBytes, pidOffset)
             AppUtils.DebugLog("SpoofSpawn", $"CreateProcessW succeeded — spawned PID {spawnedPid}", debugAction)
 
