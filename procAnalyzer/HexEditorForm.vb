@@ -1,4 +1,9 @@
+Option Strict On
+Option Infer On
+
 Imports System.ComponentModel
+Imports System.Threading
+Imports System.Threading.Tasks
 
 Public Class HexEditorForm
 
@@ -14,6 +19,36 @@ Public Class HexEditorForm
     ' patch confirmation for a write that would silently no-op.
     Private _isReadOnly As Boolean
     Private Const BytesPerRow As Integer = 16
+
+    ' Instance-owned GDI / UI resources that WinForms does not auto-dispose:
+    ' Control.Font and ContextMenuStrip bound to Control.ContextMenuStrip
+    ' both leak unless we release them explicitly in OnFormClosing.
+    Private _gridFont As Font
+    Private _ctxMenu As ContextMenuStrip
+
+    ' Shared GDI cache for CellPainting.  Selection paint fires ~50×33 cells
+    ' per visible redraw; allocating fresh brushes / pen / StringFormat per
+    ' cell was burning ~5000 small GDI objects per scroll tick.  Shared
+    ' ReadOnly so a user who opens multiple hex editors doesn't allocate N
+    ' copies of the same four handles.
+    Private Shared ReadOnly SelectionBack As Color = Color.FromArgb(0, 120, 215)
+    Private Shared ReadOnly SelectionBorder As Color = Color.FromArgb(0, 90, 180)
+    Private Shared ReadOnly SelectionBrush As New SolidBrush(SelectionBack)
+    Private Shared ReadOnly SelectionBorderPen As New Pen(SelectionBorder)
+    ' Pane-divider separator — redrawn under a highlight so the pane
+    ' boundary stays visible.  Matches the DGV's default GridColor
+    ' (SystemColors.ControlDark); if the GridColor is ever customized
+    ' here, swap this for an instance Pen refreshed when it changes.
+    Private Shared ReadOnly DividerPen As New Pen(SystemColors.ControlDark)
+    Private Shared ReadOnly CenteredFormat As New StringFormat() With {
+        .Alignment = StringAlignment.Center,
+        .LineAlignment = StringAlignment.Center
+    }
+
+    ' Cancellation for background Find scans — a new search cancels the
+    ' previous one, and OnFormClosing cancels + disposes the last outstanding
+    ' CTS so a running scan on a thread-pool worker finishes quickly.
+    Private _searchCts As CancellationTokenSource
 
     ' ── Public entry points ──────────────────────────────────────────────────
 
@@ -35,6 +70,13 @@ Public Class HexEditorForm
         Me.Cursor = Cursors.WaitCursor
         Try
             OpenHexFile(filePath)
+        Catch ex As Exception
+            ' FileNotFound (lost between the Exists check and the open),
+            ' UnauthorizedAccess (ACL denied), IO (file locked exclusively).
+            ' Log and leave the grid empty instead of crashing the handler.
+            AppUtils.Log("HexEditor", $"Failed to open '{filePath}': {ex.Message}")
+            DataGridView1.RowCount = 0
+            Me.Text = "Hex Editor"
         Finally
             Me.Cursor = Cursors.Default
         End Try
@@ -73,6 +115,7 @@ Public Class HexEditorForm
 
         If mp.TotalRows > Integer.MaxValue Then
             AppUtils.Log("HexEditor", "Region is too large for full-row virtualization.")
+            DataGridView1.RowCount = 0
             Return
         End If
 
@@ -130,8 +173,15 @@ Public Class HexEditorForm
     End Sub
 
     Private Sub SetupGrid()
+        ' Single tracked Font instance — WinForms doesn't dispose Control.Font
+        ' during Dispose, so the one allocated here lives in _gridFont and is
+        ' released in OnFormClosing.
+        _gridFont = New Font("Consolas", 10)
         With DataGridView1
-            .Font = New Font("Consolas", 10)
+            .Font = _gridFont
+            ' 24px matches HexDiffViewerForm — overrides the designer's 28
+            ' so the two widgets stay in lockstep across designer regens.
+            .RowTemplate.Height = 24
             .CellBorderStyle = DataGridViewCellBorderStyle.None
             .AllowUserToResizeColumns = False
 
@@ -176,11 +226,13 @@ Public Class HexEditorForm
             .DefaultCellStyle.SelectionForeColor = .DefaultCellStyle.ForeColor
         End With
 
-        ' Context menu for editing
-        Dim ctx As New ContextMenuStrip()
+        ' Context menu for editing.  Tracked in _ctxMenu so OnFormClosing
+        ' can Dispose it — Control.Dispose does not cascade-dispose a
+        ' ContextMenuStrip assigned via Control.ContextMenuStrip.
+        _ctxMenu = New ContextMenuStrip()
         Dim editItem As New ToolStripMenuItem("Edit Bytes...")
         AddHandler editItem.Click, AddressOf EditBytes_Click
-        ctx.Items.Add(editItem)
+        _ctxMenu.Items.Add(editItem)
 
         ' "Resolve as API hash…" — treats the current selection (or the
         ' 4 bytes at the cursor if nothing is selected) as a 32-bit LE hash
@@ -188,10 +240,10 @@ Public Class HexEditorForm
         ' views too, since resolving a constant doesn't need write access.
         Dim hashItem As New ToolStripMenuItem("Resolve as API hash…")
         AddHandler hashItem.Click, AddressOf ResolveAsApiHash_Click
-        ctx.Items.Add(hashItem)
+        _ctxMenu.Items.Add(hashItem)
 
-        AddHandler ctx.Opening, AddressOf DgvContextMenu_Opening
-        DataGridView1.ContextMenuStrip = ctx
+        AddHandler _ctxMenu.Opening, AddressOf DgvContextMenu_Opening
+        DataGridView1.ContextMenuStrip = _ctxMenu
     End Sub
 
     ' ── Continuous byte-range selection ──────────────────────────────────────
@@ -320,6 +372,16 @@ Public Class HexEditorForm
         Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
         Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
 
+        ' DividerWidth > 0 on the Offset col and the last Hex col — exclude
+        ' those pixels from the fill so the pane boundary separator stays
+        ' visible under the selection highlight.
+        Dim colDivider As Integer = DataGridView1.Columns(e.ColumnIndex).DividerWidth
+        Dim fillRect As Rectangle = e.CellBounds
+        If colDivider > 0 Then
+            fillRect = New Rectangle(fillRect.X, fillRect.Y,
+                                      Math.Max(0, fillRect.Width - colDivider), fillRect.Height)
+        End If
+
         ' Offset column gets a solid highlight on any row that contains
         ' part of the selection — same anchor cue the diff viewer uses.
         If e.ColumnIndex = 0 Then
@@ -327,13 +389,14 @@ Public Class HexEditorForm
             Dim rowLast As Long = rowFirst + BytesPerRow - 1
             If rowLast < lo OrElse rowFirst > hi Then Return
 
-            Using highlightBrush As New SolidBrush(Color.FromArgb(0, 120, 215))
-                e.Graphics.FillRectangle(highlightBrush, e.CellBounds)
-            End Using
+            e.Graphics.FillRectangle(SelectionBrush, fillRect)
             Dim text As String = If(e.Value?.ToString(), "")
-            Using fmt As New StringFormat() With {.Alignment = StringAlignment.Center, .LineAlignment = StringAlignment.Center}
-                e.Graphics.DrawString(text, e.CellStyle.Font, Brushes.White, e.CellBounds, fmt)
-            End Using
+            e.Graphics.DrawString(text, e.CellStyle.Font, Brushes.White,
+                                   CType(fillRect, RectangleF), CenteredFormat)
+            If colDivider > 0 Then
+                Dim x As Integer = e.CellBounds.Right - colDivider
+                e.Graphics.DrawLine(DividerPen, x, e.CellBounds.Y, x, e.CellBounds.Bottom - 1)
+            End If
             e.Handled = True
             Return
         End If
@@ -344,20 +407,16 @@ Public Class HexEditorForm
         If byteIdx < lo OrElse byteIdx > hi Then Return
 
         ' Manual paint: fill, draw the value in white for contrast, outline.
-        Using highlightBrush As New SolidBrush(Color.FromArgb(0, 120, 215))
-            e.Graphics.FillRectangle(highlightBrush, e.CellBounds)
-        End Using
-
+        e.Graphics.FillRectangle(SelectionBrush, fillRect)
         Dim text2 As String = If(e.Value?.ToString(), "")
-        Using fmt As New StringFormat() With {.Alignment = StringAlignment.Center, .LineAlignment = StringAlignment.Center}
-            e.Graphics.DrawString(text2, e.CellStyle.Font, Brushes.White, e.CellBounds, fmt)
-        End Using
-
-        Using borderPen As New Pen(Color.FromArgb(0, 90, 180))
-            e.Graphics.DrawRectangle(borderPen, e.CellBounds.X, e.CellBounds.Y,
-                                      e.CellBounds.Width - 1, e.CellBounds.Height - 1)
-        End Using
-
+        e.Graphics.DrawString(text2, e.CellStyle.Font, Brushes.White,
+                               CType(fillRect, RectangleF), CenteredFormat)
+        e.Graphics.DrawRectangle(SelectionBorderPen, fillRect.X, fillRect.Y,
+                                  fillRect.Width - 1, fillRect.Height - 1)
+        If colDivider > 0 Then
+            Dim x As Integer = e.CellBounds.Right - colDivider
+            e.Graphics.DrawLine(DividerPen, x, e.CellBounds.Y, x, e.CellBounds.Bottom - 1)
+        End If
         e.Handled = True
     End Sub
 
@@ -447,7 +506,7 @@ Public Class HexEditorForm
             Dim r As Integer = CInt(linearIdx \ BytesPerRow)
             Dim c As Integer = CInt(linearIdx Mod BytesPerRow)
             Dim rd As HexRow = GetRowFromProvider(r)
-            currentBytes(i) = If(c < rd.Bytes.Length, rd.Bytes(c), 0)
+            currentBytes(i) = If(c < rd.Bytes.Length, rd.Bytes(c), CByte(0))
         Next
 
         ' How many bytes actually exist from this offset to the end of the
@@ -521,14 +580,14 @@ Public Class HexEditorForm
     Private _lastSearchText As String = ""
 
     Private Sub ToolStripButtonFind_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFind.Click
-        PromptAndFind()
+        PromptAndFindAsync().FireAndForget()
     End Sub
 
     Private Sub ToolStripButtonFindNext_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFindNext.Click
-        FindNextFromCurrent()
+        FindNextFromCurrentAsync().FireAndForget()
     End Sub
 
-    Private Sub PromptAndFind()
+    Private Async Function PromptAndFindAsync() As Task
         If _provider Is Nothing Then
             AppUtils.Log("HexEditor", "Find: no data loaded.")
             Return
@@ -561,21 +620,22 @@ Public Class HexEditorForm
             startAt = Math.Min(_selAnchorByte, _selCurrentByte)
         End If
 
-        Dim hit As Long = FindNextMatch(startAt)
+        Dim hit As Long = Await RunFindAsync(startAt)
+        If Me.IsDisposed Then Return
         If hit < 0 Then
             AppUtils.Log("HexEditor", $"Find: no match for '{pattern}'.")
             Return
         End If
         SeekToOffset(hit, needle.Length)
         AppUtils.Log("HexEditor", $"Find: match at 0x{hit:X} ({needle.Length} byte(s)).")
-    End Sub
+    End Function
 
-    Private Sub FindNextFromCurrent()
+    Private Async Function FindNextFromCurrentAsync() As Task
         If _provider Is Nothing Then Return
         If _searchNeedle Is Nothing OrElse _searchNeedle.Length = 0 Then
             ' First-time F3 with no cached pattern: fall through to the prompt
             ' so the shortcut always does something sensible.
-            PromptAndFind()
+            Await PromptAndFindAsync()
             Return
         End If
 
@@ -586,58 +646,90 @@ Public Class HexEditorForm
             startAt = Math.Min(_selAnchorByte, _selCurrentByte) + 1
         End If
 
-        Dim hit As Long = FindNextMatch(startAt)
+        Dim hit As Long = Await RunFindAsync(startAt)
+        If Me.IsDisposed Then Return
         If hit < 0 Then
             AppUtils.Log("HexEditor", $"Find Next: no further match for '{_lastSearchText}'.")
             Return
         End If
         SeekToOffset(hit, _searchNeedle.Length)
         AppUtils.Log("HexEditor", $"Find Next: match at 0x{hit:X}.")
-    End Sub
+    End Function
+
+    ' Dispatches the scan onto a thread-pool worker so the UI stays
+    ' responsive during a multi-GB file search; the previous CTS is
+    ' cancelled first so stacking F3 presses doesn't pile up multiple
+    ' concurrent workers racing the same provider.  Returns -2 if the
+    ' scan was cancelled (caller treats as "no result", same as -1).
+    Private Async Function RunFindAsync(startByte As Long) As Task(Of Long)
+        _searchCts?.Cancel()
+        _searchCts?.Dispose()
+        Dim cts As New CancellationTokenSource()
+        _searchCts = cts
+        Dim ct = cts.Token
+
+        ' Snapshot the pattern + mask on the UI thread so the worker
+        ' doesn't race a concurrent PromptAndFind replacing _searchNeedle.
+        Dim needle = _searchNeedle
+        Dim mask = _searchMask
+        Dim total As Long = ProviderTotalLength()
+
+        Me.Cursor = Cursors.WaitCursor
+        Try
+            Return Await Task.Run(Function() FindNextMatchCore(needle, mask, total, startByte, ct))
+        Catch ex As OperationCanceledException
+            Return -2L
+        Catch ex As Exception
+            AppUtils.Log("HexEditor", $"Find: scan failed: {ex.Message}")
+            Return -1L
+        Finally
+            If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
+        End Try
+    End Function
 
     ' Linear scan over the loaded buffer using provider-backed row reads.
     ' Walks the buffer in 16 KB chunks with a (needleLen-1) overlap so
     ' matches that straddle a chunk boundary aren't missed. Not Boyer-Moore
     ' or anything fancy — a hex editor's "find next" is user-triggered and
     ' the pattern is typically short enough that a plain scan is instant.
-    Private Function FindNextMatch(startByte As Long) As Long
-        If _searchNeedle Is Nothing OrElse _searchNeedle.Length = 0 Then Return -1
-        Dim total As Long = ProviderTotalLength()
+    ' Runs on a thread-pool worker: all provider access is serialised by
+    ' HexFileProvider._lock, so a concurrent CellValueNeeded from the UI
+    ' thread sees a consistent cache.
+    Private Function FindNextMatchCore(needle As Byte(), mask As Boolean(),
+                                        total As Long, startByte As Long,
+                                        ct As CancellationToken) As Long
+        If needle Is Nothing OrElse needle.Length = 0 Then Return -1
         If total <= 0 Then Return -1
-        Dim needleLen As Integer = _searchNeedle.Length
+        Dim needleLen As Integer = needle.Length
         If startByte < 0 Then startByte = 0
         If startByte + needleLen > total Then Return -1
 
         Const ChunkBytes As Integer = 16 * 1024
         Dim pos As Long = startByte
 
-        Me.Cursor = Cursors.WaitCursor
-        Try
-            While pos + needleLen <= total
-                Dim remain As Long = total - pos
-                Dim toRead As Integer = CInt(Math.Min(CLng(ChunkBytes), remain))
-                Dim buf = ReadRangeFromProvider(pos, toRead)
-                If buf.Length < needleLen Then Return -1
+        While pos + needleLen <= total
+            ct.ThrowIfCancellationRequested()
+            Dim remain As Long = total - pos
+            Dim toRead As Integer = CInt(Math.Min(CLng(ChunkBytes), remain))
+            Dim buf = ReadRangeFromProvider(pos, toRead)
+            If buf.Length < needleLen Then Return -1
 
-                Dim lastStart As Integer = buf.Length - needleLen
-                For i As Integer = 0 To lastStart
-                    Dim ok As Boolean = True
-                    For j As Integer = 0 To needleLen - 1
-                        If _searchMask(j) AndAlso buf(i + j) <> _searchNeedle(j) Then
-                            ok = False
-                            Exit For
-                        End If
-                    Next
-                    If ok Then Return pos + i
+            Dim lastStart As Integer = buf.Length - needleLen
+            For i As Integer = 0 To lastStart
+                Dim ok As Boolean = True
+                For j As Integer = 0 To needleLen - 1
+                    If mask(j) AndAlso buf(i + j) <> needle(j) Then
+                        ok = False
+                        Exit For
+                    End If
                 Next
+                If ok Then Return pos + i
+            Next
 
-                ' Advance so the next chunk overlaps by (needleLen-1) bytes.
-                pos += (buf.Length - (needleLen - 1))
-                If buf.Length < toRead Then Exit While ' hit EOF
-            End While
-        Finally
-            Me.Cursor = Cursors.Default
-        End Try
+            ' Advance so the next chunk overlaps by (needleLen-1) bytes.
+            pos += (buf.Length - (needleLen - 1))
+            If buf.Length < toRead Then Exit While ' hit EOF
+        End While
         Return -1
     End Function
 
@@ -725,6 +817,7 @@ Public Class HexEditorForm
         ' For extremely huge files, a page-based UI would be better.
         If fp.TotalRows > Integer.MaxValue Then
             AppUtils.Log("HexEditor", "File is too large for full-row virtualization in DataGridView.")
+            DataGridView1.RowCount = 0
             Return
         End If
 
@@ -825,6 +918,27 @@ Public Class HexEditorForm
             End If
             DisposeProvider()
         End If
+        ' Cancel any outstanding find scan — the Task may still be reading
+        ' through the provider when the user hits X; token poll inside the
+        ' core loop lets it unwind quickly.
+        Try
+            _searchCts?.Cancel()
+            _searchCts?.Dispose()
+            _searchCts = Nothing
+        Catch
+        End Try
+        ' Release instance-owned GDI / UI resources that WinForms doesn't
+        ' auto-dispose via the control cascade.
+        Try
+            _ctxMenu?.Dispose()
+            _ctxMenu = Nothing
+        Catch
+        End Try
+        Try
+            _gridFont?.Dispose()
+            _gridFont = Nothing
+        Catch
+        End Try
         MyBase.OnFormClosing(e)
     End Sub
 
@@ -841,10 +955,10 @@ Public Class HexEditorForm
         ' the DataGridView's own key handling, so these work no matter which
         ' control currently has focus.
         If keyData = (Keys.Control Or Keys.F) Then
-            PromptAndFind()
+            PromptAndFindAsync().FireAndForget()
             Return True
         ElseIf keyData = Keys.F3 Then
-            FindNextFromCurrent()
+            FindNextFromCurrentAsync().FireAndForget()
             Return True
         End If
         Return MyBase.ProcessCmdKey(msg, keyData)
@@ -879,6 +993,10 @@ Public Class HexEditDialog
     Private _btnOk As Button
     Private _btnCancel As Button
 
+    ' The dialog's own Font — Form.Font isn't disposed by Form.Dispose, so
+    ' hold a reference and release it in OnFormClosed.
+    Private _dialogFont As Font
+
     <Browsable(False)>
     <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
     Public Property EditedBytes() As Byte()
@@ -909,7 +1027,8 @@ Public Class HexEditDialog
         Me.MinimizeBox = False
         Me.StartPosition = FormStartPosition.CenterParent
         Me.AutoScaleMode = AutoScaleMode.Dpi   ' let the OS scale device pixels so the dialog is the right size at any DPI
-        Me.Font = New Font("Consolas", 10)
+        _dialogFont = New Font("Consolas", 10)
+        Me.Font = _dialogFont
 
         ' ── header label ─────────────────────────────────────────────────────
         Dim lblHeader As New Label() With {
@@ -1106,5 +1225,14 @@ Public Class HexEditDialog
         EditedBytes = parsed
         Me.DialogResult = DialogResult.OK
         Me.Close()
+    End Sub
+
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        Try
+            _dialogFont?.Dispose()
+            _dialogFont = Nothing
+        Catch
+        End Try
+        MyBase.OnFormClosed(e)
     End Sub
 End Class

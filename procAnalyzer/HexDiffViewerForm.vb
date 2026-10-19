@@ -1,3 +1,6 @@
+Option Strict On
+Option Infer On
+
 Imports System.IO
 
 ' ---------------------------------------------------------------------------
@@ -65,7 +68,7 @@ Public Class HexDiffViewerForm
     ' the two files differ at that byte, or where only one side has data).
     ' Populated lazily on paint; cleared whenever either file changes.
     ' Bounded to keep memory reasonable for very large files.
-    Private ReadOnly _diffMaskCache As New Dictionary(Of Long, Boolean())()
+    Private ReadOnly _diffMaskCache As New Dictionary(Of Integer, Boolean())()
     Private Const DiffMaskCacheCap As Integer = 8192
 
     ' Colours picked to be readable in both hex and ASCII panes without
@@ -73,6 +76,36 @@ Public Class HexDiffViewerForm
     Private Shared ReadOnly DiffByteBack As Color = Color.FromArgb(255, 210, 210)
     Private Shared ReadOnly MissingHereBack As Color = Color.FromArgb(230, 230, 230)
     Private Shared ReadOnly ExtraHereBack As Color = Color.FromArgb(210, 240, 210)
+
+    ' GDI object cache.  CellPainting fires ~1600 times per visible scroll
+    ' tick (50 rows × 33 cols); allocating a fresh SolidBrush + StringFormat
+    ' per paint burns ~3300 small GDI objects per redraw.  These shared
+    ' instances live for the app lifetime — Shared ReadOnly rather than
+    ' instance fields so a user who opens multiple diff windows isn't
+    ' allocating N copies of the same four brushes.
+    Private Shared ReadOnly DiffByteBrush As New SolidBrush(DiffByteBack)
+    Private Shared ReadOnly MissingHereBrush As New SolidBrush(MissingHereBack)
+    Private Shared ReadOnly ExtraHereBrush As New SolidBrush(ExtraHereBack)
+    Private Shared ReadOnly SelectionBrush As New SolidBrush(SelectionBack)
+    Private Shared ReadOnly SelectionBorderPen As New Pen(SelectionBorder)
+    ' Pane-divider separator — redrawn under a highlight so the pane
+    ' boundary stays visible.  Matches the DGV's default GridColor
+    ' (SystemColors.ControlDark); if the GridColor is ever customized
+    ' here, swap this for an instance Pen refreshed when it changes.
+    Private Shared ReadOnly DividerPen As New Pen(SystemColors.ControlDark)
+    Private Shared ReadOnly CenteredFormat As New StringFormat() With {
+        .Alignment = StringAlignment.Center,
+        .LineAlignment = StringAlignment.Center
+    }
+
+    ' Instance-owned GDI / UI resources that aren't auto-disposed by the
+    ' Form's control cascade — WinForms does not dispose a Control's Font
+    ' property, nor a ContextMenuStrip assigned to a Control's
+    ' ContextMenuStrip property.  Tracked explicitly and released in
+    ' OnFormClosed.
+    Private _gridFont As Font
+    Private _contextMenuA As ContextMenuStrip
+    Private _contextMenuB As ContextMenuStrip
 
     Public Sub New()
         InitializeUi()
@@ -98,6 +131,11 @@ Public Class HexDiffViewerForm
         Me.StartPosition = FormStartPosition.CenterScreen
         Me.ClientSize = New Size(1600, 900)
         Me.MinimumSize = New Size(900, 500)
+
+        ' One Font shared across both DGVs — previously MakeGrid allocated
+        ' a fresh "Consolas 10" per side, and neither was disposed on form
+        ' close (WinForms doesn't walk Control.Font during Dispose).
+        _gridFont = New Font("Consolas", 10)
 
         _lblStatus = New Label() With {
             .Dock = DockStyle.Bottom,
@@ -208,13 +246,17 @@ Public Class HexDiffViewerForm
             .ReadOnly = True,
             .RowHeadersVisible = False,
             .VirtualMode = True,
-            .Font = New Font("Consolas", 10),
+            .Font = _gridFont,
             .CellBorderStyle = DataGridViewCellBorderStyle.None,
             .SelectionMode = DataGridViewSelectionMode.CellSelect,
             .MultiSelect = False,
             .ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize
         }
-        g.RowTemplate.Height = 22
+        ' 24px keeps both hex widgets reading as one — tight enough to
+        ' avoid wasted vertical space, enough padding to not look cramped
+        ' at Consolas 10 (base glyph ~16px).  HexEditorForm overrides its
+        ' designer-set 28 to the same value in SetupGrid.
+        g.RowTemplate.Height = 24
 
         ' Kill the DGV's built-in selection tint by matching its colours to
         ' the unselected background/foreground.  CurrentCell defaults to
@@ -375,6 +417,10 @@ Public Class HexDiffViewerForm
         If e.ColumnIndex < 0 OrElse e.ColumnIndex > AsciiColEnd Then Return
         If _providerA Is Nothing AndAlso _providerB Is Nothing AndAlso _selAnchorByte < 0 Then Return
 
+        ' DividerWidth > 0 on the Offset col and the last Hex col — pass
+        ' it so our fill doesn't overwrite the pane boundary separator.
+        Dim colDivider As Integer = dgv.Columns(e.ColumnIndex).DividerWidth
+
         ' Offset column gets a lighter tint on any row that contains part
         ' of the selection.  Painted on BOTH grids so the offset value in
         ' the non-clicked side visually anchors to the selected row — that
@@ -387,7 +433,7 @@ Public Class HexDiffViewerForm
             Dim rowFirst As Long = CLng(e.RowIndex) * BytesPerRow
             Dim rowLast As Long = rowFirst + BytesPerRow - 1
             If rowLast < lo OrElse rowFirst > hi Then Return
-            PaintCellFilled(e, SelectionBack, Brushes.White)
+            PaintCellFilled(e, SelectionBrush, Brushes.White, colDivider)
             e.Handled = True
             Return
         End If
@@ -408,11 +454,9 @@ Public Class HexDiffViewerForm
             Dim lo As Long = Math.Min(_selAnchorByte, _selCurrentByte)
             Dim hi As Long = Math.Max(_selAnchorByte, _selCurrentByte)
             If absOffset >= lo AndAlso absOffset <= hi Then
-                PaintCellFilled(e, SelectionBack, Brushes.White)
-                Using borderPen As New Pen(SelectionBorder)
-                    e.Graphics.DrawRectangle(borderPen, e.CellBounds.X, e.CellBounds.Y,
-                                              e.CellBounds.Width - 1, e.CellBounds.Height - 1)
-                End Using
+                PaintCellFilled(e, SelectionBrush, Brushes.White, colDivider)
+                e.Graphics.DrawRectangle(SelectionBorderPen, e.CellBounds.X, e.CellBounds.Y,
+                                          e.CellBounds.Width - 1 - colDivider, e.CellBounds.Height - 1)
                 e.Handled = True
                 Return
             End If
@@ -431,36 +475,46 @@ Public Class HexDiffViewerForm
         Dim hasHere As Boolean = If(isA, absOffset < lenA, absOffset < lenB)
         Dim hasOther As Boolean = If(isA, absOffset < lenB, absOffset < lenA)
 
-        Dim back As Color
+        Dim backBrush As Brush
         If Not hasHere AndAlso Not hasOther Then
             Return  ' past EOF on both — nothing to highlight
         ElseIf Not hasHere Then
-            back = MissingHereBack
+            backBrush = MissingHereBrush
         ElseIf Not hasOther Then
-            back = ExtraHereBack
+            backBrush = ExtraHereBrush
         ElseIf mask(byteCol) Then
-            back = DiffByteBack
+            backBrush = DiffByteBrush
         Else
             Return  ' identical byte — let the grid paint it normally
         End If
 
-        PaintCellFilled(e, back, Brushes.Black)
+        PaintCellFilled(e, backBrush, Brushes.Black, colDivider)
         e.Handled = True
     End Sub
 
-    ' Fills the cell with a background colour and re-draws its text centred
-    ' in the given brush.  Extracted so selection and diff painting share
-    ' one code path instead of duplicating the FillRectangle/DrawString dance.
-    Private Sub PaintCellFilled(e As DataGridViewCellPaintingEventArgs, back As Color, textBrush As Brush)
-        Using bg As New SolidBrush(back)
-            e.Graphics.FillRectangle(bg, e.CellBounds)
-        End Using
+    ' Fills the cell with a background brush and re-draws its text centred
+    ' in the given text brush.  Both brushes are expected to be callers'
+    ' Shared ReadOnly cache instances; this method never allocates.
+    '
+    ' dividerWidth > 0: the column has a DGV DividerWidth that would
+    ' otherwise be overwritten by our fill.  We leave those pixels on the
+    ' right edge alone and re-draw a 1px separator line in the DGV's
+    ' GridColor so the pane boundary stays visible under the highlight.
+    Private Shared Sub PaintCellFilled(e As DataGridViewCellPaintingEventArgs,
+                                        backBrush As Brush, textBrush As Brush,
+                                        Optional dividerWidth As Integer = 0)
+        Dim fillRect As Rectangle = e.CellBounds
+        If dividerWidth > 0 Then
+            fillRect = New Rectangle(fillRect.X, fillRect.Y,
+                                      Math.Max(0, fillRect.Width - dividerWidth), fillRect.Height)
+        End If
+        e.Graphics.FillRectangle(backBrush, fillRect)
         Dim text As String = If(e.Value?.ToString(), "")
-        Using fmt As New StringFormat() With {
-                .Alignment = StringAlignment.Center,
-                .LineAlignment = StringAlignment.Center}
-            e.Graphics.DrawString(text, e.CellStyle.Font, textBrush, e.CellBounds, fmt)
-        End Using
+        e.Graphics.DrawString(text, e.CellStyle.Font, textBrush, CType(fillRect, RectangleF), CenteredFormat)
+        If dividerWidth > 0 Then
+            Dim x As Integer = e.CellBounds.Right - dividerWidth
+            e.Graphics.DrawLine(DividerPen, x, e.CellBounds.Y, x, e.CellBounds.Bottom - 1)
+        End If
     End Sub
 
     ' ── Selection (shared across both sides) ─────────────────────────────────
@@ -565,6 +619,14 @@ Public Class HexDiffViewerForm
         ctx.Items.Add(hashItem)
         AddHandler ctx.Opening, AddressOf DiffContextMenu_Opening
         dgv.ContextMenuStrip = ctx
+        ' Keep a reference per side so OnFormClosed can dispose them —
+        ' Control.Dispose does not cascade-dispose a ContextMenuStrip
+        ' assigned via Control.ContextMenuStrip.
+        If dgv Is _dgvA Then
+            _contextMenuA = ctx
+        Else
+            _contextMenuB = ctx
+        End If
     End Sub
 
     Private Sub DiffContextMenu_Opening(sender As Object, e As System.ComponentModel.CancelEventArgs)
@@ -623,9 +685,8 @@ Public Class HexDiffViewerForm
     ' capped and simply cleared wholesale on overflow (see class header for
     ' why the naive strategy is fine given how CellPainting drives access).
     Private Function GetOrBuildDiffMask(rowIndex As Integer) As Boolean()
-        Dim key As Long = rowIndex
         Dim cached As Boolean() = Nothing
-        If _diffMaskCache.TryGetValue(key, cached) Then Return cached
+        If _diffMaskCache.TryGetValue(rowIndex, cached) Then Return cached
 
         Dim mask(BytesPerRow - 1) As Boolean
         Dim rowStart As Long = CLng(rowIndex) * BytesPerRow
@@ -646,7 +707,7 @@ Public Class HexDiffViewerForm
         Next
 
         If _diffMaskCache.Count >= DiffMaskCacheCap Then _diffMaskCache.Clear()
-        _diffMaskCache(key) = mask
+        _diffMaskCache(rowIndex) = mask
         Return mask
     End Function
 
@@ -684,10 +745,25 @@ Public Class HexDiffViewerForm
     ' ── Cleanup ─────────────────────────────────────────────────────────────
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
-        _providerA?.Dispose()
-        _providerB?.Dispose()
-        _providerA = Nothing
-        _providerB = Nothing
+        Try
+            _providerA?.Dispose()
+            _providerB?.Dispose()
+            _providerA = Nothing
+            _providerB = Nothing
+        Catch
+        End Try
+        Try
+            _contextMenuA?.Dispose()
+            _contextMenuB?.Dispose()
+            _contextMenuA = Nothing
+            _contextMenuB = Nothing
+        Catch
+        End Try
+        Try
+            _gridFont?.Dispose()
+            _gridFont = Nothing
+        Catch
+        End Try
         MyBase.OnFormClosed(e)
     End Sub
 

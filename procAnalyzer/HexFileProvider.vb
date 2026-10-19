@@ -1,8 +1,18 @@
+Option Strict On
+Option Infer On
+
 Imports System.IO
 Imports System.Text
 
 Public Class HexFileProvider
     Implements IDisposable
+
+    ' Serialises every access to _stream, _cachedPage*, and _pendingEdits
+    ' so a background scan (HexEditorForm.FindNextMatch runs on a thread-
+    ' pool worker) can safely GetRow() while the UI thread is also pulling
+    ' rows via CellValueNeeded.  Uncontended lock cost is nanoseconds, so
+    ' single-threaded callers (HexDiffViewerForm) are unaffected.
+    Private ReadOnly _lock As New Object()
 
     ' _stream is always open for reading. _writePath is stored so we can
     ' open a second short-lived write stream only when WriteBytes is called.
@@ -41,8 +51,10 @@ Public Class HexFileProvider
 
     Public ReadOnly Property TotalRows As Long
         Get
-            If FileLength = 0 Then Return 0
-            Return CLng(Math.Ceiling(FileLength / CDbl(_bytesPerRow)))
+            Dim len As Long = FileLength
+            If len = 0 Then Return 0
+            ' Integer math — avoids CDbl precision loss above 2^53 bytes.
+            Return (len + _bytesPerRow - 1L) \ _bytesPerRow
         End Get
     End Property
 
@@ -52,26 +64,28 @@ Public Class HexFileProvider
     ' Throws IOException if the file is not writable (caller handles and reports).
     Public Sub WriteBytes(offset As Long, data() As Byte)
         If data Is Nothing OrElse data.Length = 0 Then Return
-        If offset < 0 OrElse offset + data.Length > _stream.Length Then
-            Throw New ArgumentOutOfRangeException(NameOf(offset),
-                "Edit range exceeds file boundaries.")
-        End If
+        SyncLock _lock
+            If offset < 0 OrElse offset + data.Length > _stream.Length Then
+                Throw New ArgumentOutOfRangeException(NameOf(offset),
+                    "Edit range exceeds file boundaries.")
+            End If
 
-        ' Open a short-lived write stream. If the file is locked for writing
-        ' this throws IOException which bubbles up to the caller in Form4.
-        Using ws As New FileStream(_writePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
-            ws.Seek(offset, SeekOrigin.Begin)
-            ws.Write(data, 0, data.Length)
-            ws.Flush()
-        End Using
+            ' Open a short-lived write stream. If the file is locked for writing
+            ' this throws IOException which bubbles up to the caller in Form4.
+            Using ws As New FileStream(_writePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
+                ws.Seek(offset, SeekOrigin.Begin)
+                ws.Write(data, 0, data.Length)
+                ws.Flush()
+            End Using
 
-        ' Record each edited byte so GetRow can overlay them in the grid.
-        For i As Integer = 0 To data.Length - 1
-            _pendingEdits(offset + i) = data(i)
-        Next
+            ' Record each edited byte so GetRow can overlay them in the grid.
+            For i As Integer = 0 To data.Length - 1
+                _pendingEdits(offset + i) = data(i)
+            Next
 
-        ' Invalidate cached pages that overlap the written range.
-        InvalidateCacheRange(offset, data.Length)
+            ' Invalidate cached pages that overlap the written range.
+            InvalidateCacheRange(offset, data.Length)
+        End SyncLock
     End Sub
 
     Private Sub InvalidateCacheRange(offset As Long, count As Integer)
@@ -86,27 +100,29 @@ Public Class HexFileProvider
     End Sub
 
     Public Function GetRow(rowIndex As Long) As HexRow
-        Dim offset As Long = rowIndex * _bytesPerRow
-        If offset >= FileLength Then
-            Return New HexRow(offset, "", "", Array.Empty(Of Byte)())
-        End If
-
-        Dim count As Integer = CInt(Math.Min(_bytesPerRow, FileLength - offset))
-        Dim data() As Byte = GetBytes(offset, count)
-
-        ' Overlay any pending edits so the grid reflects in-memory changes.
-        For i As Integer = 0 To data.Length - 1
-            Dim absOffset As Long = offset + i
-            Dim edited As Byte
-            If _pendingEdits.TryGetValue(absOffset, edited) Then
-                data(i) = edited
+        SyncLock _lock
+            Dim offset As Long = rowIndex * _bytesPerRow
+            If offset >= _stream.Length Then
+                Return New HexRow(offset, "", "", Array.Empty(Of Byte)())
             End If
-        Next
 
-        Dim hexText As String = BytesToHex(data, _bytesPerRow)
-        Dim asciiText As String = AppUtils.BytesToAscii(data)
+            Dim count As Integer = CInt(Math.Min(_bytesPerRow, _stream.Length - offset))
+            Dim data() As Byte = GetBytes(offset, count)
 
-        Return New HexRow(offset, hexText, asciiText, data)
+            ' Overlay any pending edits so the grid reflects in-memory changes.
+            For i As Integer = 0 To data.Length - 1
+                Dim absOffset As Long = offset + i
+                Dim edited As Byte
+                If _pendingEdits.TryGetValue(absOffset, edited) Then
+                    data(i) = edited
+                End If
+            Next
+
+            Dim hexText As String = BytesToHex(data, _bytesPerRow)
+            Dim asciiText As String = AppUtils.BytesToAscii(data)
+
+            Return New HexRow(offset, hexText, asciiText, data)
+        End SyncLock
     End Function
 
     Private Function GetBytes(offset As Long, count As Integer) As Byte()
@@ -328,7 +344,7 @@ Public Class HexMemoryProvider
         Dim arrayOffset As Long = offset - _baseAddress
         For i As Integer = 0 To data.Length - 1
             Dim absAddr As Long = offset + i
-            _data(arrayOffset + i) = data(i)       ' keep _data in sync
+            _data(CInt(arrayOffset) + i) = data(i) ' keep _data in sync
             _pendingEdits(absAddr) = data(i)        ' mark as edited for highlighting
         Next
     End Sub
