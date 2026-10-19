@@ -1,4 +1,4 @@
-Option Strict Off
+Option Strict On
 Option Infer On
 
 Imports System.IO
@@ -150,32 +150,50 @@ Public Class DllHijackScannerForm
         ' scan gets a fresh cache.
         Dim writeCache As New Dictionary(Of String, Boolean)(StringComparer.OrdinalIgnoreCase)
 
-        Dim rows As List(Of (Dll As String, Verdict As String, HijackDir As String, Resolved As String)) = Nothing
         Try
-            rows = Await Task.Run(Function() Analyse(exe, nonAdminOnly, writeCache))
-        Catch ex As Exception
-            _lblStatus.Text = $"Failed: {ex.Message}"
-            Me.Cursor = Cursors.Default
-            _btnScan.Enabled = True
-            Return
-        End Try
+            Dim rows As List(Of (Dll As String, Verdict As String, HijackDir As String, Resolved As String)) = Nothing
+            Try
+                rows = Await Task.Run(Function() Analyse(exe, nonAdminOnly, writeCache))
+            Catch ex As Exception
+                If Not Me.IsDisposed Then _lblStatus.Text = $"Failed: {ex.Message}"
+                Return
+            End Try
 
-        For Each r In rows
-            Dim idx = _dgv.Rows.Add(r.Dll, r.Verdict, r.HijackDir, r.Resolved)
-            If r.Verdict.StartsWith("HIJACKABLE", StringComparison.Ordinal) Then
-                _dgv.Rows(idx).DefaultCellStyle.BackColor = Drawing.Color.FromArgb(255, 220, 220)
-            ElseIf r.Verdict.StartsWith("MISSING", StringComparison.Ordinal) Then
-                _dgv.Rows(idx).DefaultCellStyle.BackColor = Drawing.Color.FromArgb(255, 240, 200)
+            ' Form could have been closed while Analyse was running on
+            ' the task-pool thread — touching controls after that point
+            ' throws ObjectDisposedException.
+            If Me.IsDisposed Then Return
+
+            ' Suppress per-row repaints while filling the grid; for a
+            ' Chrome-sized EXE with hundreds of imports the one-at-a-time
+            ' Rows.Add path visibly flickers.
+            _dgv.SuspendLayout()
+            Try
+                For Each r In rows
+                    Dim idx = _dgv.Rows.Add(r.Dll, r.Verdict, r.HijackDir, r.Resolved)
+                    If r.Verdict.StartsWith("HIJACKABLE", StringComparison.Ordinal) Then
+                        _dgv.Rows(idx).DefaultCellStyle.BackColor = Drawing.Color.FromArgb(255, 220, 220)
+                    ElseIf r.Verdict.StartsWith("MISSING", StringComparison.Ordinal) Then
+                        _dgv.Rows(idx).DefaultCellStyle.BackColor = Drawing.Color.FromArgb(255, 240, 200)
+                    End If
+                Next
+            Finally
+                _dgv.ResumeLayout()
+            End Try
+
+            Dim hijackables = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("HIJACKABLE", StringComparison.Ordinal))
+            Dim missing = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("MISSING", StringComparison.Ordinal))
+            Dim modeSuffix = If(nonAdminOnly, "non-admin-writable only", "any writable dir (current-user probe)")
+            _lblStatus.Text = $"{rows.Count} imported DLLs analysed.  Hijackable: {hijackables}   Missing: {missing}   Mode: {modeSuffix}"
+        Finally
+            ' Restore UI state unconditionally — any throw past the Await
+            ' (DGV error, status-format error) would otherwise leave the
+            ' form stuck on WaitCursor with the Scan button disabled.
+            If Not Me.IsDisposed Then
+                Me.Cursor = Cursors.Default
+                _btnScan.Enabled = True
             End If
-        Next
-
-        Dim hijackables = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("HIJACKABLE", StringComparison.Ordinal))
-        Dim missing = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("MISSING", StringComparison.Ordinal))
-        Dim modeSuffix = If(nonAdminOnly, "non-admin-writable only", "any writable dir (current-user probe)")
-        _lblStatus.Text = $"{rows.Count} imported DLLs analysed.  Hijackable: {hijackables}   Missing: {missing}   Mode: {modeSuffix}"
-
-        Me.Cursor = Cursors.Default
-        _btnScan.Enabled = True
+        End Try
     End Function
 
     Private Function Analyse(exe As String, nonAdminOnly As Boolean,
@@ -227,7 +245,7 @@ Public Class DllHijackScannerForm
                dll.StartsWith("ext-ms-", StringComparison.OrdinalIgnoreCase) Then
                 verdict = "OK (api-set forward)"
                 resolved = $"(loader-resolved via api-set schema)"
-            ElseIf _knownDlls.Contains(Path.GetFileNameWithoutExtension(dll).ToLowerInvariant()) Then
+            ElseIf _knownDlls.Contains(Path.GetFileNameWithoutExtension(dll)) Then
                 verdict = "OK (KnownDlls)"
                 resolved = $"KnownDlls\{dll}"
             Else
@@ -295,11 +313,30 @@ Public Class DllHijackScannerForm
         End If
         list.Add(Path.Combine(windir, "System"))                                 ' 3. 16-bit system dir
         list.Add(windir)                                                          ' 4. Windows dir
-        list.Add(Environment.CurrentDirectory)                                   ' 5. cwd
+        ' 5. cwd — intentionally omitted.  The loader uses the TARGET
+        ' process's current working directory, which depends on how the
+        ' target was launched (Explorer uses the EXE's dir, which is
+        ' already item 1; cmd/scripts can set anything).  Using the
+        ' SCANNER's Environment.CurrentDirectory would simulate neither
+        ' and only add noise, so we drop it rather than lie about it.
+        '
+        ' 6. PATH — note this is the SCANNER's effective PATH.  If the
+        ' target would run under a different user context (service
+        ' account, another user's session) with a different PATH, the
+        ' attacker-reachable entries can differ.  Static-analysis
+        ' limitation; worth re-running under that account to confirm.
         Dim envPath = Environment.GetEnvironmentVariable("PATH")
         If Not String.IsNullOrEmpty(envPath) Then
-            For Each p In envPath.Split(";"c)
-                If Not String.IsNullOrWhiteSpace(p) Then list.Add(p)             ' 6. PATH
+            For Each rawP In envPath.Split(";"c)
+                Dim p = rawP.Trim()
+                ' PATH entries with embedded spaces are legitimately
+                ' double-quoted on Windows ("C:\Program Files\Thing").
+                ' Strip surrounding quotes so Directory.Exists sees a
+                ' real path instead of silently skipping the entry.
+                If p.Length >= 2 AndAlso p.StartsWith("""") AndAlso p.EndsWith("""") Then
+                    p = p.Substring(1, p.Length - 2)
+                End If
+                If Not String.IsNullOrWhiteSpace(p) Then list.Add(p)
             Next
         End If
 
@@ -408,7 +445,8 @@ Public Class DllHijackScannerForm
                     For Each n In k.GetValueNames()
                         Dim v = TryCast(k.GetValue(n, ""), String)
                         If Not String.IsNullOrEmpty(v) Then
-                            set_.Add(Path.GetFileNameWithoutExtension(v).ToLowerInvariant())
+                            ' HashSet already uses OrdinalIgnoreCase — no need to lowercase.
+                            set_.Add(Path.GetFileNameWithoutExtension(v))
                         End If
                     Next
                 End If
