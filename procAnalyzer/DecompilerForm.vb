@@ -1,4 +1,4 @@
-Option Strict Off
+Option Strict On
 Option Infer On
 
 Imports System.Collections
@@ -6,6 +6,7 @@ Imports System.Collections.Concurrent
 Imports System.Drawing
 Imports System.Drawing.Imaging
 Imports System.IO
+Imports System.IO.MemoryMappedFiles
 Imports System.Reflection.Metadata
 Imports System.Reflection.Metadata.Ecma335
 Imports System.Reflection.PortableExecutable
@@ -41,6 +42,13 @@ Public Class DecompilerForm
     Private ReadOnly _tree As TreeView
     Private ReadOnly _treeMenu As ContextMenuStrip
     Private ReadOnly _txt As ScintillaNET.Scintilla
+
+    ' Instance-owned Font resources — WinForms doesn't dispose Control.Font
+    ' during the control cascade.  Allocated once in the constructor,
+    ' released in OnClosedHandler so a lifetime of open/close cycles
+    ' doesn't accumulate GDI font handles.
+    Private ReadOnly _treeFont As Font = New Font("Segoe UI", 9.0!)
+    Private ReadOnly _searchFont As Font = New Font("Consolas", 9.5!)
     Private ReadOnly _tsOpen As ToolStripButton
     Private ReadOnly _tsWhole As ToolStripButton
     Private ReadOnly _tsSave As ToolStripButton
@@ -49,6 +57,7 @@ Public Class DecompilerForm
     Private ReadOnly _tsExtractRes As ToolStripButton
     Private ReadOnly _tsMode As ToolStripComboBox
     Private ReadOnly _tsStatus As ToolStripStatusLabel
+    Private ReadOnly _tsCancel As ToolStripButton
     Private ReadOnly _statusBar As StatusStrip
     Private ReadOnly _tsSplit As SplitContainer
 
@@ -150,10 +159,22 @@ Public Class DecompilerForm
             .TextAlign = ContentAlignment.MiddleLeft,
             .AutoToolTip = True
         }
+        ' Cancel button on the right side of the status strip — only
+        ' enabled while a cancellable background job (_pending) is active.
+        ' Previously the only way to abandon a slow decompile was to click
+        ' a different type, which was non-obvious and still ran the new
+        ' decompile.  Explicit Cancel gives the user a visible out.
+        _tsCancel = New ToolStripButton("Cancel") With {
+            .Alignment = ToolStripItemAlignment.Right,
+            .DisplayStyle = ToolStripItemDisplayStyle.Text,
+            .Enabled = False,
+            .ToolTipText = "Cancel the current decompile / scan"
+        }
+        AddHandler _tsCancel.Click, AddressOf OnCancelClick
         _statusBar = New StatusStrip() With {
             .SizingGrip = False
         }
-        _statusBar.Items.Add(_tsStatus)
+        _statusBar.Items.AddRange(New ToolStripItem() {_tsStatus, _tsCancel})
         Me.Controls.Add(_statusBar)
 
         ' ── Split ──────────────────────────────────────────────────────
@@ -175,7 +196,7 @@ Public Class DecompilerForm
         _tree = New TreeView() With {
             .Dock = DockStyle.Fill,
             .HideSelection = False,
-            .Font = New Font("Segoe UI", 9.0!)
+            .Font = _treeFont
         }
         _tsSplit.Panel1.Controls.Add(_tree)
 
@@ -203,7 +224,7 @@ Public Class DecompilerForm
         _searchBox = New TextBox() With {
             .Location = New Point(46, 4),
             .Width = 320,
-            .Font = New Font("Consolas", 9.5!)
+            .Font = _searchFont
         }
         _searchNext = New Button() With {.Text = "Next", .Location = New Point(372, 3), .Width = 60}
         _searchPrev = New Button() With {.Text = "Prev", .Location = New Point(436, 3), .Width = 60}
@@ -444,12 +465,209 @@ Public Class DecompilerForm
         Dim dto As New TypeDto With {
             .Label = t.Name & If(t.TypeParameterCount > 0, $"<{t.TypeParameterCount}>", ""),
             .FullName = t.FullTypeName,
-            .Nested = New List(Of TypeDto)()
+            .Members = New List(Of MemberDto)(),
+            .Nested = New List(Of TypeDto)(),
+            .Methods = New List(Of MemberDto)()
         }
+
+        ' Fields — sorted alphabetically to match ILSpy's tree ordering.
+        ' Skip compiler-generated auto-property backing fields
+        ' ("<PropName>k__BackingField") — those are implementation
+        ' noise users don't want to see; ILSpy hides them too.  The
+        ' real property shows up in t.Properties below.
+        For Each f In t.Fields.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
+            If IsCompilerGeneratedFieldName(f.Name) Then Continue For
+            dto.Members.Add(New MemberDto With {
+                .Kind = NodeKind.Field,
+                .Label = $"{f.Name} : {FormatTypeShort(f.Type)}",
+                .Anchor = f.Name
+            })
+        Next
+
+        ' Properties
+        For Each p In t.Properties.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
+            dto.Members.Add(New MemberDto With {
+                .Kind = NodeKind.Property,
+                .Label = $"{p.Name} : {FormatTypeShort(p.ReturnType)}",
+                .Anchor = p.Name
+            })
+        Next
+
+        ' Events
+        For Each ev In t.Events.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
+            dto.Members.Add(New MemberDto With {
+                .Kind = NodeKind.Event,
+                .Label = $"{ev.Name} : {FormatTypeShort(ev.ReturnType)}",
+                .Anchor = ev.Name
+            })
+        Next
+
+        ' Nested types — ILSpy renders these BETWEEN events and methods,
+        ' not at the bottom.  Build their DTOs now (the tree hangs them
+        ' at the right spot via BuildNodeFromDto below).
+        '
+        ' Compiler-generated types (<>c, <>O, <>c__DisplayClass…) are
+        ' kept visible on purpose — they're useful for defensive-RE
+        ' work (strings embedded in lambda closures, obfuscation that
+        ' hides state in generated state-machine classes).  The
+        ' IsCompilerGeneratedTypeName helper is parked here for a
+        ' future "Hide compiler-generated" toolbar toggle.
         For Each nested In t.NestedTypes.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
             dto.Nested.Add(BuildTypeDto(nested))
         Next
+
+        ' Methods — constructors first (ILSpy convention), then rest
+        ' alphabetically, with overload ordering by parameter count.
+        ' Compiler-generated methods (<MethodName>b__N_M lambda bodies,
+        ' <MethodName>g__Local|N_M local functions, hoisted ctor
+        ' bodies) stay visible — same rationale as nested types above:
+        ' obfuscated payloads often live in these.  Future toggle will
+        ' use IsCompilerGeneratedMethodName to filter.
+        Dim sortedMethods = t.Methods.
+            OrderBy(Function(m) If(m.IsConstructor, 0, 1)).
+            ThenBy(Function(m) m.Name, StringComparer.Ordinal).
+            ThenBy(Function(m) m.Parameters.Count)
+        For Each m In sortedMethods
+            Dim parms As String = String.Join(", ",
+                m.Parameters.Select(Function(p) FormatTypeShort(p.Type)))
+            ' Constructor renders as "TypeName(args)" with no ": return".
+            Dim displayName As String = If(m.IsConstructor, t.Name, m.Name)
+            Dim lbl As String
+            If m.IsConstructor Then
+                lbl = $"{displayName}({parms})"
+            Else
+                lbl = $"{displayName}({parms}) : {FormatTypeShort(m.ReturnType)}"
+            End If
+            ' "(" anchor pins the declaration (first match wins) and
+            ' sidesteps lucky-substring matches on invocations named
+            ' the same thing elsewhere in the type's body.
+            dto.Methods.Add(New MemberDto With {
+                .Kind = NodeKind.Method,
+                .Label = lbl,
+                .Anchor = displayName & "("
+            })
+        Next
+
         Return dto
+    End Function
+
+    ' True for compiler-generated storage like "<PropName>k__BackingField",
+    ' "<field>e__Field", and similar.  All of them start with "<" because
+    ' the C# compiler mangles the name with an unspeakable character to
+    ' keep it from colliding with any user identifier.
+    Private Shared Function IsCompilerGeneratedFieldName(name As String) As Boolean
+        If String.IsNullOrEmpty(name) Then Return False
+        Return name.StartsWith("<", StringComparison.Ordinal)
+    End Function
+
+    ' Same "<" convention for nested types the C# compiler emits:
+    '   <>c                  — closure cache class for lambdas with no captures
+    '   <>c__DisplayClass… — closure class with captured variables
+    '   <>O                  — dynamic call-site cache (CallSite containers)
+    '   <>f__AnonType…     — anonymous type backing
+    '   <MethodName>d__N   — async / iterator state machine
+    Private Shared Function IsCompilerGeneratedTypeName(name As String) As Boolean
+        If String.IsNullOrEmpty(name) Then Return False
+        Return name.StartsWith("<", StringComparison.Ordinal)
+    End Function
+
+    ' Same convention for methods lifted out of lambdas / local functions:
+    '   <.ctor>b__25_0     — lambda body hoisted onto the parent class
+    '   <MethodName>b__N_M — lambda body hoisted onto a closure class
+    '   <MethodName>g__Local|N_M — local-function body
+    Private Shared Function IsCompilerGeneratedMethodName(name As String) As Boolean
+        If String.IsNullOrEmpty(name) Then Return False
+        Return name.StartsWith("<", StringComparison.Ordinal)
+    End Function
+
+    ' .NET → C# keyword map for the handful of primitives the compiler
+    ' aliases.  ILSpy renders "byte[]" / "bool" / "string" everywhere;
+    ' matching that keeps our tree readable to anyone used to C# source.
+    Private Shared ReadOnly CSharpKeywords As New Dictionary(Of String, String) From {
+        {"Int32", "int"}, {"Int64", "long"}, {"Int16", "short"},
+        {"Byte", "byte"}, {"SByte", "sbyte"},
+        {"UInt16", "ushort"}, {"UInt32", "uint"}, {"UInt64", "ulong"},
+        {"Single", "float"}, {"Double", "double"}, {"Decimal", "decimal"},
+        {"Boolean", "bool"}, {"Char", "char"}, {"String", "string"},
+        {"Object", "object"}, {"Void", "void"},
+        {"IntPtr", "nint"}, {"UIntPtr", "nuint"}
+    }
+
+    ' Short type name as it would appear in C# source (e.g. "byte[]"
+    ' not "System.Byte[]", "Dictionary<string,object>" not
+    ' "System.Collections.Generic.Dictionary`2").  Walks arrays,
+    ' by-ref / pointer wrappers, Nullable<T>, and generic arguments
+    ' recursively so the output matches what the user sees in ILSpy.
+    ' Any throw inside ICSharpCode's type resolution falls back to "?"
+    ' rather than failing the whole tree build.
+    Private Shared Function FormatTypeShort(t As IType) As String
+        If t Is Nothing Then Return "?"
+        Try
+            ' Array: T[]  (or T[,] for multi-dim)
+            Dim arr = TryCast(t, ArrayType)
+            If arr IsNot Nothing Then
+                Dim commas = If(arr.Dimensions > 1, New String(","c, arr.Dimensions - 1), "")
+                Return FormatTypeShort(arr.ElementType) & "[" & commas & "]"
+            End If
+            ' By-reference: ref T
+            Dim byRefType = TryCast(t, ByReferenceType)
+            If byRefType IsNot Nothing Then
+                Return "ref " & FormatTypeShort(byRefType.ElementType)
+            End If
+            ' Pointer: T*
+            Dim ptr = TryCast(t, PointerType)
+            If ptr IsNot Nothing Then
+                Return FormatTypeShort(ptr.ElementType) & "*"
+            End If
+
+            Dim pt = TryCast(t, ParameterizedType)
+
+            ' Nullable value type: Nullable<T> → T?
+            If pt IsNot Nothing AndAlso pt.TypeArguments.Count = 1 AndAlso
+               pt.FullName = "System.Nullable" Then
+                Return FormatTypeShort(pt.TypeArguments(0)) & "?"
+            End If
+
+            ' Base name — map .NET primitive to C# keyword when applicable.
+            Dim baseName As String = Nothing
+            If (t.DeclaringType Is Nothing) AndAlso t.Namespace = "System" Then
+                CSharpKeywords.TryGetValue(t.Name, baseName)
+            End If
+            If baseName Is Nothing Then baseName = t.Name
+
+            ' Generic arguments
+            Dim result As String
+            If pt IsNot Nothing AndAlso pt.TypeArguments.Count > 0 Then
+                Dim sb As New StringBuilder()
+                sb.Append(baseName)
+                sb.Append("<")
+                For i As Integer = 0 To pt.TypeArguments.Count - 1
+                    If i > 0 Then sb.Append(",")
+                    sb.Append(FormatTypeShort(pt.TypeArguments(i)))
+                Next
+                sb.Append(">")
+                result = sb.ToString()
+            Else
+                result = baseName
+            End If
+
+            ' Reference-type nullability (e.g. string?, Dictionary<...>?)
+            ' Value-type nullability was already handled above via the
+            ' Nullable<T> short-circuit, so no risk of "int??".
+            Try
+                If t.Nullability = Nullability.Nullable AndAlso
+                   t.IsReferenceType.GetValueOrDefault(False) Then
+                    result &= "?"
+                End If
+            Catch
+                ' Older ICSharpCode shapes may not expose Nullability on
+                ' every IType — fall through with the un-annotated name.
+            End Try
+
+            Return result
+        Catch
+            Return "?"
+        End Try
     End Function
 
     Private Sub ApplyTreeDto(dto As TreeDto)
@@ -480,8 +698,20 @@ Public Class DecompilerForm
         Dim node As New TreeNode(dto.Label) With {
             .Tag = New NodePayload(NodeKind.Type, dto.FullName)
         }
+        ' ILSpy ordering: Fields/Properties/Events, then nested types,
+        ' then Methods (constructors first within the Methods group).
+        For Each mem In dto.Members
+            node.Nodes.Add(New TreeNode(mem.Label) With {
+                .Tag = New NodePayload(mem.Kind, dto.FullName, mem.Anchor)
+            })
+        Next
         For Each nested In dto.Nested
             node.Nodes.Add(BuildNodeFromDto(nested))
+        Next
+        For Each m In dto.Methods
+            node.Nodes.Add(New TreeNode(m.Label) With {
+                .Tag = New NodePayload(m.Kind, dto.FullName, m.Anchor)
+            })
         Next
         Return node
     End Function
@@ -517,19 +747,34 @@ Public Class DecompilerForm
 
     Private Sub OnTreeSelect(sender As Object, e As TreeViewEventArgs)
         Dim payload = TryCast(e.Node?.Tag, NodePayload)
-        If payload Is Nothing OrElse payload.Kind <> NodeKind.Type Then Return
-        ScheduleDecompile(payload.TypeName)
+        If payload Is Nothing Then Return
+        Select Case payload.Kind
+            Case NodeKind.Type
+                ScheduleDecompile(payload.TypeName, Nothing)
+            Case NodeKind.Field, NodeKind.Property, NodeKind.Event, NodeKind.Method
+                ScheduleDecompile(payload.TypeName, payload.MemberAnchor)
+        End Select
     End Sub
 
     Private Sub OnModeChanged(sender As Object, e As EventArgs)
         Dim payload = TryCast(_tree.SelectedNode?.Tag, NodePayload)
-        If payload IsNot Nothing AndAlso payload.Kind = NodeKind.Type Then
-            ScheduleDecompile(payload.TypeName)
-        End If
+        If payload Is Nothing Then Return
+        Select Case payload.Kind
+            Case NodeKind.Type
+                ScheduleDecompile(payload.TypeName, Nothing)
+            Case NodeKind.Field, NodeKind.Property, NodeKind.Event, NodeKind.Method
+                ScheduleDecompile(payload.TypeName, payload.MemberAnchor)
+        End Select
     End Sub
 
-    Private Sub ScheduleDecompile(name As FullTypeName)
+    Private Sub ScheduleDecompile(name As FullTypeName, Optional memberAnchor As String = Nothing)
+        ' Cancel+Dispose+null the previous CTS: without the null, a cache-
+        ' hit early-return below would leave _pending pointing at the
+        ' just-disposed CTS, and the next ScheduleDecompile call would
+        ' throw ObjectDisposedException on .Cancel().
         _pending?.Cancel()
+        _pending?.Dispose()
+        _pending = Nothing
         Dim mode = _tsMode.SelectedItem?.ToString()
 
         ' Cache hit: skip the Task entirely and paint immediately.
@@ -539,6 +784,7 @@ Public Class DecompilerForm
         Dim cached = GetCached(name, mode)
         If cached IsNot Nothing Then
             SetPaneText(cached)
+            ScrollToTypeOrMember(name, memberAnchor)
             _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {name.ReflectionName}  (cached)"
             Return
         End If
@@ -546,6 +792,7 @@ Public Class DecompilerForm
         Dim cts As New CancellationTokenSource()
         _pending = cts
         Dim token = cts.Token
+        SetScanActive(True)
 
         _tsStatus.Text = $"Decompiling {name.ReflectionName}..."
 
@@ -571,12 +818,45 @@ Public Class DecompilerForm
                      End Try
                  End Function, token).
             ContinueWith(Sub(t)
+                             SetScanActive(False)
                              If token.IsCancellationRequested Then Return
                              If t.Result Is Nothing Then Return
                              SetPaneText(t.Result)
+                             ScrollToTypeOrMember(name, memberAnchor)
                              PutCached(name, mode, t.Result)
                              _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {name.ReflectionName}"
                          End Sub, TaskScheduler.FromCurrentSynchronizationContext())
+    End Sub
+
+    ' Router: scroll to the member anchor if we have one (member-click
+    ' path), otherwise fall back to scrolling to the type declaration
+    ' (type-click path).  Keeps the two call sites in ScheduleDecompile
+    ' from each knowing about both scroll modes.
+    Private Sub ScrollToTypeOrMember(name As FullTypeName, anchor As String)
+        If String.IsNullOrEmpty(anchor) Then
+            ScrollToTypeDeclaration(name)
+        Else
+            ScrollToAnchor(anchor)
+        End If
+    End Sub
+
+    ' Generic "find a substring and park the viewport on it" — used by
+    ' member-node clicks.  Anchor shape depends on the member kind
+    ' (methods use "Name(", fields/props/events use their bare name) so
+    ' the first match in declaration-ordered C# is the declaration line
+    ' and not an incidental earlier mention elsewhere in the type body.
+    Private Sub ScrollToAnchor(anchor As String)
+        If _txt.TextLength = 0 OrElse String.IsNullOrEmpty(anchor) Then Return
+        Dim pos As Integer = _txt.Text.IndexOf(anchor, StringComparison.Ordinal)
+        If pos < 0 Then Return
+        Try
+            _txt.SelectionStart = pos
+            _txt.SelectionEnd = pos + anchor.Length
+            _txt.ScrollCaret()
+            Dim line As Integer = _txt.LineFromPosition(pos)
+            _txt.FirstVisibleLine = Math.Max(0, line - 2)
+        Catch
+        End Try
     End Sub
 
     ' Write text into the code pane and make sure both scrollbars are
@@ -585,6 +865,54 @@ Public Class DecompilerForm
     ' the right; every real IDE does the same normalization.
     Private Sub SetPaneText(text As String)
         CodeEditor.SetText(_txt, If(text, "").Replace(vbTab, IndentSpaces))
+    End Sub
+
+    ' After a decompile result lands in the pane, scroll Scintilla to the
+    ' line that actually declares the clicked type and briefly select the
+    ' type name.  For top-level types this usually sits near the top of
+    ' the file so the scroll is a no-op; for nested types (e.g. the
+    ' compiler-generated <>c closures that ICSharpCode wraps in their
+    ' containing class) it means a click on the tree node parks the user
+    ' on the right class body instead of leaving them staring at the
+    ' outer wrapper.
+    '
+    ' Search strategy: look for every C# keyword that can precede a type
+    ' name (class / interface / struct / enum / record), take the
+    ' earliest match of "<kw> <simple-name>".  First match wins because
+    ' ICSharpCode always renders the containing class declaration above
+    ' nested bodies, so the nested type's line comes later.
+    Private Shared ReadOnly DeclKeywords As String() = {"class ", "interface ", "struct ", "enum ", "record "}
+
+    Private Sub ScrollToTypeDeclaration(name As FullTypeName)
+        If _txt.TextLength = 0 Then Return
+        Dim simple As String = name.Name
+        If String.IsNullOrEmpty(simple) Then Return
+
+        Dim text As String = _txt.Text
+        Dim bestPos As Integer = -1
+        Dim bestKwLen As Integer = 0
+        For Each kw In DeclKeywords
+            Dim pos As Integer = text.IndexOf(kw & simple, StringComparison.Ordinal)
+            If pos >= 0 AndAlso (bestPos < 0 OrElse pos < bestPos) Then
+                bestPos = pos
+                bestKwLen = kw.Length
+            End If
+        Next
+        If bestPos < 0 Then Return
+
+        Try
+            ' Select the type name so Ctrl+C right after clicking the
+            ' tree node copies something useful, and the viewport
+            ' highlight tells the user what we jumped to.
+            _txt.SelectionStart = bestPos + bestKwLen
+            _txt.SelectionEnd = bestPos + bestKwLen + simple.Length
+            _txt.ScrollCaret()
+            ' Pull the view up a couple of lines so the declaration
+            ' isn't glued to the very top edge of the viewport.
+            Dim line As Integer = _txt.LineFromPosition(bestPos)
+            _txt.FirstVisibleLine = Math.Max(0, line - 2)
+        Catch
+        End Try
     End Sub
 
     Private Function DecompileCSharp(name As FullTypeName, token As CancellationToken) As String
@@ -629,9 +957,12 @@ Public Class DecompilerForm
         If confirm <> DialogResult.OK Then Return
 
         _pending?.Cancel()
+        _pending?.Dispose()
+        _pending = Nothing
         Dim cts As New CancellationTokenSource()
         _pending = cts
         Dim token = cts.Token
+        SetScanActive(True)
         _tsStatus.Text = "Decompiling whole module..."
 
         Task.Run(Function()
@@ -642,6 +973,7 @@ Public Class DecompilerForm
                      End Try
                  End Function).
             ContinueWith(Sub(t)
+                             SetScanActive(False)
                              If token.IsCancellationRequested Then Return
                              Dim result = If(t.Result, "")
 
@@ -694,7 +1026,7 @@ Public Class DecompilerForm
 
         Dim sb As New StringBuilder()
         sb.AppendLine($"{t.Kind.ToString().ToLowerInvariant()}  {t.FullName}")
-        sb.AppendLine($"  Token       : 0x{t.MetadataToken.ToString("X8")}")
+        sb.AppendLine($"  Token       : 0x{MetadataTokens.GetToken(t.MetadataToken):X8}")
         sb.AppendLine($"  Accessibility: {t.Accessibility}")
         If t.DirectBaseTypes IsNot Nothing Then
             For Each bt In t.DirectBaseTypes
@@ -752,7 +1084,7 @@ Public Class DecompilerForm
                 If m.IsVirtual Then modifiers.Add("virtual")
                 If m.IsOverride Then modifiers.Add("override")
                 Dim mods = If(modifiers.Count = 0, "", " " & String.Join(" ", modifiers))
-                sb.AppendLine($"  0x{m.MetadataToken.ToString("X8")}  {m.Accessibility}{mods} {m.ReturnType.ReflectionName} {m.Name}({parms})")
+                sb.AppendLine($"  0x{MetadataTokens.GetToken(m.MetadataToken):X8}  {m.Accessibility}{mods} {m.ReturnType.ReflectionName} {m.Name}({parms})")
             Next
         End If
 
@@ -834,15 +1166,66 @@ Public Class DecompilerForm
                                                   Case Else : Return DecompileCSharp(name, CancellationToken.None)
                                               End Select
                                           End Function)
+                ' Form may have been closed while decompile was running;
+                ' the file write is fine but UI touches would throw.
+                If Me.IsDisposed Then Return
                 File.WriteAllText(sfd.FileName, text.Replace(vbTab, IndentSpaces))
                 _tsStatus.Text = $"Saved {name.ReflectionName} → {IO.Path.GetFileName(sfd.FileName)}"
                 AppUtils.Log("Decompiler", $"saved type {name.ReflectionName} to {sfd.FileName}")
             Catch ex As Exception
-                MessageBox.Show(Me, $"Save failed:{Environment.NewLine}{ex.Message}",
-                                "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Error)
+                If Not Me.IsDisposed Then
+                    MessageBox.Show(Me, $"Save failed:{Environment.NewLine}{ex.Message}",
+                                    "Decompiler", MessageBoxButtons.OK, MessageBoxIcon.Error)
+                End If
             End Try
         End Using
     End Sub
+
+    ' Modal single-line text input with real Cancel semantics.  Returns
+    ' Nothing if the user clicked Cancel / closed the dialog, or the
+    ' entered text (possibly empty) if they clicked OK.  Microsoft's
+    ' VisualBasic.InputBox can't tell the two apart — it returns "" for
+    ' both — which breaks any UI convention where "empty = list all".
+    Private Shared Function PromptForString(owner As IWin32Window,
+                                             prompt As String,
+                                             title As String,
+                                             Optional initial As String = "") As String
+        Using f As New Form()
+            f.Text = title
+            f.FormBorderStyle = FormBorderStyle.FixedDialog
+            f.StartPosition = FormStartPosition.CenterParent
+            f.MaximizeBox = False
+            f.MinimizeBox = False
+            f.ClientSize = New Size(500, 150)
+            Dim lbl As New Label() With {
+                .Text = prompt,
+                .Left = 10, .Top = 10,
+                .Width = 480, .Height = 60,
+                .AutoSize = False
+            }
+            Dim txt As New TextBox() With {
+                .Left = 10, .Top = 75,
+                .Width = 480,
+                .Text = initial
+            }
+            Dim btnOk As New Button() With {
+                .Text = "OK", .DialogResult = DialogResult.OK,
+                .Left = 320, .Top = 110, .Width = 80
+            }
+            Dim btnCancel As New Button() With {
+                .Text = "Cancel", .DialogResult = DialogResult.Cancel,
+                .Left = 410, .Top = 110, .Width = 80
+            }
+            f.Controls.AddRange(New Control() {lbl, txt, btnOk, btnCancel})
+            f.AcceptButton = btnOk
+            f.CancelButton = btnCancel
+            Dim result As DialogResult = f.ShowDialog(owner)
+            If result = DialogResult.OK Then
+                Return txt.Text
+            End If
+            Return Nothing
+        End Using
+    End Function
 
     Private Shared Function SanitizeFileName(name As String) As String
         Dim invalid = IO.Path.GetInvalidFileNameChars()
@@ -858,6 +1241,8 @@ Public Class DecompilerForm
     Private Sub OnReferencesClick(sender As Object, e As EventArgs)
         If _peFile Is Nothing Then Return
         _pending?.Cancel()
+        _pending?.Dispose()
+        _pending = Nothing
         Dim reader = _peFile.Metadata
         Dim sb As New StringBuilder()
 
@@ -874,31 +1259,48 @@ Public Class DecompilerForm
             sb.AppendLine("(no assembly definition)")
         End Try
 
+        ' Each loop below is wrapped in its own try — a mangled PE can
+        ' make GetAssemblyReference / GetModuleReference / GetManifestResource
+        ' throw partway through, and we'd rather surface the partial list
+        ' with a diagnostic than lose the whole report (and have the
+        ' exception escape to the WinForms thread handler).
         sb.AppendLine()
         sb.AppendLine($"Assembly References ({reader.AssemblyReferences.Count}):")
-        For Each h In reader.AssemblyReferences
-            Dim ar = reader.GetAssemblyReference(h)
-            Dim token = If(ar.PublicKeyOrToken.IsNil, "",
-                           BitConverter.ToString(reader.GetBlobBytes(ar.PublicKeyOrToken)).Replace("-", "").ToLowerInvariant())
-            Dim culture = If(ar.Culture.IsNil, "neutral", reader.GetString(ar.Culture))
-            sb.AppendLine($"  {reader.GetString(ar.Name)}, Version={ar.Version}, Culture={culture}, PublicKeyToken={If(token = "", "null", token)}")
-        Next
+        Try
+            For Each h In reader.AssemblyReferences
+                Dim ar = reader.GetAssemblyReference(h)
+                Dim token = If(ar.PublicKeyOrToken.IsNil, "",
+                               BitConverter.ToString(reader.GetBlobBytes(ar.PublicKeyOrToken)).Replace("-", "").ToLowerInvariant())
+                Dim culture = If(ar.Culture.IsNil, "neutral", reader.GetString(ar.Culture))
+                sb.AppendLine($"  {reader.GetString(ar.Name)}, Version={ar.Version}, Culture={culture}, PublicKeyToken={If(token = "", "null", token)}")
+            Next
+        Catch ex As Exception
+            sb.AppendLine($"  (enumeration halted: {ex.GetType().Name}: {ex.Message})")
+        End Try
 
         sb.AppendLine()
         sb.AppendLine($"Module References ({reader.GetTableRowCount(TableIndex.ModuleRef)}):")
-        For i = 1 To reader.GetTableRowCount(TableIndex.ModuleRef)
-            Dim h = MetadataTokens.ModuleReferenceHandle(i)
-            Dim mr = reader.GetModuleReference(h)
-            sb.AppendLine($"  {reader.GetString(mr.Name)}")
-        Next
+        Try
+            For i = 1 To reader.GetTableRowCount(TableIndex.ModuleRef)
+                Dim h = MetadataTokens.ModuleReferenceHandle(i)
+                Dim mr = reader.GetModuleReference(h)
+                sb.AppendLine($"  {reader.GetString(mr.Name)}")
+            Next
+        Catch ex As Exception
+            sb.AppendLine($"  (enumeration halted: {ex.GetType().Name}: {ex.Message})")
+        End Try
 
         sb.AppendLine()
         sb.AppendLine($"Manifest Resources ({reader.ManifestResources.Count}):")
-        For Each h In reader.ManifestResources
-            Dim mr = reader.GetManifestResource(h)
-            Dim location = If(mr.Implementation.IsNil, "embedded", "external")
-            sb.AppendLine($"  [{location}] {reader.GetString(mr.Name)}  attrs={mr.Attributes}")
-        Next
+        Try
+            For Each h In reader.ManifestResources
+                Dim mr = reader.GetManifestResource(h)
+                Dim location = If(mr.Implementation.IsNil, "embedded", "external")
+                sb.AppendLine($"  [{location}] {reader.GetString(mr.Name)}  attrs={mr.Attributes}")
+            Next
+        Catch ex As Exception
+            sb.AppendLine($"  (enumeration halted: {ex.GetType().Name}: {ex.Message})")
+        End Try
 
         SetPaneText(sb.ToString())
         _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  <references>"
@@ -941,12 +1343,15 @@ Public Class DecompilerForm
         _tsStatus.Text = "Extracting resources..."
         Try
             Dim report = Await Task.Run(Function() ExtractManagedResources(rootDir))
+            If Me.IsDisposed Then Return
             SetPaneText(report)
             _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  <extracted to {rootDir}>"
             AppUtils.Log("Decompiler", $"extracted managed resources to {rootDir}")
         Catch ex As Exception
-            MessageBox.Show(Me, $"Extraction failed:{Environment.NewLine}{ex.Message}",
-                            "Extract Resources", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            If Not Me.IsDisposed Then
+                MessageBox.Show(Me, $"Extraction failed:{Environment.NewLine}{ex.Message}",
+                                "Extract Resources", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            End If
         End Try
     End Sub
 
@@ -1520,9 +1925,17 @@ Public Class DecompilerForm
     Private Async Sub OnFindStringsClick(sender As Object, e As EventArgs)
         If _peFile Is Nothing Then Return
 
-        Dim needle = Microsoft.VisualBasic.Interaction.InputBox(
+        ' VB's InputBox returns "" for BOTH Cancel and OK-with-empty-input,
+        ' which collides with the "blank = list all" convention and makes
+        ' Cancel silently kick off a full enumeration.  Use the small
+        ' custom prompt which returns Nothing for Cancel so we can
+        ' distinguish "the user doesn't want this" from "the user wants
+        ' everything".
+        Dim raw As String = PromptForString(Me,
             "Enter a substring or /regex/ pattern to match (blank = list all strings):",
-            "Find Strings", "").Trim()
+            "Find Strings")
+        If raw Is Nothing Then Return   ' Cancel
+        Dim needle As String = raw.Trim()
 
         Dim useRegex = needle.Length >= 2 AndAlso needle.StartsWith("/") AndAlso needle.EndsWith("/")
         Dim rx As Regex = Nothing
@@ -1537,36 +1950,45 @@ Public Class DecompilerForm
         End If
 
         _pending?.Cancel()
+        _pending?.Dispose()
+        _pending = Nothing
         Dim cts As New CancellationTokenSource()
         _pending = cts
         Dim token = cts.Token
+        SetScanActive(True)
         _tsStatus.Text = "Scanning strings..."
 
         Try
             Dim result = Await Task.Run(Function() ScanUserStrings(needle, rx, useRegex, token))
-            If token.IsCancellationRequested Then Return
+            If Me.IsDisposed OrElse token.IsCancellationRequested Then Return
             SetPaneText(result)
             _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  <strings>"
         Catch ex As Exception
-            MessageBox.Show(Me, $"String scan failed:{Environment.NewLine}{ex.Message}",
-                            "Find Strings", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            If Not Me.IsDisposed Then
+                MessageBox.Show(Me, $"String scan failed:{Environment.NewLine}{ex.Message}",
+                                "Find Strings", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            End If
+        Finally
+            SetScanActive(False)
         End Try
     End Sub
 
     ' Parallel string-literal scan.  System.Reflection.Metadata's
     ' MetadataReader isn't thread-safe (its underlying stream and
     ' caches are shared), so we can't just Parallel.ForEach over the
-    ' primary _peFile — instead we read the assembly bytes once, then
-    ' each worker gets its own MemoryStream + PEReader against those
-    ' bytes and scans a disjoint partition of MethodDefinitions.  Each
-    ' worker has its own per-partition dedupe set (correct because a
-    ' method is scanned by exactly one worker), and hits go into a
-    ' shared ConcurrentBag we sort at the end for reproducible output.
+    ' primary _peFile — instead we memory-map the assembly once and
+    ' hand each worker its own view-stream + PEReader against a
+    ' disjoint partition of MethodDefinitions.  Memory-mapping avoids
+    ' the whole-file managed allocation the old File.ReadAllBytes path
+    ' did (500 MB RAM for a 500 MB assembly); the OS pages in only the
+    ' sections each worker actually touches.  Each worker has its own
+    ' per-partition dedupe set (correct because a method is scanned by
+    ' exactly one worker), and hits go into a shared ConcurrentBag we
+    ' sort at the end for reproducible output.
     Private Function ScanUserStrings(needle As String, rx As Regex, useRegex As Boolean, token As CancellationToken) As String
         Dim methodHandles = _peFile.Metadata.MethodDefinitions.ToList()
         If methodHandles.Count = 0 Then Return "// (no methods)"
 
-        Dim fileBytes = File.ReadAllBytes(_asmPath)
         Dim threadCount = Math.Max(1, Math.Min(Environment.ProcessorCount, (methodHandles.Count + 499) \ 500))
         Dim chunkSize = (methodHandles.Count + threadCount - 1) \ threadCount
 
@@ -1577,14 +1999,17 @@ Public Class DecompilerForm
         }
 
         Try
-            Parallel.For(0, threadCount, opts,
+            Using mmf = MemoryMappedFile.CreateFromFile(
+                _asmPath, FileMode.Open, mapName:=Nothing, capacity:=0,
+                access:=MemoryMappedFileAccess.Read)
+                Parallel.For(0, threadCount, opts,
                 Sub(threadIdx)
                     Dim startIdx = threadIdx * chunkSize
                     Dim endIdx = Math.Min(startIdx + chunkSize, methodHandles.Count)
                     If startIdx >= endIdx Then Return
 
-                    Using ms As New MemoryStream(fileBytes, writable:=False)
-                        Using pr As New PEReader(ms)
+                    Using vs = mmf.CreateViewStream(0, 0, MemoryMappedFileAccess.Read)
+                        Using pr As New PEReader(vs)
                             Dim reader = pr.GetMetadataReader()
                             Dim seen As New HashSet(Of Long)()
 
@@ -1643,6 +2068,7 @@ Public Class DecompilerForm
                         End Using
                     End Using
                 End Sub)
+            End Using
         Catch aex As AggregateException
             If aex.Flatten().InnerExceptions.OfType(Of OperationCanceledException)().Any() Then
                 Throw New OperationCanceledException()
@@ -1678,13 +2104,51 @@ Public Class DecompilerForm
         Return s.Replace("\", "\\").Replace(ChrW(34), "\""").Replace(vbCr, "\r").Replace(vbLf, "\n").Replace(vbTab, "\t")
     End Function
 
+    ' Enables the status-bar Cancel button for the duration of a background
+    ' job that writes _pending.  Call SetScanActive(True) right after
+    ' assigning _pending, and SetScanActive(False) in the continuation
+    ' (whether successful, cancelled, or faulted) so the button never
+    ' sits enabled with no job to cancel.
+    Private Sub SetScanActive(active As Boolean)
+        If Me.IsDisposed Then Return
+        _tsCancel.Enabled = active
+    End Sub
+
+    Private Sub OnCancelClick(sender As Object, e As EventArgs)
+        Try
+            _pending?.Cancel()
+            _pending?.Dispose()
+        Catch
+        End Try
+        _pending = Nothing
+        _tsCancel.Enabled = False
+        _tsStatus.Text = "Cancelled."
+    End Sub
+
     Private Sub OnClosedHandler(sender As Object, e As FormClosedEventArgs)
         DisposeCurrent()
+        ' Release instance-owned GDI / UI resources that WinForms doesn't
+        ' auto-dispose via the control cascade: the tree's context menu
+        ' (bound via Control.ContextMenuStrip) and the two Fonts we
+        ' allocated for the tree and the inline search box.
+        Try
+            _treeMenu?.Dispose()
+        Catch
+        End Try
+        Try
+            _treeFont?.Dispose()
+        Catch
+        End Try
+        Try
+            _searchFont?.Dispose()
+        Catch
+        End Try
     End Sub
 
     Private Sub DisposeCurrent()
         Try
             _pending?.Cancel()
+            _pending?.Dispose()
         Catch
         End Try
         _pending = Nothing
@@ -1705,14 +2169,27 @@ Public Class DecompilerForm
         Assembly
         [Namespace]
         Type
+        Field
+        [Property]
+        [Event]
+        Method
     End Enum
 
     Private NotInheritable Class NodePayload
         Public ReadOnly Kind As NodeKind
+        ' For Type nodes: the type to decompile.
+        ' For Field / Property / Event / Method nodes: the CONTAINING
+        ' type to decompile (member decompile would strip surrounding
+        ' context so we always render the whole class and scroll).
         Public ReadOnly TypeName As FullTypeName
-        Public Sub New(k As NodeKind, name As FullTypeName)
+        ' For member nodes: a substring to seek in the decompiled text
+        ' (e.g. "AddRow(" for methods, bare field name for fields).
+        ' Null for non-member nodes.
+        Public ReadOnly MemberAnchor As String
+        Public Sub New(k As NodeKind, name As FullTypeName, Optional anchor As String = Nothing)
             Kind = k
             TypeName = name
+            MemberAnchor = anchor
         End Sub
     End Class
 
@@ -1733,7 +2210,26 @@ Public Class DecompilerForm
     Private NotInheritable Class TypeDto
         Public Property Label As String
         Public Property FullName As FullTypeName
+        ' Fields + properties + events (in that order).  Rendered first
+        ' under the type node — matches ILSpy's layout.
+        Public Property Members As List(Of MemberDto)
+        ' Nested types — rendered BETWEEN non-method members and methods,
+        ' matching ILSpy (nested type `DecryptResult` appears above
+        ' Es3Crypto's own methods in that tree).
         Public Property Nested As List(Of TypeDto)
+        ' Methods, including constructors.  Rendered last.
+        Public Property Methods As List(Of MemberDto)
+    End Class
+
+    ' Field / Property / Event / Method entries hung under their containing
+    ' TypeDto.  Label is the tree display text (ILSpy format:
+    ' "name : TypeName" for fields/props/events, "Name(ArgTypes) : Return"
+    ' for methods).  Anchor is the substring ScrollToAnchor searches for
+    ' in the decompiled C# to park the viewport on the right line.
+    Private NotInheritable Class MemberDto
+        Public Property Kind As NodeKind
+        Public Property Label As String
+        Public Property Anchor As String
     End Class
 
     Private NotInheritable Class LoadResult
