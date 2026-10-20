@@ -112,4 +112,30 @@
     // UI shows a "(truncated at limit)" badge next to the count.
 
     // "max_strings": 250000
+
+
+    // ── Port scanner banner-grab ────────────────────────────────────────
+    // Services at these ports do not send a greeting on connect, so the
+    // port scanner skips the banner read entirely instead of waiting out
+    // the timeout per open port.  Common non-greeters: HTTP(S), SMB, RDP,
+    // LDAP, Kerberos, WinRM, HTTP-alt variants, DNS-over-TCP.
+    //
+    //     unset / missing → built-in default list (shown below)
+    //     []              → never skip; try the banner on every open port
+    //     any array       → verbatim override (built-in list is ignored)
+
+    // "portscan_no_banner_ports": [
+    //     53, 80, 88, 135, 139, 389, 443, 445, 464, 593, 636,
+    //     3268, 3269, 3389, 5985, 5986,
+    //     8000, 8008, 8080, 8081, 8088, 8443, 8888
+    // ],
+
+    // Milliseconds the port scanner waits for a greeting banner on an open
+    // port before giving up.  Real greeters (SSH, SMTP, FTP, IMAP, POP3,
+    // IRC, MySQL…) respond in well under 50ms.
+    //
+    //     unset / missing / 0 or negative → built-in default (100)
+    //     any positive N                  → cap at N milliseconds
+
+    // "portscan_banner_timeout_ms": 100
 }

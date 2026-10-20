@@ -136,10 +136,14 @@ Public Class PortScannerForm
             .PlaceholderText = "1-1024, 3389, 8080-8090"
         }
         Dim lblConc As New Label() With {.Text = "Threads:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
-        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 4096, .Value = 64, .Width = 72, .Margin = New Padding(0, 3, 0, 3)}
+        ' 32 is the sweet spot on a typical desktop: enough parallelism to
+        ' saturate a LAN but low enough that the UI thread does not get
+        ' starved for CPU time slices during a drag/resize.  Push it higher
+        ' when scanning across a WAN where connect RTT dominates.
+        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 4096, .Value = 32, .Width = 72, .Margin = New Padding(0, 3, 0, 3)}
         Dim lblTo As New Label() With {.Text = "Timeout ms:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
         _numTimeout = New NumericUpDown() With {.Minimum = 50, .Maximum = 30000, .Value = 800, .Increment = 100, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
-        Dim lblRate As New Label() With {.Text = "Max r/s:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        Dim lblRate As New Label() With {.Text = "Max req/s:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
         _numRate = New NumericUpDown() With {.Minimum = 0, .Maximum = 20000, .Value = 0, .Increment = 10, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
         _chkBanner = New CheckBox() With {.Text = "Grab banner", .AutoSize = True, .Checked = True, .Margin = New Padding(12, 6, 0, 0)}
         _chkOpenOnly = New CheckBox() With {.Text = "Open only", .AutoSize = True, .Checked = True, .Margin = New Padding(12, 6, 0, 0)}
@@ -299,6 +303,13 @@ Public Class PortScannerForm
         Dim wantBanner = _chkBanner.Checked
         Dim openOnly = _chkOpenOnly.Checked
 
+        ' Snapshot banner-grab policy from settings.json up-front so every
+        ' worker sees the same values for the duration of the scan — a user
+        ' editing settings mid-scan should not change behaviour of in-flight
+        ' probes.
+        Dim noBannerPorts = AppSettings.GetPortScanNoBannerPorts()
+        Dim bannerTimeoutMs = AppSettings.PortScanBannerTimeoutMs
+
         ' Rate knob: 0 = unlimited.  Otherwise translate r/s into a fixed
         ' inter-attempt gap in ms — every worker calls RateLimitAsync just
         ' before its ConnectAsync, so the global cap holds regardless of
@@ -322,74 +333,93 @@ Public Class PortScannerForm
         Catch
         End Try
 
-        _scanTask = Task.Run(Async Function()
-                                 Try
-                                     Dim ips = Await Dns.GetHostAddressesAsync(target)
-                                     If ips Is Nothing OrElse ips.Length = 0 Then
-                                         PostStatus($"Could not resolve {target}.")
-                                         Return
-                                     End If
-                                     ' Prefer IPv4 when the target resolves to
-                                     ' both families.  Windows dual-stack often
-                                     ' returns AAAA first, and if the machine
-                                     ' has no working IPv6 route every probe
-                                     ' would fail as "refused" — technically
-                                     ' correct but useless.  If only v6 is
-                                     ' available, use it.
-                                     Dim ip = ips.FirstOrDefault(Function(a) a.AddressFamily = AddressFamily.InterNetwork)
-                                     If ip Is Nothing Then ip = ips(0)
-                                     PostStatus($"Scanning {target} ({ip}) — {ports.Count} port(s), {concurrency} threads, {timeoutMs}ms timeout.")
-                                     AppUtils.Log("PortScan", $"Start {target} ({ip}) family={ip.AddressFamily} resolved={ips.Length} ports={ports.Count} conc={concurrency} to={timeoutMs}ms")
-
-                                     Dim sem As New SemaphoreSlim(concurrency)
-                                     Dim tasks As New List(Of Task)()
-                                     Dim done As Integer = 0
-
-                                     ' Wrap the dispatch loop in its own try so that an OCE
-                                     ' from Await sem.WaitAsync(ct) does NOT skip past the
-                                     ' Await Task.WhenAll below — we always want to wait
-                                     ' for already-spawned workers to unwind cleanly.
-                                     Try
-                                         For Each p In ports
-                                             If ct.IsCancellationRequested Then Exit For
-                                             Await sem.WaitAsync(ct)
-                                             Dim port = p
-                                             tasks.Add(Task.Run(Async Function()
-                                                                    Try
-                                                                        Dim r = Await ProbePort(ip, port, timeoutMs, wantBanner, ct)
-                                                                        If Not openOnly OrElse r.Open Then
-                                                                            PostRow(r)
-                                                                        End If
-                                                                    Finally
-                                                                        sem.Release()
-                                                                        Dim d = Interlocked.Increment(done)
-                                                                        PostProgress(d)
-                                                                    End Try
-                                                                End Function))
-                                         Next
-                                     Catch tce As OperationCanceledException
-                                         ' expected on cancel — fall through and drain
-                                     End Try
-
-                                     Try
-                                         Await Task.WhenAll(tasks)
-                                     Catch tce As OperationCanceledException
-                                     End Try
-
-                                     PostStatus(BuildTerminalStatus(If(ct.IsCancellationRequested, "Cancelled", "Done")))
-                                 Catch tce As OperationCanceledException
-                                     PostStatus(BuildTerminalStatus("Cancelled"))
-                                 Catch ex As Exception
-                                     PostStatus($"Scan error: {ex.Message}")
-                                     AppUtils.Log("PortScan", $"Scan error: {ex.Message}")
-                                 Finally
-                                     PostFinished()
-                                 End Try
-                             End Function, ct)
+        _scanTask = Task.Run(Function() RunScanAsync(target, ports, concurrency, timeoutMs,
+                                                     wantBanner, openOnly, noBannerPorts,
+                                                     bannerTimeoutMs, ct), ct)
     End Sub
 
+    ' Scan orchestration body, extracted out of OnStart's Task.Run lambda
+    ' so the control-wiring and the actual async work read as two separate
+    ' things.  Still runs on a thread-pool thread (via OnStart's Task.Run)
+    ' so the UI stays responsive.
+    Private Async Function RunScanAsync(target As String,
+                                        ports As List(Of Integer),
+                                        concurrency As Integer,
+                                        timeoutMs As Integer,
+                                        wantBanner As Boolean,
+                                        openOnly As Boolean,
+                                        noBannerPorts As HashSet(Of Integer),
+                                        bannerTimeoutMs As Integer,
+                                        ct As CancellationToken) As Task
+        Try
+            ' Pass the CT into the DNS lookup so clicking Stop during a slow
+            ' resolve actually aborts the scan task instead of blocking for
+            ' the resolver's own timeout.
+            Dim ips = Await Dns.GetHostAddressesAsync(target, ct)
+            If ips Is Nothing OrElse ips.Length = 0 Then
+                PostStatus($"Could not resolve {target}.")
+                Return
+            End If
+            ' Prefer IPv4 when the target resolves to both families.  Windows
+            ' dual-stack often returns AAAA first, and if the machine has no
+            ' working IPv6 route every probe would fail — technically correct
+            ' but useless.  If only v6 is available, use it.
+            Dim ip = ips.FirstOrDefault(Function(a) a.AddressFamily = AddressFamily.InterNetwork)
+            If ip Is Nothing Then ip = ips(0)
+            PostStatus($"Scanning {target} ({ip}) — {ports.Count} port(s), {concurrency} threads, {timeoutMs}ms timeout.")
+            AppUtils.Log("PortScan", $"Start {target} ({ip}) family={ip.AddressFamily} resolved={ips.Length} ports={ports.Count} conc={concurrency} to={timeoutMs}ms")
+
+            Using sem As New SemaphoreSlim(concurrency)
+                Dim tasks As New List(Of Task)()
+                Dim done As Integer = 0
+
+                ' Wrap the dispatch loop in its own try so that an OCE from
+                ' Await sem.WaitAsync(ct) does NOT skip past the Await
+                ' Task.WhenAll below — we always want to wait for already-
+                ' spawned workers to unwind cleanly.
+                Try
+                    For Each p In ports
+                        If ct.IsCancellationRequested Then Exit For
+                        Await sem.WaitAsync(ct)
+                        Dim port = p
+                        tasks.Add(Task.Run(Async Function()
+                                               Try
+                                                   Dim r = Await ProbePort(ip, port, timeoutMs, wantBanner, noBannerPorts, bannerTimeoutMs, ct)
+                                                   If Not openOnly OrElse r.Open Then
+                                                       PostRow(r)
+                                                   End If
+                                               Finally
+                                                   sem.Release()
+                                                   Dim d = Interlocked.Increment(done)
+                                                   PostProgress(d)
+                                               End Try
+                                           End Function))
+                    Next
+                Catch tce As OperationCanceledException
+                    ' expected on cancel — fall through and drain
+                End Try
+
+                Try
+                    Await Task.WhenAll(tasks)
+                Catch tce As OperationCanceledException
+                End Try
+            End Using
+
+            PostStatus(BuildTerminalStatus(If(ct.IsCancellationRequested, "Cancelled", "Done")))
+        Catch tce As OperationCanceledException
+            PostStatus(BuildTerminalStatus("Cancelled"))
+        Catch ex As Exception
+            PostStatus($"Scan error: {ex.Message}")
+            AppUtils.Log("PortScan", $"Scan error: {ex.Message}")
+        Finally
+            PostFinished()
+        End Try
+    End Function
+
     Private Sub OnStop(sender As Object, e As EventArgs)
-        If _cts IsNot Nothing Then _cts.Cancel()
+        If _cts IsNot Nothing Then
+            Try : _cts.Cancel() : Catch : End Try
+        End If
         ' Route through PostStatus so this doesn't get clobbered by the
         ' next flush tick — workers unwinding will still be enqueuing
         ' progress updates and would otherwise overwrite the label.
@@ -527,6 +557,17 @@ Public Class PortScannerForm
 
         If _scanDone AndAlso _pendingRows.IsEmpty Then
             _flushTimer.Stop()
+            ' Final-tick safety net: force _lblStatus to _statusText,
+            ' bypassing the dirty-flag / throttle machinery above.  A race
+            ' could have consumed the dirty flag in a throttled tick (not
+            ' writing the label) and then stopped the timer here before
+            ' another tick could pick up the terminal PostStatus call —
+            ' leaving the label stuck on an intermediate state like
+            ' "Cancelling…".  PostStatus always runs before PostFinished,
+            ' so by now _statusText is the terminal line to show.
+            If _lblStatus.Text <> _statusText Then
+                _lblStatus.Text = _statusText
+            End If
             _btnStart.Enabled = True
             _btnStop.Enabled = False
             _txtTarget.Enabled = True
@@ -585,6 +626,8 @@ Public Class PortScannerForm
 
     Private Async Function ProbePort(ip As IPAddress, port As Integer,
                                      timeoutMs As Integer, wantBanner As Boolean,
+                                     noBannerPorts As HashSet(Of Integer),
+                                     bannerTimeoutMs As Integer,
                                      ct As CancellationToken) As Task(Of PortResult)
         Dim r As New PortResult() With {.Port = port, .Service = LookupService(port)}
         Await RateLimitAsync(ct)
@@ -592,58 +635,81 @@ Public Class PortScannerForm
         ' TcpClient(address-family) is required — the parameterless ctor
         ' defaults to AddressFamily.InterNetwork (v4), and ConnectAsync
         ' with an IPv6 address on a v4 socket throws "family mismatch"
-        ' which we'd surface as "refused" for every port.
-        Dim client As New TcpClient(ip.AddressFamily)
-        Try
-            Using connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                connectCts.CancelAfter(timeoutMs)
-                Try
-                    Await client.ConnectAsync(ip, port, connectCts.Token)
-                Catch oce As OperationCanceledException When Not ct.IsCancellationRequested
-                    r.Error = "timeout"
-                    Return r
-                End Try
-            End Using
-            sw.Stop()
-            r.Open = True
-            r.LatencyMs = CInt(sw.ElapsedMilliseconds)
-            ' Flag values that clearly include thread-pool scheduling
-            ' delay rather than pure network RTT.  Real RTTs for open
-            ' ports almost never exceed half the user-set timeout; the
-            ' inflation is caused by 128 continuations all resuming at
-            ' once under heavy concurrency.  See the Latency column
-            ' renderer for the '~' prefix these end up wearing.
-            r.LatencyInflated = r.LatencyMs > (timeoutMs \ 2) AndAlso r.LatencyMs > 200
+        ' which we'd surface as a confusing socket error for every port.
+        ' Using so a throw between the Dim and the Try still disposes the
+        ' underlying Socket.
+        Using client As New TcpClient(ip.AddressFamily)
+            Try
+                Using connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                    connectCts.CancelAfter(timeoutMs)
+                    Try
+                        Await client.ConnectAsync(ip, port, connectCts.Token)
+                    Catch oce As OperationCanceledException When Not ct.IsCancellationRequested
+                        ' Timeout surfaces to the user as "filtered" — matches the
+                        ' SocketError.TimedOut mapping below so one condition shows
+                        ' one label regardless of which code path reported it.
+                        r.Error = "filtered"
+                        Return r
+                    End Try
+                End Using
+                sw.Stop()
+                r.Open = True
+                r.LatencyMs = CInt(sw.ElapsedMilliseconds)
+                ' Flag values that clearly include thread-pool scheduling
+                ' delay rather than pure network RTT.  Real RTTs for open
+                ' ports almost never exceed half the user-set timeout; the
+                ' inflation is caused by 128 continuations all resuming at
+                ' once under heavy concurrency.  See the Latency column
+                ' renderer for the '~' prefix these end up wearing.
+                r.LatencyInflated = r.LatencyMs > (timeoutMs \ 2) AndAlso r.LatencyMs > 200
 
-            ' Banner-grab wait: keep it tight.  Services that greet (SSH,
-            ' SMTP, FTP, IMAP, POP3, IRC…) do so in under ~50ms; services
-            ' that don't (HTTP, HTTPS, RDP, SMB) will never respond.  The
-            ' old ~timeout/2 cap wasted hundreds of ms per open HTTPS port
-            ' waiting for a greeting that was never coming.
-            If wantBanner Then
-                Dim bannerMs = Math.Min(300, Math.Max(150, timeoutMs \ 4))
-                Try
-                    Using bannerCts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                        bannerCts.CancelAfter(bannerMs)
-                        Dim ns = client.GetStream()
-                        Dim buf(_bannerCap - 1) As Byte
-                        Dim n = Await ns.ReadAsync(buf.AsMemory(0, buf.Length), bannerCts.Token)
-                        If n > 0 Then r.Banner = SanitizeBanner(buf, n)
-                    End Using
-                Catch
-                    ' silent — non-greeting service or short read
-                End Try
-            End If
-        Catch oce As OperationCanceledException
-            r.Error = "cancelled"
-        Catch ex As SocketException
-            r.Error = $"refused ({ex.SocketErrorCode})"
-        Catch ex As Exception
-            r.Error = ex.Message
-        Finally
-            Try : client.Close() : Catch : End Try
-        End Try
+                ' Banner-grab: skip entirely for ports whose services never
+                ' greet (HTTP, HTTPS, RDP, SMB, LDAP, Kerberos, WinRM, …)
+                ' instead of burning the banner timeout per open port.  The
+                ' list and the timeout are both configurable in settings.json.
+                If wantBanner AndAlso Not noBannerPorts.Contains(port) Then
+                    Try
+                        Using bannerCts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                            bannerCts.CancelAfter(bannerTimeoutMs)
+                            Dim ns = client.GetStream()
+                            Dim buf(_bannerCap - 1) As Byte
+                            Dim n = Await ns.ReadAsync(buf, 0, buf.Length, bannerCts.Token)
+                            If n > 0 Then r.Banner = SanitizeBanner(buf, n)
+                        End Using
+                    Catch
+                        ' silent — non-greeting service or short read
+                    End Try
+                End If
+            Catch oce As OperationCanceledException
+                r.Error = "cancelled"
+            Catch ex As SocketException
+                r.Error = StateFromSocketError(ex.SocketErrorCode)
+            Catch ex As Exception
+                r.Error = ex.Message
+            End Try
+        End Using
         Return r
+    End Function
+
+    ' Translate a SocketError into the vocabulary port scanners use so the
+    ' State column is interpretable at a glance.  Everything we don't have
+    ' a word for falls through to "error (<code>)" so unusual conditions
+    ' are still visible.
+    Private Shared Function StateFromSocketError(code As SocketError) As String
+        Select Case code
+            Case SocketError.ConnectionRefused
+                Return "closed"
+            Case SocketError.TimedOut
+                Return "filtered"
+            Case SocketError.HostUnreachable, SocketError.NetworkUnreachable
+                Return "unreachable"
+            Case SocketError.HostDown
+                Return "host-down"
+            Case SocketError.ConnectionAborted, SocketError.ConnectionReset
+                Return "reset"
+            Case Else
+                Return $"error ({code})"
+        End Select
     End Function
 
     ' Fixed-gap rate limiter.  Cheaper and steadier than a token bucket

@@ -30,6 +30,7 @@ Public Class DirBusterForm
     Private ReadOnly _numRate As NumericUpDown
     Private ReadOnly _chkFollowRedirects As CheckBox
     Private ReadOnly _chkAlwaysFetchSize As CheckBox
+    Private ReadOnly _chkVerifyTls As CheckBox
     Private ReadOnly _btnStart As Button
     Private ReadOnly _btnStop As Button
     Private ReadOnly _btnExport As Button
@@ -48,8 +49,16 @@ Public Class DirBusterForm
     ' Backing store for the virtual-mode DataGridView.  Only mutated from
     ' the UI thread inside _flushTimer_Tick and OnStart, so no lock needed.
     Private ReadOnly _results As New List(Of ProbeResult)()
-    Private _doneCount As Integer = 0
-    Private _foundCount As Integer = 0
+    ' Packed snapshot of (done, found) for atomic read/write across worker
+    ' and UI threads: high 32 bits = done, low 32 bits = found.  Without
+    ' packing, a tick could display 'done' from one update next to 'found'
+    ' from a different one.
+    Private _progressPacked As Long = 0
+    ' Count of probe failures (timeouts, DNS, TLS, connection reset …) so
+    ' the operator can tell "every probe came back 404" from "half of them
+    ' never got a response".  Volatile.Read on the UI side is fine — Int32
+    ' writes are atomic and the field is monotonically increasing.
+    Private _errorCount As Integer = 0
     Private _statusText As String = "Idle."
     ' True when PostStatus was called with an explicit message — the tick
     ' then leaves _statusText alone instead of auto-formatting the
@@ -178,13 +187,19 @@ Public Class DirBusterForm
         Next
         _cboUserAgent.SelectedIndex = 0
         Dim lblConc As New Label() With {.Text = "Threads:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
-        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 512, .Value = 32, .Width = 72, .Margin = New Padding(0, 3, 0, 3)}
+        ' 16 is the sweet spot on a typical desktop: enough parallelism to
+        ' keep an HTTP server busy without saturating the thread pool and
+        ' starving the UI thread of CPU during a drag/resize.  Push it
+        ' higher for high-latency targets where each probe spends most of
+        ' its time waiting on the wire.
+        _numConcurrency = New NumericUpDown() With {.Minimum = 1, .Maximum = 512, .Value = 16, .Width = 72, .Margin = New Padding(0, 3, 0, 3)}
         Dim lblTo As New Label() With {.Text = "Timeout ms:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
         _numTimeout = New NumericUpDown() With {.Minimum = 200, .Maximum = 60000, .Value = 5000, .Increment = 500, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
-        Dim lblRate As New Label() With {.Text = "Max r/s:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
+        Dim lblRate As New Label() With {.Text = "Max req/s:", .AutoSize = True, .TextAlign = ContentAlignment.MiddleLeft, .Margin = New Padding(12, 7, 4, 0)}
         _numRate = New NumericUpDown() With {.Minimum = 0, .Maximum = 5000, .Value = 0, .Increment = 5, .Width = 82, .Margin = New Padding(0, 3, 0, 3)}
         _chkFollowRedirects = New CheckBox() With {.Text = "Follow redirects", .AutoSize = True, .Margin = New Padding(12, 6, 0, 0)}
         _chkAlwaysFetchSize = New CheckBox() With {.Text = "Always fetch size", .AutoSize = True, .Margin = New Padding(12, 6, 0, 0)}
+        _chkVerifyTls = New CheckBox() With {.Text = "Verify TLS", .AutoSize = True, .Checked = False, .Margin = New Padding(12, 6, 0, 0)}
         _btnStart = New Button() With {.Text = "Start", .AutoSize = True, .Margin = New Padding(12, 2, 4, 0)}
         _btnStop = New Button() With {.Text = "Stop", .AutoSize = True, .Enabled = False, .Margin = New Padding(0, 2, 4, 0)}
         _btnExport = New Button() With {.Text = "Export…", .AutoSize = True, .Margin = New Padding(12, 2, 0, 0)}
@@ -196,6 +211,7 @@ Public Class DirBusterForm
         row1.Controls.Add(MakeGroup(lblRate, _numRate))
         row1.Controls.Add(_chkFollowRedirects)
         row1.Controls.Add(_chkAlwaysFetchSize)
+        row1.Controls.Add(_chkVerifyTls)
         row1.Controls.Add(_btnStart)
         row1.Controls.Add(_btnStop)
         row1.Controls.Add(_btnExport)
@@ -389,65 +405,23 @@ Public Class DirBusterForm
 
         Dim exts = ParseExtensions(_txtExtensions.Text)
 
-        Dim words As List(Of String)
-        Try
-            words = File.ReadAllLines(wlPath).
-                Select(Function(l) l.Trim()).
-                Where(Function(l) l.Length > 0 AndAlso Not l.StartsWith("#")).
-                Distinct().
-                ToList()
-        Catch ex As Exception
-            MessageBox.Show(Me, $"Wordlist read failed: {ex.Message}", "Directory Buster", MessageBoxButtons.OK, MessageBoxIcon.Warning)
-            Return
-        End Try
-        If words.Count = 0 Then
-            MessageBox.Show(Me, "Wordlist is empty.", "Directory Buster", MessageBoxButtons.OK, MessageBoxIcon.Information)
-            Return
-        End If
-
-        ' Build the full candidate list up-front: word + word.ext for every
-        ' requested extension.  Cheaper than deciding per-loop-iteration.
-        ' Each segment is percent-encoded so wordlist entries with spaces,
-        ' '#', '%', '?', or non-ASCII characters produce a valid URI —
-        ' without this, HttpRequestMessage throws UriFormatException on
-        ' those probes and they're silently lost.  Query strings inside a
-        ' wordlist word ('admin?debug=1') would also be double-encoded by
-        ' EscapeDataString, so we split on the first '?' and only escape
-        ' the path portion, leaving any embedded query as-is.
-        Dim seen As New HashSet(Of String)(StringComparer.Ordinal)
-        Dim candidates As New List(Of String)(words.Count * (1 + exts.Count))
-        Dim addCandidate = Sub(raw As String)
-                               Dim clean = raw.TrimStart("/"c)
-                               If clean.Length = 0 Then Return
-                               Dim qIdx = clean.IndexOf("?"c)
-                               Dim pathPart = If(qIdx >= 0, clean.Substring(0, qIdx), clean)
-                               Dim queryPart = If(qIdx >= 0, clean.Substring(qIdx), "")
-                               ' Encode each path segment individually so '/' stays a separator.
-                               Dim encoded = String.Join("/", pathPart.Split("/"c).Select(Function(seg) Uri.EscapeDataString(seg)))
-                               Dim final = encoded & queryPart
-                               If seen.Add(final) Then candidates.Add(final)
-                           End Sub
-        For Each w In words
-            addCandidate(w)
-            For Each ext In exts
-                addCandidate(w & "." & ext)
-            Next
-        Next
-
+        ' Reset UI state up-front; the wordlist read and candidate build
+        ' happen on the background task below (large wordlists would freeze
+        ' the UI thread for hundreds of ms to a few seconds here otherwise).
         _results.Clear()
         _dgv.RowCount = 0
-        _totalCandidates = candidates.Count
-        _lblStatus.Text = $"Preparing {candidates.Count} requests against {baseUrl}…"
+        _totalCandidates = 0
 
         ' Reset batching state and start the flush timer for this run.
         Dim tmp As ProbeResult = Nothing
         While _pendingRows.TryDequeue(tmp) : End While
-        _doneCount = 0
-        _foundCount = 0
-        _statusText = $"Preparing {candidates.Count} requests against {baseUrl}…"
+        _progressPacked = 0
+        _errorCount = 0
+        _statusText = "Loading wordlist…"
         _statusOverridden = True
         _statusDirty = 0
         _scanDone = False
+        _lblStatus.Text = _statusText
         _flushTimer.Start()
 
         _btnStart.Enabled = False
@@ -463,6 +437,7 @@ Public Class DirBusterForm
         _numRate.Enabled = False
         _chkFollowRedirects.Enabled = False
         _chkAlwaysFetchSize.Enabled = False
+        _chkVerifyTls.Enabled = False
 
         ' Dispose the previous scan's CTS so we don't orphan native resources
         ' across successive Start clicks.  Safe here because Start is only
@@ -476,6 +451,7 @@ Public Class DirBusterForm
         Dim ua = _cboUserAgent.Text
         Dim follow = _chkFollowRedirects.Checked
         Dim alwaysFetchSize = _chkAlwaysFetchSize.Checked
+        Dim verifyTls = _chkVerifyTls.Checked
 
         ' Rate knob: 0 = unlimited.  Otherwise translate r/s into a fixed
         ' inter-request gap in ms — Probe() calls RateLimitAsync before
@@ -502,75 +478,143 @@ Public Class DirBusterForm
 
         _scanTask = Task.Run(Async Function()
                                  Try
-                                     ' TLS validation is deliberately permissive: this tool
-                                     ' is often pointed at internal / staging / self-signed
-                                     ' hosts and refusing to probe those would defeat the
-                                     ' purpose.  If you're pointing it at production and
-                                     ' care about cert trust, filter results on your end
-                                     ' (or wire this up to a checkbox).
+                                     ' Load wordlist + build candidate list off the UI thread —
+                                     ' rockyou-sized lists × a few extensions would otherwise
+                                     ' freeze the UI for seconds between the Start click and
+                                     ' the first probe.
+                                     Dim words As List(Of String)
+                                     Try
+                                         words = File.ReadAllLines(wlPath).
+                                             Select(Function(l) l.Trim()).
+                                             Where(Function(l) l.Length > 0 AndAlso Not l.StartsWith("#")).
+                                             Distinct().
+                                             ToList()
+                                     Catch ex As Exception
+                                         PostStatus($"Wordlist read failed: {ex.Message}")
+                                         AppUtils.Log("DirBuster", $"Wordlist read failed: {ex.Message}")
+                                         Return
+                                     End Try
+                                     If words.Count = 0 Then
+                                         PostStatus("Wordlist is empty.")
+                                         Return
+                                     End If
+
+                                     ' Build the full candidate list up-front: word + word.ext for
+                                     ' every requested extension.  Each segment is percent-encoded
+                                     ' so wordlist entries with spaces, '#', '%', '?', or non-ASCII
+                                     ' characters produce a valid URI — without this,
+                                     ' HttpRequestMessage throws UriFormatException on those probes
+                                     ' and they're silently lost.  A segment that is already a
+                                     ' well-formed relative URI (e.g. 'admin%20page' from a
+                                     ' pre-encoded wordlist) is passed through unchanged, so we
+                                     ' don't turn %20 into %2520.  Query strings inside a wordlist
+                                     ' word ('admin?debug=1') would also be double-encoded by
+                                     ' EscapeDataString, so we split on the first '?' and only
+                                     ' touch the path portion, leaving any embedded query as-is.
+                                     Dim seen As New HashSet(Of String)(StringComparer.Ordinal)
+                                     Dim candidates As New List(Of String)(words.Count * (1 + exts.Count))
+                                     Dim addCandidate = Sub(raw As String)
+                                                            Dim clean = raw.TrimStart("/"c)
+                                                            If clean.Length = 0 Then Return
+                                                            Dim qIdx = clean.IndexOf("?"c)
+                                                            Dim pathPart = If(qIdx >= 0, clean.Substring(0, qIdx), clean)
+                                                            Dim queryPart = If(qIdx >= 0, clean.Substring(qIdx), "")
+                                                            ' Encode each path segment individually so '/' stays a separator.
+                                                            ' Skip EscapeDataString when the segment is already a well-formed
+                                                            ' relative URI piece (no spaces, no raw '%', no bare non-ASCII) so
+                                                            ' pre-encoded wordlists don't get double-encoded.
+                                                            Dim encoded = String.Join("/", pathPart.Split("/"c).Select(
+                                                                Function(seg) If(Uri.IsWellFormedUriString(seg, UriKind.Relative), seg, Uri.EscapeDataString(seg))))
+                                                            Dim final = encoded & queryPart
+                                                            If seen.Add(final) Then candidates.Add(final)
+                                                        End Sub
+                                     For Each w In words
+                                         If ct.IsCancellationRequested Then Return
+                                         addCandidate(w)
+                                         For Each ext In exts
+                                             addCandidate(w & "." & ext)
+                                         Next
+                                     Next
+
+                                     If ct.IsCancellationRequested Then Return
+                                     _totalCandidates = candidates.Count
+                                     PostStatus($"Preparing {candidates.Count} requests against {baseUrl}…")
+
+                                     ' TLS validation is gated on the "Verify TLS" checkbox.
+                                     ' Default is OFF because the tool is often pointed at
+                                     ' internal / staging / self-signed hosts; flipping the
+                                     ' checkbox restores the platform's normal cert chain
+                                     ' check for production targets.
                                      Dim handler As New HttpClientHandler() With {
                                          .AllowAutoRedirect = follow,
-                                         .AutomaticDecompression = DecompressionMethods.All,
-                                         .ServerCertificateCustomValidationCallback = Function(m, c, ch, sp) True
+                                         .AutomaticDecompression = DecompressionMethods.All
                                      }
+                                     If Not verifyTls Then
+                                         handler.ServerCertificateCustomValidationCallback = Function(m, c, ch, sp) True
+                                     End If
                                      Using client As New HttpClient(handler) With {
                                          .Timeout = TimeSpan.FromMilliseconds(timeoutMs)
                                      }
                                          If Not String.IsNullOrWhiteSpace(ua) Then
-                                             Try : client.DefaultRequestHeaders.UserAgent.ParseAdd(ua) : Catch : End Try
+                                             Try
+                                                 client.DefaultRequestHeaders.UserAgent.ParseAdd(ua)
+                                             Catch ex As Exception
+                                                 AppUtils.Log("DirBuster", $"User-Agent '{ua}' could not be parsed, requests will go out without one: {ex.Message}")
+                                             End Try
                                          End If
 
-                                         Dim sem As New SemaphoreSlim(concurrency)
-                                         Dim tasks As New List(Of Task)()
-                                         Dim done As Integer = 0
-                                         Dim found As Integer = 0
+                                         Using sem As New SemaphoreSlim(concurrency)
+                                             Dim tasks As New List(Of Task)()
+                                             Dim done As Integer = 0
+                                             Dim found As Integer = 0
 
-                                         AppUtils.Log("DirBuster", $"Start {baseUrl} words={words.Count} exts={exts.Count} candidates={candidates.Count} conc={concurrency}")
+                                             AppUtils.Log("DirBuster", $"Start {baseUrl} words={words.Count} exts={exts.Count} candidates={candidates.Count} conc={concurrency}")
 
-                                         ' Wrap the dispatch loop in its own try: an OCE from
-                                         ' Await sem.WaitAsync(ct) must NOT escape the Using
-                                         ' block while spawned workers are still using the
-                                         ' HttpClient, or they'd hit ObjectDisposedException.
-                                         Try
-                                             For Each c In candidates
-                                                 If ct.IsCancellationRequested Then Exit For
-                                                 Await sem.WaitAsync(ct)
-                                                 Dim path = c
-                                                 Dim url = baseUrl & path
-                                                 tasks.Add(Task.Run(Async Function()
-                                                                        Try
-                                                                            Dim r = Await Probe(client, url, ct)
-                                                                            If r.HasResult AndAlso codes.Contains(r.Status) Then
-                                                                                ' HEAD-only probes on some servers (Apache
-                                                                                ' with mod_php, for instance) don't populate
-                                                                                ' Content-Length.  If the user opted into
-                                                                                ' "Always fetch size", issue a follow-up GET
-                                                                                ' to actually count bytes.  Costs an extra
-                                                                                ' round-trip per match — that's why it's a
-                                                                                ' knob, not the default.
-                                                                                If alwaysFetchSize AndAlso r.Length < 0 Then
-                                                                                    Dim sz = Await FetchSizeAsync(client, url, ct)
-                                                                                    r.Length = sz.Length
-                                                                                    r.LengthTruncated = sz.Truncated
+                                             ' Wrap the dispatch loop in its own try: an OCE from
+                                             ' Await sem.WaitAsync(ct) must NOT escape the Using
+                                             ' block while spawned workers are still using the
+                                             ' HttpClient, or they'd hit ObjectDisposedException.
+                                             Try
+                                                 For Each c In candidates
+                                                     If ct.IsCancellationRequested Then Exit For
+                                                     Await sem.WaitAsync(ct)
+                                                     Dim path = c
+                                                     Dim url = baseUrl & path
+                                                     tasks.Add(Task.Run(Async Function()
+                                                                            Try
+                                                                                Dim r = Await Probe(client, url, ct)
+                                                                                If r.HasResult AndAlso codes.Contains(r.Status) Then
+                                                                                    ' HEAD-only probes on some servers (Apache
+                                                                                    ' with mod_php, for instance) don't populate
+                                                                                    ' Content-Length.  If the user opted into
+                                                                                    ' "Always fetch size", issue a follow-up GET
+                                                                                    ' to actually count bytes.  Costs an extra
+                                                                                    ' round-trip per match — that's why it's a
+                                                                                    ' knob, not the default.
+                                                                                    If alwaysFetchSize AndAlso r.Length < 0 Then
+                                                                                        Dim sz = Await FetchSizeAsync(client, url, ct)
+                                                                                        r.Length = sz.Length
+                                                                                        r.LengthTruncated = sz.Truncated
+                                                                                    End If
+                                                                                    Interlocked.Increment(found)
+                                                                                    PostRow(r)
                                                                                 End If
-                                                                                Interlocked.Increment(found)
-                                                                                PostRow(r)
-                                                                            End If
-                                                                        Finally
-                                                                            sem.Release()
-                                                                            Dim d = Interlocked.Increment(done)
-                                                                            PostProgress(d, found)
-                                                                        End Try
-                                                                    End Function))
-                                             Next
-                                         Catch tce As OperationCanceledException
-                                             ' expected on cancel — fall through and drain
-                                         End Try
+                                                                            Finally
+                                                                                sem.Release()
+                                                                                Dim d = Interlocked.Increment(done)
+                                                                                PostProgress(d, found)
+                                                                            End Try
+                                                                        End Function))
+                                                 Next
+                                             Catch tce As OperationCanceledException
+                                                 ' expected on cancel — fall through and drain
+                                             End Try
 
-                                         Try
-                                             Await Task.WhenAll(tasks)
-                                         Catch tce As OperationCanceledException
-                                         End Try
+                                             Try
+                                                 Await Task.WhenAll(tasks)
+                                             Catch tce As OperationCanceledException
+                                             End Try
+                                         End Using
                                      End Using
 
                                      PostStatus(BuildTerminalStatus(If(ct.IsCancellationRequested, "Cancelled", "Done")))
@@ -586,7 +630,9 @@ Public Class DirBusterForm
     End Sub
 
     Private Sub OnStop(sender As Object, e As EventArgs)
-        If _cts IsNot Nothing Then _cts.Cancel()
+        If _cts IsNot Nothing Then
+            Try : _cts.Cancel() : Catch : End Try
+        End If
         ' Route through PostStatus so this doesn't get clobbered by the
         ' next flush tick — workers unwinding will still be enqueuing
         ' progress updates and would otherwise overwrite the label.
@@ -606,21 +652,25 @@ Public Class DirBusterForm
     ' pass just the trailing state word ("Cancelled" / "Done"); the
     ' counts are read from the shared fields.  Race-safe: called from
     ' the orchestrator after WhenAll has returned, so all workers have
-    ' finished and _doneCount / _foundCount are stable.
+    ' finished and _progressPacked is stable.
     Private Function BuildTerminalStatus(state As String) As String
-        Dim d = _doneCount
-        Dim f = _foundCount
+        Dim snapshot = Interlocked.Read(_progressPacked)
+        Dim d = CInt(snapshot >> 32)
+        Dim f = CInt(snapshot And &HFFFFFFFFL)
+        Dim errs = Volatile.Read(_errorCount)
         Dim total = _totalCandidates
         Dim pct = If(total > 0, (d * 100L) \ total, 0L)
-        Return $"{d}/{total} {pct}% — {f} matches — {state}"
+        Dim errPart = If(errs > 0, $" — {errs} errors", "")
+        Return $"{d}/{total} {pct}% — {f} matches{errPart} — {state}"
     End Function
 
     ' Workers just bump counters — the tick formats the string on the UI
     ' thread once per frame instead of ~200 times/second across all worker
     ' threads.  See PortScannerForm for the same shape and reasoning.
     Private Sub PostProgress(done As Integer, found As Integer)
-        _doneCount = done
-        _foundCount = found
+        ' Pack both counts in one 64-bit write so the UI tick never sees
+        ' 'done' from one worker alongside 'found' from a different update.
+        Interlocked.Exchange(_progressPacked, (CLng(done) << 32) Or (CLng(found) And &HFFFFFFFFL))
         _statusOverridden = False
         Interlocked.Exchange(_statusDirty, 1)
     End Sub
@@ -667,11 +717,15 @@ Public Class DirBusterForm
             Dim nowMs = Environment.TickCount64
             If _statusOverridden OrElse (nowMs - _lastLabelTickMs) >= _labelUpdateGapMs Then
                 If Not _statusOverridden Then
-                    Dim d = _doneCount
-                    Dim f = _foundCount
+                    Dim snapshot = Interlocked.Read(_progressPacked)
+                    Dim d = CInt(snapshot >> 32)
+                    Dim f = CInt(snapshot And &HFFFFFFFFL)
+                    Dim errs = Volatile.Read(_errorCount)
                     Dim total = _totalCandidates
                     Dim pct = If(total > 0, (d * 100L) \ total, 0L)
-                    _statusText = $"Requests: {d}/{total} ({pct}%)   Matches: {f}"
+                    _statusText = If(errs > 0,
+                        $"Requests: {d}/{total} ({pct}%)   Matches: {f}   Errors: {errs}",
+                        $"Requests: {d}/{total} ({pct}%)   Matches: {f}")
                 End If
                 If _lblStatus.Text <> _statusText Then
                     _lblStatus.Text = _statusText
@@ -682,6 +736,17 @@ Public Class DirBusterForm
 
         If _scanDone AndAlso _pendingRows.IsEmpty Then
             _flushTimer.Stop()
+            ' Final-tick safety net: force _lblStatus to _statusText,
+            ' bypassing the dirty-flag / throttle machinery above.  A race
+            ' could have consumed the dirty flag in a throttled tick (not
+            ' writing the label) and then stopped the timer here before
+            ' another tick could pick up the terminal PostStatus call —
+            ' leaving the label stuck on an intermediate state like
+            ' "Cancelling…".  PostStatus always runs before PostFinished,
+            ' so by now _statusText is the terminal line to show.
+            If _lblStatus.Text <> _statusText Then
+                _lblStatus.Text = _statusText
+            End If
             _btnStart.Enabled = True
             _btnStop.Enabled = False
             _txtBaseUrl.Enabled = True
@@ -695,6 +760,7 @@ Public Class DirBusterForm
             _numRate.Enabled = True
             _chkFollowRedirects.Enabled = True
             _chkAlwaysFetchSize.Enabled = True
+            _chkVerifyTls.Enabled = True
         End If
     End Sub
 
@@ -776,20 +842,9 @@ Public Class DirBusterForm
                         ' Fall back to reading the body just far enough to
                         ' count bytes without buffering huge payloads.
                         Try
-                            Using s = Await resp.Content.ReadAsStreamAsync(ct)
-                                Dim buf(4095) As Byte
-                                Dim total As Long = 0
-                                Dim n As Integer
-                                Do
-                                    n = Await s.ReadAsync(buf, 0, buf.Length, ct)
-                                    total += n
-                                    If total > _bodyReadCap Then
-                                        r.LengthTruncated = True
-                                        Exit Do
-                                    End If
-                                Loop While n > 0
-                                r.Length = total
-                            End Using
+                            Dim sz = Await MeasureBodyAsync(resp, ct)
+                            r.Length = sz.Length
+                            r.LengthTruncated = sz.Truncated
                         Catch
                         End Try
                     End If
@@ -800,8 +855,11 @@ Public Class DirBusterForm
             End Using
         Catch tce As OperationCanceledException
         Catch ex As Exception
-            ' Silent — the vast majority of misses come back through here
-            ' (timeouts, DNS failures on the wrong host, TLS errors).
+            ' Silent on the message, but the counter lets the operator tell
+            ' a "all 404s" target from one where half the probes crashed
+            ' (timeout, DNS, TLS handshake, connection reset).
+            Interlocked.Increment(_errorCount)
+            Interlocked.Exchange(_statusDirty, 1)
         End Try
         Return r
     End Function
@@ -824,19 +882,7 @@ Public Class DirBusterForm
                     ' No Content-Length even on GET (chunked / dynamic) —
                     ' drain the body ourselves up to the cap so we can
                     ' report a real byte count.
-                    Using s = Await resp.Content.ReadAsStreamAsync(ct)
-                        Dim buf(4095) As Byte
-                        Dim total As Long = 0
-                        Dim n As Integer
-                        Do
-                            n = Await s.ReadAsync(buf, 0, buf.Length, ct)
-                            total += n
-                            If total > _bodyReadCap Then
-                                Return (total, True)
-                            End If
-                        Loop While n > 0
-                        Return (total, False)
-                    End Using
+                    Return Await MeasureBodyAsync(resp, ct)
                 End Using
             End Using
         Catch
@@ -844,6 +890,32 @@ Public Class DirBusterForm
             ' same as any other HEAD-only probe would.
             Return (-1, False)
         End Try
+    End Function
+
+    ' Drains an HTTP response body up to _bodyReadCap bytes, returning the
+    ' byte count and whether the stream had more data than the cap allowed.
+    ' Each ReadAsync is capped so we never overshoot — the old loop could
+    ' read up to _bodyReadCap + bufsize before noticing truncation.  When we
+    ' reach the cap exactly, a 1-byte probe decides truncated vs. exact fit
+    ' instead of guessing.
+    Private Async Function MeasureBodyAsync(resp As HttpResponseMessage, ct As CancellationToken) _
+            As Task(Of (Length As Long, Truncated As Boolean))
+        Using s = Await resp.Content.ReadAsStreamAsync(ct)
+            Dim buf(4095) As Byte
+            Dim total As Long = 0
+            Do
+                Dim room = _bodyReadCap - total
+                If room <= 0 Then
+                    Dim probe(0) As Byte
+                    Dim p = Await s.ReadAsync(probe, 0, 1, ct)
+                    Return (total, p > 0)
+                End If
+                Dim toRead = CInt(Math.Min(CLng(buf.Length), room))
+                Dim n = Await s.ReadAsync(buf, 0, toRead, ct)
+                If n <= 0 Then Return (total, False)
+                total += n
+            Loop
+        End Using
     End Function
 
     ' Fixed-gap rate limiter.  Every worker asks for its slot before a

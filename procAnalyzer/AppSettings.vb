@@ -73,6 +73,21 @@ Public Module AppSettings
         ' (which the caller treats as "no limit").
         <JsonPropertyName("max_strings")>
         Public Property MaxStrings As Integer?
+
+        ' Port numbers the port scanner should SKIP banner-grabbing on.
+        ' Services like HTTP(S), SMB, RDP, LDAP, Kerberos, WinRM etc. don't
+        ' greet the client, so a banner read would just burn the full banner
+        ' timeout per open port with nothing to show for it.  Null → defaults
+        ' below; an explicit empty list → "always try the banner".
+        <JsonPropertyName("portscan_no_banner_ports")>
+        Public Property PortScanNoBannerPorts As List(Of Integer)
+
+        ' Milliseconds the port scanner waits for a greeting banner on an
+        ' open port before giving up.  Services that greet do so in under
+        ' ~50ms; the default caps the wait low enough that a full non-greeter
+        ' doesn't noticeably slow the scan.  Null → built-in default below.
+        <JsonPropertyName("portscan_banner_timeout_ms")>
+        Public Property PortScanBannerTimeoutMs As Integer?
     End Class
 
     Private Const DefaultSymbolServerUrl As String = "https://msdl.microsoft.com/download/symbols"
@@ -82,6 +97,20 @@ Public Module AppSettings
     Private Const DefaultIpApiBase As String = "http://ip-api.com/json/"
     Private Const DefaultMitreTechniqueBase As String = "https://attack.mitre.org/techniques/"
     Private Const DefaultMaxStrings As Integer = 250000
+
+    ' Default banner-grab timeout.  Real greeters respond in well under 50ms;
+    ' the headroom here keeps the scan honest on a lossy link without wasting
+    ' time on non-greeters.
+    Private Const DefaultPortScanBannerTimeoutMs As Integer = 100
+
+    ' Services at these ports do not send a greeting banner on connect, so
+    ' the scanner would otherwise burn the full banner timeout per open port
+    ' with nothing to show for it.  Users can override in settings.json.
+    Private ReadOnly DefaultPortScanNoBannerPorts As Integer() = {
+        53, 80, 88, 135, 139, 389, 443, 445, 464, 593, 636,
+        3268, 3269, 3389, 5985, 5986,
+        8000, 8008, 8080, 8081, 8088, 8443, 8888
+    }
 
     ' ── Load-once state ────────────────────────────────────────────────────
     ' Populated on first access; guarded by the same double-check pattern
@@ -202,6 +231,8 @@ Public Module AppSettings
             result.IpApiBase = base.IpApiBase
             result.MitreTechniqueBase = base.MitreTechniqueBase
             result.MaxStrings = base.MaxStrings
+            result.PortScanNoBannerPorts = base.PortScanNoBannerPorts
+            result.PortScanBannerTimeoutMs = base.PortScanBannerTimeoutMs
         End If
         If overlay IsNot Nothing Then
             If Not String.IsNullOrWhiteSpace(overlay.SdkIncludePath) Then result.SdkIncludePath = overlay.SdkIncludePath
@@ -227,6 +258,11 @@ Public Module AppSettings
             ' 0 and negative are legitimate values ("no limit"), so the test
             ' is HasValue rather than a positive-threshold check.
             If overlay.MaxStrings.HasValue Then result.MaxStrings = overlay.MaxStrings
+            ' An explicit empty list in the overlay DOES win — the user who
+            ' wrote "[]" wants banner-grab attempted on every port.  Only a
+            ' missing / null key falls through to the base/default.
+            If overlay.PortScanNoBannerPorts IsNot Nothing Then result.PortScanNoBannerPorts = overlay.PortScanNoBannerPorts
+            If overlay.PortScanBannerTimeoutMs.HasValue Then result.PortScanBannerTimeoutMs = overlay.PortScanBannerTimeoutMs
         End If
         Return result
     End Function
@@ -382,6 +418,32 @@ Public Module AppSettings
             EnsureLoaded()
             If _merged.MaxStrings.HasValue Then Return _merged.MaxStrings.Value
             Return DefaultMaxStrings
+        End Get
+    End Property
+
+    ' Set of port numbers the port scanner should NOT banner-grab on.
+    ' Missing / null key → built-in defaults (common non-greeting services).
+    ' Explicit empty list → never skip (try the banner on every open port).
+    ' A HashSet is returned for O(1) lookup during the scan hot path.
+    Public Function GetPortScanNoBannerPorts() As HashSet(Of Integer)
+        EnsureLoaded()
+        Dim set_ As New HashSet(Of Integer)()
+        Dim src As IEnumerable(Of Integer) = If(_merged.PortScanNoBannerPorts, DirectCast(DefaultPortScanNoBannerPorts, IEnumerable(Of Integer)))
+        For Each p In src
+            If p > 0 AndAlso p <= 65535 Then set_.Add(p)
+        Next
+        Return set_
+    End Function
+
+    ' Milliseconds the port scanner waits for a greeting banner on an open
+    ' port.  Missing / null / non-positive key → built-in default (100ms).
+    Public ReadOnly Property PortScanBannerTimeoutMs As Integer
+        Get
+            EnsureLoaded()
+            If _merged.PortScanBannerTimeoutMs.HasValue AndAlso _merged.PortScanBannerTimeoutMs.Value > 0 Then
+                Return _merged.PortScanBannerTimeoutMs.Value
+            End If
+            Return DefaultPortScanBannerTimeoutMs
         End Get
     End Property
 
