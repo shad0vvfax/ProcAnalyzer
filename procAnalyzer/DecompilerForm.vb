@@ -471,12 +471,16 @@ Public Class DecompilerForm
         }
 
         ' Fields — sorted alphabetically to match ILSpy's tree ordering.
-        ' Skip compiler-generated auto-property backing fields
-        ' ("<PropName>k__BackingField") — those are implementation
-        ' noise users don't want to see; ILSpy hides them too.  The
-        ' real property shows up in t.Properties below.
+        ' Skip compiler-generated auto-property backing fields — C#'s
+        ' "<PropName>k__BackingField" and VB's "_PropName" variant.
+        ' ILSpy folds both back into the auto-property declaration, so
+        ' leaving them visible produced tree nodes whose anchor
+        ' ("_PropName") never appears in the decompiled text, making
+        ' clicks look inert.  The CompilerGenerated attribute check is
+        ' what catches the VB case (the "<" name convention doesn't).
         For Each f In t.Fields.OrderBy(Function(x) x.Name, StringComparer.Ordinal)
             If IsCompilerGeneratedFieldName(f.Name) Then Continue For
+            If HasCompilerGeneratedAttribute(f.GetAttributes()) Then Continue For
             dto.Members.Add(New MemberDto With {
                 .Kind = NodeKind.Field,
                 .Label = $"{f.Name} : {FormatTypeShort(f.Type)}",
@@ -531,9 +535,16 @@ Public Class DecompilerForm
             Dim parms As String = String.Join(", ",
                 m.Parameters.Select(Function(p) FormatTypeShort(p.Type)))
             ' Constructor renders as "TypeName(args)" with no ": return".
+            ' Static constructors (.cctor) also report IsConstructor=true
+            ' in ICSharpCode's model, so without the IsStatic branch they
+            ' collide with the instance ctor and the tree shows two
+            ' identical "TypeName()" rows.  Match ILSpy and label the
+            ' static one ".cctor()".
             Dim displayName As String = If(m.IsConstructor, t.Name, m.Name)
             Dim lbl As String
-            If m.IsConstructor Then
+            If m.IsConstructor AndAlso m.IsStatic Then
+                lbl = ".cctor()"
+            ElseIf m.IsConstructor Then
                 lbl = $"{displayName}({parms})"
             Else
                 lbl = $"{displayName}({parms}) : {FormatTypeShort(m.ReturnType)}"
@@ -578,6 +589,18 @@ Public Class DecompilerForm
     Private Shared Function IsCompilerGeneratedMethodName(name As String) As Boolean
         If String.IsNullOrEmpty(name) Then Return False
         Return name.StartsWith("<", StringComparison.Ordinal)
+    End Function
+
+    ' VB auto-property backing fields are named "_PropName" (not the
+    ' C# "<PropName>k__BackingField" convention), so the name-based
+    ' check above can't spot them.  The compiler does stamp them with
+    ' [CompilerGenerated], which is reliable across both languages.
+    Private Shared Function HasCompilerGeneratedAttribute(attrs As IEnumerable(Of IAttribute)) As Boolean
+        If attrs Is Nothing Then Return False
+        For Each a In attrs
+            If a.AttributeType.Name = "CompilerGeneratedAttribute" Then Return True
+        Next
+        Return False
     End Function
 
     ' .NET → C# keyword map for the handful of primitives the compiler
