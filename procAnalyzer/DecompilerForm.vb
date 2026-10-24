@@ -462,9 +462,18 @@ Public Class DecompilerForm
     End Function
 
     Private Shared Function BuildTypeDto(t As ITypeDefinition) As TypeDto
+        ' ILSpy renders generic types as "Name<T>" / "Name<TKey, TValue>"
+        ' using the real type-parameter names.  Falling back to arity
+        ' (<1>, <2>) is accurate but ugly and misleading if the user
+        ' has never seen the type before.
+        Dim labelName As String = t.Name
+        If t.TypeParameterCount > 0 Then
+            labelName &= "<" & String.Join(", ", t.TypeParameters.Select(Function(tp) tp.Name)) & ">"
+        End If
         Dim dto As New TypeDto With {
-            .Label = t.Name & If(t.TypeParameterCount > 0, $"<{t.TypeParameterCount}>", ""),
+            .Label = labelName,
             .FullName = t.FullTypeName,
+            .Token = t.MetadataToken,
             .Members = New List(Of MemberDto)(),
             .Nested = New List(Of TypeDto)(),
             .Methods = New List(Of MemberDto)()
@@ -716,7 +725,7 @@ Public Class DecompilerForm
 
     Private Function BuildNodeFromDto(dto As TypeDto) As TreeNode
         Dim node As New TreeNode(dto.Label) With {
-            .Tag = New NodePayload(NodeKind.Type, dto.FullName)
+            .Tag = New NodePayload(NodeKind.Type, dto.FullName, dto.Token)
         }
         ' ILSpy ordering: Fields/Properties/Events, then nested types,
         ' then Methods (constructors first within the Methods group).
@@ -772,27 +781,23 @@ Public Class DecompilerForm
 
     Private Sub OnTreeSelect(sender As Object, e As TreeViewEventArgs)
         Dim payload = TryCast(e.Node?.Tag, NodePayload)
-        If payload Is Nothing Then Return
-        Select Case payload.Kind
-            Case NodeKind.Type
-                ScheduleDecompile(payload.TypeName, Nothing)
-            Case NodeKind.Field, NodeKind.Property, NodeKind.Event, NodeKind.Method
-                ScheduleDecompile(payload.TypeName, payload.MemberToken)
-        End Select
+        If payload Is Nothing OrElse payload.Token.IsNil Then Return
+        ScheduleDecompile(payload.Kind, payload.TypeName, payload.Token)
     End Sub
 
     Private Sub OnModeChanged(sender As Object, e As EventArgs)
         Dim payload = TryCast(_tree.SelectedNode?.Tag, NodePayload)
-        If payload Is Nothing Then Return
-        Select Case payload.Kind
-            Case NodeKind.Type
-                ScheduleDecompile(payload.TypeName, Nothing)
-            Case NodeKind.Field, NodeKind.Property, NodeKind.Event, NodeKind.Method
-                ScheduleDecompile(payload.TypeName, payload.MemberToken)
-        End Select
+        If payload Is Nothing OrElse payload.Token.IsNil Then Return
+        ScheduleDecompile(payload.Kind, payload.TypeName, payload.Token)
     End Sub
 
-    Private Sub ScheduleDecompile(name As FullTypeName, memberToken As EntityHandle)
+    ' Dispatches a decompile for whatever the tree has clicked.  Mode
+    ' (C# / IL / Metadata) chooses the output format; kind chooses
+    ' between per-type and per-member calls.  Everything is driven by
+    ' the SRM entity token so the ILSpy-style "render just this
+    ' entity" semantics apply uniformly — no post-render scrolling,
+    ' no text-level navigation.
+    Private Sub ScheduleDecompile(kind As NodeKind, name As FullTypeName, entityToken As EntityHandle)
         ' Cancel+Dispose+null the previous CTS: without the null, a cache-
         ' hit early-return below would leave _pending pointing at the
         ' just-disposed CTS, and the next ScheduleDecompile call would
@@ -801,17 +806,15 @@ Public Class DecompilerForm
         _pending?.Dispose()
         _pending = Nothing
         Dim mode = _tsMode.SelectedItem?.ToString()
-        Dim isMember As Boolean = Not memberToken.IsNil
         Dim statusLabel As String = name.ReflectionName
 
         ' Cache hit: skip the Task entirely and paint immediately.
-        ' Back-navigating between the same handful of types (a very
+        ' Back-navigating between the same handful of entities (a very
         ' common pattern) becomes instant instead of re-running the
         ' decompiler each time.
-        Dim cached = GetCached(name, memberToken, mode)
+        Dim cached = GetCached(name, entityToken, mode)
         If cached IsNot Nothing Then
             SetPaneText(cached)
-            If Not isMember Then ScrollToTypeDeclaration(name)
             _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {statusLabel}  (cached)"
             Return
         End If
@@ -833,20 +836,18 @@ Public Class DecompilerForm
                      Try
                          Select Case mode
                              Case ModeIL
-                                 If isMember Then
-                                     Return DisassembleMember(memberToken, token)
-                                 Else
+                                 If kind = NodeKind.Type Then
                                      Return DisassembleType(name, token)
+                                 Else
+                                     Return DisassembleMember(entityToken, token)
                                  End If
                              Case ModeMetadata
-                                 ' Metadata dump is always type-level.
+                                 ' Metadata dump stays type-level: a
+                                 ' single-member metadata view would
+                                 ' lose all the surrounding tables.
                                  Return DumpMetadata(name, token)
                              Case Else
-                                 If isMember Then
-                                     Return DecompileCSharpMember(memberToken, token)
-                                 Else
-                                     Return DecompileCSharpType(name, token)
-                                 End If
+                                 Return DecompileCSharpEntity(entityToken, token)
                          End Select
                      Catch ex As OperationCanceledException
                          Return Nothing
@@ -859,8 +860,7 @@ Public Class DecompilerForm
                              If token.IsCancellationRequested Then Return
                              If t.Result Is Nothing Then Return
                              SetPaneText(t.Result)
-                             If Not isMember Then ScrollToTypeDeclaration(name)
-                             PutCached(name, memberToken, mode, t.Result)
+                             PutCached(name, entityToken, mode, t.Result)
                              _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {statusLabel}"
                          End Sub, TaskScheduler.FromCurrentSynchronizationContext())
     End Sub
@@ -873,67 +873,15 @@ Public Class DecompilerForm
         CodeEditor.SetText(_txt, If(text, "").Replace(vbTab, IndentSpaces))
     End Sub
 
-    ' After a decompile result lands in the pane, scroll Scintilla to the
-    ' line that actually declares the clicked type and briefly select the
-    ' type name.  For top-level types this usually sits near the top of
-    ' the file so the scroll is a no-op; for nested types (e.g. the
-    ' compiler-generated <>c closures that ICSharpCode wraps in their
-    ' containing class) it means a click on the tree node parks the user
-    ' on the right class body instead of leaving them staring at the
-    ' outer wrapper.
-    '
-    ' Search strategy: look for every C# keyword that can precede a type
-    ' name (class / interface / struct / enum / record), take the
-    ' earliest match of "<kw> <simple-name>".  First match wins because
-    ' ICSharpCode always renders the containing class declaration above
-    ' nested bodies, so the nested type's line comes later.
-    Private Shared ReadOnly DeclKeywords As String() = {"class ", "interface ", "struct ", "enum ", "record "}
-
-    Private Sub ScrollToTypeDeclaration(name As FullTypeName)
-        If _txt.TextLength = 0 Then Return
-        Dim simple As String = name.Name
-        If String.IsNullOrEmpty(simple) Then Return
-
-        Dim text As String = _txt.Text
-        Dim bestPos As Integer = -1
-        Dim bestKwLen As Integer = 0
-        For Each kw In DeclKeywords
-            Dim pos As Integer = text.IndexOf(kw & simple, StringComparison.Ordinal)
-            If pos >= 0 AndAlso (bestPos < 0 OrElse pos < bestPos) Then
-                bestPos = pos
-                bestKwLen = kw.Length
-            End If
-        Next
-        If bestPos < 0 Then Return
-
-        Try
-            ' Select the type name so Ctrl+C right after clicking the
-            ' tree node copies something useful, and the viewport
-            ' highlight tells the user what we jumped to.
-            _txt.SelectionStart = bestPos + bestKwLen
-            _txt.SelectionEnd = bestPos + bestKwLen + simple.Length
-            _txt.ScrollCaret()
-            ' Pull the view up a couple of lines so the declaration
-            ' isn't glued to the very top edge of the viewport.
-            Dim line As Integer = _txt.LineFromPosition(bestPos)
-            _txt.FirstVisibleLine = Math.Max(0, line - 2)
-        Catch
-        End Try
-    End Sub
-
-    Private Function DecompileCSharpType(name As FullTypeName, token As CancellationToken) As String
+    ' Entity-level C# decompile — works for types, methods, fields,
+    ' properties, events, anything with an EntityHandle.  The decompiler
+    ' emits only that one entity's source (no surrounding type wrapper,
+    ' no neighboring members).  This is what ILSpy does when you click
+    ' a tree node, and it sidesteps the whole class of "scroll to the
+    ' right line" bugs that type-level output has.
+    Private Function DecompileCSharpEntity(entityToken As EntityHandle, token As CancellationToken) As String
         token.ThrowIfCancellationRequested()
-        Return _decompiler.DecompileTypeAsString(name)
-    End Function
-
-    ' Member-level C# decompile — the SRM handle goes straight to the
-    ' decompiler, which emits only that one entity's source (no type
-    ' wrapper, no neighboring members).  This is what ILSpy does when
-    ' you click a leaf node, and it sidesteps the whole class of
-    ' "scroll to the right line" bugs that type-level output has.
-    Private Function DecompileCSharpMember(memberToken As EntityHandle, token As CancellationToken) As String
-        token.ThrowIfCancellationRequested()
-        Return _decompiler.DecompileAsString(memberToken)
+        Return _decompiler.DecompileAsString(entityToken)
     End Function
 
     ' IL disassembly goes through the same PEFile that backs the
@@ -1191,6 +1139,7 @@ Public Class DecompilerForm
         Dim payload = TryCast(_tree.SelectedNode?.Tag, NodePayload)
         If payload Is Nothing OrElse payload.Kind <> NodeKind.Type Then Return
         Dim name = payload.TypeName
+        Dim typeToken = payload.Token
         Dim mode = _tsMode.SelectedItem?.ToString()
 
         Using sfd As New SaveFileDialog()
@@ -1207,7 +1156,7 @@ Public Class DecompilerForm
                                               Select Case mode
                                                   Case ModeIL : Return DisassembleType(name, CancellationToken.None)
                                                   Case ModeMetadata : Return DumpMetadata(name, CancellationToken.None)
-                                                  Case Else : Return DecompileCSharpType(name, CancellationToken.None)
+                                                  Case Else : Return DecompileCSharpEntity(typeToken, CancellationToken.None)
                                               End Select
                                           End Function)
                 ' Form may have been closed while decompile was running;
@@ -2221,18 +2170,20 @@ Public Class DecompilerForm
 
     Private NotInheritable Class NodePayload
         Public ReadOnly Kind As NodeKind
-        ' For Type nodes: the type to decompile.
-        ' For member nodes: the containing type (used only for the
-        ' status-bar display; decompilation itself goes through
-        ' MemberToken so there's no name-based lookup).
+        ' For Type nodes: the containing type's full name (used by IL /
+        ' Metadata modes, which still look types up by name, and by the
+        ' status bar).
+        ' For member nodes: the full name of the containing type.
         Public ReadOnly TypeName As FullTypeName
-        ' For member nodes: the SRM metadata handle of the member
-        ' itself.  IsNil for Type / Namespace / Assembly nodes.
-        Public ReadOnly MemberToken As EntityHandle
-        Public Sub New(k As NodeKind, name As FullTypeName, Optional memberToken As EntityHandle = Nothing)
-            Kind = k
-            TypeName = name
-            Me.MemberToken = memberToken
+        ' SRM metadata handle of the entity this node points at —
+        ' the type itself for Type nodes, the member for Field /
+        ' Property / Event / Method nodes.  IsNil for Namespace /
+        ' Assembly nodes, which aren't clickable targets.
+        Public ReadOnly Token As EntityHandle
+        Public Sub New(k As NodeKind, name As FullTypeName, Optional token As EntityHandle = Nothing)
+            Me.Kind = k
+            Me.TypeName = name
+            Me.Token = token
         End Sub
     End Class
 
@@ -2253,6 +2204,7 @@ Public Class DecompilerForm
     Private NotInheritable Class TypeDto
         Public Property Label As String
         Public Property FullName As FullTypeName
+        Public Property Token As EntityHandle
         ' Fields + properties + events (in that order).  Rendered first
         ' under the type node — matches ILSpy's layout.
         Public Property Members As List(Of MemberDto)
