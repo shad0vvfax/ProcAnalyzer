@@ -484,7 +484,7 @@ Public Class DecompilerForm
             dto.Members.Add(New MemberDto With {
                 .Kind = NodeKind.Field,
                 .Label = $"{f.Name} : {FormatTypeShort(f.Type)}",
-                .Anchor = f.Name
+                .Token = f.MetadataToken
             })
         Next
 
@@ -493,7 +493,7 @@ Public Class DecompilerForm
             dto.Members.Add(New MemberDto With {
                 .Kind = NodeKind.Property,
                 .Label = $"{p.Name} : {FormatTypeShort(p.ReturnType)}",
-                .Anchor = p.Name
+                .Token = p.MetadataToken
             })
         Next
 
@@ -502,7 +502,7 @@ Public Class DecompilerForm
             dto.Members.Add(New MemberDto With {
                 .Kind = NodeKind.Event,
                 .Label = $"{ev.Name} : {FormatTypeShort(ev.ReturnType)}",
-                .Anchor = ev.Name
+                .Token = ev.MetadataToken
             })
         Next
 
@@ -549,13 +549,10 @@ Public Class DecompilerForm
             Else
                 lbl = $"{displayName}({parms}) : {FormatTypeShort(m.ReturnType)}"
             End If
-            ' "(" anchor pins the declaration (first match wins) and
-            ' sidesteps lucky-substring matches on invocations named
-            ' the same thing elsewhere in the type's body.
             dto.Methods.Add(New MemberDto With {
                 .Kind = NodeKind.Method,
                 .Label = lbl,
-                .Anchor = displayName & "("
+                .Token = m.MetadataToken
             })
         Next
 
@@ -725,7 +722,7 @@ Public Class DecompilerForm
         ' then Methods (constructors first within the Methods group).
         For Each mem In dto.Members
             node.Nodes.Add(New TreeNode(mem.Label) With {
-                .Tag = New NodePayload(mem.Kind, dto.FullName, mem.Anchor)
+                .Tag = New NodePayload(mem.Kind, dto.FullName, mem.Token)
             })
         Next
         For Each nested In dto.Nested
@@ -733,7 +730,7 @@ Public Class DecompilerForm
         Next
         For Each m In dto.Methods
             node.Nodes.Add(New TreeNode(m.Label) With {
-                .Tag = New NodePayload(m.Kind, dto.FullName, m.Anchor)
+                .Tag = New NodePayload(m.Kind, dto.FullName, m.Token)
             })
         Next
         Return node
@@ -741,19 +738,24 @@ Public Class DecompilerForm
 
     ' ── Decompilation result cache ─────────────────────────────────────
 
-    Private Shared Function CacheKey(name As FullTypeName, mode As String) As String
-        Return mode & "|" & name.ReflectionName
+    ' Cache key is {mode}|{type-reflection-name}|{member-token}.  The
+    ' token component is 0 for a whole-type decompile and the SRM
+    ' handle's raw int otherwise, so member and whole-type results for
+    ' the same type live in distinct cache slots and never collide.
+    Private Shared Function CacheKey(name As FullTypeName, memberToken As EntityHandle, mode As String) As String
+        Dim tokenPart As Integer = If(memberToken.IsNil, 0, MetadataTokens.GetToken(memberToken))
+        Return mode & "|" & name.ReflectionName & "|" & tokenPart.ToString("X8")
     End Function
 
-    Private Function GetCached(name As FullTypeName, mode As String) As String
+    Private Function GetCached(name As FullTypeName, memberToken As EntityHandle, mode As String) As String
         Dim v As String = Nothing
-        _decompileCache.TryGetValue(CacheKey(name, mode), v)
+        _decompileCache.TryGetValue(CacheKey(name, memberToken, mode), v)
         Return v
     End Function
 
-    Private Sub PutCached(name As FullTypeName, mode As String, value As String)
+    Private Sub PutCached(name As FullTypeName, memberToken As EntityHandle, mode As String, value As String)
         If value Is Nothing Then Return
-        Dim key = CacheKey(name, mode)
+        Dim key = CacheKey(name, memberToken, mode)
         If _decompileCache.ContainsKey(key) Then Return
         _decompileCache(key) = value
         _cacheOrder.Enqueue(key)
@@ -775,7 +777,7 @@ Public Class DecompilerForm
             Case NodeKind.Type
                 ScheduleDecompile(payload.TypeName, Nothing)
             Case NodeKind.Field, NodeKind.Property, NodeKind.Event, NodeKind.Method
-                ScheduleDecompile(payload.TypeName, payload.MemberAnchor)
+                ScheduleDecompile(payload.TypeName, payload.MemberToken)
         End Select
     End Sub
 
@@ -786,11 +788,11 @@ Public Class DecompilerForm
             Case NodeKind.Type
                 ScheduleDecompile(payload.TypeName, Nothing)
             Case NodeKind.Field, NodeKind.Property, NodeKind.Event, NodeKind.Method
-                ScheduleDecompile(payload.TypeName, payload.MemberAnchor)
+                ScheduleDecompile(payload.TypeName, payload.MemberToken)
         End Select
     End Sub
 
-    Private Sub ScheduleDecompile(name As FullTypeName, Optional memberAnchor As String = Nothing)
+    Private Sub ScheduleDecompile(name As FullTypeName, memberToken As EntityHandle)
         ' Cancel+Dispose+null the previous CTS: without the null, a cache-
         ' hit early-return below would leave _pending pointing at the
         ' just-disposed CTS, and the next ScheduleDecompile call would
@@ -799,16 +801,18 @@ Public Class DecompilerForm
         _pending?.Dispose()
         _pending = Nothing
         Dim mode = _tsMode.SelectedItem?.ToString()
+        Dim isMember As Boolean = Not memberToken.IsNil
+        Dim statusLabel As String = name.ReflectionName
 
         ' Cache hit: skip the Task entirely and paint immediately.
         ' Back-navigating between the same handful of types (a very
         ' common pattern) becomes instant instead of re-running the
         ' decompiler each time.
-        Dim cached = GetCached(name, mode)
+        Dim cached = GetCached(name, memberToken, mode)
         If cached IsNot Nothing Then
             SetPaneText(cached)
-            ScrollToTypeOrMember(name, memberAnchor)
-            _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {name.ReflectionName}  (cached)"
+            If Not isMember Then ScrollToTypeDeclaration(name)
+            _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {statusLabel}  (cached)"
             Return
         End If
 
@@ -817,22 +821,32 @@ Public Class DecompilerForm
         Dim token = cts.Token
         SetScanActive(True)
 
-        _tsStatus.Text = $"Decompiling {name.ReflectionName}..."
+        _tsStatus.Text = $"Decompiling {statusLabel}..."
 
-        ' Immediate visual feedback: blank the pane the instant a new type
-        ' is selected.  Otherwise a slow decompile leaves the previous
-        ' type's code on-screen for seconds and the click looks ignored.
+        ' Immediate visual feedback: blank the pane the instant a new
+        ' node is selected.  Otherwise a slow decompile leaves the
+        ' previous output on-screen for seconds and the click looks
+        ' ignored.
         SetPaneText("")
 
         Task.Run(Function()
                      Try
                          Select Case mode
                              Case ModeIL
-                                 Return DecompileIL(name, token)
+                                 If isMember Then
+                                     Return DisassembleMember(memberToken, token)
+                                 Else
+                                     Return DisassembleType(name, token)
+                                 End If
                              Case ModeMetadata
+                                 ' Metadata dump is always type-level.
                                  Return DumpMetadata(name, token)
                              Case Else
-                                 Return DecompileCSharp(name, token)
+                                 If isMember Then
+                                     Return DecompileCSharpMember(memberToken, token)
+                                 Else
+                                     Return DecompileCSharpType(name, token)
+                                 End If
                          End Select
                      Catch ex As OperationCanceledException
                          Return Nothing
@@ -845,41 +859,10 @@ Public Class DecompilerForm
                              If token.IsCancellationRequested Then Return
                              If t.Result Is Nothing Then Return
                              SetPaneText(t.Result)
-                             ScrollToTypeOrMember(name, memberAnchor)
-                             PutCached(name, mode, t.Result)
-                             _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {name.ReflectionName}"
+                             If Not isMember Then ScrollToTypeDeclaration(name)
+                             PutCached(name, memberToken, mode, t.Result)
+                             _tsStatus.Text = $"{IO.Path.GetFileName(_asmPath)}  —  {statusLabel}"
                          End Sub, TaskScheduler.FromCurrentSynchronizationContext())
-    End Sub
-
-    ' Router: scroll to the member anchor if we have one (member-click
-    ' path), otherwise fall back to scrolling to the type declaration
-    ' (type-click path).  Keeps the two call sites in ScheduleDecompile
-    ' from each knowing about both scroll modes.
-    Private Sub ScrollToTypeOrMember(name As FullTypeName, anchor As String)
-        If String.IsNullOrEmpty(anchor) Then
-            ScrollToTypeDeclaration(name)
-        Else
-            ScrollToAnchor(anchor)
-        End If
-    End Sub
-
-    ' Generic "find a substring and park the viewport on it" — used by
-    ' member-node clicks.  Anchor shape depends on the member kind
-    ' (methods use "Name(", fields/props/events use their bare name) so
-    ' the first match in declaration-ordered C# is the declaration line
-    ' and not an incidental earlier mention elsewhere in the type body.
-    Private Sub ScrollToAnchor(anchor As String)
-        If _txt.TextLength = 0 OrElse String.IsNullOrEmpty(anchor) Then Return
-        Dim pos As Integer = _txt.Text.IndexOf(anchor, StringComparison.Ordinal)
-        If pos < 0 Then Return
-        Try
-            _txt.SelectionStart = pos
-            _txt.SelectionEnd = pos + anchor.Length
-            _txt.ScrollCaret()
-            Dim line As Integer = _txt.LineFromPosition(pos)
-            _txt.FirstVisibleLine = Math.Max(0, line - 2)
-        Catch
-        End Try
     End Sub
 
     ' Write text into the code pane and make sure both scrollbars are
@@ -938,16 +921,26 @@ Public Class DecompilerForm
         End Try
     End Sub
 
-    Private Function DecompileCSharp(name As FullTypeName, token As CancellationToken) As String
+    Private Function DecompileCSharpType(name As FullTypeName, token As CancellationToken) As String
         token.ThrowIfCancellationRequested()
         Return _decompiler.DecompileTypeAsString(name)
+    End Function
+
+    ' Member-level C# decompile — the SRM handle goes straight to the
+    ' decompiler, which emits only that one entity's source (no type
+    ' wrapper, no neighboring members).  This is what ILSpy does when
+    ' you click a leaf node, and it sidesteps the whole class of
+    ' "scroll to the right line" bugs that type-level output has.
+    Private Function DecompileCSharpMember(memberToken As EntityHandle, token As CancellationToken) As String
+        token.ThrowIfCancellationRequested()
+        Return _decompiler.DecompileAsString(memberToken)
     End Function
 
     ' IL disassembly goes through the same PEFile that backs the
     ' decompiler.  We look the type up by its ReflectionName in the
     ' metadata reader, hand the resulting handle to ReflectionDisassembler,
     ' and buffer the output through PlainTextOutput → StringWriter.
-    Private Function DecompileIL(name As FullTypeName, token As CancellationToken) As String
+    Private Function DisassembleType(name As FullTypeName, token As CancellationToken) As String
         token.ThrowIfCancellationRequested()
         Dim reader = _peFile.Metadata
         Dim wanted = name.ReflectionName
@@ -969,6 +962,34 @@ Public Class DecompilerForm
             End If
         Next
         Return $"// Type not found in metadata: {wanted}"
+    End Function
+
+    ' Per-member IL disassembly.  Dispatches on the SRM HandleKind so a
+    ' method goes through DisassembleMethod, a field through
+    ' DisassembleField, etc. — mirrors the C#-member path above and
+    ' keeps IL mode in sync with the per-entity model.
+    Private Function DisassembleMember(memberToken As EntityHandle, token As CancellationToken) As String
+        token.ThrowIfCancellationRequested()
+        Using sw As New StringWriter()
+            Dim output = New PlainTextOutput(sw)
+            Dim disasm As New ReflectionDisassembler(output, token) With {
+                .DetectControlStructure = True,
+                .ShowSequencePoints = False
+            }
+            Select Case memberToken.Kind
+                Case System.Reflection.Metadata.HandleKind.MethodDefinition
+                    disasm.DisassembleMethod(_peFile, CType(memberToken, MethodDefinitionHandle))
+                Case System.Reflection.Metadata.HandleKind.FieldDefinition
+                    disasm.DisassembleField(_peFile, CType(memberToken, FieldDefinitionHandle))
+                Case System.Reflection.Metadata.HandleKind.PropertyDefinition
+                    disasm.DisassembleProperty(_peFile, CType(memberToken, PropertyDefinitionHandle))
+                Case System.Reflection.Metadata.HandleKind.EventDefinition
+                    disasm.DisassembleEvent(_peFile, CType(memberToken, EventDefinitionHandle))
+                Case Else
+                    Return $"// Unsupported member kind for IL view: {memberToken.Kind}"
+            End Select
+            Return sw.ToString()
+        End Using
     End Function
 
     Private Sub OnWholeClick(sender As Object, e As EventArgs)
@@ -1184,9 +1205,9 @@ Public Class DecompilerForm
             Try
                 Dim text = Await Task.Run(Function()
                                               Select Case mode
-                                                  Case ModeIL : Return DecompileIL(name, CancellationToken.None)
+                                                  Case ModeIL : Return DisassembleType(name, CancellationToken.None)
                                                   Case ModeMetadata : Return DumpMetadata(name, CancellationToken.None)
-                                                  Case Else : Return DecompileCSharp(name, CancellationToken.None)
+                                                  Case Else : Return DecompileCSharpType(name, CancellationToken.None)
                                               End Select
                                           End Function)
                 ' Form may have been closed while decompile was running;
@@ -2201,18 +2222,17 @@ Public Class DecompilerForm
     Private NotInheritable Class NodePayload
         Public ReadOnly Kind As NodeKind
         ' For Type nodes: the type to decompile.
-        ' For Field / Property / Event / Method nodes: the CONTAINING
-        ' type to decompile (member decompile would strip surrounding
-        ' context so we always render the whole class and scroll).
+        ' For member nodes: the containing type (used only for the
+        ' status-bar display; decompilation itself goes through
+        ' MemberToken so there's no name-based lookup).
         Public ReadOnly TypeName As FullTypeName
-        ' For member nodes: a substring to seek in the decompiled text
-        ' (e.g. "AddRow(" for methods, bare field name for fields).
-        ' Null for non-member nodes.
-        Public ReadOnly MemberAnchor As String
-        Public Sub New(k As NodeKind, name As FullTypeName, Optional anchor As String = Nothing)
+        ' For member nodes: the SRM metadata handle of the member
+        ' itself.  IsNil for Type / Namespace / Assembly nodes.
+        Public ReadOnly MemberToken As EntityHandle
+        Public Sub New(k As NodeKind, name As FullTypeName, Optional memberToken As EntityHandle = Nothing)
             Kind = k
             TypeName = name
-            MemberAnchor = anchor
+            Me.MemberToken = memberToken
         End Sub
     End Class
 
@@ -2247,12 +2267,13 @@ Public Class DecompilerForm
     ' Field / Property / Event / Method entries hung under their containing
     ' TypeDto.  Label is the tree display text (ILSpy format:
     ' "name : TypeName" for fields/props/events, "Name(ArgTypes) : Return"
-    ' for methods).  Anchor is the substring ScrollToAnchor searches for
-    ' in the decompiled C# to park the viewport on the right line.
+    ' for methods).  Token is the SRM metadata handle, handed straight to
+    ' the decompiler/disassembler so a click renders just that member
+    ' instead of the whole containing type.
     Private NotInheritable Class MemberDto
         Public Property Kind As NodeKind
         Public Property Label As String
-        Public Property Anchor As String
+        Public Property Token As EntityHandle
     End Class
 
     Private NotInheritable Class LoadResult

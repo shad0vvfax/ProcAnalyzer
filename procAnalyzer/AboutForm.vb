@@ -205,6 +205,48 @@ Public Class AboutForm
         Controls.AddRange(New Control() {titleLabel, infoLabel, tabs, okButton})
     End Sub
 
+    ' Package name -> version string, loaded once from the deps.json file
+    ' MSBuild drops next to the exe. Replaces the hand-maintained version
+    ' numbers that used to drift out of sync with the .vbproj.
+    Private Shared ReadOnly PackageVersions As Dictionary(Of String, String) = LoadPackageVersions()
+
+    Private Shared Function LoadPackageVersions() As Dictionary(Of String, String)
+        Dim result As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        Try
+            Dim asmPath = Assembly.GetExecutingAssembly().Location
+            If String.IsNullOrEmpty(asmPath) Then Return result
+
+            Dim depsPath = System.IO.Path.ChangeExtension(asmPath, ".deps.json")
+            If Not System.IO.File.Exists(depsPath) Then Return result
+
+            Using doc = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllBytes(depsPath))
+                Dim libs As System.Text.Json.JsonElement
+                If doc.RootElement.TryGetProperty("libraries", libs) Then
+                    For Each entry In libs.EnumerateObject()
+                        Dim typeProp As System.Text.Json.JsonElement
+                        If entry.Value.TryGetProperty("type", typeProp) AndAlso
+                           typeProp.GetString() = "package" Then
+                            ' Key is "<name>/<version>" — e.g. "Iced/1.21.0".
+                            Dim slash = entry.Name.IndexOf("/"c)
+                            If slash > 0 Then
+                                result(entry.Name.Substring(0, slash)) = entry.Name.Substring(slash + 1)
+                            End If
+                        End If
+                    Next
+                End If
+            End Using
+        Catch
+            ' The About box must never fail to open; return what we have.
+        End Try
+        Return result
+    End Function
+
+    Private Shared Function PkgVer(packageId As String) As String
+        Dim v As String = Nothing
+        If PackageVersions.TryGetValue(packageId, v) Then Return v
+        Return "unknown"
+    End Function
+
     Private Shared Function BuildHeaderText() As String
         Dim asm = Assembly.GetExecutingAssembly()
         Dim ver = asm.GetName().Version?.ToString(3)
@@ -284,7 +326,7 @@ Public Class AboutForm
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("Scintilla5.NET — https://github.com/desjarlais/Scintilla.NET")
-        sb.AppendLine("Version: 7.0.1")
+        sb.AppendLine("Version: " & PkgVer("Scintilla5.NET"))
         sb.AppendLine("Copyright (c) 2017-present desjarlais / VPKSoft / Jacob Slusser")
         sb.AppendLine("License: MIT")
         sb.AppendLine("Managed WinForms wrapper around the Scintilla editing component.")
@@ -303,21 +345,21 @@ Public Class AboutForm
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("Iced — https://github.com/icedland/iced")
-        sb.AppendLine("Version: 1.21.0")
+        sb.AppendLine("Version: " & PkgVer("Iced"))
         sb.AppendLine("Copyright (C) 2018-present iced project and contributors")
         sb.AppendLine("License: MIT")
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("WinForms.DataVisualization — https://github.com/dotnet/winforms-datavisualization")
-        sb.AppendLine("Version: 1.10.2")
+        sb.AppendLine("Version: " & PkgVer("WinForms.DataVisualization"))
         sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
         sb.AppendLine("License: MIT")
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("ICSharpCode.Decompiler (ILSpy) — https://github.com/icsharpcode/ILSpy")
-        sb.AppendLine("Version: 11.1.0.9782")
+        sb.AppendLine("Version: " & PkgVer("ICSharpCode.Decompiler"))
         sb.AppendLine("Copyright (c) 2011-present AlphaSierraPapa for the SharpDevelop Team")
         sb.AppendLine("License: MIT")
         sb.AppendLine("Used by the .NET Decompiler view to decompile managed assemblies")
@@ -326,7 +368,7 @@ Public Class AboutForm
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("ICSharpCode.BamlDecompiler (ILSpy) — https://github.com/icsharpcode/ILSpy")
-        sb.AppendLine("Version: 11.1.0.9782")
+        sb.AppendLine("Version: " & PkgVer("ICSharpCode.BamlDecompiler"))
         sb.AppendLine("Copyright (c) 2011-present AlphaSierraPapa for the SharpDevelop Team")
         sb.AppendLine("License: MIT")
         sb.AppendLine("Used by the .NET Decompiler view to convert compiled BAML (binary")
@@ -335,7 +377,7 @@ Public Class AboutForm
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("Microsoft.Diagnostics.Runtime (ClrMD) — https://github.com/microsoft/clrmd")
-        sb.AppendLine("Version: 4.2.751201")
+        sb.AppendLine("Version: " & PkgVer("Microsoft.Diagnostics.Runtime"))
         sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
         sb.AppendLine("License: MIT")
         sb.AppendLine("Used by the Managed Runtime (.NET) inspector to enumerate CLR")
@@ -344,7 +386,7 @@ Public Class AboutForm
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("System.ServiceProcess.ServiceController — Microsoft .NET runtime library")
-        sb.AppendLine("Version: 10.0.13")
+        sb.AppendLine("Version: " & PkgVer("System.ServiceProcess.ServiceController"))
         sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
         sb.AppendLine("License: MIT")
         sb.AppendLine("Used by the Autoruns view to enumerate installed Windows services.")
@@ -352,7 +394,7 @@ Public Class AboutForm
         sb.AppendLine()
         sb.AppendLine("--------------------------------------------------------------------")
         sb.AppendLine("Microsoft.Data.Sqlite — https://github.com/dotnet/efcore")
-        sb.AppendLine("Version: 10.0.13")
+        sb.AppendLine("Version: " & PkgVer("Microsoft.Data.Sqlite"))
         sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
         sb.AppendLine("License: MIT")
         sb.AppendLine("Used by the Browser Hijack Scanner to read Firefox permissions.sqlite")

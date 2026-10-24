@@ -35,7 +35,7 @@
     <PackageReference Include="ICSharpCode.Decompiler" Version="11.1.0.9782" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.13" />
     <PackageReference Include="Microsoft.Diagnostics.Runtime" Version="4.2.751201" />
-    <PackageReference Include="Scintilla5.NET" Version="7.0.1" />
+    <PackageReference Include="Scintilla5.NET" Version="7.1.1" />
     <PackageReference Include="WinForms.DataVisualization" Version="1.10.2" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.13" />
   </ItemGroup>
