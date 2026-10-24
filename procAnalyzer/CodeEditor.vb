@@ -22,19 +22,42 @@ Imports ScintillaNET
 ' many-MB text without freezing the UI.
 Public Module CodeEditor
 
-    ' Standard C keywords plus the handful of MS-specific tokens that
-    ' show up in real Windows code so preprocessor-hardened headers
-    ' colour cleanly.
+    ' Primary keywords — control-flow / modifiers / declarations.
+    ' Covers both C/C++ (what the Snippet tab and other native viewers
+    ' show) AND C# (what the .NET decompiler emits), since the Cpp
+    ' lexer feeds both and the two keyword sets overlap heavily.  The
+    ' order of the groups below is: C/C++ core, MS-specific native
+    ' extensions, C# declarations, C# modifiers, C# parameter
+    ' directions, C# exception handling, C# literals/self-refs, C#
+    ' accessor contextual keywords, C# runtime operators and misc.
+    ' Case-sensitive — Scintilla's Cpp lexer matches exactly.
     Private Const CKeywords As String =
         "if else while for do switch case default break continue return goto " &
         "sizeof typedef struct union enum extern static const volatile register " &
         "inline restrict auto " &
-        "__asm __inline __stdcall __cdecl __fastcall __vectorcall __forceinline"
+        "__asm __inline __stdcall __cdecl __fastcall __vectorcall __forceinline " &
+        "__declspec __pragma __based __single_inheritance __multiple_inheritance " &
+        "__virtual_inheritance " &
+        "using namespace class interface delegate event record " &
+        "public private protected internal readonly abstract virtual override " &
+        "sealed partial new unsafe async await yield explicit implicit " &
+        "foreach in out ref params " &
+        "try catch finally throw " &
+        "this base null true false is as " &
+        "get set init add remove value " &
+        "typeof nameof default checked unchecked stackalloc fixed lock " &
+        "operator where when with scoped required global file"
 
-    ' Type names — everything the C standard defines plus the common
-    ' Windows-header set (BYTE, DWORD, HANDLE, ...) that appears in
-    ' decompiled Win32/native code.  These land in the Word2 keyword
-    ' set so we can colour them distinct from control-flow words.
+    ' Type names — the C standard, the common Windows-header set
+    ' (BYTE, DWORD, HANDLE, ...) that appears in decompiled Win32/
+    ' native code, AND the C# built-in type aliases + the handful of
+    ' core BCL types that show up constantly in decompiled .NET
+    ' (Task, Action, Func, String, Object, IntPtr, ...).  Lands in
+    ' the Word2 keyword set so it colours distinct from control-flow
+    ' words above.  Groups in order: C/C++ scalar primitives, C/C++
+    ' sized integer aliases, Win32 primitives + handles, C# built-in
+    ' aliases, core BCL value types + common framework types + the
+    ' generic collection / span surface.
     Private Const CTypes As String =
         "void bool char short int long float double signed unsigned wchar_t " &
         "size_t ssize_t ptrdiff_t intptr_t uintptr_t " &
@@ -44,7 +67,17 @@ Public Module CodeEditor
         "BOOL LONG SHORT INT UINT LPVOID PVOID LPCSTR LPCWSTR LPSTR LPWSTR " &
         "HANDLE HWND HINSTANCE HMODULE HKEY HDC HGDIOBJ HBITMAP HICON HCURSOR " &
         "NTSTATUS HRESULT " &
-        "NULL TRUE FALSE"
+        "NULL TRUE FALSE " &
+        "byte sbyte ushort uint ulong decimal string object dynamic var " &
+        "nint nuint " &
+        "Boolean Byte SByte Int16 UInt16 Int32 UInt32 Int64 UInt64 " &
+        "Single Double Decimal Char String Object IntPtr UIntPtr Void " &
+        "Guid DateTime TimeSpan DateTimeOffset Exception Type " &
+        "Task ValueTask Action Func Lazy Nullable Tuple ValueTuple " &
+        "Marshal GCHandle SafeHandle CriticalHandle Buffer " &
+        "List Dictionary HashSet Queue Stack IEnumerable ICollection " &
+        "IList IDictionary IReadOnlyList IReadOnlyDictionary IReadOnlyCollection " &
+        "KeyValuePair Span ReadOnlySpan Memory ReadOnlyMemory"
 
     ' x86/x64 mnemonics for the "asm" Lexilla lexer's CpuInstruction
     ' keyword set (index 0).  Coverage: integer / control-flow / string
