@@ -400,6 +400,11 @@ Public Class MainAppForm
         SwapDbgLogForScintilla()
         AppUtils.SetGlobalLogger(AddressOf DebugLog)
 
+        ' If the end user restored the bundled PHNT headers from an
+        ' upstream snapshot, re-apply our tiny ntexapi.h patch so the
+        ' CompileAndRun / snippet toolchain keeps building.
+        PhntPatcher.EnsurePatched()
+
         ' Right-click menu on the process grid
         Dim dgv1Menu As New ContextMenuStrip()
         AddHandler dgv1Menu.Opening, AddressOf Dgv1ContextMenu_Opening

@@ -61,6 +61,7 @@
     <Compile Include="AppSettings.vb" />
     <Compile Include="TextFileEditorForm.vb" />
     <Compile Include="AppUtils.vb" />
+    <Compile Include="PhntPatcher.vb" />
     <Compile Include="JsonReportBuilder.vb" />
     <Compile Include="CompileAndRun.vb" />
     <Compile Include="ExportReverser.vb" />
