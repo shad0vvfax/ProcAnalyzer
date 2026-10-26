@@ -21,6 +21,14 @@ Imports System.Text
 ' happened in the main debug log.
 Public Module PhntPatcher
 
+    Public Enum PatchOutcome
+        AlreadyPatched
+        Patched
+        FileMissing
+        AnchorNotFound
+        [Error]
+    End Enum
+
     Private Const LogSrc As String = "PhntPatch"
 
     ' Relative to Application.StartupPath (same convention as the rest of
@@ -68,20 +76,20 @@ Public Module PhntPatcher
     ' every failure path just logs and returns so the app still comes up
     ' if the file is missing, read-only, or has been reshaped by upstream
     ' in a way we no longer recognise.
-    Public Sub EnsurePatched()
+    Public Function EnsurePatched() As PatchOutcome
         Try
             Dim targetPath = Path.Combine(Application.StartupPath, PhntRelativePath)
 
             If Not File.Exists(targetPath) Then
                 AppUtils.Log(LogSrc, "ntexapi.h not found at " & targetPath & " — skipping.")
-                Return
+                Return PatchOutcome.FileMissing
             End If
 
             Dim original As String = File.ReadAllText(targetPath, Encoding.UTF8)
 
             If original.Contains(PatchMarker) Then
                 AppUtils.Log(LogSrc, "ntexapi.h already patched (NTDDI_WIN11_BR branch present).")
-                Return
+                Return PatchOutcome.AlreadyPatched
             End If
 
             Dim anchorIndex = original.IndexOf(Anchor, StringComparison.Ordinal)
@@ -90,7 +98,7 @@ Public Module PhntPatcher
                              "Anchor line not found in ntexapi.h — upstream may have reshaped the " &
                              "KUSER_SHARED_DATA static_asserts.  Patch not applied; please update " &
                              "PhntPatcher.vb.")
-                Return
+                Return PatchOutcome.AnchorNotFound
             End If
 
             ' One-shot replace of the original anchor with the full patch
@@ -117,10 +125,12 @@ Public Module PhntPatcher
             AppUtils.Log(LogSrc,
                          "Applied NTDDI_WIN11_BR patch to ntexapi.h (" &
                          (patched.Length - original.Length).ToString() & " bytes added).")
+            Return PatchOutcome.Patched
 
         Catch ex As Exception
             AppUtils.Log(LogSrc, "Patch check failed: " & ex.Message)
+            Return PatchOutcome.Error
         End Try
-    End Sub
+    End Function
 
 End Module

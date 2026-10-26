@@ -895,6 +895,39 @@ Public Class MainAppForm
         AppUtils.Log("YARA", "rule cache dropped — the next malware scan will re-compile from disk.")
     End Sub
 
+    ' Manual re-run of the PHNT ntexapi.h patch check.  The same check runs
+    ' automatically in Form1_Load; this menu item exists so an operator who
+    ' just replaced the bundled Includes\phnt\ folder from upstream can
+    ' re-apply the patch without restarting ProcAnalyzer.
+    Private Sub ToolStripMenuItemPatchPhnt_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemPatchPhnt.Click
+        Dim outcome = PhntPatcher.EnsurePatched()
+        Dim msg As String
+        Dim icon As MessageBoxIcon
+        Select Case outcome
+            Case PhntPatcher.PatchOutcome.Patched
+                msg = "ntexapi.h patched for SDK 10.0.28000.0+ (NTDDI_WIN11_BR branch added)." & vbCrLf &
+                      "Original backed up to Includes\phnt\ntexapi.h.orig."
+                icon = MessageBoxIcon.Information
+            Case PhntPatcher.PatchOutcome.AlreadyPatched
+                msg = "ntexapi.h is already patched — nothing to do."
+                icon = MessageBoxIcon.Information
+            Case PhntPatcher.PatchOutcome.FileMissing
+                msg = "Includes\phnt\ntexapi.h was not found next to the running exe." & vbCrLf &
+                      "Make sure the PHNT headers are bundled with the build output."
+                icon = MessageBoxIcon.Warning
+            Case PhntPatcher.PatchOutcome.AnchorNotFound
+                msg = "Could not find the expected anchor in ntexapi.h." & vbCrLf &
+                      "Upstream PHNT may have reshaped the KUSER_SHARED_DATA asserts." & vbCrLf &
+                      "See the debug log for details."
+                icon = MessageBoxIcon.Warning
+            Case Else
+                msg = "The patch check failed — see the debug log for details."
+                icon = MessageBoxIcon.Error
+        End Select
+        MessageBox.Show(Me, msg, "Patch PHNT Headers", MessageBoxButtons.OK, icon)
+    End Sub
+
     ' Restores files under Includes\snippets\ from the copies embedded in
     ' this build.  A handful of files there are load-bearing for in-app
     ' features (see SnippetRestore.vb's file header), so this exists as a

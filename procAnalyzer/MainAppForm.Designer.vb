@@ -71,6 +71,7 @@ Partial Class MainAppForm
         ToolStripMenuItemAsAdmin = New ToolStripMenuItem()
         ToolStripMenuItemHeapBreakdown = New ToolStripMenuItem()
         ToolStripMenuItemSaveLog = New ToolStripMenuItem()
+        ToolStripMenuItemPatchPhnt = New ToolStripMenuItem()
         ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripMenuItemAbout = New ToolStripMenuItem()
         TextBox1 = New TextBox()
@@ -358,10 +359,10 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemAppSettings
         ' 
-        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreSnippets, ToolStripMenuItemSaveLog, ToolStripMenuItemHeapBreakdown, ToolStripMenuItemAsAdmin})
+        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreSnippets, ToolStripMenuItemPatchPhnt, ToolStripMenuItemSaveLog, ToolStripMenuItemHeapBreakdown, ToolStripMenuItemAsAdmin})
         ToolStripMenuItemAppSettings.Name = "ToolStripMenuItemAppSettings"
         ToolStripMenuItemAppSettings.Size = New Size(270, 34)
-        ToolStripMenuItemAppSettings.Text = "App Settings"
+        ToolStripMenuItemAppSettings.Text = "ProcAnalyzer"
         ' 
         ' ToolStripMenuItemReloadYaraRules
         ' 
@@ -400,6 +401,12 @@ Partial Class MainAppForm
         ToolStripMenuItemSaveLog.Name = "ToolStripMenuItemSaveLog"
         ToolStripMenuItemSaveLog.Size = New Size(278, 34)
         ToolStripMenuItemSaveLog.Text = "Save Log to File…"
+        '
+        ' ToolStripMenuItemPatchPhnt
+        '
+        ToolStripMenuItemPatchPhnt.Name = "ToolStripMenuItemPatchPhnt"
+        ToolStripMenuItemPatchPhnt.Size = New Size(278, 34)
+        ToolStripMenuItemPatchPhnt.Text = "Patch PHNT Headers"
         '
         ' ToolStripMenuItemHeapBreakdown
         '
@@ -588,4 +595,5 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemOpenSettings As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemRestoreSnippets As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemSaveLog As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemPatchPhnt As ToolStripMenuItem
 End Class
