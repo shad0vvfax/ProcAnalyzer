@@ -511,6 +511,122 @@ Public Module CodeEditor
         Return s
     End Function
 
+    ' Factory for a read-only XML view — the Lexilla "xml" lexer with
+    ' Style.Xml colours and lightweight folding. Used by TaskSchedulerForm's
+    ' XML tab so task definitions render with tag/attribute/string colouring
+    ' and collapsible subtrees instead of as flat Consolas text.
+    Public Function CreateXmlView(Optional darkTheme As Boolean = False) As Scintilla
+        Dim s As New Scintilla() With {
+            .Dock = DockStyle.Fill,
+            .ReadOnly = True,
+            .WrapMode = WrapMode.None,
+            .BorderStyle = BorderStyle.None
+        }
+
+        Dim fg = If(darkTheme, Color.FromArgb(220, 220, 220), Color.Black)
+        Dim bg = If(darkTheme, Color.FromArgb(20, 20, 20), Color.White)
+        Dim marginFg = If(darkTheme, Color.FromArgb(140, 140, 140), Color.FromArgb(90, 90, 90))
+        Dim marginBg = If(darkTheme, Color.FromArgb(30, 30, 30), Color.FromArgb(240, 240, 240))
+
+        s.StyleResetDefault()
+        s.Styles(Style.Default).Font = "Consolas"
+        s.Styles(Style.Default).Size = 9
+        s.Styles(Style.Default).ForeColor = fg
+        s.Styles(Style.Default).BackColor = bg
+        s.StyleClearAll()
+
+        s.LexerName = "xml"
+
+        ' The xml lexer actually drives Style.Xml / Style.Html bucket shared
+        ' with the HTML lexer; the Style.Xml constants are the canonical
+        ' names and we colour both tag families so <?xml ...?> and <!-- -->
+        ' render the way a reader expects.
+        If darkTheme Then
+            s.Styles(Style.Xml.Default).ForeColor = fg
+            s.Styles(Style.Xml.Tag).ForeColor = Color.FromArgb(86, 156, 214)        ' <Tag>
+            s.Styles(Style.Xml.TagUnknown).ForeColor = Color.FromArgb(86, 156, 214)
+            s.Styles(Style.Xml.TagEnd).ForeColor = Color.FromArgb(86, 156, 214)
+            s.Styles(Style.Xml.Attribute).ForeColor = Color.FromArgb(156, 220, 254) ' attr=
+            s.Styles(Style.Xml.AttributeUnknown).ForeColor = Color.FromArgb(156, 220, 254)
+            s.Styles(Style.Xml.DoubleString).ForeColor = Color.FromArgb(206, 145, 120)
+            s.Styles(Style.Xml.SingleString).ForeColor = Color.FromArgb(206, 145, 120)
+            s.Styles(Style.Xml.Value).ForeColor = Color.FromArgb(206, 145, 120)
+            s.Styles(Style.Xml.Number).ForeColor = Color.FromArgb(181, 206, 168)
+            s.Styles(Style.Xml.Comment).ForeColor = Color.FromArgb(106, 153, 85)
+            s.Styles(Style.Xml.XcComment).ForeColor = Color.FromArgb(106, 153, 85)
+            s.Styles(Style.Xml.Entity).ForeColor = Color.FromArgb(197, 134, 192)   ' &amp;
+            s.Styles(Style.Xml.CData).ForeColor = Color.FromArgb(220, 170, 100)
+            s.Styles(Style.Xml.XmlStart).ForeColor = Color.FromArgb(150, 150, 150)  ' <?xml
+            s.Styles(Style.Xml.XmlEnd).ForeColor = Color.FromArgb(150, 150, 150)    '  ?>
+            s.Styles(Style.Xml.Question).ForeColor = Color.FromArgb(150, 150, 150)
+            s.Styles(Style.Xml.Other).ForeColor = fg
+        Else
+            s.Styles(Style.Xml.Default).ForeColor = fg
+            s.Styles(Style.Xml.Tag).ForeColor = Color.FromArgb(0, 0, 180)
+            s.Styles(Style.Xml.TagUnknown).ForeColor = Color.FromArgb(0, 0, 180)
+            s.Styles(Style.Xml.TagEnd).ForeColor = Color.FromArgb(0, 0, 180)
+            s.Styles(Style.Xml.Attribute).ForeColor = Color.FromArgb(170, 60, 0)
+            s.Styles(Style.Xml.AttributeUnknown).ForeColor = Color.FromArgb(170, 60, 0)
+            s.Styles(Style.Xml.DoubleString).ForeColor = Color.FromArgb(163, 21, 21)
+            s.Styles(Style.Xml.SingleString).ForeColor = Color.FromArgb(163, 21, 21)
+            s.Styles(Style.Xml.Value).ForeColor = Color.FromArgb(163, 21, 21)
+            s.Styles(Style.Xml.Number).ForeColor = Color.FromArgb(200, 100, 0)
+            s.Styles(Style.Xml.Comment).ForeColor = Color.FromArgb(0, 128, 0)
+            s.Styles(Style.Xml.XcComment).ForeColor = Color.FromArgb(0, 128, 0)
+            s.Styles(Style.Xml.Entity).ForeColor = Color.FromArgb(128, 0, 128)
+            s.Styles(Style.Xml.CData).ForeColor = Color.FromArgb(140, 90, 0)
+            s.Styles(Style.Xml.XmlStart).ForeColor = Color.FromArgb(128, 128, 128)
+            s.Styles(Style.Xml.XmlEnd).ForeColor = Color.FromArgb(128, 128, 128)
+            s.Styles(Style.Xml.Question).ForeColor = Color.FromArgb(128, 128, 128)
+            s.Styles(Style.Xml.Other).ForeColor = fg
+        End If
+
+        s.Styles(Style.LineNumber).ForeColor = marginFg
+        s.Styles(Style.LineNumber).BackColor = marginBg
+
+        ' Line-number gutter + folding margin, matching the C/asm views.
+        s.Margins(0).Type = MarginType.Number
+        s.Margins(0).Width = 44
+        s.Margins(0).Sensitive = False
+        s.Margins(1).Width = 0
+
+        s.SetProperty("fold", "1")
+        s.SetProperty("fold.compact", "1")
+        s.SetProperty("fold.html", "1")      ' the xml lexer honours this key
+
+        s.Margins(2).Type = MarginType.Symbol
+        s.Margins(2).Mask = Marker.MaskFolders
+        s.Margins(2).Sensitive = True
+        s.Margins(2).Width = 14
+
+        For Each idx In New Integer() {Marker.Folder, Marker.FolderOpen, Marker.FolderEnd,
+                                       Marker.FolderOpenMid, Marker.FolderMidTail,
+                                       Marker.FolderTail, Marker.FolderSub}
+            s.Markers(idx).SetForeColor(Color.White)
+            s.Markers(idx).SetBackColor(Color.FromArgb(96, 96, 96))
+        Next
+        s.Markers(Marker.Folder).Symbol = MarkerSymbol.BoxPlus
+        s.Markers(Marker.FolderOpen).Symbol = MarkerSymbol.BoxMinus
+        s.Markers(Marker.FolderEnd).Symbol = MarkerSymbol.BoxPlusConnected
+        s.Markers(Marker.FolderOpenMid).Symbol = MarkerSymbol.BoxMinusConnected
+        s.Markers(Marker.FolderMidTail).Symbol = MarkerSymbol.TCorner
+        s.Markers(Marker.FolderTail).Symbol = MarkerSymbol.LCorner
+        s.Markers(Marker.FolderSub).Symbol = MarkerSymbol.VLine
+        s.AutomaticFold = AutomaticFold.Click Or AutomaticFold.Show Or AutomaticFold.Change
+
+        s.IndentationGuides = IndentView.LookBoth
+
+        If darkTheme Then
+            s.CaretForeColor = fg
+            s.SelectionBackColor = Color.FromArgb(60, 60, 90)
+        Else
+            s.SelectionBackColor = SystemColors.Highlight
+            s.SelectionTextColor = SystemColors.HighlightText
+        End If
+
+        Return s
+    End Function
+
     ' Append text to a log-view Scintilla and scroll to the tail — the
     ' AppendText equivalent for callers that used to talk to TextBox.
     ' Caller supplies its own line terminator (matching existing

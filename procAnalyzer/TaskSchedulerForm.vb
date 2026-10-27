@@ -29,12 +29,27 @@ Public Class TaskSchedulerForm
     Private ReadOnly _btnMsc As Button
     Private ReadOnly _btnRefresh As Button
 
+    ' Per-task action buttons (above the tabs). Enabled only when a leaf task
+    ' is selected in the tree; disabled on a folder selection.
+    Private ReadOnly _btnRun As Button
+    Private ReadOnly _btnStop As Button
+    Private ReadOnly _btnRestart As Button
+    Private ReadOnly _btnToggleEnabled As Button
+
     ' Per-tab controls:
     Private ReadOnly _generalText As TextBox
     Private ReadOnly _triggersDgv As DataGridView
     Private ReadOnly _actionsDgv As DataGridView
     Private ReadOnly _settingsText As TextBox
-    Private ReadOnly _xmlText As TextBox
+    ' XML tab uses a Scintilla so task definitions render with tag/attribute/
+    ' string colouring and collapsible fold markers rather than flat text.
+    Private ReadOnly _xmlView As ScintillaNET.Scintilla
+
+    ' The task currently loaded in the detail pane — used by the per-task
+    ' action buttons so they don't have to re-resolve from the tree.
+    Private _currentTaskPath As String = Nothing
+    Private _currentTaskEnabled As Boolean = False
+    Private _currentTaskAuthor As String = ""
 
     ' Pending jump-to task path (set by the two-arg constructor used from
     ' AutorunsForm). Applied once the tree has finished loading because the
@@ -104,17 +119,18 @@ Public Class TaskSchedulerForm
         topPanel.Controls.Add(_lblStatus, 1, 0)
         root.Controls.Add(topPanel, 0, 0)
 
-        ' Row 1 — tree | tabs. SplitterDistance is set after Shown because
-        ' setting it at construction has no effect — the SplitContainer isn't
-        ' sized yet and the write silently clamps against the control's default
-        ' tiny ClientSize, which is what left the detail pane squeezed to the
-        ' right edge in the first version.
+        ' Row 1 — tree | tabs. SplitterDistance and the panel MinSizes are
+        ' applied in the Shown handler because the SplitContainer's default
+        ' construction-time Width is only 150px; writing Panel2MinSize=300 on
+        ' that throws (SplitterDistance would violate the new constraint). By
+        ' Shown, the control has its real docked size and the writes succeed.
         Dim split As New SplitContainer() With {
-            .Dock = DockStyle.Fill, .Orientation = Orientation.Vertical,
-            .Panel1MinSize = 200, .Panel2MinSize = 300
+            .Dock = DockStyle.Fill, .Orientation = Orientation.Vertical
         }
         AddHandler Me.Shown, Sub()
                                  Try
+                                     split.Panel1MinSize = 200
+                                     split.Panel2MinSize = 300
                                      split.SplitterDistance = CInt(split.Width * 0.55)
                                  Catch
                                  End Try
@@ -125,6 +141,33 @@ Public Class TaskSchedulerForm
         }
         AddHandler _tree.AfterSelect, AddressOf OnTreeSelect
         split.Panel1.Controls.Add(_tree)
+
+        ' Right side: an action button row above the tabs. The TLP keeps the
+        ' button row at AutoSize and lets the tabs claim the rest.
+        Dim rightPane As New TableLayoutPanel() With {
+            .Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 2
+        }
+        rightPane.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0!))
+        rightPane.RowStyles.Add(New RowStyle(SizeType.AutoSize))
+        rightPane.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0!))
+
+        Dim actionRow As New FlowLayoutPanel() With {
+            .Dock = DockStyle.Fill, .AutoSize = True, .FlowDirection = FlowDirection.LeftToRight,
+            .Margin = New Padding(0, 0, 0, 4), .WrapContents = False
+        }
+        _btnRun = New Button() With {.Text = "Run", .AutoSize = True, .Enabled = False}
+        AddHandler _btnRun.Click, Sub() RunCurrentTask()
+        _btnStop = New Button() With {.Text = "Stop", .AutoSize = True, .Enabled = False}
+        AddHandler _btnStop.Click, Sub() StopCurrentTask()
+        _btnRestart = New Button() With {.Text = "Restart", .AutoSize = True, .Enabled = False}
+        AddHandler _btnRestart.Click, Sub() RestartCurrentTask()
+        _btnToggleEnabled = New Button() With {.Text = "Disable", .AutoSize = True, .Enabled = False}
+        AddHandler _btnToggleEnabled.Click, Sub() ToggleCurrentTaskEnabled()
+        actionRow.Controls.Add(_btnRun)
+        actionRow.Controls.Add(_btnStop)
+        actionRow.Controls.Add(_btnRestart)
+        actionRow.Controls.Add(_btnToggleEnabled)
+        rightPane.Controls.Add(actionRow, 0, 0)
 
         _tabs = New TabControl() With {.Dock = DockStyle.Fill}
         Dim tabGeneral As New TabPage("General")
@@ -158,15 +201,12 @@ Public Class TaskSchedulerForm
         _tabs.TabPages.Add(tabSettings)
 
         Dim tabXml As New TabPage("XML")
-        _xmlText = New TextBox() With {
-            .Dock = DockStyle.Fill, .Multiline = True, .ReadOnly = True,
-            .ScrollBars = ScrollBars.Both, .WordWrap = False,
-            .Font = New Font("Consolas", 9.0!)
-        }
-        tabXml.Controls.Add(_xmlText)
+        _xmlView = CodeEditor.CreateXmlView(darkTheme:=False)
+        tabXml.Controls.Add(_xmlView)
         _tabs.TabPages.Add(tabXml)
 
-        split.Panel2.Controls.Add(_tabs)
+        rightPane.Controls.Add(_tabs, 0, 1)
+        split.Panel2.Controls.Add(rightPane)
         root.Controls.Add(split, 0, 1)
 
         ' Row 2 — buttons
@@ -424,6 +464,12 @@ Public Class TaskSchedulerForm
         Dim task = folder.GetTask(namePart)
         Dim def = task.Definition
 
+        _currentTaskPath = fullPath
+        _currentTaskEnabled = CBool(task.Enabled)
+        _currentTaskAuthor = ""
+        Try : _currentTaskAuthor = CStrOrEmpty(def.RegistrationInfo.Author) : Catch : End Try
+        UpdateActionButtons()
+
         ' General
         Dim sb As New StringBuilder()
         sb.AppendLine($"Name:          {task.Name}")
@@ -509,7 +555,7 @@ Public Class TaskSchedulerForm
             xml = CStr(task.Xml)
         Catch
         End Try
-        _xmlText.Text = PrettyXml(xml)
+        CodeEditor.SetText(_xmlView, PrettyXml(xml))
     End Sub
 
     Private Shared Function PrettyXml(xml As String) As String
@@ -715,9 +761,137 @@ Public Class TaskSchedulerForm
     Private Sub ClearDetailPanes()
         _generalText.Text = ""
         _settingsText.Text = ""
-        _xmlText.Text = ""
+        CodeEditor.SetText(_xmlView, "")
         _triggersDgv.Rows.Clear()
         _actionsDgv.Rows.Clear()
+        _currentTaskPath = Nothing
+        _currentTaskEnabled = False
+        _currentTaskAuthor = ""
+        UpdateActionButtons()
+    End Sub
+
+    ' ── Per-task actions (Run / Stop / Restart / Enable-Disable) ───────────
+
+    Private Sub UpdateActionButtons()
+        Dim hasTask = Not String.IsNullOrEmpty(_currentTaskPath)
+        _btnRun.Enabled = hasTask
+        _btnStop.Enabled = hasTask
+        _btnRestart.Enabled = hasTask
+        _btnToggleEnabled.Enabled = hasTask
+        _btnToggleEnabled.Text = If(_currentTaskEnabled, "Disable", "Enable")
+    End Sub
+
+    ' Resolves the current task via COM; throws on failure so callers can
+    ' surface the error. Encapsulates the folder-split + GetFolder/GetTask
+    ' dance so the action methods stay readable.
+    Private Function ResolveCurrentTask() As Object
+        If String.IsNullOrEmpty(_currentTaskPath) Then Return Nothing
+        If _svc Is Nothing Then
+            _svc = CreateObject("Schedule.Service")
+            _svc.Connect()
+        End If
+        Dim slash = _currentTaskPath.LastIndexOf("\"c)
+        Dim folderPart = If(slash <= 0, "\", _currentTaskPath.Substring(0, slash))
+        If folderPart = "" Then folderPart = "\"
+        Dim namePart = _currentTaskPath.Substring(slash + 1)
+        Return _svc.GetFolder(folderPart).GetTask(namePart)
+    End Function
+
+    ' The current process is unelevated and the user is logged in as the task's
+    ' own author ⇒ no confirmation needed; most of the user's own tasks are
+    ' things like OneDrive updates they trigger all the time by signing in. If
+    ' the author is anything else (SYSTEM, SOFTWARE\VENDOR, missing), ask first
+    ' so we don't fire off an admin-run update as a casual click.
+    Private Function ConfirmUnownedTaskRun() As Boolean
+        Dim me_ = Environment.UserDomainName & "\" & Environment.UserName
+        If String.Equals(_currentTaskAuthor, me_, StringComparison.OrdinalIgnoreCase) OrElse
+           String.Equals(_currentTaskAuthor, Environment.UserName, StringComparison.OrdinalIgnoreCase) Then
+            Return True
+        End If
+        Dim who = If(String.IsNullOrEmpty(_currentTaskAuthor), "(unknown author)", _currentTaskAuthor)
+        Dim r = MessageBox.Show(Me,
+            $"Run '{_currentTaskPath}' now?" & vbCrLf & vbCrLf &
+            $"Author: {who}" & vbCrLf & vbCrLf &
+            "This runs the task's actions immediately. Updater and installer tasks will do what " &
+            "they do when they fire normally.",
+            "Run task", MessageBoxButtons.OKCancel, MessageBoxIcon.Question)
+        Return (r = DialogResult.OK)
+    End Function
+
+    Private Sub RunCurrentTask()
+        If String.IsNullOrEmpty(_currentTaskPath) Then Return
+        If Not ConfirmUnownedTaskRun() Then Return
+        Try
+            Dim task = ResolveCurrentTask()
+            task.Run(Nothing)
+            _lblStatus.Text = $"Run requested: {_currentTaskPath}"
+        Catch ex As Exception
+            ReportActionError("Run", ex)
+        End Try
+    End Sub
+
+    Private Sub StopCurrentTask()
+        If String.IsNullOrEmpty(_currentTaskPath) Then Return
+        Try
+            Dim task = ResolveCurrentTask()
+            task.Stop(0)
+            _lblStatus.Text = $"Stop requested: {_currentTaskPath}"
+        Catch ex As Exception
+            ReportActionError("Stop", ex)
+        End Try
+    End Sub
+
+    ' Restart is Stop + a short settle + Run. No native "restart" verb exists
+    ' on IRegisteredTask. The short delay keeps us from racing the scheduler's
+    ' own stop-handling (RPC into tasksvc is async).
+    Private Async Sub RestartCurrentTask()
+        If String.IsNullOrEmpty(_currentTaskPath) Then Return
+        If Not ConfirmUnownedTaskRun() Then Return
+        Dim snapshot = _currentTaskPath
+        Try
+            Dim task = ResolveCurrentTask()
+            Try : task.Stop(0) : Catch : End Try
+            _lblStatus.Text = $"Restart: stopped, waiting to re-run {snapshot}…"
+            Await task.Delay(500)
+            Dim task2 = ResolveCurrentTask()    ' re-resolve: original RCW may be stale
+            task2.Run(Nothing)
+            _lblStatus.Text = $"Restart requested: {snapshot}"
+        Catch ex As Exception
+            ReportActionError("Restart", ex)
+        End Try
+    End Sub
+
+    Private Sub ToggleCurrentTaskEnabled()
+        If String.IsNullOrEmpty(_currentTaskPath) Then Return
+        Try
+            Dim task = ResolveCurrentTask()
+            Dim newState = Not _currentTaskEnabled
+            task.Enabled = newState
+            _currentTaskEnabled = newState
+            _lblStatus.Text = $"{If(newState, "Enabled", "Disabled")}: {_currentTaskPath}"
+            UpdateActionButtons()
+            ' Refresh the General pane in place so the Enabled/State lines
+            ' pick up the change without the user re-selecting the node.
+            Try
+                PopulateFromTask(_currentTaskPath)
+            Catch
+            End Try
+        Catch ex As Exception
+            ReportActionError("Toggle Enabled", ex)
+        End Try
+    End Sub
+
+    Private Sub ReportActionError(verb As String, ex As Exception)
+        Dim hr As Integer = 0
+        Try : hr = CType(ex, Runtime.InteropServices.COMException).HResult : Catch : End Try
+        Dim hrNote = If(hr <> 0, $" (HRESULT 0x{hr:X8})", "")
+        Dim extra = ""
+        If hr = &H80070005 Then
+            extra = vbCrLf & vbCrLf & "Access denied — this task likely needs the app to run as administrator."
+        End If
+        _lblStatus.Text = $"{verb} failed: {ex.Message}{hrNote}"
+        MessageBox.Show(Me, $"{verb} failed: {ex.Message}{hrNote}{extra}",
+                        $"{verb} task", MessageBoxButtons.OK, MessageBoxIcon.Warning)
     End Sub
 
     Private Sub ReleaseCom()
