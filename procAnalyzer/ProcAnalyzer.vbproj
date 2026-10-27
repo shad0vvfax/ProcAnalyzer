@@ -127,6 +127,7 @@
     <Compile Include="BrowserHijackScanner.vb" />
     <Compile Include="BrowserHijackScanForm.vb" />
     <Compile Include="DllHijackScannerForm.vb" />
+    <Compile Include="TaskSchedulerForm.vb" />
     <Compile Include="EtwManifestSession.vb" />
     <Compile Include="EtwProviderExplorerForm.vb" />
     <Compile Include="ProcMenuBuilder.vb" />

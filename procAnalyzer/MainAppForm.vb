@@ -466,6 +466,11 @@ Public Class MainAppForm
         ShowChildForm(New EtwProviderExplorerForm())
     End Sub
 
+    Private Sub ToolStripMenuItemTaskScheduler_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemTaskScheduler.Click
+        ShowChildForm(New TaskSchedulerForm())
+    End Sub
+
     ' Opens Includes\settings.json in the built-in Scintilla editor.
     ' When the file is missing (deleted or never shipped for whatever
     ' reason) the editor pre-loads the embedded default template so the

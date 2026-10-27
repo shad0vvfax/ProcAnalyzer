@@ -62,6 +62,7 @@ Partial Class MainAppForm
         ToolStripMenuItemDllHijack = New ToolStripMenuItem()
         ToolStripMenuItemBrowserHijack = New ToolStripMenuItem()
         ToolStripMenuItemEtwProviders = New ToolStripMenuItem()
+        ToolStripMenuItemTaskScheduler = New ToolStripMenuItem()
         ToolStripMenuItemAppSettings = New ToolStripMenuItem()
         ToolStripMenuItemReloadYaraRules = New ToolStripMenuItem()
         ToolStripMenuItemYaraDebug = New ToolStripMenuItem()
@@ -322,7 +323,7 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemSystemViews
         ' 
-        ToolStripMenuItemSystemViews.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemLoadedDrivers, ToolStripMenuItemAutoruns, ToolStripMenuItemDllHijack, ToolStripMenuItemBrowserHijack, ToolStripMenuItemEtwProviders})
+        ToolStripMenuItemSystemViews.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemLoadedDrivers, ToolStripMenuItemAutoruns, ToolStripMenuItemDllHijack, ToolStripMenuItemBrowserHijack, ToolStripMenuItemEtwProviders, ToolStripMenuItemTaskScheduler})
         ToolStripMenuItemSystemViews.Name = "ToolStripMenuItemSystemViews"
         ToolStripMenuItemSystemViews.Size = New Size(270, 34)
         ToolStripMenuItemSystemViews.Text = "System-Wide Views"
@@ -356,7 +357,13 @@ Partial Class MainAppForm
         ToolStripMenuItemEtwProviders.Name = "ToolStripMenuItemEtwProviders"
         ToolStripMenuItemEtwProviders.Size = New Size(296, 34)
         ToolStripMenuItemEtwProviders.Text = "ETW Provider Explorer"
-        ' 
+        '
+        ' ToolStripMenuItemTaskScheduler
+        '
+        ToolStripMenuItemTaskScheduler.Name = "ToolStripMenuItemTaskScheduler"
+        ToolStripMenuItemTaskScheduler.Size = New Size(296, 34)
+        ToolStripMenuItemTaskScheduler.Text = "Task Scheduler (in app)"
+        '
         ' ToolStripMenuItemAppSettings
         ' 
         ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreSnippets, ToolStripMenuItemPatchPhnt, ToolStripMenuItemSaveLog, ToolStripMenuItemHeapBreakdown, ToolStripMenuItemAsAdmin})
@@ -587,6 +594,7 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemDllHijack As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemBrowserHijack As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemEtwProviders As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemTaskScheduler As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemFileTools As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemUtilities As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemBulkReports As ToolStripMenuItem

@@ -91,25 +91,26 @@ Public Class AutorunsForm
         Dim cms As New ContextMenuStrip()
         Dim miRegedit As New ToolStripMenuItem("Open in Regedit")
         Dim miServices As New ToolStripMenuItem("Open in Services")
-        Dim miTaskSched As New ToolStripMenuItem("Open in Task Scheduler")
+        Dim miTaskSchedApp As New ToolStripMenuItem("Open Task Scheduler (in app)")
         Dim miOpenFolder As New ToolStripMenuItem("Open Folder in Explorer")
         Dim sep As New ToolStripSeparator()
         Dim miFileLocation As New ToolStripMenuItem("Open File Location")
         AddHandler miRegedit.Click, AddressOf OnOpenRegedit
         AddHandler miServices.Click, AddressOf OnOpenServices
-        AddHandler miTaskSched.Click, AddressOf OnOpenTaskScheduler
+        AddHandler miTaskSchedApp.Click, AddressOf OnOpenTaskSchedulerInApp
         AddHandler miOpenFolder.Click, AddressOf OnOpenFolder
         AddHandler miFileLocation.Click, AddressOf OnOpenFileLocation
-        cms.Items.AddRange(New ToolStripItem() {miRegedit, miServices, miTaskSched, miOpenFolder, sep, miFileLocation})
+        cms.Items.AddRange(New ToolStripItem() {miRegedit, miServices, miTaskSchedApp, miOpenFolder, sep, miFileLocation})
         AddHandler cms.Opening, Sub(s2, ev)
             If _dgv.CurrentRow Is Nothing Then ev.Cancel = True : Return
             Dim cat = CStr(_dgv.CurrentRow.Cells("colCat").Value)
             miRegedit.Visible = IsRegistryCategory(cat)
             miServices.Visible = (cat = "Service (auto)")
-            miTaskSched.Visible = (cat = "Scheduled Task")
+            miTaskSchedApp.Visible = (cat = "Scheduled Task")
             miOpenFolder.Visible = cat.StartsWith("Startup", StringComparison.OrdinalIgnoreCase)
             sep.Visible = miFileLocation.Visible AndAlso
-                          (miRegedit.Visible OrElse miServices.Visible OrElse miTaskSched.Visible OrElse miOpenFolder.Visible)
+                          (miRegedit.Visible OrElse miServices.Visible OrElse
+                           miTaskSchedApp.Visible OrElse miOpenFolder.Visible)
         End Sub
         AddHandler _dgv.CellMouseDown, Sub(s2, ev)
             If ev.Button = MouseButtons.Right AndAlso ev.RowIndex >= 0 Then
@@ -211,11 +212,21 @@ Public Class AutorunsForm
         End Try
     End Sub
 
-    Private Sub OnOpenTaskScheduler(sender As Object, e As EventArgs)
+    ' In-app Task Scheduler: no deep-link exists for taskschd.msc, so when the
+    ' user wants to inspect a specific task we open our own browser pre-selected
+    ' to that task's node. The full path is Source + Name — Source already ends
+    ' in a trailing "\" when it's a folder, so simple concatenation is correct.
+    Private Sub OnOpenTaskSchedulerInApp(sender As Object, e As EventArgs)
+        If _dgv.CurrentRow Is Nothing Then Return
+        Dim src = CStr(_dgv.CurrentRow.Cells("colSrc").Value)
+        Dim name = CStr(_dgv.CurrentRow.Cells("colName").Value)
+        Dim fullPath = If(String.IsNullOrEmpty(src), "", src) & If(String.IsNullOrEmpty(name), "", name)
         Try
-            Process.Start(New ProcessStartInfo("taskschd.msc") With {.UseShellExecute = True})
+            Dim f As New TaskSchedulerForm(fullPath)
+            f.Show(Me)
         Catch ex As Exception
-            MessageBox.Show($"Could not open Task Scheduler: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+            MessageBox.Show($"Could not open the in-app Task Scheduler: {ex.Message}",
+                            "Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
         End Try
     End Sub
 
@@ -247,7 +258,16 @@ Public Class AutorunsForm
             Case category.StartsWith("Run", StringComparison.OrdinalIgnoreCase)
                 Dim p = source
                 If p.StartsWith("HKLM (Wow6432)\") Then
-                    p = "HKEY_LOCAL_MACHINE\" & p.Substring("HKLM (Wow6432)\".Length)
+                    ' Wow6432Node redirection sits BETWEEN Software\ and the
+                    ' rest, so a bare HKLM\Software\... swap lands regedit in
+                    ' the 64-bit view (where the row doesn't exist). Splice
+                    ' WOW6432Node\ in after Software\ so Open-in-Regedit jumps
+                    ' to the actual 32-bit key that was scanned.
+                    Dim remainder = p.Substring("HKLM (Wow6432)\".Length)
+                    If remainder.StartsWith("Software\", StringComparison.OrdinalIgnoreCase) Then
+                        remainder = "SOFTWARE\WOW6432Node\" & remainder.Substring("Software\".Length)
+                    End If
+                    p = "HKEY_LOCAL_MACHINE\" & remainder
                 ElseIf p.StartsWith("HKLM\") Then
                     p = "HKEY_LOCAL_MACHINE\" & p.Substring("HKLM\".Length)
                 ElseIf p.StartsWith("HKCU\") Then
