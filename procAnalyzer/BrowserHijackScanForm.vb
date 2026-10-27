@@ -27,6 +27,8 @@ Public Class BrowserHijackScanForm
     Private ReadOnly _btnExport As Button
     Private ReadOnly _btnCopy As Button
     Private ReadOnly _btnOpen As Button
+    Private ReadOnly _btnLookupChrome As Button
+    Private ReadOnly _btnLookupEdge As Button
     Private ReadOnly _txtDetail As TextBox
     Private ReadOnly _txtRemed As TextBox
     Private ReadOnly _tip As New ToolTip() With {.AutoPopDelay = 30000, .InitialDelay = 400, .ReshowDelay = 200}
@@ -173,10 +175,16 @@ Public Class BrowserHijackScanForm
         AddHandler _btnCopy.Click, AddressOf OnCopy
         _btnOpen = New Button() With {.Text = "Open location", .AutoSize = True, .Enabled = False}
         AddHandler _btnOpen.Click, Sub() OpenLocation(CurrentFinding())
+        _btnLookupChrome = New Button() With {.Text = "Chrome Web Store…", .AutoSize = True, .Enabled = False}
+        AddHandler _btnLookupChrome.Click, Sub() OpenExtensionStore(CurrentFinding(), ExtensionStore.ChromeWebStore)
+        _btnLookupEdge = New Button() With {.Text = "Edge Add-ons…", .AutoSize = True, .Enabled = False}
+        AddHandler _btnLookupEdge.Click, Sub() OpenExtensionStore(CurrentFinding(), ExtensionStore.EdgeAddOns)
         btnRow.Controls.Add(_btnScan)
         btnRow.Controls.Add(_btnExport)
         btnRow.Controls.Add(_btnCopy)
         btnRow.Controls.Add(_btnOpen)
+        btnRow.Controls.Add(_btnLookupChrome)
+        btnRow.Controls.Add(_btnLookupEdge)
         root.Controls.Add(btnRow, 0, 4)
 
         AddHandler Me.Shown, Sub() ScanAsync().FireAndForget()
@@ -330,6 +338,8 @@ Public Class BrowserHijackScanForm
             _txtRemed.Text = ""
             _btnCopy.Enabled = False
             _btnOpen.Enabled = False
+            _btnLookupChrome.Enabled = False
+            _btnLookupEdge.Enabled = False
             Return
         End If
         _txtDetail.Text = $"[{f.Severity}]  {f.Category}: {f.Title}" & vbCrLf &
@@ -337,6 +347,53 @@ Public Class BrowserHijackScanForm
         _txtRemed.Text = f.Remediation
         _btnCopy.Enabled = True
         _btnOpen.Enabled = LooksLikePath(f.Location) OrElse LooksLikeRegPath(f.Location)
+        Dim hasId = Not String.IsNullOrEmpty(TryExtractExtensionId(f))
+        _btnLookupChrome.Enabled = hasId
+        _btnLookupEdge.Enabled = hasId
+    End Sub
+
+    ' Extracts a 32-char lowercase extension ID from the selected finding, if
+    ' one is present. We check Detail first (the enriched text has 'ID:' or
+    ' 'ID / name:' lines), then Location (sideload findings carry the ID in
+    ' the registry path and settings findings in '(extensions.settings.<id>)').
+    Private Shared ReadOnly _extIdRe As New System.Text.RegularExpressions.Regex(
+        "\b[a-p]{32}\b", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+    Private Function TryExtractExtensionId(f As BrowserHijackScanner.Finding) As String
+        If f Is Nothing Then Return Nothing
+        If f.Category <> "Extension" Then Return Nothing
+        For Each src In {f.Detail, f.Location, f.Title}
+            If String.IsNullOrEmpty(src) Then Continue For
+            Dim m = _extIdRe.Match(src)
+            If m.Success Then Return m.Value.ToLowerInvariant()
+        Next
+        Return Nothing
+    End Function
+
+    Private Enum ExtensionStore
+        ChromeWebStore
+        EdgeAddOns
+    End Enum
+
+    Private Sub OpenExtensionStore(f As BrowserHijackScanner.Finding, store As ExtensionStore)
+        Dim id = TryExtractExtensionId(f)
+        If String.IsNullOrEmpty(id) Then Return
+        Dim url As String
+        Select Case store
+            Case ExtensionStore.ChromeWebStore
+                url = $"https://chromewebstore.google.com/detail/{id}"
+            Case Else
+                ' Edge Add-ons uses its own ID namespace, so this will often 404
+                ' for a Chrome-only ID. We still open it because the user asked
+                ' "what is this ID?" and either store might know.
+                url = $"https://microsoftedge.microsoft.com/addons/detail/{id}"
+        End Select
+        Try
+            Process.Start(New ProcessStartInfo(url) With {.UseShellExecute = True})
+        Catch ex As Exception
+            MessageBox.Show(Me, $"Failed to open browser: {ex.Message}", "Online lookup",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End Try
     End Sub
 
     Private Sub Dgv_CellDoubleClick(sender As Object, e As DataGridViewCellEventArgs)

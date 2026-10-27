@@ -43,10 +43,30 @@ Public Module BrowserHijackScanner
         Public Property Remediation As String = ""
     End Class
 
+    ' Enough of an extension's manifest to put a name next to a bare ID in the
+    ' UI/exports. Populated once per scan from any Chromium profile that happens
+    ' to carry the extension on disk — so a sideloaded registry key for a 32-char
+    ' ID is still resolvable even when Chrome isn't installed, as long as Edge /
+    ' Brave / Vivaldi / Opera has that same extension.
+    Public Class ExtensionInfo
+        Public Property Id As String = ""
+        Public Property Name As String = ""
+        Public Property Description As String = ""
+        Public Property Version As String = ""
+        Public Property DefaultLocale As String = ""
+        Public Property SourceProfile As String = ""      ' "Edge: Default" / "Brave: Profile 1"
+        Public Property ManifestPath As String = ""
+    End Class
+
     Public Class ScanResult
         Public Property StartedUtc As DateTime = DateTime.UtcNow
         Public Property CompletedUtc As DateTime
         Public Property Findings As New List(Of Finding)
+
+        ' id → ExtensionInfo collected by BuildExtensionCatalog before any
+        ' Extension finding is emitted. Serialised with the rest of the result
+        ' so JSON exports carry it.
+        Public Property KnownExtensions As New Dictionary(Of String, ExtensionInfo)(StringComparer.OrdinalIgnoreCase)
 
         ' Domain-joined or MDM-enrolled machines legitimately carry the exact
         ' registry policies and root certs that indicate hijack on a home PC.
@@ -93,6 +113,9 @@ Public Module BrowserHijackScanner
 
         SafeRun(r, "shortcuts", Sub() CheckShortcuts(r, log))
         SafeRun(r, "policies", Sub() CheckPolicies(r, log))
+        ' Build the extension-ID → name catalog first so every Extension finding
+        ' that follows can enrich its Detail with a human-readable name.
+        SafeRun(r, "extension-catalog", Sub() BuildExtensionCatalog(r, log))
         SafeRun(r, "browser-profiles", Sub() CheckBrowserProfiles(r, log))
         SafeRun(r, "sideloaded-extensions", Sub() CheckSideloadedExtensionKeys(r, log))
         SafeRun(r, "hosts-file", Sub() CheckHostsFile(r, log))
@@ -722,14 +745,17 @@ Public Module BrowserHijackScanner
                     Continue For
             End Select
 
+            Dim detail As New StringBuilder()
+            detail.AppendLine($"ID: {id}")
+            detail.AppendLine($"Location code: {locVal} ({locLabel})")
+            detail.AppendLine($"Permissions: {String.Join(", ", perms)}")
+            detail.AppendLine($"Reason: {reason}")
+            AppendCatalogInfo(detail, r, id)
             r.Findings.Add(New Finding With {
                 .Category = "Extension", .Title = $"{br.DisplayName}: {name} ({locLabel})",
                 .Severity = sev,
                 .Location = $"{filePath}  (extensions.settings.{id})",
-                .Detail = $"ID: {id}" & vbCrLf &
-                          $"Location code: {locVal} ({locLabel})" & vbCrLf &
-                          $"Permissions: {String.Join(", ", perms)}" & vbCrLf &
-                          $"Reason: {reason}",
+                .Detail = detail.ToString().TrimEnd(),
                 .Remediation = $"Open {br.DisplayName} → Extensions → find '{name}' → Remove. " &
                                "If it can't be removed, check ExtensionInstallForcelist under Policy findings above."
             })
@@ -966,12 +992,12 @@ Public Module BrowserHijackScanner
                                         End If
                                     End If
                                 End Using
-                                r.Findings.Add(BuildSideloadFinding(hive, view, p, subName, payload))
+                                r.Findings.Add(BuildSideloadFinding(r, hive, view, p, subName, payload))
                             Next
                             For Each valName In k.GetValueNames()
                                 If String.IsNullOrEmpty(valName) Then Continue For
                                 Dim payload = If(TryCast(k.GetValue(valName), String), "")
-                                r.Findings.Add(BuildSideloadFinding(hive, view, p, valName, payload))
+                                r.Findings.Add(BuildSideloadFinding(r, hive, view, p, valName, payload))
                             Next
                         End Using
                     Catch ex As Exception
@@ -982,16 +1008,185 @@ Public Module BrowserHijackScanner
         Next
     End Sub
 
-    Private Function BuildSideloadFinding(hive As RegistryHive, view As RegistryView,
+    Private Function BuildSideloadFinding(r As ScanResult, hive As RegistryHive, view As RegistryView,
                                            p As SideloadPath, name As String, payload As String) As Finding
+        Dim payloadHint = InferPayloadKind(payload)
+        Dim detail As New StringBuilder()
+        detail.AppendLine($"ID / name: {name}")
+        detail.AppendLine($"Payload: {If(String.IsNullOrEmpty(payload), "(empty — orphaned key)", payload)}")
+        If Not String.IsNullOrEmpty(payloadHint) Then detail.AppendLine($"Payload kind: {payloadHint}")
+        AppendCatalogInfo(detail, r, name)
         Return New Finding With {
             .Category = "Extension",
             .Title = $"{p.Browser}: sideloaded extension registered in registry",
             .Severity = Severity.High,
             .Location = $"{HiveLabel(hive)}\{p.SubKey}\{name} ({RegistryViewLabel(view)})",
-            .Detail = $"ID / name: {name}" & vbCrLf & $"Payload: {payload}",
+            .Detail = detail.ToString().TrimEnd(),
             .Remediation = $"Delete the registry key. If the extension has already installed itself into {p.Browser}, remove it via the extensions page too."
         }
+    End Function
+
+    ' Looks at a sideload payload (what the installer wrote under 'path' or
+    ' 'update_url') and names it in plain words. Empty values are the common
+    ' leftover-installer case; CRX paths and update_url hosts hint at origin.
+    Private Function InferPayloadKind(payload As String) As String
+        If String.IsNullOrWhiteSpace(payload) Then Return ""
+        Dim p = payload.Trim()
+        If p.EndsWith(".crx", StringComparison.OrdinalIgnoreCase) Then Return "local CRX file"
+        If p.StartsWith("http://", StringComparison.OrdinalIgnoreCase) OrElse
+           p.StartsWith("https://", StringComparison.OrdinalIgnoreCase) Then
+            Try
+                Dim host = New Uri(p).Host
+                If host.EndsWith("google.com", StringComparison.OrdinalIgnoreCase) Then
+                    Return $"update URL ({host} — official Chrome Web Store)"
+                End If
+                Return $"update URL ({host} — NOT the Chrome Web Store; investigate)"
+            Catch
+                Return "update URL"
+            End Try
+        End If
+        If Directory.Exists(p) OrElse File.Exists(p) Then Return "local path"
+        Return "unrecognised payload"
+    End Function
+
+    ' Appends "Extension name / Description / Version / Seen in" lines when the
+    ' id is in the catalog. The caller already supplied the ID line.
+    Private Sub AppendCatalogInfo(sb As StringBuilder, r As ScanResult, id As String)
+        If r Is Nothing OrElse r.KnownExtensions Is Nothing Then Return
+        Dim info As ExtensionInfo = Nothing
+        If Not r.KnownExtensions.TryGetValue(id, info) Then Return
+        If Not String.IsNullOrEmpty(info.Name) Then sb.AppendLine($"Extension name: {info.Name}")
+        If Not String.IsNullOrEmpty(info.Description) Then sb.AppendLine($"Description: {info.Description}")
+        If Not String.IsNullOrEmpty(info.Version) Then sb.AppendLine($"Version: {info.Version}")
+        If Not String.IsNullOrEmpty(info.SourceProfile) Then sb.AppendLine($"Resolved from: {info.SourceProfile}")
+    End Sub
+
+    ' =========================================================================
+    ' Extension catalog — maps 32-char IDs to {name, description, version}
+    ' by reading manifest.json out of every Chromium profile's Extensions dir.
+    ' Resolves __MSG_*__ placeholders through _locales/<default_locale>/messages.json.
+    ' Runs once per scan BEFORE any Extension finding is emitted.
+    ' =========================================================================
+    Private Sub BuildExtensionCatalog(r As ScanResult, log As Action(Of String))
+        Dim total = 0
+        For Each br In EnumerateBrowsers()
+            If br.Family <> "Chromium" Then Continue For
+            Dim profileDirs As String()
+            Try
+                profileDirs = Directory.GetDirectories(br.UserDataRoot)
+            Catch
+                Continue For
+            End Try
+            For Each pdir In profileDirs
+                Dim extRoot = Path.Combine(pdir, "Extensions")
+                If Not Directory.Exists(extRoot) Then Continue For
+                Dim profileLabel = $"{br.DisplayName}: {Path.GetFileName(pdir)}"
+                Dim idDirs As String()
+                Try
+                    idDirs = Directory.GetDirectories(extRoot)
+                Catch
+                    Continue For
+                End Try
+                For Each idDir In idDirs
+                    Dim id = Path.GetFileName(idDir)
+                    If id.Length <> 32 Then Continue For
+                    ' Each extension carries one or more version subfolders; pick
+                    ' the lexicographically-last one as a close-enough "newest".
+                    ' Chromium's own semver sort would be more correct but version
+                    ' strings here are overwhelmingly simple.
+                    Dim versionDirs As String()
+                    Try
+                        versionDirs = Directory.GetDirectories(idDir)
+                    Catch
+                        Continue For
+                    End Try
+                    If versionDirs.Length = 0 Then Continue For
+                    Array.Sort(versionDirs, StringComparer.OrdinalIgnoreCase)
+                    Dim vdir = versionDirs(versionDirs.Length - 1)
+                    Dim manifest = Path.Combine(vdir, "manifest.json")
+                    If Not File.Exists(manifest) Then Continue For
+                    Try
+                        Dim info = ReadExtensionManifest(id, vdir, manifest, profileLabel)
+                        If info IsNot Nothing Then
+                            ' First profile to carry the ID wins; a later profile
+                            ' doesn't overwrite because the first is as good as the
+                            ' second for name resolution.
+                            If Not r.KnownExtensions.ContainsKey(id) Then
+                                r.KnownExtensions(id) = info
+                                total += 1
+                            End If
+                        End If
+                    Catch ex As Exception
+                        r.Errors.Add($"manifest {manifest}: {ex.Message}")
+                    End Try
+                Next
+            Next
+        Next
+        r.Bump("catalogEntries", total)
+        log($"Extension catalog: {total} ID(s) resolved from local profiles.")
+    End Sub
+
+    Private Function ReadExtensionManifest(id As String, versionDir As String,
+                                           manifestPath As String, profileLabel As String) As ExtensionInfo
+        Dim raw = File.ReadAllText(manifestPath)
+        Dim doc = JsonDocument.Parse(raw)
+        Dim root = doc.RootElement
+        Dim info As New ExtensionInfo With {
+            .Id = id, .ManifestPath = manifestPath, .SourceProfile = profileLabel
+        }
+        Dim el As JsonElement
+        If TryDescend(root, el, "name") AndAlso el.ValueKind = JsonValueKind.String Then info.Name = el.GetString()
+        If TryDescend(root, el, "description") AndAlso el.ValueKind = JsonValueKind.String Then info.Description = el.GetString()
+        If TryDescend(root, el, "version") AndAlso el.ValueKind = JsonValueKind.String Then info.Version = el.GetString()
+        If TryDescend(root, el, "default_locale") AndAlso el.ValueKind = JsonValueKind.String Then info.DefaultLocale = el.GetString()
+        ' Resolve __MSG_foo__ placeholders. Chromium looks up the current UI
+        ' locale and falls back to default_locale; we only have the latter
+        ' available offline, which is what Chromium ships as the floor.
+        info.Name = ResolveMsgPlaceholder(info.Name, versionDir, info.DefaultLocale)
+        info.Description = ResolveMsgPlaceholder(info.Description, versionDir, info.DefaultLocale)
+        Return info
+    End Function
+
+    Private ReadOnly _msgRe As New Regex("^__MSG_(?<key>[^_][^_]*)__$",
+                                          RegexOptions.Compiled Or RegexOptions.IgnoreCase)
+
+    Private Function ResolveMsgPlaceholder(value As String, versionDir As String, defaultLocale As String) As String
+        If String.IsNullOrEmpty(value) Then Return value
+        Dim m = _msgRe.Match(value)
+        If Not m.Success Then Return value
+        Dim key = m.Groups("key").Value
+        Dim locales = New List(Of String)()
+        If Not String.IsNullOrEmpty(defaultLocale) Then locales.Add(defaultLocale)
+        locales.Add("en")
+        locales.Add("en_US")
+        For Each locName In locales.Distinct(StringComparer.OrdinalIgnoreCase)
+            Dim msgPath = Path.Combine(versionDir, "_locales", locName, "messages.json")
+            If Not File.Exists(msgPath) Then Continue For
+            Try
+                Using mdoc = JsonDocument.Parse(File.ReadAllText(msgPath))
+                    Dim entry As JsonElement
+                    If TryDescend(mdoc.RootElement, entry, key, "message") AndAlso
+                       entry.ValueKind = JsonValueKind.String Then
+                        Return entry.GetString()
+                    End If
+                    ' Try case-insensitive match — _locales keys are case-sensitive
+                    ' in Chromium, but manifests in the wild sometimes drift.
+                    For Each prop In mdoc.RootElement.EnumerateObject()
+                        If String.Equals(prop.Name, key, StringComparison.OrdinalIgnoreCase) AndAlso
+                           prop.Value.ValueKind = JsonValueKind.Object Then
+                            Dim msgEl As JsonElement
+                            If TryDescend(prop.Value, msgEl, "message") AndAlso
+                               msgEl.ValueKind = JsonValueKind.String Then
+                                Return msgEl.GetString()
+                            End If
+                        End If
+                    Next
+                End Using
+            Catch
+                ' Fall through to next locale.
+            End Try
+        Next
+        Return value   ' leave the raw __MSG_...__ visible so the user can see we tried
     End Function
 
     Private Function HiveLabel(h As RegistryHive) As String
