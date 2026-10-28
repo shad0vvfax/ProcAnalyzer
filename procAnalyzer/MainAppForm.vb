@@ -436,6 +436,34 @@ Public Class MainAppForm
 
     End Sub
 
+    ' First-run marker: a zero-byte sentinel in %AppData%\ProcAnalyzer\.
+    ' Co-located with settings.json so it is naturally per-user and survives
+    ' app updates, but gets wiped when a user cleans their AppData.
+    Private Shared ReadOnly FirstRunSentinelPath As String =
+        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                               "ProcAnalyzer", ".first_run_done")
+
+    Private Sub Form1_Shown(sender As Object, e As EventArgs) Handles Me.Shown
+        If System.IO.File.Exists(FirstRunSentinelPath) Then Return
+
+        Try
+            Using about As New AboutForm()
+                about.StartPosition = FormStartPosition.CenterParent
+                about.ShowDialog(Me)
+            End Using
+        Catch
+            ' Never let the first-run About box take down the app.
+        End Try
+
+        Try
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(FirstRunSentinelPath))
+            System.IO.File.WriteAllText(FirstRunSentinelPath, "")
+        Catch
+            ' If we can't write the sentinel we'll just show it again next
+            ' launch — annoying, but better than crashing.
+        End Try
+    End Sub
+
     ' System-Wide Views submenu.  Each menu item is Designer-bound
     ' (declared in MainAppForm.Designer.vb) and its click handler routes
     ' through ShowChildForm — the same launcher every other top-level

@@ -207,7 +207,7 @@ Public Class AboutForm
             .Text = DonateText,
             .AutoSize = True,
             .Anchor = AnchorStyles.Bottom Or AnchorStyles.Left,
-            .Font = New Font(SystemFonts.MessageBoxFont.FontFamily, 10.5F, FontStyle.Bold),
+            .Font = New Font(SystemFonts.MessageBoxFont.FontFamily, 10.0F, FontStyle.Bold),
             .LinkArea = New LinkArea(DonateText.IndexOf(DonateLinkPhrase), DonateLinkPhrase.Length),
             .LinkBehavior = LinkBehavior.AlwaysUnderline,
             .LinkColor = Color.FromArgb(0, 102, 204)
