@@ -24,14 +24,14 @@ Public Class ShellcodeInputForm
 
     ' ── Controls ──────────────────────────────────────────────────────────────
 
-    Private WithEvents TxtHex As TextBox
+    Private WithEvents TxtHex As Scintilla
     Private TxtDisasm As Scintilla
     Private WithEvents CmbBitness As ComboBox
     Private WithEvents BtnInject As Button
     Private WithEvents BtnLoad As Button
     Private WithEvents CmbMethod As ComboBox
     Private LblMethodHint As Label
-    Private TxtStatus As RichTextBox
+    Private TxtStatus As Scintilla
 
     ' Rolling log state: transient entries (parse feedback, which re-fires on
     ' every debounce tick) replace the previous transient line so rapid typing
@@ -40,6 +40,12 @@ Public Class ShellcodeInputForm
     Private _statusLastLineTransient As Boolean = False
     Private _statusLastLineStart As Integer = 0
     Private Const STATUS_MAX_CHARS As Integer = 32768
+
+    ' Per-color style slots in TxtStatus.  Scintilla style IDs 0–31 are
+    ' free for user use; we allocate from 10 upward, one per unique
+    ' colour SetStatus/SetTransientStatus is called with.
+    Private ReadOnly _statusStyleByColor As New Dictionary(Of Integer, Integer)
+    Private _nextStatusStyle As Integer = 10
 
     ' ── Constructor ───────────────────────────────────────────────────────────
 
@@ -123,17 +129,7 @@ Public Class ShellcodeInputForm
             .Font = New Drawing.Font(Me.Font, Drawing.FontStyle.Bold),
             .Padding = New Padding(2, 2, 0, 0)
         }
-        TxtStatus = New RichTextBox() With {
-            .Dock = DockStyle.Fill,
-            .ReadOnly = True,
-            .Multiline = True,
-            .ScrollBars = RichTextBoxScrollBars.Vertical,
-            .WordWrap = True,
-            .Font = New Drawing.Font("Consolas", 9.0F),
-            .BackColor = Drawing.Color.White,
-            .HideSelection = False,
-            .DetectUrls = False
-        }
+        TxtStatus = CodeEditor.CreateLogView(darkTheme:=False)
         statusPanel.Controls.Add(TxtStatus)
         statusPanel.Controls.Add(lblStatusHdr)
 
@@ -150,15 +146,7 @@ Public Class ShellcodeInputForm
             .Font = New Drawing.Font(Me.Font, Drawing.FontStyle.Bold),
             .Padding = New Padding(2, 2, 0, 0)
         }
-        TxtHex = New TextBox() With {
-            .Dock = DockStyle.Fill,
-            .Multiline = True,
-            .ScrollBars = ScrollBars.Vertical,
-            .Font = New Drawing.Font("Courier New", 9.0F),
-            .WordWrap = True,
-            .AcceptsReturn = True,
-            .AcceptsTab = False
-        }
+        TxtHex = CodeEditor.CreateHexView(darkTheme:=True)
         split.Panel1.Controls.Add(TxtHex)
         split.Panel1.Controls.Add(lblHex)
 
@@ -242,7 +230,7 @@ Public Class ShellcodeInputForm
                 sb.Append($"\x{data(i):X2}")
                 If (i + 1) Mod 16 = 0 AndAlso i < data.Length - 1 Then sb.AppendLine()
             Next
-            TxtHex.Text = sb.ToString()
+            CodeEditor.SetText(TxtHex, sb.ToString())
             SetStatus($"Loaded {data.Length:N0} bytes from {System.IO.Path.GetFileName(ofd.FileName)}.",
                       Drawing.Color.SteelBlue)
         End Using
@@ -549,30 +537,53 @@ Public Class ShellcodeInputForm
         If TxtStatus Is Nothing Then Return
         Dim line = $"[{DateTime.Now:HH:mm:ss}] {msg}" & Environment.NewLine
 
-        ' Replace the previous transient tail line if one is pending.
-        If _statusLastLineTransient AndAlso _statusLastLineStart <= TxtStatus.TextLength Then
-            TxtStatus.Select(_statusLastLineStart, TxtStatus.TextLength - _statusLastLineStart)
-            TxtStatus.SelectedText = ""
-        End If
+        ' CreateLogView starts read-only; drop that for the write pass the
+        ' way CodeEditor.AppendLog does, otherwise SCI_REPLACESEL is a
+        ' no-op on this document.
+        Dim wasReadOnly = TxtStatus.ReadOnly
+        TxtStatus.ReadOnly = False
+        Try
+            ' Replace the previous transient tail line if one is pending.
+            If _statusLastLineTransient AndAlso _statusLastLineStart <= TxtStatus.TextLength Then
+                TxtStatus.DeleteRange(_statusLastLineStart, TxtStatus.TextLength - _statusLastLineStart)
+            End If
 
-        ' Trim from the front if the log is getting huge — keep it bounded so
-        ' a long editing session with rapid parse ticks doesn't grow forever.
-        If TxtStatus.TextLength > STATUS_MAX_CHARS Then
-            Dim trim = TxtStatus.TextLength - (STATUS_MAX_CHARS \ 2)
-            TxtStatus.Select(0, trim)
-            TxtStatus.SelectedText = ""
-        End If
+            ' Trim from the front if the log is getting huge — keep it bounded so
+            ' a long editing session with rapid parse ticks doesn't grow forever.
+            If TxtStatus.TextLength > STATUS_MAX_CHARS Then
+                Dim trimCount = TxtStatus.TextLength - (STATUS_MAX_CHARS \ 2)
+                TxtStatus.DeleteRange(0, trimCount)
+            End If
 
-        _statusLastLineStart = TxtStatus.TextLength
-        TxtStatus.SelectionStart = TxtStatus.TextLength
-        TxtStatus.SelectionLength = 0
-        TxtStatus.SelectionColor = color
-        TxtStatus.AppendText(line)
-        TxtStatus.SelectionColor = TxtStatus.ForeColor
-        _statusLastLineTransient = isTransient
-        TxtStatus.SelectionStart = TxtStatus.TextLength
-        TxtStatus.ScrollToCaret()
+            Dim startPos = TxtStatus.TextLength
+            _statusLastLineStart = startPos
+            TxtStatus.AppendText(line)
+
+            Dim styleIdx = GetOrCreateStatusStyle(color)
+            TxtStatus.StartStyling(startPos)
+            TxtStatus.SetStyling(line.Length, styleIdx)
+
+            _statusLastLineTransient = isTransient
+            TxtStatus.GotoPosition(TxtStatus.TextLength)
+            TxtStatus.ScrollCaret()
+        Finally
+            TxtStatus.ReadOnly = wasReadOnly
+        End Try
     End Sub
+
+    ' Allocate (or reuse) a Scintilla style slot for a given per-line
+    ' colour.  Font/size inherit from Style.Default via StyleClearAll in
+    ' CreateLogView, so we only override the foreground.
+    Private Function GetOrCreateStatusStyle(color As Drawing.Color) As Integer
+        Dim key = color.ToArgb()
+        Dim idx As Integer
+        If _statusStyleByColor.TryGetValue(key, idx) Then Return idx
+        idx = _nextStatusStyle
+        _nextStatusStyle += 1
+        TxtStatus.Styles(idx).ForeColor = color
+        _statusStyleByColor(key) = idx
+        Return idx
+    End Function
 
     Protected Overrides Sub OnShown(e As EventArgs)
         MyBase.OnShown(e)

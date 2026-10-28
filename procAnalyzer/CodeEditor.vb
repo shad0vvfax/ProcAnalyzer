@@ -511,6 +511,54 @@ Public Module CodeEditor
         Return s
     End Function
 
+    ' Factory for an editable hex-blob view — writable Scintilla with no
+    ' lexer, monospace font, and a line-number gutter.  Used by the
+    ' shellcode editor's left pane so pasted / loaded \xNN streams get
+    ' virtualized rendering (TextBox's 32,767-char MaxLength would ding
+    ' and truncate at ~8 KB) and visually match the CreateAsmView pane
+    ' on the right.
+    Public Function CreateHexView(Optional darkTheme As Boolean = False) As Scintilla
+        Dim s As New Scintilla() With {
+            .Dock = DockStyle.Fill,
+            .ReadOnly = False,
+            .WrapMode = WrapMode.Word,
+            .BorderStyle = BorderStyle.None
+        }
+
+        Dim fg = If(darkTheme, Color.FromArgb(220, 220, 220), Color.Black)
+        Dim bg = If(darkTheme, Color.FromArgb(20, 20, 20), Color.White)
+        Dim marginFg = If(darkTheme, Color.FromArgb(140, 140, 140), Color.FromArgb(90, 90, 90))
+        Dim marginBg = If(darkTheme, Color.FromArgb(30, 30, 30), Color.FromArgb(240, 240, 240))
+
+        s.StyleResetDefault()
+        s.Styles(Style.Default).Font = "Consolas"
+        s.Styles(Style.Default).Size = 9
+        s.Styles(Style.Default).ForeColor = fg
+        s.Styles(Style.Default).BackColor = bg
+        s.StyleClearAll()
+
+        s.LexerName = ""
+
+        s.Styles(Style.LineNumber).ForeColor = marginFg
+        s.Styles(Style.LineNumber).BackColor = marginBg
+
+        s.Margins(0).Type = MarginType.Number
+        s.Margins(0).Width = 44
+        s.Margins(0).Sensitive = False
+        s.Margins(1).Width = 0
+        s.Margins(2).Width = 0
+
+        If darkTheme Then
+            s.CaretForeColor = fg
+            s.SelectionBackColor = Color.FromArgb(60, 60, 90)
+        Else
+            s.SelectionBackColor = SystemColors.Highlight
+            s.SelectionTextColor = SystemColors.HighlightText
+        End If
+
+        Return s
+    End Function
+
     ' Factory for a read-only XML view — the Lexilla "xml" lexer with
     ' Style.Xml colours and lightweight folding. Used by TaskSchedulerForm's
     ' XML tab so task definitions render with tag/attribute/string colouring

@@ -163,7 +163,7 @@ Public Class AboutForm
         MinimizeBox = False
         MaximizeBox = False
         ShowInTaskbar = False
-        ClientSize = New Size(620, 500)
+        ClientSize = New Size(700, 555)
         Font = SystemFonts.MessageBoxFont
 
         Dim titleLabel As New Label() With {
@@ -177,12 +177,12 @@ Public Class AboutForm
             .Text = BuildHeaderText(),
             .AutoSize = False,
             .Location = New Point(16, 44),
-            .Size = New Size(588, 92)
+            .Size = New Size(668, 92)
         }
 
         Dim tabs As New TabControl() With {
             .Location = New Point(12, 140),
-            .Size = New Size(596, 310),
+            .Size = New Size(676, 310),
             .Anchor = AnchorStyles.Top Or AnchorStyles.Left Or AnchorStyles.Right Or AnchorStyles.Bottom
         }
 
@@ -199,10 +199,38 @@ Public Class AboutForm
         okButton.Location = New Point(ClientSize.Width - okButton.Width - 14,
                                       ClientSize.Height - okButton.Height - 12)
 
+        ' One LinkLabel with LinkArea on just the clickable phrase, so the whole
+        ' sentence lays out as a single line and never collides with the OK button.
+        Const DonateText As String = "If you find this program useful, please consider donating to support the project."
+        Const DonateLinkPhrase As String = "donating to support the project"
+        Dim donateLink As New LinkLabel() With {
+            .Text = DonateText,
+            .AutoSize = True,
+            .Anchor = AnchorStyles.Bottom Or AnchorStyles.Left,
+            .Font = New Font(SystemFonts.MessageBoxFont.FontFamily, 10.5F, FontStyle.Bold),
+            .LinkArea = New LinkArea(DonateText.IndexOf(DonateLinkPhrase), DonateLinkPhrase.Length),
+            .LinkBehavior = LinkBehavior.AlwaysUnderline,
+            .LinkColor = Color.FromArgb(0, 102, 204)
+        }
+        donateLink.Location = New Point(14, tabs.Bottom + 12)
+        AddHandler donateLink.LinkClicked, AddressOf OnDonateLinkClicked
+
         AcceptButton = okButton
         CancelButton = okButton
 
-        Controls.AddRange(New Control() {titleLabel, infoLabel, tabs, okButton})
+        Controls.AddRange(New Control() {titleLabel, infoLabel, tabs,
+                                         donateLink, okButton})
+    End Sub
+
+    Private Sub OnDonateLinkClicked(sender As Object, e As LinkLabelLinkClickedEventArgs)
+        DirectCast(sender, LinkLabel).LinkVisited = True
+        Try
+            Process.Start(New ProcessStartInfo("https://paypal.me/shad0vvfax") With {
+                .UseShellExecute = True
+            })
+        Catch
+            ' Opening the browser is a best-effort courtesy; never fail the About box.
+        End Try
     End Sub
 
     ' Package name -> version string, loaded once from the deps.json file
