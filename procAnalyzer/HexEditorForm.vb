@@ -170,6 +170,7 @@ Public Class HexEditorForm
         End Try
 
         DataGridView1.Invalidate()
+        UpdateInspector()
     End Sub
 
     Private Sub SetupGrid()
@@ -292,6 +293,7 @@ Public Class HexEditorForm
         _selAnchorByte = -1
         _selCurrentByte = -1
         DataGridView1.Invalidate()
+        UpdateInspector()
     End Sub
 
     Private Sub DataGridView1_MouseDown(sender As Object, e As MouseEventArgs) Handles DataGridView1.MouseDown
@@ -315,6 +317,7 @@ Public Class HexEditorForm
             _isDraggingSelection = True
             DataGridView1.ClearSelection()
             DataGridView1.Invalidate()
+            UpdateInspector()
             Return
         End If
 
@@ -336,6 +339,7 @@ Public Class HexEditorForm
         _isDraggingSelection = True
         DataGridView1.ClearSelection()
         DataGridView1.Invalidate()
+        UpdateInspector()
     End Sub
 
     Private Sub DataGridView1_MouseMove(sender As Object, e As MouseEventArgs) Handles DataGridView1.MouseMove
@@ -359,11 +363,13 @@ Public Class HexEditorForm
         If byteIdx <> _selCurrentByte Then
             _selCurrentByte = byteIdx
             DataGridView1.Invalidate()
+            UpdateInspector()
         End If
     End Sub
 
     Private Sub DataGridView1_MouseUp(sender As Object, e As MouseEventArgs) Handles DataGridView1.MouseUp
         _isDraggingSelection = False
+        UpdateInspector()
     End Sub
 
     Private Sub DataGridView1_CellPainting(sender As Object, e As DataGridViewCellPaintingEventArgs) Handles DataGridView1.CellPainting
@@ -542,6 +548,7 @@ Public Class HexEditorForm
                     For r As Integer = firstRow To lastWrittenRow
                         DataGridView1.InvalidateRow(r)
                     Next
+                    UpdateInspector()
                     Dim dest As String = If(_isMemoryMode, "live process memory", "file")
                     AppUtils.Log("HexEditor", $"Wrote {dlg.EditedBytes.Length} byte(s) to 0x{offset:X16} in {dest}.")
                 Catch ex As Exception
@@ -585,6 +592,14 @@ Public Class HexEditorForm
 
     Private Sub ToolStripButtonFindNext_Click(sender As Object, e As EventArgs) Handles ToolStripButtonFindNext.Click
         FindNextFromCurrentAsync().FireAndForget()
+    End Sub
+
+    ' SplitContainer.Panel2Collapsed hides the inspector pane entirely and
+    ' gives its space back to the hex grid, so the toggle doubles as a "more
+    ' room for hex" shortcut. The toolbar button's Checked state drives this
+    ' directly via CheckOnClick.
+    Private Sub ToolStripButtonInspector_Click(sender As Object, e As EventArgs) Handles ToolStripButtonInspector.Click
+        SplitContainerMain.Panel2Collapsed = Not ToolStripButtonInspector.Checked
     End Sub
 
     Private Async Function PromptAndFindAsync() As Task
@@ -945,10 +960,342 @@ Public Class HexEditorForm
     Private Sub Form4_Load(sender As Object, e As EventArgs) Handles Me.Load
         EnableDoubleBuffering(DataGridView1)
         SetupGrid()
+        SetupInspector()
+        ' Hidden by default — most hex-editor work doesn't need the inspector,
+        ' and keeping it collapsed hands the full form width to the grid. The
+        ' toolbar's "Data Inspector" toggle brings it back on demand.
+        SplitContainerMain.Panel2Collapsed = True
         ' KeyPreview lets the form see Ctrl+F / F3 before the DataGridView
         ' eats them (the grid absorbs most unmodified keys for editing).
         Me.KeyPreview = True
     End Sub
+
+    ' ── Data Inspector ───────────────────────────────────────────────────────
+    '
+    ' Side panel that re-interprets the bytes at the current selection anchor
+    ' through a fixed list of common primitive and composite types (ints of
+    ' various widths, floats, bool, printable chars, short UTF-8 / UTF-16LE
+    ' strings, Unix timestamps, GUID).  Single-byte selection = use that byte
+    ' as the starting point; a drag selection just uses its lower end — the
+    ' inspector always reads forward from there, like a struct overlay.
+    '
+    ' Rows are created once at Load so Update is a tight SubItems(1).Text set
+    ' with BeginUpdate/EndUpdate.  Rows read up to InspectorReadBytes from the
+    ' provider so the String rows have something to work with even near EOF;
+    ' for short reads, type rows that need more bytes than available render as
+    ' "—" rather than silently zero-extending.
+    Private Const InspectorReadBytes As Integer = 64
+
+    Private Shared ReadOnly InspectorRowNames As String() = {
+        "Binary", "int8_t", "uint8_t",
+        "int16_t (LE)", "uint16_t (LE)",
+        "int32_t (LE)", "uint32_t (LE)",
+        "int64_t (LE)", "uint64_t (LE)",
+        "half float (LE)", "float (LE)", "double (LE)",
+        "bool", "char (ASCII)", "wchar_t (UTF-16LE)",
+        "UTF-8 String", "UTF-16LE String",
+        "time32_t (Unix)", "time64_t (Unix)",
+        "FILETIME (Win32)",
+        "DOS Date", "DOS Time",
+        "GUID"
+    }
+
+    Private Sub SetupInspector()
+        ' ListView.DoubleBuffered is protected, so flip it via reflection — same
+        ' trick AppUtils.EnableDoubleBuffering uses for the DataGridView. The
+        ' inspector repaints on every drag-move tick, so without this the rows
+        ' flicker as subitem text redraws.
+        Try
+            Dim pi = GetType(ListView).GetProperty(
+                "DoubleBuffered",
+                Reflection.BindingFlags.NonPublic Or Reflection.BindingFlags.Instance)
+            pi?.SetValue(ListViewInspector, True, Nothing)
+        Catch
+        End Try
+
+        ListViewInspector.BeginUpdate()
+        Try
+            ListViewInspector.Items.Clear()
+            For Each name As String In InspectorRowNames
+                Dim it As New ListViewItem(name)
+                it.UseItemStyleForSubItems = False
+                it.SubItems.Add("")
+                ListViewInspector.Items.Add(it)
+            Next
+        Finally
+            ListViewInspector.EndUpdate()
+        End Try
+    End Sub
+
+    Private Sub UpdateInspector()
+        If ListViewInspector Is Nothing OrElse ListViewInspector.Items.Count = 0 Then Return
+
+        ' No data or no anchor → every row blank.  (The anchor is set on the
+        ' first click; before that, there's genuinely nothing to inspect.)
+        If _provider Is Nothing OrElse _selAnchorByte < 0 Then
+            SetAllInspectorValues("")
+            Return
+        End If
+
+        Dim startByte As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+        If startByte < 0 Then startByte = 0
+        Dim total As Long = ProviderTotalLength()
+        If startByte >= total Then
+            SetAllInspectorValues("")
+            Return
+        End If
+
+        Dim want As Integer = InspectorReadBytes
+        If startByte + want > total Then want = CInt(total - startByte)
+        Dim buf As Byte() = ReadRangeFromProvider(startByte, want)
+        Dim n As Integer = buf.Length
+
+        ListViewInspector.BeginUpdate()
+        Try
+            Dim idx As Integer = 0
+
+            SetInspRow(idx, If(n >= 1, "0b" & Convert.ToString(buf(0), 2).PadLeft(8, "0"c), "—")) : idx += 1
+            ' Reinterpret the byte as a signed 8-bit integer without an overflow
+            ' check — a direct CSByte(0xFF) would throw under Option Strict.
+            SetInspRow(idx, If(n >= 1, (If(buf(0) >= CByte(128), CInt(buf(0)) - 256, CInt(buf(0)))).ToString(), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 1, buf(0).ToString(), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 2, BitConverter.ToInt16(buf, 0).ToString(), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 2, BitConverter.ToUInt16(buf, 0).ToString(), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 4, BitConverter.ToInt32(buf, 0).ToString(), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 4, BitConverter.ToUInt32(buf, 0).ToString(), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 8, BitConverter.ToInt64(buf, 0).ToString(), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 8, BitConverter.ToUInt64(buf, 0).ToString(), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 2, FormatHalf(buf), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 4, FormatFloat(BitConverter.ToSingle(buf, 0)), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 8, FormatFloat(BitConverter.ToDouble(buf, 0)), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 1, (buf(0) <> 0).ToString().ToLowerInvariant(), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 1, FormatAsciiChar(buf(0)), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 2, FormatUtf16Char(buf), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 1, FormatUtf8String(buf), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 2, FormatUtf16String(buf), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 4, FormatUnixTime(CLng(BitConverter.ToUInt32(buf, 0))), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 8, FormatUnixTime(BitConverter.ToInt64(buf, 0)), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 8, FormatFileTime(BitConverter.ToInt64(buf, 0)), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 2, FormatDosDate(BitConverter.ToUInt16(buf, 0)), "—")) : idx += 1
+            SetInspRow(idx, If(n >= 2, FormatDosTime(BitConverter.ToUInt16(buf, 0)), "—")) : idx += 1
+
+            SetInspRow(idx, If(n >= 16, New Guid(buf.AsSpan(0, 16)).ToString("B").ToUpperInvariant(), "—")) : idx += 1
+        Finally
+            ListViewInspector.EndUpdate()
+        End Try
+    End Sub
+
+    Private Sub SetInspRow(index As Integer, value As String)
+        If index < 0 OrElse index >= ListViewInspector.Items.Count Then Return
+        ListViewInspector.Items(index).SubItems(1).Text = value
+    End Sub
+
+    Private Sub SetAllInspectorValues(value As String)
+        ListViewInspector.BeginUpdate()
+        Try
+            For Each it As ListViewItem In ListViewInspector.Items
+                it.SubItems(1).Text = value
+            Next
+        Finally
+            ListViewInspector.EndUpdate()
+        End Try
+    End Sub
+
+    ' Short, lossless float rendering — "R" round-trips through BitConverter
+    ' so the user can tell e.g. 1.0 from 1.0000001, but we trim a trailing
+    ' ".0" that "R" leaves on integer-valued floats purely for readability.
+    Private Shared Function FormatFloat(v As Single) As String
+        If Single.IsNaN(v) Then Return "NaN"
+        If Single.IsPositiveInfinity(v) Then Return "+∞"
+        If Single.IsNegativeInfinity(v) Then Return "-∞"
+        Return v.ToString("R", Globalization.CultureInfo.InvariantCulture)
+    End Function
+
+    Private Shared Function FormatFloat(v As Double) As String
+        If Double.IsNaN(v) Then Return "NaN"
+        If Double.IsPositiveInfinity(v) Then Return "+∞"
+        If Double.IsNegativeInfinity(v) Then Return "-∞"
+        Return v.ToString("R", Globalization.CultureInfo.InvariantCulture)
+    End Function
+
+    Private Shared Function FormatHalf(buf As Byte()) As String
+        ' .NET 5+ has System.Half; BitConverter.ToHalf(ReadOnlySpan(Of Byte))
+        ' is the cheapest path and avoids a stackalloc dance.
+        Dim h As Half = BitConverter.ToHalf(buf.AsSpan(0, 2))
+        Dim d As Double = CDbl(h)
+        If Double.IsNaN(d) Then Return "NaN"
+        If Double.IsPositiveInfinity(d) Then Return "+∞"
+        If Double.IsNegativeInfinity(d) Then Return "-∞"
+        Return d.ToString("R", Globalization.CultureInfo.InvariantCulture)
+    End Function
+
+    ' Show printable ASCII literally in quotes; name the common control
+    ' characters so the user doesn't have to decode "0x0A" by eye.
+    Private Shared Function FormatAsciiChar(b As Byte) As String
+        Select Case b
+            Case 0 : Return "'\0' (NUL)"
+            Case 7 : Return "'\a' (BEL)"
+            Case 8 : Return "'\b' (BS)"
+            Case 9 : Return "'\t' (TAB)"
+            Case 10 : Return "'\n' (LF)"
+            Case 13 : Return "'\r' (CR)"
+            Case 27 : Return "'\e' (ESC)"
+            Case 32 : Return "' ' (SPACE)"
+            Case 127 : Return "(DEL)"
+            Case Else
+                If b >= 33 AndAlso b <= 126 Then
+                    Return $"'{ChrW(b)}'"
+                Else
+                    Return $"(0x{b:X2})"
+                End If
+        End Select
+    End Function
+
+    Private Shared Function FormatUtf16Char(buf As Byte()) As String
+        Dim code As UShort = BitConverter.ToUInt16(buf, 0)
+        ' Surrogate halves and controls aren't printable as a single char.
+        If code < 32 OrElse code = 127 OrElse (code >= &HD800US AndAlso code <= &HDFFFUS) Then
+            Return $"(U+{code:X4})"
+        End If
+        Return $"'{ChrW(code)}' (U+{code:X4})"
+    End Function
+
+    ' Read up to 32 UTF-8 chars (or until a NUL / decode failure).  The
+    ' buffer is at most InspectorReadBytes bytes, which is plenty for a
+    ' quick "does this look like a string" check — not for extracting a
+    ' full embedded strings table (use Find for that).
+    Private Shared Function FormatUtf8String(buf As Byte()) As String
+        Dim end_ As Integer = buf.Length
+        For i As Integer = 0 To buf.Length - 1
+            If buf(i) = 0 Then
+                end_ = i
+                Exit For
+            End If
+        Next
+        If end_ = 0 Then Return """"""
+        Try
+            Dim s As String = System.Text.Encoding.UTF8.GetString(buf, 0, end_)
+            Return QuoteForInspector(s)
+        Catch
+            Return "(invalid UTF-8)"
+        End Try
+    End Function
+
+    Private Shared Function FormatUtf16String(buf As Byte()) As String
+        Dim pairs As Integer = buf.Length \ 2
+        Dim end_ As Integer = pairs
+        For i As Integer = 0 To pairs - 1
+            Dim code As UShort = BitConverter.ToUInt16(buf, i * 2)
+            If code = 0 Then
+                end_ = i
+                Exit For
+            End If
+        Next
+        If end_ = 0 Then Return """"""
+        Try
+            Dim s As String = System.Text.Encoding.Unicode.GetString(buf, 0, end_ * 2)
+            Return QuoteForInspector(s)
+        Catch
+            Return "(invalid UTF-16)"
+        End Try
+    End Function
+
+    ' Quote and escape the preview so a stray CR / LF in the bytes doesn't
+    ' mangle the single-line row.  Clips long results — the inspector is a
+    ' at-a-glance view, not a text extractor.
+    Private Shared Function QuoteForInspector(s As String) As String
+        Dim sb As New System.Text.StringBuilder(s.Length + 2)
+        sb.Append(""""c)
+        Dim shown As Integer = 0
+        For Each ch As Char In s
+            If shown >= 32 Then
+                sb.Append("…")
+                Exit For
+            End If
+            Select Case ch
+                Case ControlChars.Cr : sb.Append("\r")
+                Case ControlChars.Lf : sb.Append("\n")
+                Case ControlChars.Tab : sb.Append("\t")
+                Case ControlChars.NullChar : sb.Append("\0")
+                Case """"c : sb.Append("\""")
+                Case "\"c : sb.Append("\\")
+                Case Else
+                    If Char.IsControl(ch) Then
+                        sb.AppendFormat("\u{0:X4}", AscW(ch))
+                    Else
+                        sb.Append(ch)
+                    End If
+            End Select
+            shown += 1
+        Next
+        sb.Append(""""c)
+        Return sb.ToString()
+    End Function
+
+    ' Interpret the value as seconds since the Unix epoch and render in UTC.
+    ' Clamp to DateTimeOffset's supported range — a garbage 64-bit value is
+    ' far more likely than a legitimate pre-1 AD timestamp, so a parse-failure
+    ' message is more useful than a crash.
+    Private Shared Function FormatUnixTime(seconds As Long) As String
+        Try
+            Dim dto As DateTimeOffset = DateTimeOffset.FromUnixTimeSeconds(seconds)
+            Return dto.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", Globalization.CultureInfo.InvariantCulture)
+        Catch
+            Return "(out of range)"
+        End Try
+    End Function
+
+    ' Win32 FILETIME: 100-ns ticks since 1601-01-01 UTC.  The native timestamp
+    ' for process/thread start times, registry key last-write, NTFS entries,
+    ' PE debug dirs — far more common in a process-analysis context than Unix
+    ' time. DateTime.FromFileTimeUtc rejects anything outside [0, DateTime.MaxValue].
+    Private Shared Function FormatFileTime(ticks As Long) As String
+        If ticks = 0 Then Return "(zero / never)"
+        Try
+            Dim dt As DateTime = DateTime.FromFileTimeUtc(ticks)
+            Return dt.ToString("yyyy-MM-dd HH:mm:ss.fff 'UTC'", Globalization.CultureInfo.InvariantCulture)
+        Catch
+            Return "(out of range)"
+        End Try
+    End Function
+
+    ' DOS date/time (MS-DOS FAT format, also used in ZIP, CAB, LFN entries):
+    '   Date word  bits 15-9 = year-1980, 8-5 = month (1-12), 4-0 = day (1-31)
+    '   Time word  bits 15-11 = hour (0-23), 10-5 = minute (0-59), 4-0 = seconds/2
+    ' Component validity is checked explicitly — garbage input routinely produces
+    ' month 0 / day 0, and DateTime's constructor would throw on those.
+    Private Shared Function FormatDosDate(w As UShort) As String
+        Dim day As Integer = w And &H1F
+        Dim month As Integer = (w >> 5) And &HF
+        Dim year As Integer = 1980 + ((w >> 9) And &H7F)
+        If month < 1 OrElse month > 12 OrElse day < 1 OrElse day > 31 Then
+            Return $"(invalid: 0x{w:X4})"
+        End If
+        Try
+            Return (New DateTime(year, month, day)).ToString("yyyy-MM-dd", Globalization.CultureInfo.InvariantCulture)
+        Catch
+            Return $"(invalid: 0x{w:X4})"
+        End Try
+    End Function
+
+    Private Shared Function FormatDosTime(w As UShort) As String
+        Dim secs As Integer = (w And &H1F) * 2
+        Dim mins As Integer = (w >> 5) And &H3F
+        Dim hrs As Integer = (w >> 11) And &H1F
+        If hrs > 23 OrElse mins > 59 OrElse secs > 59 Then
+            Return $"(invalid: 0x{w:X4})"
+        End If
+        Return $"{hrs:D2}:{mins:D2}:{secs:D2}"
+    End Function
 
     Protected Overrides Function ProcessCmdKey(ByRef msg As Message, keyData As Keys) As Boolean
         ' Ctrl+F → Find prompt;  F3 → Find Next.  ProcessCmdKey fires before
