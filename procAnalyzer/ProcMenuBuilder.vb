@@ -178,6 +178,10 @@ Friend Class ProcMenuBuilder
         ' Arch support summary (x64 injector, which is the only practical
         ' build of this tool):
         '   Inject DLL / Manual Map   — x64 host → x64 or WOW64 target
+        '   Inject DLL (Reflective)   — x64 host → x64 or WOW64 target; the DLL
+        '                                must have been patched beforehand via
+        '                                More... → File Tools → Patch DLL
+        '                                (Reflective Loader).
         '   Inject DLL (APC)          — x64 host → x64 or WOW64 target;
         '                                fires when target thread enters
         '                                alertable wait
@@ -193,6 +197,7 @@ Friend Class ProcMenuBuilder
         Dim m As New ToolStripMenuItem("Inject")
         m.DropDownItems.Add("Inject DLL", Nothing, AddressOf OnInjectDll)
         m.DropDownItems.Add("Inject DLL (Manual Map)", Nothing, AddressOf OnInjectDllManualMap)
+        m.DropDownItems.Add("Inject DLL (Reflective)", Nothing, AddressOf OnInjectDllReflective)
         m.DropDownItems.Add("Inject DLL (APC)", Nothing, AddressOf OnInjectDllApc)
         m.DropDownItems.Add("Inject DLL (SetWindowsHookEx)", Nothing, AddressOf OnInjectDllWindowsHook)
         m.DropDownItems.Add(New ToolStripSeparator())
@@ -550,6 +555,12 @@ Friend Class ProcMenuBuilder
         Dim pid = ResolvePid()
         If pid = -1 Then Return
         ProcessActions.InjectDllManualMap(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
+    End Sub
+
+    Private Sub OnInjectDllReflective(sender As Object, e As EventArgs)
+        Dim pid = ResolvePid()
+        If pid = -1 Then Return
+        ProcessActions.InjectDllReflective(pid, ResolveProcName(), Owner, ResolveDebugLog()).FireAndForget()
     End Sub
 
     Private Sub OnInjectDllApc(sender As Object, e As EventArgs)

@@ -988,7 +988,7 @@ Public Module XExeAndXDll
     End Function
 
     ' =========================================================================
-    ' Manual mapping / reflective injection (x64-only)
+    ' Manual mapping / reflective injection
     ' =========================================================================
     '
     ' Loads a DLL into the target process WITHOUT going through LoadLibrary,
@@ -1002,10 +1002,11 @@ Public Module XExeAndXDll
     ' SEH, walks TLS callbacks, and finally invokes DllMain(DLL_PROCESS_ATTACH).
     '
     ' Design constraints and caveats:
-    '   • x64 only.  The stub is written for the Windows x64 calling
-    '     convention.  ArchitecturesMatch already gates injector/target
-    '     compatibility elsewhere; this function additionally refuses when
-    '     the injector is 32-bit.  A separate x86 stub could be added later.
+    '   • Bitness.  Both x64 and x86 are supported — a dedicated loader stub
+    '     exists per bitness (see the x64 and x86 stub blocks below).  The
+    '     only combination refused is a 32-bit host reaching a 64-bit target,
+    '     which would require the deprecated NtWow64* API family.  Payload
+    '     bitness must match target bitness (checked after header parsing).
     '
     '   • Dependencies must already be resident in the target.  Every
     '     import is resolved via GetRemoteFunctionAddress, which reads the
@@ -1016,14 +1017,17 @@ Public Module XExeAndXDll
     '     In practice virtually every DLL depends only on ntdll / kernel32 /
     '     kernelbase / user32 / advapi32, all of which are always present.
     '
-    '   • No ejection.  Reversing a manual map requires tracking the remote
-    '     base per session and calling DllMain(DLL_PROCESS_DETACH) with a
-    '     matching stub; not implemented in this pass.  EjectDll below only
-    '     handles module-list entries.
+    '   • Ejection is implemented — see EjectDllManualMap below, which
+    '     recovers all state it needs (DllMain / TLS array / .pdata) by
+    '     re-parsing the live headers at the remote base, then runs
+    '     DLL_PROCESS_DETACH, unregisters .pdata on x64, and frees the
+    '     reservation.  EjectDll handles loader-tracked modules only.
     '
     '   • SEH inside the injected DLL works: on x64 we call
     '     RtlAddFunctionTable on the .pdata directory from the stub, so C++
-    '     exceptions / unwind through the DLL's frames succeed.
+    '     exceptions / unwind through the DLL's frames succeed.  On x86
+    '     SEH goes through the FS:0 exception-record chain and needs no
+    '     per-image registration.
     '
     Public Function InjectDllManualMap(processId As Integer,
                                        dllPath As String,
@@ -2100,6 +2104,276 @@ Public Module XExeAndXDll
             endIdx += 1
         End While
         Return Text.Encoding.ASCII.GetString(b, off, endIdx - off)
+    End Function
+
+    ' =========================================================================
+    ' Reflective injection
+    ' =========================================================================
+    '
+    ' For DLLs that have been patched by ReflectiveLoaderPatcher (More... ->
+    ' File Tools -> Patch DLL (Reflective Loader)) so they export a
+    ' "ReflectiveLoader" function with a tiny position-independent loader
+    ' body stamped into a new .rload section.
+    '
+    ' The flow is deliberately minimal — all the mapping work (section copy,
+    ' import resolution, relocation, TLS, DllMain) happens INSIDE the target
+    ' process in the loader bytes we're about to write.  From the injector's
+    ' perspective it's: write raw file bytes, CreateRemoteThread at the
+    ' loader's file-offset inside those bytes, wait for it to return.  The
+    ' loader returns the new image base in rax/eax; the low 32 bits come
+    ' back through GetExitCodeThread, which is enough to tell "mapped" from
+    ' "failed".
+    '
+    ' Why we write the WHOLE file bytes, not just .rload:
+    '   The loader back-scans for its own 'MZ' and then uses section table +
+    '   SizeOfHeaders + SizeOfImage from its own PE headers to do the
+    '   mapping.  Without the rest of the file resident at a known offset
+    '   from the loader code, that scan would never find valid headers.
+    '
+    ' Restrictions:
+    '   * DLL must have a ReflectiveLoader export (produced by the patcher).
+    '   * Payload bitness must match target bitness.
+    '   * x86 host cannot reach an x64 target (same rule as every other
+    '     injector here).
+    '
+    Public Function InjectDllReflective(processId As Integer,
+                                         dllPath As String,
+                                         Optional timeoutMs As UInteger = 10000UI,
+                                         Optional debugAction As Action(Of String) = Nothing
+                                         ) As InjectionResult
+
+        If String.IsNullOrWhiteSpace(dllPath) Then
+            Return InjectionResult.Fail("DLL path is null or empty.")
+        End If
+        If Not System.IO.File.Exists(dllPath) Then
+            Return InjectionResult.Fail($"DLL not found on disk: ""{dllPath}""")
+        End If
+
+        Dim fileBytes As Byte()
+        Try
+            fileBytes = System.IO.File.ReadAllBytes(dllPath)
+        Catch ex As Exception
+            Return InjectionResult.Fail($"Failed to read DLL: {ex.Message}")
+        End Try
+
+        ' Parse headers locally — we need section-table RVA→file-offset
+        ' mapping to locate ReflectiveLoader's file-offset, and MMTryParseHeaders
+        ' already gives us exactly what's needed.
+        Dim hdr As MMHeaders = Nothing
+        Dim parseErr As String = Nothing
+        If Not MMTryParseHeaders(fileBytes, hdr, parseErr) Then
+            Return InjectionResult.Fail($"Not a valid PE image: {parseErr}")
+        End If
+
+        ' ── Bitness checks ────────────────────────────────────────────────────
+        Dim targetIs32 As Boolean = IsRemoteProcess32Bit(processId)
+        If Not IsCurrentProcess64Bit() AndAlso Not targetIs32 Then
+            Return InjectionResult.Fail(
+                "32-bit host cannot inject into a 64-bit target — use the x64 build of ProcAnalyzer.")
+        End If
+        Dim payloadIs32 As Boolean = Not hdr.IsPe32Plus
+        If payloadIs32 <> targetIs32 Then
+            Return InjectionResult.Fail(
+                $"DLL bitness must match target bitness — payload is {If(payloadIs32, "PE32 (x86)", "PE32+ (x64)")}, " &
+                $"target is {If(targetIs32, "WOW64 (x86)", "native (x64)")}.")
+        End If
+        If (hdr.Characteristics And &H2000US) = 0US Then
+            Return InjectionResult.Fail("File is not marked as a DLL (IMAGE_FILE_DLL not set).")
+        End If
+
+        ' ── Locate ReflectiveLoader export ────────────────────────────────────
+        ' Walk the export directory in the raw file bytes (not the image
+        ' layout — the file isn't mapped yet, and won't be until we hand
+        ' control to the loader inside the target).
+        Dim exportDirRva As UInteger = 0UI
+        Dim exportDirSize As UInteger = 0UI
+        Dim optHdr As Integer = MMReadInt32(fileBytes, &H3C) + 4 + 20
+        Dim dataDirBase As Integer = If(hdr.IsPe32Plus, optHdr + 112, optHdr + 96)
+        exportDirRva = MMReadUInt32(fileBytes, dataDirBase)
+        exportDirSize = MMReadUInt32(fileBytes, dataDirBase + 4)
+        If exportDirRva = 0UI OrElse exportDirSize < 40UI Then
+            Return InjectionResult.Fail(
+                "DLL has no export directory. " &
+                "Run More... -> File Tools -> Patch DLL (Reflective Loader) on it first.")
+        End If
+
+        Dim loaderFileOffset As Integer = FindExportFileOffset(fileBytes, hdr, exportDirRva, "ReflectiveLoader")
+        If loaderFileOffset < 0 Then
+            Return InjectionResult.Fail(
+                "DLL does not export 'ReflectiveLoader'. " &
+                "Run More... -> File Tools -> Patch DLL (Reflective Loader) on it first.")
+        End If
+        AppUtils.DebugLog("Inject",
+            $"ReflectiveLoader found at file offset 0x{loaderFileOffset:X} " &
+            $"(payload is {If(payloadIs32, "x86", "x64")}, {fileBytes.Length:N0} bytes)",
+            debugAction)
+
+        ' ── Open target, alloc, write, run ────────────────────────────────────
+        Dim access As UInteger =
+            PROCESS_CREATE_THREAD Or
+            PROCESS_QUERY_LIMITED_INFORMATION Or
+            PROCESS_VM_OPERATION Or
+            PROCESS_VM_WRITE Or
+            PROCESS_VM_READ
+        Dim hProcess As IntPtr = OpenProcess(access, False, CUInt(processId))
+        If hProcess = IntPtr.Zero Then
+            Return InjectionResult.Fail(
+                $"OpenProcess failed for PID {processId}.", Marshal.GetLastWin32Error())
+        End If
+
+        Dim remoteBuf As IntPtr = IntPtr.Zero
+        Dim hThread As IntPtr = IntPtr.Zero
+        Try
+            ' Allocate RWX in one go — we write code bytes and then execute
+            ' them.  The loader itself also allocates the FINAL image with RWX
+            ' and runs DllMain from there, so splitting the initial buffer's
+            ' permissions wouldn't buy anything.
+            remoteBuf = VirtualAllocEx(
+                hProcess, IntPtr.Zero, CUInt(fileBytes.Length),
+                MEM_COMMIT Or MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            If remoteBuf = IntPtr.Zero Then
+                Return InjectionResult.Fail(
+                    "VirtualAllocEx failed — could not allocate memory in target.",
+                    Marshal.GetLastWin32Error())
+            End If
+            AppUtils.DebugLog("Inject",
+                $"Allocated 0x{fileBytes.Length:X} bytes in target @ 0x{remoteBuf.ToInt64():X}", debugAction)
+
+            Dim bytesWritten As UInteger = 0
+            If Not WriteProcessMemory(hProcess, remoteBuf, fileBytes,
+                                      CUInt(fileBytes.Length), bytesWritten) _
+               OrElse bytesWritten <> CUInt(fileBytes.Length) Then
+                Return InjectionResult.Fail(
+                    $"WriteProcessMemory wrote {bytesWritten} of {fileBytes.Length} bytes.",
+                    Marshal.GetLastWin32Error())
+            End If
+
+            ' Loader expects nothing meaningful in its one parameter (we pass 0).
+            Dim loaderEntry As IntPtr = New IntPtr(remoteBuf.ToInt64() + loaderFileOffset)
+            Dim threadId As UInteger = 0UI
+            hThread = CreateRemoteThread(
+                hProcess, IntPtr.Zero, 0UI,
+                loaderEntry, IntPtr.Zero, 0UI, threadId)
+            If hThread = IntPtr.Zero Then
+                Return InjectionResult.Fail("CreateRemoteThread failed.",
+                                            Marshal.GetLastWin32Error())
+            End If
+            AppUtils.DebugLog("Inject",
+                $"CreateRemoteThread @ loader entry 0x{loaderEntry.ToInt64():X} (TID {threadId})", debugAction)
+
+            Dim waitMs As UInteger = If(timeoutMs = 0UI, INFINITE, timeoutMs)
+            Dim waitResult As UInteger = WaitForSingleObject(hThread, waitMs)
+            Select Case waitResult
+                Case WAIT_TIMEOUT
+                    TerminateThread(hThread, 0UI)
+                    WaitForSingleObject(hThread, 100UI)
+                    Return InjectionResult.Fail(
+                        $"ReflectiveLoader thread timed out after {timeoutMs} ms. " &
+                        "DllMain inside the payload may be blocking, or the loader " &
+                        "is faulting silently (check for a target crash in Event Viewer).")
+                Case WAIT_FAILED
+                    Return InjectionResult.Fail("WaitForSingleObject failed.",
+                                                Marshal.GetLastWin32Error())
+            End Select
+
+            Dim exitCode As UInteger = 0
+            If Not GetExitCodeThread(hThread, exitCode) Then
+                Return InjectionResult.Fail("GetExitCodeThread failed.",
+                                            Marshal.GetLastWin32Error())
+            End If
+            AppUtils.DebugLog("Inject", $"ReflectiveLoader exit = 0x{exitCode:X}", debugAction)
+
+            ' Loader returns the new image base (HMODULE) in rax/eax, or 0
+            ' on any failure.  The exit code is the low 32 bits.  A page-
+            ' aligned nonzero value is a successful map; anything else is
+            ' either explicit failure (0) or an NT status from an AV inside
+            ' the loader.
+            If exitCode = 0UI Then
+                Return InjectionResult.Fail(
+                    "ReflectiveLoader returned 0 — mapping failed inside the target. " &
+                    "Common causes: a dependency not present in the target, a payload with " &
+                    "static TLS (unsupported), or the DLL's DllMain returning FALSE.")
+            End If
+            If (exitCode And &HFFFUI) <> 0UI Then
+                Dim ntName As String = exitCode.ToString("X8")
+                Select Case exitCode
+                    Case &HC0000005UI : ntName = "STATUS_ACCESS_VIOLATION"
+                    Case &HC000001DUI : ntName = "STATUS_ILLEGAL_INSTRUCTION"
+                    Case &HC0000142UI : ntName = "STATUS_DLL_INIT_FAILED"
+                End Select
+                Return InjectionResult.Fail(
+                    $"ReflectiveLoader thread exited with NT status 0x{exitCode:X8} ({ntName}). " &
+                    "The target process may be destabilized.")
+            End If
+
+            ' Note: we return ONLY the low 32 bits of the actual remote
+            ' image base.  There's no way to recover the high half without
+            ' reading back a variable the loader stored, and we don't.
+            ' Callers that need the full remote base should treat this as
+            ' an "it mapped" indicator and locate the image via the target's
+            ' memory map if they need the precise address.
+            Return InjectionResult.Ok(CULng(exitCode))
+
+        Finally
+            If hThread <> IntPtr.Zero Then CloseHandle(hThread)
+            ' Leave the remote buffer allocated: it holds the loader's file
+            ' bytes which it may still be reading at return time, and (more
+            ' importantly) freeing it would wipe the raw PE from under the
+            ' freshly-mapped image if the mapped image references anything
+            ' there (nothing should, but the few hundred KB leak is cheap
+            ' insurance).  Use EjectDllManualMap on the returned base to
+            ' wind the image down later.
+            CloseHandle(hProcess)
+        End Try
+    End Function
+
+    ' Walks the export directory of `bytes` (parsed via `hdr`) looking for an
+    ' export whose name matches `name`.  Returns the FILE OFFSET of that
+    ' export's code bytes (not its RVA) — reflective injection runs code
+    ' inside the raw file bytes written into the target, so RVAs don't apply.
+    ' Returns -1 if `name` isn't exported.
+    Private Function FindExportFileOffset(bytes As Byte(), hdr As MMHeaders,
+                                           exportDirRva As UInteger, name As String) As Integer
+        Dim dirOff As Integer = MMRvaToFileOffset(hdr, exportDirRva)
+        If dirOff < 0 OrElse dirOff + 40 > bytes.Length Then Return -1
+
+        Dim numFuncs As UInteger = MMReadUInt32(bytes, dirOff + 20)
+        Dim numNames As UInteger = MMReadUInt32(bytes, dirOff + 24)
+        Dim fnsRva As UInteger = MMReadUInt32(bytes, dirOff + 28)
+        Dim nmsRva As UInteger = MMReadUInt32(bytes, dirOff + 32)
+        Dim ordsRva As UInteger = MMReadUInt32(bytes, dirOff + 36)
+
+        Dim fnsOff As Integer = MMRvaToFileOffset(hdr, fnsRva)
+        Dim nmsOff As Integer = MMRvaToFileOffset(hdr, nmsRva)
+        Dim ordsOff As Integer = MMRvaToFileOffset(hdr, ordsRva)
+        If fnsOff < 0 OrElse nmsOff < 0 OrElse ordsOff < 0 Then Return -1
+
+        For i As Integer = 0 To CInt(numNames) - 1
+            Dim nRva As UInteger = MMReadUInt32(bytes, nmsOff + i * 4)
+            Dim nOff As Integer = MMRvaToFileOffset(hdr, nRva)
+            If nOff < 0 Then Continue For
+            If MMReadAsciiZ(bytes, nOff) = name Then
+                Dim ord As UShort = MMReadUInt16(bytes, ordsOff + i * 2)
+                If ord >= numFuncs Then Return -1
+                Dim fnRva As UInteger = MMReadUInt32(bytes, fnsOff + CInt(ord) * 4)
+                Return MMRvaToFileOffset(hdr, fnRva)
+            End If
+        Next
+        Return -1
+    End Function
+
+    ' Section-table-based RVA → file-offset mapping, same convention the
+    ' manual-map and reflective-patcher parsers use.  Headers themselves are
+    ' treated as file-offset == RVA.
+    Private Function MMRvaToFileOffset(hdr As MMHeaders, rva As UInteger) As Integer
+        For Each s In hdr.Sections
+            Dim secSize As UInteger = Math.Max(s.VirtualSize, s.SizeOfRawData)
+            If rva >= s.VirtualAddress AndAlso rva < s.VirtualAddress + secSize Then
+                Return CInt(s.PointerToRawData + (rva - s.VirtualAddress))
+            End If
+        Next
+        If rva < hdr.SizeOfHeaders Then Return CInt(rva)
+        Return -1
     End Function
 
     ' =========================================================================

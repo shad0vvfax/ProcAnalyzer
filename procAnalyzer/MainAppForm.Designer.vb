@@ -46,6 +46,7 @@ Partial Class MainAppForm
         ToolStripMenuItemDecompiler = New ToolStripMenuItem()
         ToolStripMenuItemDiffFiles = New ToolStripMenuItem()
         ToolStripMenuItemDeleteOnReboot = New ToolStripMenuItem()
+        ToolStripMenuItemPatchReflective = New ToolStripMenuItem()
         ToolStripMenuItemUtilities = New ToolStripMenuItem()
         ToolStripMenuItemApiHash = New ToolStripMenuItem()
         ToolStripMenuItemObjectNamespace = New ToolStripMenuItem()
@@ -68,7 +69,7 @@ Partial Class MainAppForm
         ToolStripMenuItemYaraDebug = New ToolStripMenuItem()
         ToolStripMenuItemClrSymbols = New ToolStripMenuItem()
         ToolStripMenuItemOpenSettings = New ToolStripMenuItem()
-        ToolStripMenuItemRestoreSnippets = New ToolStripMenuItem()
+        ToolStripMenuItemRestoreIncludes = New ToolStripMenuItem()
         ToolStripMenuItemAsAdmin = New ToolStripMenuItem()
         ToolStripMenuItemHeapBreakdown = New ToolStripMenuItem()
         ToolStripMenuItemSaveLog = New ToolStripMenuItem()
@@ -224,7 +225,7 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemFileTools
         ' 
-        ToolStripMenuItemFileTools.DropDownItems.AddRange(New ToolStripItem() {ToolStripButtonHexView, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemDiffFiles, ToolStripMenuItemDeleteOnReboot})
+        ToolStripMenuItemFileTools.DropDownItems.AddRange(New ToolStripItem() {ToolStripButtonHexView, ToolStripButtonDis, ToolStripMenuItemDecompiler, ToolStripMenuItemDiffFiles, ToolStripMenuItemDeleteOnReboot, ToolStripMenuItemPatchReflective})
         ToolStripMenuItemFileTools.Name = "ToolStripMenuItemFileTools"
         ToolStripMenuItemFileTools.Size = New Size(270, 34)
         ToolStripMenuItemFileTools.Text = "File Tools"
@@ -258,6 +259,12 @@ Partial Class MainAppForm
         ToolStripMenuItemDeleteOnReboot.Name = "ToolStripMenuItemDeleteOnReboot"
         ToolStripMenuItemDeleteOnReboot.Size = New Size(255, 34)
         ToolStripMenuItemDeleteOnReboot.Text = "Delete on Reboot"
+        '
+        ' ToolStripMenuItemPatchReflective
+        '
+        ToolStripMenuItemPatchReflective.Name = "ToolStripMenuItemPatchReflective"
+        ToolStripMenuItemPatchReflective.Size = New Size(255, 34)
+        ToolStripMenuItemPatchReflective.Text = "Patch DLL (Reflective Loader)"
         '
         ' ToolStripMenuItemUtilities
         ' 
@@ -366,7 +373,7 @@ Partial Class MainAppForm
         '
         ' ToolStripMenuItemAppSettings
         ' 
-        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreSnippets, ToolStripMenuItemPatchPhnt, ToolStripMenuItemSaveLog, ToolStripMenuItemHeapBreakdown, ToolStripMenuItemAsAdmin})
+        ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreIncludes, ToolStripMenuItemPatchPhnt, ToolStripMenuItemSaveLog, ToolStripMenuItemHeapBreakdown, ToolStripMenuItemAsAdmin})
         ToolStripMenuItemAppSettings.Name = "ToolStripMenuItemAppSettings"
         ToolStripMenuItemAppSettings.Size = New Size(270, 34)
         ToolStripMenuItemAppSettings.Text = "ProcAnalyzer"
@@ -397,11 +404,11 @@ Partial Class MainAppForm
         ToolStripMenuItemOpenSettings.Size = New Size(278, 34)
         ToolStripMenuItemOpenSettings.Text = "Open Settings File"
         '
-        ' ToolStripMenuItemRestoreSnippets
+        ' ToolStripMenuItemRestoreIncludes
         '
-        ToolStripMenuItemRestoreSnippets.Name = "ToolStripMenuItemRestoreSnippets"
-        ToolStripMenuItemRestoreSnippets.Size = New Size(278, 34)
-        ToolStripMenuItemRestoreSnippets.Text = "Restore Snippets…"
+        ToolStripMenuItemRestoreIncludes.Name = "ToolStripMenuItemRestoreIncludes"
+        ToolStripMenuItemRestoreIncludes.Size = New Size(278, 34)
+        ToolStripMenuItemRestoreIncludes.Text = "Restore Includes…"
         '
         ' ToolStripMenuItemSaveLog
         '
@@ -601,7 +608,8 @@ Partial Class MainAppForm
     Friend WithEvents ToolStripMenuItemSystemViews As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemAppSettings As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemOpenSettings As ToolStripMenuItem
-    Friend WithEvents ToolStripMenuItemRestoreSnippets As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemRestoreIncludes As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemSaveLog As ToolStripMenuItem
     Friend WithEvents ToolStripMenuItemPatchPhnt As ToolStripMenuItem
+    Friend WithEvents ToolStripMenuItemPatchReflective As ToolStripMenuItem
 End Class

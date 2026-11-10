@@ -307,6 +307,32 @@ Friend Module ProcessActions
             failLabel:="Hook DLL injection")
     End Function
 
+    ' Reflective injection — runs the DLL's own ReflectiveLoader export
+    ' inside the target so the mapping (section copy, imports, relocs, TLS,
+    ' DllMain) happens from within the target's address space.  The DLL must
+    ' already have been patched by More... → File Tools → Patch DLL
+    ' (Reflective Loader); plain DLLs don't carry the loader and get rejected
+    ' up front with a message pointing at the patcher.
+    Friend Function InjectDllReflective(pid As Integer, procName As String, owner As Form,
+                                        debugAction As Action(Of String)) As Task
+        Return PickAndInjectAsync(owner, pid, procName,
+            dialogTitle:="Select Reflective-Patched DLL to Inject",
+            filter:="DLL Files (*.dll)|*.dll|All Files (*.*)|*.*",
+            initialDir:=Nothing,
+            promptForCommandLine:=False,
+            confirmBody:=Function(filePath, warn) _
+                $"Reflectively inject {Path.GetFileName(filePath)} into PID {pid} ({procName})?" &
+                $"{vbCrLf}{vbCrLf}DLL must have been stamped with a ReflectiveLoader export via " &
+                $"More... → File Tools → Patch DLL (Reflective Loader)." &
+                $"{vbCrLf}The target process does the mapping itself — no LoadLibrary, no PEB.Ldr entry.{warn}",
+            confirmTitle:="Confirm Reflective DLL Injection",
+            confirmIcon:=MessageBoxIcon.Warning,
+            adminWarnPhrase:="reflectively injecting into",
+            inject:=Function(filePath, cmd) XExeAndXDll.InjectDllReflective(pid, filePath, debugAction:=debugAction),
+            successFmt:=Function(r) $"Reflective injection succeeded. ReflectiveLoader returned 0x{r.LoadedModuleHandle:X} (new image base, low 32 bits).",
+            failLabel:="Reflective injection")
+    End Function
+
     ' Same as InjectDll but routes to the manual-mapping path — no LoadLibrary
     ' in the target, no PEB.Ldr entry.  Marked with a Warning icon since the
     ' operation is less reversible (no ejection support).

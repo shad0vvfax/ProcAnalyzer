@@ -99,7 +99,7 @@
       <DependentUpon>SnippetCallForm.vb</DependentUpon>
     </Compile>
     <Compile Include="SnippetCallForm.vb" />
-    <Compile Include="SnippetRestore.vb" />
+    <Compile Include="IncludesRestore.vb" />
     <Compile Include="HandleEnumerator.vb" />
     <Compile Include="NativeMethods.vb" />
     <Compile Include="PipeAlpcEnumerator.vb" />
@@ -158,6 +158,8 @@
     <Compile Include="DeltaTrackerForm.vb" />
     <Compile Include="ConsoleBufferForm.vb" />
     <Compile Include="XExeAndXDll.vb" />
+    <Compile Include="ReflectiveLoaderPatcher.vb" />
+    <Compile Include="ReflectivePatcherForm.vb" />
     <Compile Include="MalwareScanner.vb" />
     <Compile Include="MalwareScanReportForm.vb" />
     <Compile Include="BatchScanForm.vb" />
@@ -213,15 +215,25 @@
       <LogicalName>ProcAnalyzer.DefaultSettings.json</LogicalName>
     </EmbeddedResource>
     <!-- Ship every snippet source file inside the assembly too, so the
-         "Restore Snippets" flow (MainAppForm → More… → App Settings)
+         "Restore Includes" flow (MainAppForm → More… → App Settings)
          can rebuild the on-disk Includes\snippets folder even when the
          user has deleted files that in-app features (ApiTracer,
          MsgCaptureSession, SyscallViewer, and every snippet that touches
          DirectSyscall/IndirectSyscall) depend on.  Wildcarded include
          so new files under Includes\snippets\ auto-embed on rebuild —
-         no per-file maintenance in the .vbproj.  See SnippetRestore.vb. -->
+         no per-file maintenance in the .vbproj.  See IncludesRestore.vb. -->
     <EmbeddedResource Include="Includes\snippets\*.*">
       <LogicalName>ProcAnalyzer.Snippets.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <!-- Ship the reflective-loader SOURCE files too so they can be restored
+         the same way.  Deliberately NOT embedding the .bin blobs: those
+         are build output derived from ReflectiveLoader.c, and embedding
+         both the source and a pre-built binary creates a "which is
+         authoritative if the .c changes?" drift question.  A user who
+         wipes the folder restores these four files, then re-runs
+         build.bat to regenerate the two .bin loaders. -->
+    <EmbeddedResource Include="Includes\reflective\ReflectiveLoader.c;Includes\reflective\build.bat;Includes\reflective\extract.ps1;Includes\reflective\README.md">
+      <LogicalName>ProcAnalyzer.Reflective.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>

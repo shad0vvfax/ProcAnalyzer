@@ -961,56 +961,54 @@ Public Class MainAppForm
         MessageBox.Show(Me, msg, "Patch PHNT Headers", MessageBoxButtons.OK, icon)
     End Sub
 
-    ' Restores files under Includes\snippets\ from the copies embedded in
-    ' this build.  A handful of files there are load-bearing for in-app
-    ' features (see SnippetRestore.vb's file header), so this exists as a
-    ' one-click recovery path when a user has deleted or clobbered one of
-    ' those without realizing it powered ApiTracer / MsgCapture / the
-    ' syscall-dispatch .lib.  Two-mode dialog (missing-only vs reset-all)
+    ' Restores files under Includes\snippets\ and Includes\reflective\ from
+    ' the copies embedded in this build.  Several files across both subtrees
+    ' are load-bearing for in-app features (see IncludesRestore.vb's file
+    ' header for the full list), so this exists as a one-click recovery path
+    ' when a user has deleted or clobbered one of those without realizing it
+    ' powered ApiTracer / MsgCapture / the syscall-dispatch .lib / the
+    ' reflective-loader build.  Two-mode dialog (missing-only vs reset-all)
     ' because both cases matter — an operator restoring one deleted file
-    ' expects their edits to other snippets to survive.
-    Private Sub ToolStripMenuItemRestoreSnippets_Click(sender As Object, e As EventArgs) _
-            Handles ToolStripMenuItemRestoreSnippets.Click
-        Dim destDir = SnippetRestore.GetSnippetsDirectory()
-        If String.IsNullOrEmpty(destDir) Then
+    ' expects their edits to other files to survive.
+    Private Sub ToolStripMenuItemRestoreIncludes_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemRestoreIncludes.Click
+        Dim root = IncludesRestore.GetIncludesRoot()
+        If String.IsNullOrEmpty(root) Then
             MessageBox.Show(Me,
-                "Could not resolve the snippets directory — the running exe's location is unavailable.",
-                "Restore Snippets", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                "Could not resolve the Includes directory — the running exe's location is unavailable.",
+                "Restore Includes", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
 
-        Dim embedded = SnippetRestore.GetEmbeddedFileNames().ToList()
-        Dim presentCount As Integer = 0
-        For Each fileName In embedded
-            If IO.File.Exists(IO.Path.Combine(destDir, fileName)) Then presentCount += 1
-        Next
+        Dim embedded = IncludesRestore.GetEmbeddedFileNames().ToList()
+        Dim presentCount As Integer = IncludesRestore.CountPresentOnDisk(embedded)
 
-        Using dlg As New RestoreSnippetsDialog(embedded.Count, presentCount, destDir)
+        Using dlg As New RestoreIncludesDialog(embedded.Count, presentCount, root)
             dlg.ShowDialog(Me)
             Select Case dlg.Choice
-                Case RestoreSnippetsDialog.RestoreChoice.MissingOnly
-                    RunSnippetRestore(overwrite:=False)
-                Case RestoreSnippetsDialog.RestoreChoice.ResetAll
-                    RunSnippetRestore(overwrite:=True)
+                Case RestoreIncludesDialog.RestoreChoice.MissingOnly
+                    RunIncludesRestore(overwrite:=False)
+                Case RestoreIncludesDialog.RestoreChoice.ResetAll
+                    RunIncludesRestore(overwrite:=True)
                 Case Else
                     ' Cancel — no log line, user backed out.
             End Select
         End Using
     End Sub
 
-    Private Sub RunSnippetRestore(overwrite As Boolean)
-        Dim result = SnippetRestore.Restore(overwrite, Sub(msg) AppUtils.Log("Snippets", msg))
+    Private Sub RunIncludesRestore(overwrite As Boolean)
+        Dim result = IncludesRestore.Restore(overwrite, Sub(msg) AppUtils.Log("Includes", msg))
 
         Dim modeLabel As String = If(overwrite, "reset all", "missing only")
-        AppUtils.Log("Snippets",
+        AppUtils.Log("Includes",
             $"Restore ({modeLabel}) complete: {result.Written.Count} written, " &
             $"{result.Skipped.Count} skipped, {result.Failed.Count} failed.")
 
         For Each fname In result.Written
-            AppUtils.Log("Snippets", $"    wrote {fname}")
+            AppUtils.Log("Includes", $"    wrote {fname}")
         Next
         For Each entry In result.Failed
-            AppUtils.Log("Snippets", $"    FAILED {entry.FileName}: {entry.Reason}")
+            AppUtils.Log("Includes", $"    FAILED {entry.FileName}: {entry.Reason}")
         Next
 
         Dim icon As MessageBoxIcon = If(result.Failed.Count = 0, MessageBoxIcon.Information, MessageBoxIcon.Warning)
@@ -1021,7 +1019,7 @@ Public Class MainAppForm
         If result.Failed.Count > 0 Then
             summary &= Environment.NewLine & Environment.NewLine & "See the debug log for per-file details."
         End If
-        MessageBox.Show(Me, summary, "Restore Snippets", MessageBoxButtons.OK, icon)
+        MessageBox.Show(Me, summary, "Restore Includes", MessageBoxButtons.OK, icon)
     End Sub
 
     ' Verbose per-file rule-load logging is off by default (~570 lines every
@@ -1078,6 +1076,18 @@ Public Class MainAppForm
     ' visible (and removable) too.  Needs admin for both halves.
     Private Sub ToolStripMenuItemDeleteOnReboot_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemDeleteOnReboot.Click
         ShowChildForm(New DeleteOnRebootForm())
+    End Sub
+
+    ' Opens the reflective-loader patcher: picks a DLL, adds a new PE section
+    ' containing a position-independent loader blob, adds "ReflectiveLoader"
+    ' to its export table, and writes the result to a side-by-side output
+    ' file.  The patched DLL then reflectively maps itself when any Inject*
+    ' pathway hands control to its ReflectiveLoader entry — no LoadLibrary,
+    ' no PEB.Ldr entry.  See ReflectiveLoaderPatcher.vb for the PE surgery
+    ' and Includes\reflective\ReflectiveLoader.c for the loader source.
+    Private Sub ToolStripMenuItemPatchReflective_Click(sender As Object, e As EventArgs) _
+            Handles ToolStripMenuItemPatchReflective.Click
+        ShowChildForm(New ReflectivePatcherForm())
     End Sub
 
     Private Sub ToolStripMenuItemAbout_Click(sender As Object, e As EventArgs) Handles ToolStripMenuItemAbout.Click
