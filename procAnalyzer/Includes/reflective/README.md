@@ -11,19 +11,24 @@ that points at it.
 | File | Role |
 | --- | --- |
 | `ReflectiveLoader.c` | Position-independent loader source, one function, same source builds for x64 and x86. |
-| `build.bat` | Driver script: runs `cl.exe` + `link.exe` for both arches, then invokes `extract.ps1`. Needs a VS Build Tools install (any C++ workload). |
-| `extract.ps1` | Reads the built intermediate DLL, finds the `.rload` section, writes its raw bytes to `ReflectiveLoader_<arch>.bin`. Fails loudly if the section has any relocations (that would mean the loader is NOT position-independent and would crash when stamped into another DLL). |
 | `ReflectiveLoader_x64.bin` | **Build output** — raw loader bytes, consumed by `ReflectiveLoaderPatcher.vb`. |
 | `ReflectiveLoader_x86.bin` | **Build output** — same, for 32-bit targets. |
 
 ## Building
 
-1. Open a **Visual Studio Developer Command Prompt** (any arch).
-2. `cd` to this folder.
-3. Run `build.bat`.
+The build is in-app: in **More... → File Tools → Patch DLL (Reflective
+Loader)**, press **Build loader blobs**. That runs `cl.exe` + `link.exe`
+(located via the same `MsvcLocator` the snippet compiler uses) and
+extracts the `.rload` section into `ReflectiveLoader_<arch>.bin` next to
+`ReflectiveLoader.c`. Needs a Visual Studio / Build Tools install with
+the C++ workload.
 
-The `.bin` files land next to the script. The patcher UI reports whether
-each blob is present at form-open time.
+The builder sanity-checks the result: if `.rload` comes back with even
+one COFF relocation, the extraction aborts. That's the canary that
+something leaked into `.rdata` and the loader is **not** position-
+independent — stamping it into another DLL would crash on first run.
+The loader is broken until that gets fixed in the C source and
+re-built.
 
 ## Why it's structured this way
 
@@ -38,16 +43,14 @@ The `.c` source enforces this discipline by:
 - declaring the loader inside `__declspec(code_seg(".rload"))`, so the
   function body lands in a known section the extractor can carve out,
 - building every module and API name character-by-character on the stack
-  so no string literal ends up in `.rdata`,
+  (and marking the stack buffers `volatile`) so no string literal ends
+  up in `.rdata` and the compiler can't fold the init into a
+  `MOVDQA`/`MOVAPS` load from a `.rdata` constant pool,
 - avoiding `switch`, floats, large `const` arrays, and anything else that
   normally compiles to a literal pool,
 - resolving `LoadLibraryA` / `GetProcAddress` / `VirtualAlloc` /
   `NtFlushInstructionCache` at runtime via a rotate-right-13 hash walk
   of kernel32 and ntdll exports.
-
-`extract.ps1` sanity-checks all this: if `.rload` comes back with even one
-relocation, the extraction aborts. The loader is broken until that gets
-fixed and rebuilt.
 
 ## Algorithm attribution
 

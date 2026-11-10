@@ -232,7 +232,7 @@
          authoritative if the .c changes?" drift question.  A user who
          wipes the folder restores these four files, then re-runs
          build.bat to regenerate the two .bin loaders. -->
-    <EmbeddedResource Include="Includes\reflective\ReflectiveLoader.c;Includes\reflective\build.bat;Includes\reflective\extract.ps1;Includes\reflective\README.md">
+    <EmbeddedResource Include="Includes\reflective\ReflectiveLoader.c;Includes\reflective\README.md">
       <LogicalName>ProcAnalyzer.Reflective.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
   </ItemGroup>

@@ -166,6 +166,253 @@ Public Module ReflectiveLoaderPatcher
         Return Not String.IsNullOrEmpty(p) AndAlso File.Exists(p)
     End Function
 
+    ' ── Build loader blobs in-process ────────────────────────────────────────
+    '
+    ' Replaces the old build.bat / extract.ps1 pair with a straight VB call
+    ' into cl.exe + link.exe (located via MsvcLocator, the same way
+    ' CompileAndRun invokes them for snippets), followed by an inline PE
+    ' parse that carves .rload out of the built DLL.
+    '
+    ' The invariant the extract step enforces (section's
+    ' NumberOfRelocations == 0) is what makes this safe to stamp into
+    ' arbitrary target DLLs — a nonzero reloc count means the compiler
+    ' leaked a .rdata reference into the loader body, and stamping the
+    ' bytes into another image would break on first run.  Fails the whole
+    ' build loudly rather than ship a broken blob.
+    Public Class BuildResult
+        Public Property Success As Boolean
+        Public Property Message As String = String.Empty
+        Public Property Log As New List(Of String)()
+        Public Property X64BlobPath As String = String.Empty
+        Public Property X86BlobPath As String = String.Empty
+        Public Property X64Bytes As Integer
+        Public Property X86Bytes As Integer
+
+        Friend Sub Add(line As String)
+            Log.Add(line)
+        End Sub
+    End Class
+
+    Public Function BuildLoaderBlobs(Optional debugAction As Action(Of String) = Nothing) As BuildResult
+        Dim r As New BuildResult()
+
+        If Not MsvcLocator.IsAvailable(debugAction) Then
+            r.Message = "MSVC toolset not available: " & MsvcLocator.GetUnavailableReason(debugAction)
+            Return r
+        End If
+
+        Dim sourcePath As String = Path.Combine(GetLoaderBlobsDirectory(), "ReflectiveLoader.c")
+        If Not File.Exists(sourcePath) Then
+            r.Message = $"ReflectiveLoader.c not found at '{sourcePath}'. " &
+                        "Run More... → App Settings → Restore Includes to put it back."
+            Return r
+        End If
+        r.Add($"Source: {sourcePath}")
+
+        ' Build x64 then x86.  Each gets its own workdir under %TEMP%.
+        For Each ptrSize In {8, 4}
+            Dim outPath = GetLoaderBlobPath(is64:=(ptrSize = 8))
+            Dim builtBytes As Integer = 0
+            If Not BuildSingleBlob(ptrSize, sourcePath, outPath, builtBytes, r, debugAction) Then
+                ' Error already in r.Message/log.
+                Return r
+            End If
+            If ptrSize = 8 Then
+                r.X64BlobPath = outPath
+                r.X64Bytes = builtBytes
+            Else
+                r.X86BlobPath = outPath
+                r.X86Bytes = builtBytes
+            End If
+        Next
+
+        r.Success = True
+        r.Message = $"Built loader blobs: x64 = {r.X64Bytes:N0} bytes, x86 = {r.X86Bytes:N0} bytes."
+        Return r
+    End Function
+
+    Private Function BuildSingleBlob(ptrSize As Integer, sourcePath As String,
+                                      outBlobPath As String, ByRef bytesWritten As Integer,
+                                      r As BuildResult, debugAction As Action(Of String)) As Boolean
+
+        Dim archLabel As String = If(ptrSize = 8, "x64", "x86")
+        Dim machineFlag As String = If(ptrSize = 8, "X64", "X86")
+        r.Add("")
+        r.Add($"── Building {archLabel} ───────────────────────────────────────────")
+
+        Dim clExe As String = MsvcLocator.GetClExePath(ptrSize, debugAction)
+        Dim linkExe As String = Path.Combine(Path.GetDirectoryName(clExe), "link.exe")
+        If Not File.Exists(clExe) Then
+            r.Message = $"cl.exe not found at '{clExe}'."
+            Return False
+        End If
+        If Not File.Exists(linkExe) Then
+            r.Message = $"link.exe not found at '{linkExe}'."
+            Return False
+        End If
+
+        ' Working directory per build.  Keeping it under %TEMP% rather than
+        ' Includes\reflective\build\ so repeated builds don't pollute the
+        ' source tree (and so CopyIncludes' on-build copy doesn't drag
+        ' intermediates into the output folder).
+        Dim workDir As String = Path.Combine(Path.GetTempPath(),
+                                              "procAnalyzer_refl_" & Guid.NewGuid().ToString("N").Substring(0, 12),
+                                              archLabel)
+        Directory.CreateDirectory(workDir)
+        Dim objPath As String = Path.Combine(workDir, "loader.obj")
+        Dim dllPath As String = Path.Combine(workDir, "loader.dll")
+
+        ' ── Compile ──────────────────────────────────────────────────────────
+        ' /c compile only, no CRT (/Zl), no security cookies (/GS-), no RTTI,
+        ' no exceptions, size+speed optimized.  The source has its own
+        ' __declspec(code_seg(".rload")) which puts the loader body in a
+        ' section we'll later carve out.
+        Dim includeArgs As New StringBuilder()
+        Dim msvcInclude = MsvcLocator.GetMsvcIncludeDir(debugAction)
+        If Not String.IsNullOrEmpty(msvcInclude) Then includeArgs.AppendFormat("/I""{0}"" ", msvcInclude)
+        For Each sdkDir In SymbolResolver.GetSdkIncludeDirs()
+            If Directory.Exists(sdkDir) Then includeArgs.AppendFormat("/I""{0}"" ", sdkDir)
+        Next
+        Dim ucrtDir = SymbolResolver.GetUcrtIncludeDir()
+        If Not String.IsNullOrEmpty(ucrtDir) AndAlso Directory.Exists(ucrtDir) Then
+            includeArgs.AppendFormat("/I""{0}"" ", ucrtDir)
+        End If
+
+        Dim clArgs = $"/nologo /c /O2 /Oi /GS- /GR- /EHa- /W3 /Zl {includeArgs}""{sourcePath}"" /Fo""{objPath}"""
+        Dim clStdOut As String = Nothing, clStdErr As String = Nothing, clExit As Integer
+        If Not RunTool(clExe, clArgs, workDir, 60000, clStdOut, clStdErr, clExit) Then
+            r.Message = "cl.exe failed to start."
+            Return False
+        End If
+        If clExit <> 0 OrElse Not File.Exists(objPath) Then
+            r.Add($"cl.exe exit = {clExit}")
+            For Each line In SplitLines(clStdOut) : r.Add("  " & line) : Next
+            For Each line In SplitLines(clStdErr) : r.Add("  " & line) : Next
+            r.Message = $"cl.exe failed (exit {clExit}) — see log."
+            Return False
+        End If
+        r.Add($"cl.exe OK: {Path.GetFileName(objPath)} ({New FileInfo(objPath).Length:N0} bytes)")
+
+        ' ── Link ─────────────────────────────────────────────────────────────
+        ' /DLL /NOENTRY /NODEFAULTLIB builds a bare DLL with only the exported
+        ' ReflectiveLoader — the resulting binary is never actually loaded,
+        ' it's just a carrier for the .rload section bytes we extract below.
+        ' kernel32.lib is linked so link.exe doesn't complain about unresolved
+        ' externs the compiler generates for e.g. __security_check_cookie
+        ' (even with /GS-, some MSVC versions still emit the symbol); we
+        ' resolve kernel32 APIs at runtime via PEB walking anyway.
+        Dim libArgs As New StringBuilder()
+        For Each sdkLibDir In SymbolResolver.GetSdkLibDirs(ptrSize)
+            If Directory.Exists(sdkLibDir) Then libArgs.AppendFormat(" /LIBPATH:""{0}""", sdkLibDir)
+        Next
+
+        Dim linkCmdArgs = $"/nologo /DLL /NOENTRY /NODEFAULTLIB /SUBSYSTEM:WINDOWS /MACHINE:{machineFlag} " &
+                          $"/EXPORT:ReflectiveLoader /OUT:""{dllPath}"" ""{objPath}"" kernel32.lib" & libArgs.ToString()
+        Dim linkStdOut As String = Nothing, linkStdErr As String = Nothing, linkExit As Integer
+        If Not RunTool(linkExe, linkCmdArgs, workDir, 60000, linkStdOut, linkStdErr, linkExit) Then
+            r.Message = "link.exe failed to start."
+            Return False
+        End If
+        If linkExit <> 0 OrElse Not File.Exists(dllPath) Then
+            r.Add($"link.exe exit = {linkExit}")
+            For Each line In SplitLines(linkStdOut) : r.Add("  " & line) : Next
+            For Each line In SplitLines(linkStdErr) : r.Add("  " & line) : Next
+            r.Message = $"link.exe failed (exit {linkExit}) — see log."
+            Return False
+        End If
+        r.Add($"link.exe OK: {Path.GetFileName(dllPath)} ({New FileInfo(dllPath).Length:N0} bytes)")
+
+        ' ── Extract .rload ───────────────────────────────────────────────────
+        ' Carves the loader bytes out of the built DLL.  Fails if .rload has
+        ' any COFF-level relocations — that's the invariant that makes the
+        ' blob safe to stamp into another image.
+        Dim dllBytes As Byte()
+        Try
+            dllBytes = File.ReadAllBytes(dllPath)
+        Catch ex As Exception
+            r.Message = "Could not read built loader DLL: " & ex.Message
+            Return False
+        End Try
+        Dim pe As PeImage = Nothing
+        Dim parseErr As String = Nothing
+        If Not TryParsePe(dllBytes, pe, parseErr) Then
+            r.Message = "Built loader DLL failed to parse: " & parseErr
+            Return False
+        End If
+        Dim rload As SectionInfo = pe.Sections.FirstOrDefault(Function(s) s.Name = ".rload")
+        If rload Is Nothing Then
+            r.Message = "Built loader DLL has no .rload section. Check ReflectiveLoader.c's __declspec(code_seg)."
+            Return False
+        End If
+        If rload.NumberOfRelocations <> 0US Then
+            r.Message = $".rload has {rload.NumberOfRelocations} relocations — loader is NOT position-independent. " &
+                        "The compiler folded something into .rdata; review ReflectiveLoader.c and re-check its " &
+                        "`volatile` stack-built name buffers."
+            Return False
+        End If
+        If rload.VirtualSize = 0UI Then
+            r.Message = ".rload has zero virtual size — the loader body never made it in."
+            Return False
+        End If
+
+        Dim blob(CInt(rload.VirtualSize) - 1) As Byte
+        Buffer.BlockCopy(dllBytes, CInt(rload.PointerToRawData), blob, 0, blob.Length)
+        Try
+            Directory.CreateDirectory(Path.GetDirectoryName(outBlobPath))
+            File.WriteAllBytes(outBlobPath, blob)
+        Catch ex As Exception
+            r.Message = "Could not write loader blob: " & ex.Message
+            Return False
+        End Try
+        bytesWritten = blob.Length
+        r.Add($"Extracted .rload → {Path.GetFileName(outBlobPath)} ({blob.Length:N0} bytes, 0 relocations)")
+
+        ' Clean up intermediates — we don't need them, and they'd otherwise
+        ' leak accumulating temp folders on repeat builds.
+        Try
+            Directory.Delete(Path.GetDirectoryName(workDir), recursive:=True)
+        Catch
+            ' Deletion failures are cosmetic; ignore.
+        End Try
+
+        Return True
+    End Function
+
+    Private Function RunTool(exePath As String, args As String, workDir As String,
+                              timeoutMs As Integer, ByRef stdOutText As String,
+                              ByRef stdErrText As String, ByRef exitCode As Integer) As Boolean
+        Dim psi As New ProcessStartInfo(exePath, args) With {
+            .UseShellExecute = False,
+            .RedirectStandardOutput = True,
+            .RedirectStandardError = True,
+            .CreateNoWindow = True,
+            .WorkingDirectory = workDir
+        }
+        Try
+            Using proc As Process = Process.Start(psi)
+                stdErrText = proc.StandardError.ReadToEnd()
+                stdOutText = proc.StandardOutput.ReadToEnd()
+                If Not proc.WaitForExit(timeoutMs) Then
+                    Try : proc.Kill() : Catch : End Try
+                    exitCode = -1
+                    stdErrText &= Environment.NewLine & $"(tool timed out after {timeoutMs} ms)"
+                    Return True
+                End If
+                exitCode = proc.ExitCode
+            End Using
+        Catch ex As Exception
+            stdErrText = ex.Message
+            exitCode = -1
+            Return False
+        End Try
+        Return True
+    End Function
+
+    Private Function SplitLines(s As String) As IEnumerable(Of String)
+        If String.IsNullOrEmpty(s) Then Return Array.Empty(Of String)()
+        Return s.Split({vbCrLf, vbLf}, StringSplitOptions.RemoveEmptyEntries)
+    End Function
+
     ' ── Public entry point ───────────────────────────────────────────────────
     Public Function Patch(opt As PatchOptions) As PatchResult
         Dim r As New PatchResult()
@@ -362,6 +609,7 @@ Public Module ReflectiveLoaderPatcher
         Public Property VirtualSize As UInteger
         Public Property PointerToRawData As UInteger
         Public Property SizeOfRawData As UInteger
+        Public Property NumberOfRelocations As UShort     ' used by BuildLoaderBlobs' PIC check
         Public Property Characteristics As UInteger
     End Class
 
@@ -444,6 +692,7 @@ Public Module ReflectiveLoaderPatcher
                 .VirtualAddress = ReadUInt32(bytes, off + 12),
                 .SizeOfRawData = ReadUInt32(bytes, off + 16),
                 .PointerToRawData = ReadUInt32(bytes, off + 20),
+                .NumberOfRelocations = ReadUInt16(bytes, off + 32),
                 .Characteristics = ReadUInt32(bytes, off + 36)
             })
         Next
