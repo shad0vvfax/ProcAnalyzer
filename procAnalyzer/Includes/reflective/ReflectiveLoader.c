@@ -68,23 +68,35 @@
 // execute these bytes in place without a VirtualProtect flip.
 #pragma code_seg(push, ".rload")
 
+// `_ReturnAddress()` used inside ReflectiveLoader returns the address of the
+// CALLER's next instruction — for us that's inside RtlUserThreadStart (ntdll)
+// because CreateRemoteThread's trampoline is what invoked us.  Back-scanning
+// from THAT address finds ntdll/kernel32's 'MZ', NOT our image, and the
+// loader then "maps" a Windows system DLL instead of the payload.  Wrapping
+// the intrinsic in a noinline helper that lives in the SAME .rload section
+// gives us an address inside ReflectiveLoader itself — the call sequence
+// inside __get_ip stores the return address (which lands just after the
+// call to __get_ip, i.e. inside ReflectiveLoader) and _ReturnAddress()
+// reads it back.  The call is a REL32 within .rload, so no extra
+// relocation leaks into the extracted blob.
+__declspec(code_seg(".rload"))
+__declspec(noinline) static ULONG_PTR __get_ip(void)
+{
+    return (ULONG_PTR)_ReturnAddress();
+}
+
 __declspec(code_seg(".rload"))
 __declspec(dllexport) ULONG_PTR WINAPI ReflectiveLoader(LPVOID lpParameter)
 {
     (void)lpParameter;
 
     // ── Step 1: find own base by scanning backward for 'MZ' ─────────────────
-    // RIP points inside this function, which lives inside our appended
-    // section, which lives at section VA + 0 == the "ReflectiveLoader" RVA
-    // after patching.  Walking backward byte-by-byte and verifying both the
-    // MZ signature and the PE-signature reachable via e_lfanew is enough to
-    // reject non-image neighbours (Fewer's technique).
-    ULONG_PTR uiLibraryAddress;
-#if defined(_M_X64)
-    uiLibraryAddress = (ULONG_PTR)_ReturnAddress();
-#else
-    uiLibraryAddress = (ULONG_PTR)_ReturnAddress();
-#endif
+    // __get_ip() returns an address inside this function (see its comment).
+    // The function lives inside the appended .rload section, so walking
+    // backward byte-by-byte and verifying both the MZ signature and the
+    // PE-signature reachable via e_lfanew eventually hits our own image's
+    // headers at RVA 0 (Fewer's technique).
+    ULONG_PTR uiLibraryAddress = __get_ip();
     while (TRUE) {
         if (((PIMAGE_DOS_HEADER)uiLibraryAddress)->e_magic == IMAGE_DOS_SIGNATURE) {
             LONG lfanew = ((PIMAGE_DOS_HEADER)uiLibraryAddress)->e_lfanew;

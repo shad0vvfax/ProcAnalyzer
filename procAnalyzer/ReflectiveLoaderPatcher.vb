@@ -155,6 +155,44 @@ Public Module ReflectiveLoaderPatcher
         Return Path.Combine(entryDir, "Includes", "reflective")
     End Function
 
+    ' Dev-build helper: when the running assembly lives under a `bin\<config>\
+    ' <tfm>\` tree, walk upward to find the project directory and return its
+    ' Includes\reflective\ path.  Returns "" when nothing matches (an
+    ' installed build, or a published single-file exe) — callers treat that
+    ' as "not a dev build, no sibling writeback needed".
+    '
+    ' Why we care: the project's CopyIncludes MSBuild target mirrors the
+    ' source Includes\ tree to the build output on every build, deleting
+    ' files in the output that aren't in source.  If the in-app builder
+    ' only writes the .bin blobs to the build output, the next `dotnet build`
+    ' silently reverts them to whatever is in the source tree (empty, in a
+    ' fresh checkout).  Writing to both places keeps the dev loop sane —
+    ' blobs you built via the UI survive rebuilds.
+    Public Function GetLoaderBlobsSourceDirectory() As String
+        Dim asmPath = Assembly.GetExecutingAssembly()?.Location
+        If String.IsNullOrEmpty(asmPath) Then Return String.Empty
+
+        Dim dir = Path.GetDirectoryName(asmPath)
+        ' Walk up at most 6 levels looking for a .vbproj whose folder also
+        ' contains Includes\reflective\.  Typical debug path layer count
+        ' is 3 (bin\Debug\<tfm>\), publish can add more, so 6 is a safe cap.
+        For i As Integer = 0 To 6
+            If String.IsNullOrEmpty(dir) Then Exit For
+            Try
+                If Directory.GetFiles(dir, "*.vbproj").Length > 0 Then
+                    Dim candidate = Path.Combine(dir, "Includes", "reflective")
+                    If Directory.Exists(candidate) Then Return candidate
+                End If
+            Catch
+                ' Permission or other IO error at this level — bail silently
+                ' and let the caller fall back to the output-dir path only.
+                Return String.Empty
+            End Try
+            dir = Path.GetDirectoryName(dir)
+        Next
+        Return String.Empty
+    End Function
+
     Public Function GetLoaderBlobPath(is64 As Boolean) As String
         Dim dir = GetLoaderBlobsDirectory()
         If String.IsNullOrEmpty(dir) Then Return String.Empty
@@ -366,6 +404,27 @@ Public Module ReflectiveLoaderPatcher
         End Try
         bytesWritten = blob.Length
         r.Add($"Extracted .rload → {Path.GetFileName(outBlobPath)} ({blob.Length:N0} bytes, 0 relocations)")
+
+        ' Mirror into the source tree when we can find one.  Without this
+        ' write, the next `dotnet build`'s CopyIncludes target would wipe
+        ' the output-dir blob we just produced and replace it with whatever
+        ' is in source (which, on a fresh clone, is nothing).  See
+        ' GetLoaderBlobsSourceDirectory for the dev-tree detection logic.
+        Dim sourceDir As String = GetLoaderBlobsSourceDirectory()
+        If Not String.IsNullOrEmpty(sourceDir) Then
+            Try
+                Dim mirroredPath = Path.Combine(sourceDir, Path.GetFileName(outBlobPath))
+                If Not String.Equals(mirroredPath, outBlobPath, StringComparison.OrdinalIgnoreCase) Then
+                    File.WriteAllBytes(mirroredPath, blob)
+                    r.Add($"Mirrored to source tree: {mirroredPath}")
+                End If
+            Catch ex As Exception
+                ' Not fatal — the blob is still in the build output and will
+                ' work until next CopyIncludes.  Report so the operator can
+                ' chase an ACL / lock problem if it keeps happening.
+                r.Add($"WARNING: source-tree mirror failed: {ex.Message}")
+            End Try
+        End If
 
         ' Clean up intermediates — we don't need them, and they'd otherwise
         ' leak accumulating temp folders on repeat builds.

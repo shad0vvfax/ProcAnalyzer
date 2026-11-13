@@ -2316,13 +2316,17 @@ Public Module XExeAndXDll
 
         Finally
             If hThread <> IntPtr.Zero Then CloseHandle(hThread)
-            ' Leave the remote buffer allocated: it holds the loader's file
-            ' bytes which it may still be reading at return time, and (more
-            ' importantly) freeing it would wipe the raw PE from under the
-            ' freshly-mapped image if the mapped image references anything
-            ' there (nothing should, but the few hundred KB leak is cheap
-            ' insurance).  Use EjectDllManualMap on the returned base to
-            ' wind the image down later.
+            ' Free the raw-bytes buffer once the loader has returned — by
+            ' then the loader has either (a) copied every section it needed
+            ' into its newly-allocated image and run DllMain there, or (b)
+            ' returned 0 (which we've already converted to a failure above).
+            ' Either way nothing in the target references these bytes any
+            ' more.  Leaving them around tagged the region as a second
+            ' `<manual-mapped>` entry in the process's module list, which
+            ' confused the scanner and the user.
+            If remoteBuf <> IntPtr.Zero Then
+                VirtualFreeEx(hProcess, remoteBuf, 0UI, MEM_RELEASE)
+            End If
             CloseHandle(hProcess)
         End Try
     End Function
