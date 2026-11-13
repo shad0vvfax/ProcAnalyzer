@@ -276,10 +276,22 @@ Public Module ExportReverser
 
         ' Capture pe so the closure can be reused for follow-the-call reads.
         Dim peSnap = pe
+        Dim headerSize As UInteger = peSnap.OptionalHeader.SizeOfHeaders
         Dim reader As RvaByteReader =
             Function(r As UInteger, len As Integer) As Byte()
-                Dim off As Integer = peSnap.RvaToOffset(r)
-                If off < 0 Then Return Nothing
+                ' PeInspector.RvaToOffset(r) returns -1 for the header region
+                ' (RVA 0 .. first section's VA) because the headers aren't a
+                ' section.  But the file layout has `file_offset == RVA` for
+                ' everything inside SizeOfHeaders, so treat that region as a
+                ' pass-through.  TryBuildIatMap needs this to read the DOS +
+                ' PE + data directory headers starting at RVA 0.
+                Dim off As Integer
+                If r < headerSize Then
+                    off = CInt(r)
+                Else
+                    off = peSnap.RvaToOffset(r)
+                    If off < 0 Then Return Nothing
+                End If
                 Dim actual As Integer = Math.Min(len, peSnap.FileBytes.Length - off)
                 If actual <= 0 Then Return Nothing
                 Dim buf(actual - 1) As Byte
@@ -308,6 +320,181 @@ Public Module ExportReverser
         End Try
     End Function
 
+    ' ─────────────────────────────────────────────────────────────────────
+    ' Win32-API signature hints.  Used by the prologue walker when it
+    ' resolves a `call qword ptr [rip+disp]` (or tail-call JMP) into an
+    ' import table entry — the callee's arg types propagate back to the
+    ' CURRENT function's RCX/RDX/R8/R9 via the argSource flow tracker.
+    '
+    ' Keep this small on purpose.  The payoff is overwhelmingly in the
+    ' string/handle APIs that CRT-less wrappers like DllMsgBox !ShowMessageW
+    ' forward to — covering 2000+ APIs would be a type-DB effort of its own.
+    ' Nothing in a slot means "don't override whatever the prologue walker
+    ' would have guessed on its own".
+    Private ReadOnly WellKnownApis As New Dictionary(Of String, String()) From {
+        {"MessageBoxA", New String() {"HWND", "LPCSTR", "LPCSTR", "UINT"}},
+        {"MessageBoxW", New String() {"HWND", "LPCWSTR", "LPCWSTR", "UINT"}},
+        {"MessageBoxExA", New String() {"HWND", "LPCSTR", "LPCSTR", "UINT"}},
+        {"MessageBoxExW", New String() {"HWND", "LPCWSTR", "LPCWSTR", "UINT"}},
+        {"OutputDebugStringA", New String() {"LPCSTR", Nothing, Nothing, Nothing}},
+        {"OutputDebugStringW", New String() {"LPCWSTR", Nothing, Nothing, Nothing}},
+        {"lstrlenA", New String() {"LPCSTR", Nothing, Nothing, Nothing}},
+        {"lstrlenW", New String() {"LPCWSTR", Nothing, Nothing, Nothing}},
+        {"lstrcpyA", New String() {"LPSTR", "LPCSTR", Nothing, Nothing}},
+        {"lstrcpyW", New String() {"LPWSTR", "LPCWSTR", Nothing, Nothing}},
+        {"lstrcatA", New String() {"LPSTR", "LPCSTR", Nothing, Nothing}},
+        {"lstrcatW", New String() {"LPWSTR", "LPCWSTR", Nothing, Nothing}},
+        {"lstrcmpA", New String() {"LPCSTR", "LPCSTR", Nothing, Nothing}},
+        {"lstrcmpW", New String() {"LPCWSTR", "LPCWSTR", Nothing, Nothing}},
+        {"lstrcmpiA", New String() {"LPCSTR", "LPCSTR", Nothing, Nothing}},
+        {"lstrcmpiW", New String() {"LPCWSTR", "LPCWSTR", Nothing, Nothing}},
+        {"CreateFileA", New String() {"LPCSTR", "DWORD", "DWORD", "LPVOID"}},
+        {"CreateFileW", New String() {"LPCWSTR", "DWORD", "DWORD", "LPVOID"}},
+        {"LoadLibraryA", New String() {"LPCSTR", Nothing, Nothing, Nothing}},
+        {"LoadLibraryW", New String() {"LPCWSTR", Nothing, Nothing, Nothing}},
+        {"LoadLibraryExA", New String() {"LPCSTR", "HANDLE", "DWORD", Nothing}},
+        {"LoadLibraryExW", New String() {"LPCWSTR", "HANDLE", "DWORD", Nothing}},
+        {"GetModuleHandleA", New String() {"LPCSTR", Nothing, Nothing, Nothing}},
+        {"GetModuleHandleW", New String() {"LPCWSTR", Nothing, Nothing, Nothing}},
+        {"GetProcAddress", New String() {"HMODULE", "LPCSTR", Nothing, Nothing}},
+        {"GetModuleFileNameA", New String() {"HMODULE", "LPSTR", "DWORD", Nothing}},
+        {"GetModuleFileNameW", New String() {"HMODULE", "LPWSTR", "DWORD", Nothing}},
+        {"WriteFile", New String() {"HANDLE", "LPCVOID", "DWORD", "LPDWORD"}},
+        {"ReadFile", New String() {"HANDLE", "LPVOID", "DWORD", "LPDWORD"}},
+        {"CreateProcessA", New String() {"LPCSTR", "LPSTR", "LPVOID", "LPVOID"}},
+        {"CreateProcessW", New String() {"LPCWSTR", "LPWSTR", "LPVOID", "LPVOID"}},
+        {"MultiByteToWideChar", New String() {"UINT", "DWORD", "LPCSTR", "INT"}},
+        {"WideCharToMultiByte", New String() {"UINT", "DWORD", "LPCWSTR", "INT"}},
+        {"FormatMessageA", New String() {"DWORD", "LPCVOID", "DWORD", "DWORD"}},
+        {"FormatMessageW", New String() {"DWORD", "LPCVOID", "DWORD", "DWORD"}},
+        {"RegOpenKeyExA", New String() {"HKEY", "LPCSTR", "DWORD", "REGSAM"}},
+        {"RegOpenKeyExW", New String() {"HKEY", "LPCWSTR", "DWORD", "REGSAM"}},
+        {"SetDllDirectoryA", New String() {"LPCSTR", Nothing, Nothing, Nothing}},
+        {"SetDllDirectoryW", New String() {"LPCWSTR", Nothing, Nothing, Nothing}},
+        {"ShellExecuteA", New String() {"HWND", "LPCSTR", "LPCSTR", "LPCSTR"}},
+        {"ShellExecuteW", New String() {"HWND", "LPCWSTR", "LPCWSTR", "LPCWSTR"}}
+    }
+
+    ' ─────────────────────────────────────────────────────────────────────
+    ' IAT resolution.  Parses the module's import directory via the same
+    ' RvaByteReader the walker already uses, returning a map from
+    ' IAT_entry_RVA → imported function name.
+    '
+    ' The walker consults this map when it sees `call qword ptr [rip+disp]`
+    ' or `jmp qword ptr [rip+disp]` (tail-call pattern) — if the target
+    ' resolves to an IAT entry whose name is in WellKnownApis, the types of
+    ' that function's arg slots propagate back to the CURRENT function's own
+    ' args via the argSource flow tracker inside AnalyzePrologueX64.
+    '
+    ' Returns Nothing when the module has no import directory, when the
+    ' reader can't deliver headers, or when the import directory is torn
+    ' (truncated / nonsense).  Callers treat "no map" as "no signature
+    ' propagation" — the walker's existing heuristics still run unchanged.
+    Private Function TryBuildIatMap(reader As RvaByteReader,
+                                     debugAction As Action(Of String)) As Dictionary(Of UInteger, String)
+        Try
+            Dim hdr = reader(0UI, 4096)
+            If hdr Is Nothing OrElse hdr.Length < &H80 Then Return Nothing
+            If hdr(0) <> &H4D OrElse hdr(1) <> &H5A Then Return Nothing
+
+            Dim e_lfanew As Integer = BitConverter.ToInt32(hdr, &H3C)
+            If e_lfanew <= 0 OrElse e_lfanew + &H108 > hdr.Length Then Return Nothing
+            If hdr(e_lfanew) <> &H50 OrElse hdr(e_lfanew + 1) <> &H45 Then Return Nothing
+
+            Dim optHdrOff As Integer = e_lfanew + 24
+            Dim magic As UShort = BitConverter.ToUInt16(hdr, optHdrOff)
+            Dim isPe32Plus As Boolean
+            If magic = &H20BUS Then
+                isPe32Plus = True
+            ElseIf magic = &H10BUS Then
+                isPe32Plus = False
+            Else
+                Return Nothing
+            End If
+            ' DataDirectory[1] (Import) RVA/Size offsets diverge by magic.
+            Dim importDirRvaOff As Integer = If(isPe32Plus, optHdrOff + 120, optHdrOff + 104)
+            If importDirRvaOff + 8 > hdr.Length Then Return Nothing
+            Dim importRva As UInteger = BitConverter.ToUInt32(hdr, importDirRvaOff)
+            Dim importSize As UInteger = BitConverter.ToUInt32(hdr, importDirRvaOff + 4)
+            If importRva = 0UI OrElse importSize = 0UI Then Return Nothing
+
+            Dim thunkSize As Integer = If(isPe32Plus, 8, 4)
+            Dim ordinalFlag As ULong = If(isPe32Plus, &H8000000000000000UL, &H80000000UL)
+
+            Dim map As New Dictionary(Of UInteger, String)()
+
+            ' IMAGE_IMPORT_DESCRIPTOR is 20 bytes.  Null-terminated by an
+            ' all-zero descriptor.  Cap the walk at importSize to avoid
+            ' runaway iteration when the terminator is missing (corrupt PE).
+            Dim walked As Integer = 0
+            Dim maxDescriptors As Integer = CInt(importSize \ 20UI) + 1
+            Dim descRva As UInteger = importRva
+            While walked < maxDescriptors
+                Dim desc = reader(descRva, 20)
+                If desc Is Nothing OrElse desc.Length < 20 Then Exit While
+
+                Dim origFirstThunk As UInteger = BitConverter.ToUInt32(desc, 0)
+                ' +12 Name (DLL name RVA), +16 FirstThunk (IAT RVA)
+                Dim firstThunk As UInteger = BitConverter.ToUInt32(desc, 16)
+                If origFirstThunk = 0UI AndAlso firstThunk = 0UI Then Exit While     ' terminator
+
+                ' Prefer OriginalFirstThunk (ILT) for the names — it survives
+                ' the OS loader overwriting FirstThunk with resolved VAs when
+                ' the DLL is actually loaded.  Fall back to FirstThunk when
+                ' the file is pre-loader (the common case for Tier 2 running
+                ' against the on-disk file, where both thunks still carry
+                ' the hint/name RVAs).
+                Dim nameThunkRva As UInteger = If(origFirstThunk <> 0UI, origFirstThunk, firstThunk)
+                Dim iatThunkRva As UInteger = firstThunk
+
+                Dim idx As Integer = 0
+                While True
+                    Dim thunkOffRva As UInteger = nameThunkRva + CUInt(idx * thunkSize)
+                    Dim thunkBytes = reader(thunkOffRva, thunkSize)
+                    If thunkBytes Is Nothing OrElse thunkBytes.Length < thunkSize Then Exit While
+
+                    Dim thunkVal As ULong =
+                        If(isPe32Plus,
+                           BitConverter.ToUInt64(thunkBytes, 0),
+                           CULng(BitConverter.ToUInt32(thunkBytes, 0)))
+                    If thunkVal = 0UL Then Exit While
+
+                    ' Ordinal import: no name to look up; skip but keep going.
+                    If (thunkVal And ordinalFlag) = 0UL Then
+                        ' IMAGE_IMPORT_BY_NAME: +0 Hint (WORD), +2 NUL-term ASCII name.
+                        Dim nameRva As UInteger = CUInt(thunkVal And &HFFFFFFFFUL)
+                        Dim ibn = reader(nameRva, 256)
+                        If ibn IsNot Nothing AndAlso ibn.Length > 3 Then
+                            Dim endIdx As Integer = 2
+                            While endIdx < ibn.Length AndAlso ibn(endIdx) <> 0
+                                endIdx += 1
+                            End While
+                            If endIdx > 2 Then
+                                Dim name As String = System.Text.Encoding.ASCII.GetString(ibn, 2, endIdx - 2)
+                                Dim iatEntryRva As UInteger = iatThunkRva + CUInt(idx * thunkSize)
+                                map(iatEntryRva) = name
+                            End If
+                        End If
+                    End If
+
+                    idx += 1
+                    If idx > 8192 Then Exit While     ' belt-and-suspenders runaway guard
+                End While
+
+                descRva += 20UI
+                walked += 1
+            End While
+
+            AppUtils.DebugLog("ExportReverser",
+                $"IAT map built: {map.Count} imported entries", debugAction)
+            Return map
+        Catch ex As Exception
+            AppUtils.DebugLog("ExportReverser",
+                $"TryBuildIatMap failed: {ex.GetType().Name}: {ex.Message}", debugAction)
+            Return Nothing
+        End Try
+    End Function
+
     ' Shared post-read step: seed a visited set, run the recursive walker
     ' with depth 0, wrap the summary in a ReverseResult.  Split out so both
     ' prologue entry points (remote memory / on-disk file) end up with
@@ -321,7 +508,12 @@ Public Module ExportReverser
         Dim visited As New HashSet(Of UInteger)()
         visited.Add(rva)
 
-        Dim signals = AnalyzePrologueX64(rva, reader, sizeOfImage, visited, 0, debugAction)
+        ' Build the IAT map once per Tier-2 run — it's shared across the
+        ' recursive descents, and parsing the import directory more than
+        ' once would duplicate every RpmMM / file-read in the import walk.
+        Dim iatMap = TryBuildIatMap(reader, debugAction)
+
+        Dim signals = AnalyzePrologueX64(rva, reader, sizeOfImage, iatMap, visited, 0, debugAction)
         If signals Is Nothing Then
             AppUtils.DebugLog("ExportReverser",
                 $"could not read prologue at RVA 0x{rva:X} (from {source})", debugAction)
@@ -329,6 +521,34 @@ Public Module ExportReverser
         End If
 
         Dim summary = SummarizeSignals(signals)
+
+        ' Name-suffix fallback.  Windows convention: a function whose
+        ' exported name ends in 'A' takes an LPCSTR; ending in 'W' takes an
+        ' LPCWSTR.  Thin wrappers around a Win32 API that the signature DB
+        ' didn't cover still carry the suffix, so upgrade the FIRST
+        ' remaining "LONG_PTR" arg to the right string type.  Only touch
+        ' LONG_PTR (never float/double/void*/signature-DB-set types) so a
+        ' known-correct slot is never clobbered by the heuristic.
+        If summary.ArgCount > 0 AndAlso Not String.IsNullOrEmpty(functionName) Then
+            Dim lastCh = functionName(functionName.Length - 1)
+            Dim suffixType As String = Nothing
+            If lastCh = "W"c Then
+                suffixType = "LPCWSTR"
+            ElseIf lastCh = "A"c Then
+                suffixType = "LPCSTR"
+            End If
+            If suffixType IsNot Nothing Then
+                For i As Integer = 0 To summary.ArgCount - 1
+                    If summary.ArgTypes(i) = "LONG_PTR" Then
+                        summary.ArgTypes(i) = suffixType
+                        AppUtils.DebugLog("ExportReverser",
+                            $"name-suffix heuristic: '{functionName}' → param{i} upgraded " &
+                            $"LONG_PTR → {suffixType}", debugAction)
+                        Exit For
+                    End If
+                Next
+            End If
+        End If
 
         Dim rf As New SymbolResolver.ResolvedFunction With {
             .Name = functionName,
@@ -362,7 +582,7 @@ Public Module ExportReverser
             notes = "SYSCALL stub — user-mode prologue can't reveal the real arg count. " &
                     "Use Resolve This Function (phnt has every Nt*/Zw*/Rtl*/Ldr*)."
         Else
-            notes = "Argument COUNT is high-confidence; TYPES are heuristic guesses (void*/LONG_PTR/double). Edit them if you know better."
+            notes = "Argument COUNT is high-confidence; TYPES come from IAT-call signature matching, name-suffix heuristics (A/W), or prologue inference (void*/LONG_PTR/double). Edit them if you know better."
         End If
 
         Return New ReverseResult With {
@@ -416,6 +636,12 @@ Public Module ExportReverser
         ' propagation).  Callers skip merging the guard's incidental RCX
         ' read into their own signals.
         Public IsLeafGuardShape As Boolean
+        ' Per-arg-slot type OVERRIDE, set when the walker resolves a call /
+        ' tail-jmp through the IAT to a known Win32 API and the argSource
+        ' flow tracker confirms which of OUR arg registers fed each of the
+        ' callee's slots.  Nothing in a slot means "no override, use the
+        ' prologue heuristic".  SummarizeSignals checks this array first.
+        Public ArgTypeHint As String() = New String(3) {}
     End Class
 
     Private Structure PrologueSummary
@@ -441,7 +667,13 @@ Public Module ExportReverser
         ' Math.Max(total, 1) scaffolding is needed.
         Dim types(total - 1) As String
         For i As Integer = 0 To total - 1
-            If i < 4 Then
+            ' Signature-DB override first: when the IAT call-site resolution
+            ' said "this slot is LPCWSTR / HANDLE / etc.", trust it over any
+            ' prologue heuristic — the heuristic was already applied below
+            ' but the DB has a real Win32 API signature behind it.
+            If i < 4 AndAlso Not String.IsNullOrEmpty(sig.ArgTypeHint(i)) Then
+                types(i) = sig.ArgTypeHint(i)
+            ElseIf i < 4 Then
                 If sig.XmmReadBeforeWrite(i) Then
                     types(i) = If(sig.XmmIsSingle(i), "float", "double")
                 ElseIf sig.PointerLike(i) Then
@@ -493,6 +725,7 @@ Public Module ExportReverser
     Private Function AnalyzePrologueX64(startRva As UInteger,
                                          readerFn As RvaByteReader,
                                          sizeOfImage As UInteger,
+                                         iatMap As Dictionary(Of UInteger, String),
                                          visited As HashSet(Of UInteger),
                                          depth As Integer,
                                          debugAction As Action(Of String)) As ArgSignals
@@ -501,6 +734,27 @@ Public Module ExportReverser
         If code Is Nothing OrElse code.Length < 16 Then Return Nothing
 
         Dim sig As New ArgSignals()
+
+        ' Register-flow tracker for IAT signature propagation.  Each entry
+        ' records which of OUR input arg slots (0..3 = RCX/RDX/R8/R9) the
+        ' CURRENT value in a register derives from.  Registers absent from
+        ' the map are "unknown origin" (either never touched, or overwritten
+        ' by a constant/memory load/anything we can't trace back).  Keyed
+        ' by the full Iced register so tracking survives the common
+        ' `mov rbx, rcx; ...; mov rdx, rbx` pattern that caches an arg
+        ' across an in-module helper call.
+        '
+        ' Initialized to identity on the four arg regs — the Microsoft x64
+        ' ABI starts the function with its args in exactly those registers.
+        ' Only maintained at top level (depth = 0): inside a recursive
+        ' descent the register state is stale from the caller's perspective
+        ' and propagating types that way would be unsound.
+        Dim argSource As New Dictionary(Of Iced.Intel.Register, Integer)() From {
+            {Iced.Intel.Register.RCX, 0},
+            {Iced.Intel.Register.RDX, 1},
+            {Iced.Intel.Register.R8, 2},
+            {Iced.Intel.Register.R9, 3}
+        }
 
         Dim reader As New Iced.Intel.ByteArrayCodeReader(code)
         Dim decoder As Iced.Intel.Decoder = Iced.Intel.Decoder.Create(64, reader)
@@ -592,10 +846,36 @@ Public Module ExportReverser
                 Exit For
             End If
             If mnemonic = Iced.Intel.Mnemonic.Jmp Then
+                ' Tail-call via IAT?  A pattern like `jmp qword ptr
+                ' [__imp_MessageBoxW]` is a tail-call into the import; the
+                ' same signature propagation applies as for a plain CALL.
+                ' Only run at depth 0 since argSource is meaningful only for
+                ' the function we were originally asked to analyze.
+                If depth = 0 AndAlso iatMap IsNot Nothing Then
+                    TryApplyIatSignature(instr, iatMap, argRegs, argSource,
+                                          readBeforeWrite, written,
+                                          pointerLike, sig, debugAction)
+                End If
                 Exit For
             End If
 
             If mnemonic = Iced.Intel.Mnemonic.Call Then
+                ' IAT-call signature propagation runs first — independent of
+                ' the in-module recursion below.  Common wrapper shape:
+                '   mov rdx, rcx       ; forward string arg
+                '   xor ecx, ecx       ; HWND = NULL
+                '   lea r8, [...]      ; caption literal
+                '   mov r9d, 0         ; MB_OK
+                '   call [__imp_MessageBoxW]
+                ' argSource at the call site says callee RDX came from our
+                ' RCX; WellKnownApis says MessageBoxW's RDX is LPCWSTR;
+                ' therefore our RCX is LPCWSTR.
+                If depth = 0 AndAlso iatMap IsNot Nothing Then
+                    TryApplyIatSignature(instr, iatMap, argRegs, argSource,
+                                          readBeforeWrite, written,
+                                          pointerLike, sig, debugAction)
+                End If
+
                 Dim anyArgWritten As Boolean = False
                 For k As Integer = 0 To 3
                     If written(k) Then anyArgWritten = True : Exit For
@@ -626,7 +906,7 @@ Public Module ExportReverser
                                                                 pointerLike(2), pointerLike(3)}
 
                         Dim inner = AnalyzePrologueX64(targetRva, readerFn, sizeOfImage,
-                                                        visited, depth + 1, debugAction)
+                                                        iatMap, visited, depth + 1, debugAction)
                         If inner IsNot Nothing Then
                             ' If the callee looks like an MSVC parameter guard
                             ' (__security_check_cookie / __CheckForDebugger
@@ -681,16 +961,48 @@ Public Module ExportReverser
                     End If
                 End If
 
+                ' Walker continues past every call now — previously it bailed
+                ' on the first call, which missed common wrapper shapes
+                ' where the IAT call to a known Win32 API sits AFTER a
+                ' local helper call (e.g. an OutputDebugStringW probe
+                ' before the real MessageBoxW).  To keep subsequent
+                ' instructions from re-reading the callee's register
+                ' residue as arg uses, clobber the volatile scratch set
+                ' per Microsoft x64 ABI: RCX/RDX/R8/R9 + XMM0-3.  A merge
+                ' that already populated readBeforeWrite / pointerLike
+                ' from a non-guard recursion is preserved — the clobber
+                ' only sets the `written` latches going forward.
                 If exitAfterCall Then
-                    Exit For
+                    ' Non-guard, non-recursion case (either arg regs were
+                    ' already clobbered or recursion was out of budget) —
+                    ' still assume the callee follows the ABI and nuked
+                    ' the volatile scratch set.  Per MS x64 ABI the
+                    ' volatile GPRs are RAX / RCX / RDX / R8-R11; the rest
+                    ' (RBX / RSI / RDI / R12-R15) are callee-saved and keep
+                    ' their provenance across the call — which is exactly
+                    ' the `mov rbx, rcx; ...; call helper; ...; mov rdx, rbx`
+                    ' pattern that motivated adding wide-register argSource.
+                    For k As Integer = 0 To 3
+                        written(k) = True
+                        xmmWritten(k) = True
+                    Next
+                    argSource.Remove(Iced.Intel.Register.RAX)
+                    argSource.Remove(Iced.Intel.Register.RCX)
+                    argSource.Remove(Iced.Intel.Register.RDX)
+                    argSource.Remove(Iced.Intel.Register.R8)
+                    argSource.Remove(Iced.Intel.Register.R9)
+                    argSource.Remove(Iced.Intel.Register.R10)
+                    argSource.Remove(Iced.Intel.Register.R11)
                 Else
-                    ' A call to a guard scribbles the volatile scratch regs per
-                    ' Microsoft x64 ABI.  Mark RCX as written so later reads of
-                    ' RCX in the caller's own code aren't misread as arg uses —
-                    ' the guard just clobbered whatever was there.
+                    ' Leaf-guard path: historically only RCX was touched by
+                    ' guards like __CheckForDebuggerJustMyCode, so we marked
+                    ' only that.  Keep the same conservative stance since
+                    ' guards reliably restore callee-saved regs and don't
+                    ' cross-contaminate RDX/R8/R9.
                     written(0) = True
-                    Continue For
+                    argSource.Remove(Iced.Intel.Register.RCX)
                 End If
+                Continue For
             End If
 
             ' ── RSP / RBP tracking ───────────────────────────────────
@@ -773,6 +1085,19 @@ Public Module ExportReverser
                 End If
             End If
 
+            ' ── argSource tracker — IAT-signature propagation plumbing ──
+            ' Only maintained at top level (depth = 0).  Tracks "which of
+            ' our original input args 0..3 feeds the CURRENT value of each
+            ' GPR" (or "unknown" if not in the map).  Every write to a GPR
+            ' invalidates its entry unless the write is a direct
+            ' `mov dst, src` (in which case the source's provenance is
+            ' copied in).  Later, when a CALL/JMP through the IAT resolves
+            ' to a known-signature API, TryApplyIatSignature pulls the
+            ' types back along these mappings.
+            If depth = 0 AndAlso iatMap IsNot Nothing Then
+                UpdateArgSourceTracker(instr, mnemonic, argSource)
+            End If
+
             ' ── Cdq / Cqo / Cwd — zero-operand sign-extension ───────
             ' Writes RDX (or DX / EDX) from the sign of RAX.  Iced reports
             ' these with OpCount = 0, so the normal operand walk never
@@ -782,6 +1107,7 @@ Public Module ExportReverser
                mnemonic = Iced.Intel.Mnemonic.Cqo OrElse
                mnemonic = Iced.Intel.Mnemonic.Cwd Then
                 written(1) = True   ' argRegs(1) = RDX
+                argSource.Remove(Iced.Intel.Register.RDX)   ' value now derives from RAX's sign
                 Continue For
             End If
 
@@ -799,9 +1125,13 @@ Public Module ExportReverser
                    Iced.Intel.RegisterExtensions.GetFullRegister(instr.GetOpRegister(1)) Then
                 Dim zeroedFull = Iced.Intel.RegisterExtensions.GetFullRegister(instr.GetOpRegister(0))
                 For k As Integer = 0 To 3
-                    If zeroedFull = argRegs(k) Then written(k) = True : Exit For
+                    If zeroedFull = argRegs(k) Then
+                        written(k) = True
+                        Exit For
+                    End If
                     If zeroedFull = xmmRegs(k) Then xmmWritten(k) = True : Exit For
                 Next
+                argSource.Remove(zeroedFull)    ' zero is a constant, not a pass-through
                 ' Zero IS a write — the `xor eax, eax; ret` pattern that returns
                 ' 0 must still register as "RAX is used for the return" or the
                 ' return-type hint defaults to LONG instead of LONG_PTR.  Same
@@ -976,6 +1306,150 @@ Public Module ExportReverser
         End If
 
         Return sig
+    End Function
+
+    ' One-step update of the argSource register-flow tracker.  Called once
+    ' per decoded instruction at top-level.  Rules:
+    '   mov dst, src                → argSource(dst) = argSource(src) when src is tracked
+    '   any other write to dst reg  → argSource.Remove(dst)  (provenance broken)
+    ' Everything else (reads, memory ops that don't target a GPR) leaves
+    ' argSource alone.  Only FULL register names matter (RBX / R10 / ...);
+    ' sub-register writes (EBX, BL, ...) still clobber the full register's
+    ' provenance.  Covers every GPR because wrappers frequently cache an
+    ' arg across a helper call via RBX / RSI / RDI / R12-R15.
+    Private Sub UpdateArgSourceTracker(instr As Iced.Intel.Instruction,
+                                        mnemonic As Iced.Intel.Mnemonic,
+                                        argSource As Dictionary(Of Iced.Intel.Register, Integer))
+        If instr.OpCount = 0 Then Return
+        If instr.GetOpKind(0) <> Iced.Intel.OpKind.Register Then Return
+
+        Dim dstFull = Iced.Intel.RegisterExtensions.GetFullRegister(instr.GetOpRegister(0))
+        If Not IsTrackableGpr(dstFull) Then Return
+
+        ' Only `mov dst, src` where both are tracked GPRs preserves provenance.
+        ' Anything else (mov from memory / immediate / xmm, arithmetic, bitwise,
+        ' lea with constant target, …) breaks the chain.
+        If mnemonic = Iced.Intel.Mnemonic.Mov AndAlso instr.OpCount = 2 AndAlso
+           instr.GetOpKind(1) = Iced.Intel.OpKind.Register Then
+            Dim srcFull = Iced.Intel.RegisterExtensions.GetFullRegister(instr.GetOpRegister(1))
+            Dim srcSlot As Integer
+            If argSource.TryGetValue(srcFull, srcSlot) Then
+                argSource(dstFull) = srcSlot
+                Return
+            End If
+            argSource.Remove(dstFull)
+            Return
+        End If
+
+        Dim role = ClassifyOp0(mnemonic)
+        If role = OperandRole.Write OrElse role = OperandRole.ReadWrite Then
+            argSource.Remove(dstFull)
+        End If
+    End Sub
+
+    ' True for the 16 x86-64 GPRs we track in argSource.  Excludes RSP /
+    ' RBP (special-cased by the walker's frame tracking), XMM, and segment
+    ' regs — those aren't useful as pass-through carriers for arg values
+    ' under the Microsoft x64 ABI.
+    Private Function IsTrackableGpr(r As Iced.Intel.Register) As Boolean
+        Select Case r
+            Case Iced.Intel.Register.RAX, Iced.Intel.Register.RCX, Iced.Intel.Register.RDX,
+                 Iced.Intel.Register.RBX, Iced.Intel.Register.RSI, Iced.Intel.Register.RDI,
+                 Iced.Intel.Register.R8, Iced.Intel.Register.R9, Iced.Intel.Register.R10,
+                 Iced.Intel.Register.R11, Iced.Intel.Register.R12, Iced.Intel.Register.R13,
+                 Iced.Intel.Register.R14, Iced.Intel.Register.R15
+                Return True
+            Case Else
+                Return False
+        End Select
+    End Function
+
+    ' Checks whether `instr` is a `call` / `jmp` through a RIP-relative
+    ' memory operand (`[__imp_Foo]`-style thunk) and the target resolves to
+    ' an IAT entry in `iatMap` whose name is in WellKnownApis.  When it does,
+    ' propagates the callee's per-slot type into sig.ArgTypeHint along the
+    ' argSource chain, and marks the corresponding source slots as
+    ' read-before-write so the final arg count includes them.
+    Private Sub TryApplyIatSignature(instr As Iced.Intel.Instruction,
+                                      iatMap As Dictionary(Of UInteger, String),
+                                      argRegs As Iced.Intel.Register(),
+                                      argSource As Dictionary(Of Iced.Intel.Register, Integer),
+                                      readBeforeWrite As Boolean(),
+                                      written As Boolean(),
+                                      pointerLike As Boolean(),
+                                      sig As ArgSignals,
+                                      debugAction As Action(Of String))
+        If instr.OpCount < 1 Then Return
+        If instr.GetOpKind(0) <> Iced.Intel.OpKind.Memory Then Return
+        If instr.MemoryBase <> Iced.Intel.Register.RIP Then Return
+        If instr.MemoryIndex <> Iced.Intel.Register.None Then Return
+
+        ' decoder.IP was set to startRva, so MemoryDisplacement64 gives the
+        ' resolved target as RVA (low 32 bits — a 64-bit image can't have
+        ' an IAT entry above 4 GB from its own base).
+        Dim targetRva As UInteger
+        Try
+            targetRva = CUInt(instr.MemoryDisplacement64 And &HFFFFFFFFUL)
+        Catch
+            Return
+        End Try
+
+        Dim apiName As String = Nothing
+        If Not iatMap.TryGetValue(targetRva, apiName) Then Return
+
+        Dim apiSig As String() = Nothing
+        If Not WellKnownApis.TryGetValue(apiName, apiSig) Then Return
+
+        For k As Integer = 0 To 3
+            Dim calleeType = apiSig(k)
+            If String.IsNullOrEmpty(calleeType) Then Continue For
+
+            ' Look at what feeds the callee's arg register k AT THIS CALL
+            ' SITE.  The value may have been staged there directly from our
+            ' arg (mov rdx, rcx) or routed via a nonvolatile cache (mov rbx,
+            ' rcx; ...; mov rdx, rbx); argSource tracks both.
+            Dim srcSlot As Integer
+            If Not argSource.TryGetValue(argRegs(k), srcSlot) Then Continue For
+            If srcSlot < 0 OrElse srcSlot > 3 Then Continue For
+
+            ' Passing a slot to the IAT call counts as a real read, so the
+            ' arg-count floor includes it.  written(srcSlot) might be True
+            ' already (we zeroed RCX to NULL before forwarding the cached
+            ' copy in RBX) but the ORIGINAL read happened at the `mov rbx,
+            ' rcx` and was already recorded by the operand walker.
+            readBeforeWrite(srcSlot) = True
+            ' Any string / pointer type heavily implies "this slot is a
+            ' pointer".  Kept as a safety net: even if ArgTypeHint is
+            ' cleared later, the pointerLike bit still nudges the default
+            ' from LONG_PTR → void*.
+            If IsPointerLikeType(calleeType) Then pointerLike(srcSlot) = True
+
+            ' First-call-wins — keeps the hint stable when the current
+            ' function fans out to multiple IAT calls that forward the
+            ' same arg.  Subsequent calls would either re-assert the same
+            ' type or (rarely) disagree; the first is what the function
+            ' is "really" doing with that argument.
+            If String.IsNullOrEmpty(sig.ArgTypeHint(srcSlot)) Then
+                sig.ArgTypeHint(srcSlot) = calleeType
+                AppUtils.DebugLog("ExportReverser",
+                    $"IAT propagation: our param{srcSlot} → {apiName} arg{k} ({calleeType})",
+                    debugAction)
+            End If
+        Next
+    End Sub
+
+    ' True for any Win32-flavored type name that carries pointer semantics —
+    ' used by TryApplyIatSignature's pointerLike nudge.  Covers string
+    ' pointers, handle-like types, and plain void pointers.
+    Private Function IsPointerLikeType(t As String) As Boolean
+        If String.IsNullOrEmpty(t) Then Return False
+        If t.StartsWith("LP") Then Return True
+        If t.StartsWith("P") AndAlso t.Length > 1 AndAlso Char.IsUpper(t(1)) Then Return True
+        Select Case t
+            Case "HANDLE", "HMODULE", "HWND", "HKEY", "HINSTANCE", "HDC", "HBITMAP"
+                Return True
+        End Select
+        Return False
     End Function
 
     ' Extracts the RVA of a direct near `call` (relative encoding) if the
