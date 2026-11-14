@@ -225,6 +225,20 @@
     <EmbeddedResource Include="Includes\snippets\*.*">
       <LogicalName>ProcAnalyzer.Snippets.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Remove="Includes\snippets\dir_list.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\dllmsgbox_showmessagew.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\dllmsgbox_showmessagew_manualmap.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\file_info.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\get_mitigations.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\mem_read.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\msg_capture.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\open_read.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\proc_env.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\proc_handles.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\proc_list.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\proc_modules.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\reg_enum.cpp" />
+    <EmbeddedResource Remove="Includes\snippets\reg_read.cpp" />
     <!-- Ship the reflective-loader SOURCE files too so they can be restored
          the same way.  Deliberately NOT embedding the .bin blobs: those
          are build output derived from ReflectiveLoader.c, and embedding
