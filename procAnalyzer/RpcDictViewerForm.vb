@@ -297,13 +297,13 @@ Public Class RpcDictViewerForm
         ' every field below the banner is meaningless.  Promote the second
         ' case to the very top so it can't be misread as valid metadata.
         If Not dict.LooksSane Then
-            sb.AppendLine("╔═══════════════════════════════════════════════════════════════════════╗")
-            sb.AppendLine($"║  ** NOT A {dict.Kind.ToString().ToUpperInvariant()} **  (sanity check FAILED)")
-            sb.AppendLine("║  Kind label below is only the requested interpretation.  The fields")
-            sb.AppendLine("║  it derives (Array/Size/Used, Flink, etc.) come from bytes that do")
-            sb.AppendLine("║  NOT match this container's shape — treat them as raw memory.  See")
-            sb.AppendLine("║  raw hex below to identify the actual container type.")
-            sb.AppendLine("╚═══════════════════════════════════════════════════════════════════════╝")
+            ' Flowing text (no box-draw chars / hard line breaks) so the
+            ' TextBox's WordWrap can reflow to whatever width the header
+            ' row currently has.  Keep the ** NOT A X ** headline on its
+            ' own line so it stays visually prominent; the explanation
+            ' wraps freely below it.
+            sb.AppendLine($"⚠  ** NOT A {dict.Kind.ToString().ToUpperInvariant()} **   (sanity check FAILED)")
+            sb.AppendLine("Kind label below is only the requested interpretation.  The fields it derives (Array/Size/Used, Flink, etc.) come from bytes that do NOT match this container's shape — treat them as raw memory.  See raw hex below to identify the actual container type.")
         End If
 
         sb.AppendLine($"Root VA:        0x{_rootVa:X16}   (container: {dict.Kind}{If(dict.LooksSane, "", " [ASSUMED — sanity FAILED]")}, decoder: {If(_decoderKind, "(none)")})")

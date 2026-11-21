@@ -917,11 +917,24 @@ Public Module RpcProcessWalker
                 Return result
             End If
 
+            ' Cycle detection — a chain node can point back to itself
+            ' (empty-bucket sentinel reached via an outer chain) or to an
+            ' earlier node in the chain.  Without tracking visited VAs we
+            ' silently loop until maxEntries.  Validated on msrdc PID 29212
+            ' ObjectTable head at 0x7FFEDEC34388, whose first Flink
+            ' (0x0000025E334DC940) is a bucket head that self-references —
+            ' the old walker emitted 256 identical rows.
+            Dim seen As New HashSet(Of ULong)()
             Dim current = headFlink
             Dim idx As Integer = 0
             While idx < maxEntries AndAlso current <> headVa
                 If Not IsPlausibleUserAddress(current) Then
                     LogIfSet(log, $"  entry #{idx} @ 0x{current:X16} not a plausible VA — aborting walk")
+                    Exit While
+                End If
+                If Not seen.Add(current) Then
+                    LogIfSet(log, $"  entry #{idx} @ 0x{current:X16} already visited — chain has a cycle, stopping walk")
+                    result.SanityNote = $"chain cycled at entry #{idx}: 0x{current:X16} points back to an earlier node (bucket sentinel or stale link)"
                     Exit While
                 End If
 
@@ -1313,12 +1326,31 @@ Public Module RpcProcessWalker
             ' didn't match, DecodeRpcServerInterfaceBytes already added the
             ' loud "implausible Length" note; we re-surface that as [FAIL].
             Dim expectedLen = If(isWow64, &H44, &H5C)
+            Dim lenValidates As Boolean = False
             If result.SourcePeek.Length >= 4 Then
                 Dim lenVal = BitConverter.ToUInt32(result.SourcePeek, 0)
-                AssertInvariant(entry, lenVal = CUInt(expectedLen),
+                lenValidates = (lenVal = CUInt(expectedLen))
+                AssertInvariant(entry, lenValidates,
                                 $"Length matches expected 0x{expectedLen:X}",
                                 $"0x{lenVal:X}",
                                 $"got 0x{lenVal:X}, want 0x{expectedLen:X} — not a plain embedded RPC_SERVER_INTERFACE")
+            End If
+
+            ' When the RPC_SERVER_INTERFACE validates, follow its
+            ' DispatchTable pointer and decode the documented
+            ' RPC_DISPATCH_TABLE struct (count + function-pointer array),
+            ' symbolizing each entry.  Documented in <rpcdcep.h>:
+            '   ULONG DispatchTableCount
+            '   PFN*  DispatchTable
+            '   LONG_PTR Reserved
+            ' Only runs on the happy path — if Length didn't validate,
+            ' the DispatchTable field at +0x30 is bytes we don't trust.
+            If lenValidates Then
+                Dim dispOff = If(isWow64, &H2C, &H30)
+                Dim dispatch = ArchReadPtrFromBytes(result.SourcePeek, dispOff, isWow64)
+                If IsPlausibleUserAddress(dispatch) Then
+                    FollowRpcDispatchTable(hProc, dispatch, isWow64, entry, log)
+                End If
             End If
             If result.SourcePeek.Length >= &H28 Then
                 Dim xferGuid = TryReadGuidFromBytes(result.SourcePeek, &H18)
@@ -1556,6 +1588,61 @@ Public Module RpcProcessWalker
             Dim flags = BitConverter.ToUInt32(bytes, flagsOff)
             details.Add(($"Flags @+0x{flagsOff:X}", $"0x{flags:X8}"))
         End If
+    End Sub
+
+    ' Follow an RPC_DISPATCH_TABLE pointer, read the (Count, Table*, Reserved)
+    ' triple at that VA, then follow Table and symbolize each of the first
+    ' N function pointers.  Writes new rows into entry.TypedDetails.
+    '
+    ' Struct layout (publicly documented in <rpcdcep.h>):
+    '   x64 (24 bytes):   ULONG Count @+0x00
+    '                     PFN*  Table @+0x08 (8 bytes with 4-byte pad)
+    '                     LONG_PTR Reserved @+0x10
+    '   x86 (12 bytes):   ULONG Count @+0x00
+    '                     PFN*  Table @+0x04
+    '                     LONG_PTR Reserved @+0x08
+    '
+    ' Count is sanity-capped at 256 — real management interfaces have
+    ' ~5-20 opnums; anything above a few hundred is a bad read.
+    Private Sub FollowRpcDispatchTable(hProc As IntPtr, dispatchVa As ULong,
+                                        isWow64 As Boolean, entry As SimpleDictEntry,
+                                        log As Action(Of String))
+        Dim ptrHex = If(isWow64, "X8", "X16")
+        Dim hdrSize = If(isWow64, 12, 24)
+        Dim tableOff = If(isWow64, 4, 8)
+        Dim err As String = Nothing
+        Dim hdr = TryReadBytes(hProc, dispatchVa, hdrSize, err)
+        If hdr Is Nothing Then
+            entry.TypedDetails.Add(("DispatchTable follow", $"read failed: {err}"))
+            Return
+        End If
+        Dim count = BitConverter.ToUInt32(hdr, 0)
+        Dim tablePtr = ArchReadPtrFromBytes(hdr, tableOff, isWow64)
+        entry.TypedDetails.Add(("  → DispatchTable.Count", $"{count}"))
+        entry.TypedDetails.Add(("  → DispatchTable.Table", $"0x{tablePtr.ToString(ptrHex)}{FormatModuleTag(tablePtr)}"))
+
+        If count = 0UI OrElse count > 256UI Then
+            AddWarn(entry, $"DispatchTable.Count={count} outside sane range [1..256] — skipping function array read")
+            Return
+        End If
+        If Not IsPlausibleUserAddress(tablePtr) Then
+            AddWarn(entry, $"DispatchTable.Table=0x{tablePtr.ToString(ptrHex)} not a plausible VA — skipping function array read")
+            Return
+        End If
+
+        Dim ptrSize = ArchPtrSize(isWow64)
+        Dim arrSize = CInt(count) * ptrSize
+        Dim arr = TryReadBytes(hProc, tablePtr, arrSize, err)
+        If arr Is Nothing Then
+            entry.TypedDetails.Add(("  → DispatchTable array", $"read failed: {err}"))
+            Return
+        End If
+        For i As Integer = 0 To CInt(count) - 1
+            Dim fnPtr = ArchReadPtrFromBytes(arr, i * ptrSize, isWow64)
+            Dim tag = FormatModuleTag(fnPtr)
+            entry.TypedDetails.Add(($"    [{i}]", $"0x{fnPtr.ToString(ptrHex)}{tag}"))
+        Next
+        LogIfSet(log, $"  FollowRpcDispatchTable: decoded {count} dispatch function(s) at 0x{tablePtr.ToString(ptrHex)}")
     End Sub
 
     ' Decode a RTL_CRITICAL_SECTION at the start of the buffer.  Layout
@@ -1947,6 +2034,7 @@ Public Module RpcProcessWalker
                     $"Len={uslen} Max={usmax} Buf=0x{usbuf.ToString(ptrHex)} → ""{s}"""))
                 entry.TypedSummary &= $"  name=""{s}"""
                 CountPlausibleCodePointers(payloadBytes, slotSize, 96, entry, isWow64)
+                EnumerateSymbolicPointers(payloadBytes, slotSize, 120, entry, isWow64, maxReport:=12)
                 If isWow64 Then entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated)")
                 AddPass(entry, "Payload is a plausible user VA", $"0x{payload.ToString(ptrHex)}")
                 AddPass(entry, "Payload UNICODE_STRING is readable", $"""{s}""")
@@ -1969,6 +2057,7 @@ Public Module RpcProcessWalker
         End If
 
         CountPlausibleCodePointers(payloadBytes, ArchPtrSize(isWow64), 120, entry, isWow64)
+        EnumerateSymbolicPointers(payloadBytes, ArchPtrSize(isWow64), 120, entry, isWow64, maxReport:=12)
         If isWow64 Then entry.TypedNotes.Add("x86 decoder — offsets are pointer-shrunk from x64 (unvalidated); verify against payload raw bytes")
         AddPass(entry, "Payload is a plausible user VA", $"0x{payload.ToString(ptrHex)}")
         If Not String.IsNullOrEmpty(fallbackStr) Then
@@ -1998,6 +2087,40 @@ Public Module RpcProcessWalker
             off += ptrSize
         End While
         entry.TypedDetails.Add(($"Plausible-VA slots @+0x{firstOffset:X}..0x{lastOffset:X}", n.ToString()))
+    End Sub
+
+    ' Enumerate pointer-aligned slots in [firstOffset, lastOffset) that
+    ' point to a known-module symbol, emitting each as a TypedDetails row
+    ' tagged with its offset and the resolved module!symbol name.  Used
+    ' by DecodeProviderEntry to surface the SSPI function table pointers
+    ' (SpInitialize, AcquireCredentialsHandle, InitializeSecurityContext,
+    ' …) with their real names via PDB lookup, instead of just reporting
+    ' "Plausible-VA slots: 15".  Capped at `maxReport` rows to keep the
+    ' per-entry output readable.  Slots that don't classify into a known
+    ' module are skipped (not reported as unknowns — that would just add
+    ' noise).
+    Private Sub EnumerateSymbolicPointers(bytes As Byte(),
+                                          firstOffset As Integer,
+                                          lastOffset As Integer,
+                                          entry As SimpleDictEntry,
+                                          isWow64 As Boolean,
+                                          Optional maxReport As Integer = 12)
+        Dim ptrSize = ArchPtrSize(isWow64)
+        Dim ptrHex = If(isWow64, "X8", "X16")
+        Dim last = Math.Min(lastOffset, bytes.Length - ptrSize)
+        Dim reported As Integer = 0
+        Dim off = firstOffset
+        While off <= last AndAlso reported < maxReport
+            Dim p = ArchReadPtrFromBytes(bytes, off, isWow64)
+            If IsPlausibleUserAddress(p) Then
+                Dim symTag = FormatModuleSymbol(p)
+                If Not String.IsNullOrEmpty(symTag) AndAlso symTag.Contains("!") Then
+                    entry.TypedDetails.Add(($"FuncPtr @+0x{off:X}", $"0x{p.ToString(ptrHex)}  ({symTag})"))
+                    reported += 1
+                End If
+            End If
+            off += ptrSize
+        End While
     End Sub
 
     ' AssociationDict entry layout: pointer-width plain PVOID slot →
@@ -2133,12 +2256,24 @@ Public Module RpcProcessWalker
         ' fields.  Validated on FileCoAuth PID 22720 entries #35/#36/#37
         ' where decoding produced bogus UUIDs like 83485340-20EC-DB33-...
         ' from `sub rsp,20h; xor ebx,ebx; mov [rcx+18h],ecx` byte stream.
+        '
+        ' Two gating signals, either one suffices:
+        '   — entryPtr classifies into our captured loaded-module list
+        '   — entryPtr has the canonical x64 user-mode DLL prefix
+        '     (top-24 bits = 0x7F, i.e. 0x00007Fxx_xxxxxxxx).  This covers
+        '     modules that loaded AFTER attach, which happens on msrdc
+        '     PID 29212 entry #107 (entryPtr=0x00007FFEDFD1C140 wasn't in
+        '     our module list but was clearly in DLL VA space).  Heap
+        '     pointers never have this prefix.
         Dim entryModTag = ClassifyPointerAsModuleOffset(entry.EntryPtr)
-        If Not String.IsNullOrEmpty(entryModTag) AndAlso LooksLikeX64CodeBytes(entry.Peek) Then
+        Dim entryInDllVa = ((entry.EntryPtr >> 40) = &H7FUL)
+        If (Not String.IsNullOrEmpty(entryModTag) OrElse entryInDllVa) AndAlso LooksLikeX64CodeBytes(entry.Peek) Then
             entry.Kind = "CODE_BYTES"
-            entry.TypedSummary = $"obj=0x{entry.EntryPtr.ToString(ptrHex)}  → inside loaded-module code ({entryModTag})"
+            Dim locationTag = If(Not String.IsNullOrEmpty(entryModTag), entryModTag,
+                                 $"unknown DLL @ 0x{entry.EntryPtr.ToString(ptrHex)} (not in attach-time module list)")
+            entry.TypedSummary = $"obj=0x{entry.EntryPtr.ToString(ptrHex)}  → inside loaded-module code ({locationTag})"
             entry.TypedDetails.Add(("Object VA", $"0x{entry.EntryPtr.ToString(ptrHex)}"))
-            entry.TypedDetails.Add(("Module tag", entryModTag))
+            entry.TypedDetails.Add(("Module tag", locationTag))
             entry.TypedDetails.Add(("Interpretation", "x64 opcode byte stream — hash chain pointer landed in .text"))
             AddWarn(entry, "Hash chain followed a pointer into module code — not a real object record")
             Return
@@ -2196,6 +2331,16 @@ Public Module RpcProcessWalker
                     off += If(isWow64, 4, 8)
                 End While
             End If
+
+            ' Classify the subtype based on which signals (UNICODE_STRING,
+            ' UUID, inline WCHAR, nothing) landed.  Replaces the generic
+            ' "RPC_OBJECT" kind with a more informative RPC_OBJECT:<subtype>
+            ' tag so a glance at the entries grid tells the operator what
+            ' KIND of alternate record they're looking at, even when we
+            ' can't decode specific fields.
+            Dim subtype = ClassifyObjectSubtype(entry.Peek, hProc, isWow64, log)
+            entry.Kind = $"RPC_OBJECT:{subtype.Label}"
+            entry.TypedDetails.Add(("Subtype classifier", $"{subtype.Label} — {subtype.Reasoning}"))
         End If
 
         ' Fallback UUID probe — some entries use a different subtype.  Probe
@@ -2650,6 +2795,93 @@ Public Module RpcProcessWalker
         End If
     End Sub
 
+    ' Classify a non-LOADED_MODULE ObjectTable record subtype based on
+    ' what recognizable signals land in its first ~0x70 bytes.  Validated
+    ' against 7 datasets (RPCSS, vmwp, AMDRSServ, FileCoAuth, OverwolfBrowser,
+    ' msrdc × 2) where ObjectTable held a mix of subtypes we can't lock
+    ' down field offsets for without a private PDB.  Priority order
+    ' matters — we return the FIRST signal that fires, not all of them.
+    '
+    ' Labels (short, UPPER_SNAKE so they slot into Kind="RPC_OBJECT:<X>"):
+    '   UNINITIALIZED       all-zero or dead-fill
+    '   NAMED_OBJECT        a readable UNICODE_STRING at some offset
+    '   UUID_KEYED_OBJECT   a valid UUID at +0x10 / +0x18 / +0x20
+    '   INLINE_STRING       UTF-16 ASCII run at +0x10+ without wrapper
+    '   OPAQUE              none of the above (hash/crypto blob etc.)
+    Private Function ClassifyObjectSubtype(peek As Byte(), hProc As IntPtr,
+                                            isWow64 As Boolean,
+                                            log As Action(Of String)) _
+                                            As (Label As String, Reasoning As String)
+        If peek Is Nothing OrElse peek.Length < 32 Then
+            Return ("UNKNOWN", "peek too short to classify")
+        End If
+
+        ' All-zero / dead-fill first.
+        Dim deadFill = DetectDeadFill(peek)
+        If deadFill IsNot Nothing Then
+            Return ("UNINITIALIZED", deadFill)
+        End If
+        Dim allZero As Boolean = True
+        For i As Integer = 0 To Math.Min(peek.Length, 64) - 1
+            If peek(i) <> 0 Then
+                allZero = False
+                Exit For
+            End If
+        Next
+        If allZero Then Return ("UNINITIALIZED", "first 64 bytes all zero")
+
+        ' Scan for a UNICODE_STRING shape — strongest subtype signal
+        ' (named-object records always have at least one).
+        Dim stringProbes = If(isWow64,
+                              New Integer() {&H10, &H14, &H18, &H1C, &H20, &H24, &H28, &H2C, &H30, &H34},
+                              New Integer() {&H10, &H18, &H20, &H28, &H30, &H38, &H40, &H48})
+        For Each off In stringProbes
+            Dim s = TryReadEmbeddedUnicodeString(hProc, peek, off, isWow64, Nothing)
+            If s IsNot Nothing Then
+                Return ("NAMED_OBJECT", $"UNICODE_STRING @+0x{off:X} = {s}")
+            End If
+        Next
+
+        ' Valid UUID at common offsets.  LooksLikePlausibleGuid is now
+        ' tight enough (post 7-dataset tuning) that a hit here is strong.
+        For Each off In {&H10, &H18, &H20}
+            If peek.Length < off + 16 Then Continue For
+            Dim g = TryReadGuidFromBytes(peek, off)
+            If g.HasValue AndAlso LooksLikePlausibleGuid(g.Value) Then
+                Return ("UUID_KEYED_OBJECT", $"UUID @+0x{off:X} = {g.Value.ToString("D").ToUpperInvariant()}")
+            End If
+        Next
+
+        ' Inline UTF-16 wchar run (not UNICODE_STRING-wrapped) at an
+        ' early offset.  Lower-confidence than UNICODE_STRING but still
+        ' identifiable: 4+ consecutive printable ASCII chars with every
+        ' other byte zero.
+        For Each off In {&H10, &H18, &H20, &H28, &H30, &H38}
+            If peek.Length < off + 8 Then Continue For
+            If LooksLikeUtf16AsciiRun(peek, off, 8) Then
+                Dim preview = ExtractWideAsciiRun(peek, off, 16)
+                Return ("INLINE_STRING", $"UTF-16 run @+0x{off:X} = ""{preview}""")
+            End If
+        Next
+
+        ' Count plausible-VA pointer slots to distinguish "pointer-heavy"
+        ' records (likely a vtable-based object with multiple callbacks)
+        ' from pure opaque data.
+        Dim ptrSize = ArchPtrSize(isWow64)
+        Dim ptrCount As Integer = 0
+        Dim off2 As Integer = 0
+        While off2 <= peek.Length - ptrSize AndAlso off2 < &H70
+            Dim p = ArchReadPtrFromBytes(peek, off2, isWow64)
+            If IsPlausibleUserAddress(p) Then ptrCount += 1
+            off2 += ptrSize
+        End While
+        If ptrCount >= 3 Then
+            Return ("POINTER_HEAVY", $"{ptrCount} plausible-VA slots in first 0x70 bytes — likely a vtable-based struct we don't yet model")
+        End If
+
+        Return ("OPAQUE", "no recognizable UNICODE_STRING / UUID / wchar / pointer-table shape")
+    End Function
+
     ' Read a UNICODE_STRING at `bytes[offset .. offset+size)` and, if the
     ' fields sanity-check, follow the Buffer pointer to read the wide-string
     ' from the target process.  Returns the string (quoted, at most ~64
@@ -2829,22 +3061,31 @@ Public Module RpcProcessWalker
     Private Function LooksLikeUtf16AsciiRun(bytes As Byte(), offset As Integer, len As Integer) As Boolean
         If bytes Is Nothing OrElse len < 4 OrElse (len And 1) <> 0 Then Return False
         If offset + len > bytes.Length Then Return False
-        ' Hard requirement: every odd byte must be zero (the UTF-16LE
-        ' low byte of an ASCII code unit).  This alone is a 1-in-4-billion
-        ' event in random bytes for a 4-WCHAR window, so we don't need the
-        ' additional printable-count check to be strict.  Accept when
-        ' >= 75% of WCHAR positions are printable ASCII, so cases like
-        ' {NUL, 'F', 'u', 'n', 'c', 'N', 'a', 'm'} ("FuncNam") get caught
-        ' even though the leading NUL isn't a printable char.
-        Dim printable As Integer = 0
+        ' Two orientations:
+        '   LE-aligned  — every odd byte = 0 (UTF-16LE of ASCII).
+        '   BE / LE at odd offset — every even byte = 0.  Validated on
+        '   msrdc PID 29212 entry #18 whose "UUID" 6F006400-7700-7300-...
+        '   was an unaligned UTF-16LE string "dows.storage.dll,-21770"
+        '   read starting one byte before the real WCHAR boundary.
+        ' Hard requirement (either orientation): the "zero" lane must be
+        ' entirely zero — a 1-in-4-billion event for a 4-WCHAR window in
+        ' random bytes.  75% of the other lane must be printable ASCII.
         Dim positions As Integer = len \ 2
-        For i As Integer = 0 To len - 1 Step 2
-            If bytes(offset + i + 1) <> 0 Then Return False
-            Dim ch = bytes(offset + i)
-            If ch >= &H20 AndAlso ch < &H7F Then printable += 1
+        For orientation As Integer = 0 To 1
+            Dim printable As Integer = 0
+            Dim valid As Boolean = True
+            For i As Integer = 0 To len - 1 Step 2
+                Dim zeroByte As Byte = If(orientation = 0, bytes(offset + i + 1), bytes(offset + i))
+                Dim chByte As Byte = If(orientation = 0, bytes(offset + i), bytes(offset + i + 1))
+                If zeroByte <> 0 Then
+                    valid = False
+                    Exit For
+                End If
+                If chByte >= &H20 AndAlso chByte < &H7F Then printable += 1
+            Next
+            If valid AndAlso printable * 4 >= positions * 3 Then Return True
         Next
-        ' 75% threshold: for 4 positions need 3, for 8 positions need 6.
-        Return printable * 4 >= positions * 3
+        Return False
     End Function
 
     ' Best-effort UTF-16LE readout at a target VA.  Reads up to `maxChars`
@@ -2912,6 +3153,13 @@ Public Module RpcProcessWalker
         parts.Add($"{result.Entries.Count} walked")
         parts.Add($"{decoded} decoded")
         If dead > 0 Then parts.Add($"{dead} [DEAD]")
+        ' SanityNote can be set even when LooksSane stays true (e.g. a
+        ' chain that terminated early due to a cycle at an interior node
+        ' is still a valid partial walk, not a sanity failure).  Surface
+        ' it in the verdict so the operator sees WHY the walk stopped.
+        If Not String.IsNullOrEmpty(result.SanityNote) Then
+            parts.Add($"— {result.SanityNote}")
+        End If
         Return String.Join("  ", parts)
     End Function
 
@@ -3074,18 +3322,31 @@ Public Module RpcProcessWalker
         Return String.Empty
     End Function
 
-    ' Heuristic: do the first 16 bytes look like x64 opcode byte
-    ' sequences rather than a struct?  Validated on FileCoAuth PID 22720
-    ' where chain pointers into module .text produced "object records"
-    ' whose bytes were real function prologues (`48 83 EC XX` = sub rsp,
-    ' imm; `48 89 5C 24 08` = mov [rsp+8], rbx; etc.).  We look for the
-    ' REX.W prefix 0x48 followed by common ModRM/opcode bytes — real
-    ' object records basically never start with these pairs.
+    ' Heuristic: do the first 32 bytes look like x64 opcode byte
+    ' sequences rather than a struct?  Validated across 7 datasets where
+    ' chain pointers into module .text produced "object records" whose
+    ' bytes were real function prologues (`48 83 EC XX` = sub rsp, imm;
+    ' `48 89 5C 24 08` = mov [rsp+8], rbx; etc.).  We look for the REX.W
+    ' prefix 0x48 followed by common ModRM/opcode bytes — real object
+    ' records basically never start with these pairs.
+    '
+    ' The scan covers the full 32-byte window because:
+    '   • real code can have a 10-byte `mov r64, imm64` at offset 0 that
+    '     pushes the identifying REX+MOV match down to offset 10 (msrdc
+    '     PID 29212 entry #107 bytes: `48 BA 00 00 F0 48 F5 7D 00 00 48
+    '     8B C1 48 C1 E8` — the REX+8B sits at position 10).
+    '   • chain pointers can land at a function TAIL where the first 16
+    '     bytes are RET + INT3 padding and the actual prologue starts at
+    '     offset 16 (MidiSrv PID 31540 entry #4 bytes: `C2 00 00 CC CC CC
+    '     CC CC CC CC CC CC CC CC CC CC 48 89 5C 24 08 57 48 83 EC 20`
+    '     — the REX+89 sits at position 16).
+    ' Also explicitly detect the RET+INT3-fill pattern itself as a
+    ' function-boundary tell: 0xC2/0xC3 near the start followed by 4+
+    ' consecutive 0xCC bytes.
     Friend Function LooksLikeX64CodeBytes(bytes As Byte()) As Boolean
         If bytes Is Nothing OrElse bytes.Length < 8 Then Return False
-        ' Any of the first 8 bytes being a REX.W (0x48/0x49/0x4C/0x4D)
-        ' followed by a common x64 ModRM opcode is a strong signal.
-        For i As Integer = 0 To 6
+        Dim scanLimit = Math.Min(bytes.Length - 2, 30)
+        For i As Integer = 0 To scanLimit
             Dim b0 = bytes(i)
             Dim b1 = bytes(i + 1)
             If (b0 = &H48 OrElse b0 = &H49 OrElse b0 = &H4C OrElse b0 = &H4D) Then
@@ -3101,6 +3362,18 @@ Public Module RpcProcessWalker
             If (b0 = &HE8 OrElse b0 = &HE9) AndAlso bytes.Length >= 10 Then
                 Dim padCount As Integer = 0
                 For j As Integer = 5 To Math.Min(bytes.Length - 1, 15)
+                    If bytes(j) = &HCC Then padCount += 1
+                Next
+                If padCount >= 4 Then Return True
+            End If
+            ' RET (0xC3) or RET imm16 (0xC2 XX XX) followed by 4+ 0xCC
+            ' padding bytes.  Only check at low offsets (i <= 4) since
+            ' the RET should be close to the start of our window if the
+            ' chain pointer landed at a function tail.
+            If i <= 4 AndAlso (b0 = &HC2 OrElse b0 = &HC3) Then
+                Dim ccStart = If(b0 = &HC2, i + 3, i + 1)
+                Dim padCount As Integer = 0
+                For j As Integer = ccStart To Math.Min(bytes.Length - 1, ccStart + 11)
                     If bytes(j) = &HCC Then padCount += 1
                 Next
                 If padCount >= 4 Then Return True
