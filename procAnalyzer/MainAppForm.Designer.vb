@@ -268,7 +268,7 @@ Partial Class MainAppForm
         '
         ' ToolStripMenuItemUtilities
         ' 
-        ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace, ToolStripMenuItemRpcViewer, ToolStripMenuItemPortScanner, ToolStripMenuItemDirBuster})
+        ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace, ToolStripMenuItemRpcViewer, ToolStripMenuItemPortScanner, ToolStripMenuItemDirBuster, ToolStripMenuItemPktMonCapture})
         ToolStripMenuItemUtilities.Name = "ToolStripMenuItemUtilities"
         ToolStripMenuItemUtilities.Size = New Size(270, 34)
         ToolStripMenuItemUtilities.Text = "Utilities"
@@ -305,7 +305,7 @@ Partial Class MainAppForm
         ' 
         ' ToolStripMenuItemBulkReports
         ' 
-        ToolStripMenuItemBulkReports.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemBatchScan, ToolStripMenuItemPktMonCapture, ToolStripMenuItemJsonToHtml})
+        ToolStripMenuItemBulkReports.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemBatchScan, ToolStripMenuItemJsonToHtml})
         ToolStripMenuItemBulkReports.Name = "ToolStripMenuItemBulkReports"
         ToolStripMenuItemBulkReports.Size = New Size(270, 34)
         ToolStripMenuItemBulkReports.Text = "Bulk && Reports"
