@@ -49,9 +49,11 @@ Public Class ProcessTreeForm
             .Dock = DockStyle.Fill,
             .HideSelection = False,
             .ShowNodeToolTips = True,
-            .Font = New Font("Segoe UI", 9.0!)
+            .Font = New Font("Segoe UI", 9.0!),
+            .DrawMode = TreeViewDrawMode.OwnerDrawText
         }
         _selectedFont = New Font(_tree.Font, FontStyle.Bold)
+        AddHandler _tree.DrawNode, AddressOf Tree_DrawNode
         tbl.Controls.Add(_tree, 0, 1)
 
         Dim bottom As New FlowLayoutPanel() With {
@@ -330,6 +332,55 @@ Public Class ProcessTreeForm
             Next
         End If
         sink.Add(node)
+    End Sub
+
+    ' OwnerDrawText fixes the bold-selected-node clip bug: in default draw mode,
+    ' TreeView sizes each node's text slot from its own Font, not NodeFont, so a
+    ' bold node paints into a slot sized for the regular font and its last
+    ' character or two get chopped off. Here we measure with the node's actual
+    ' font and paint into that rectangle, so bold nodes stay fully readable.
+    ' We only own the text; TreeView still paints glyphs and lines (that's what
+    ' OwnerDrawText means, as opposed to OwnerDrawAll).
+    Private Sub Tree_DrawNode(sender As Object, e As DrawTreeNodeEventArgs)
+        Dim node = e.Node
+        If node Is Nothing OrElse String.IsNullOrEmpty(node.Text) Then
+            e.DrawDefault = True
+            Return
+        End If
+
+        Dim font As Font = If(node.NodeFont, _tree.Font)
+        Dim selected As Boolean = (e.State And TreeNodeStates.Selected) <> 0
+        Dim focused As Boolean = (e.State And TreeNodeStates.Focused) <> 0
+        Dim treeFocused As Boolean = _tree.Focused
+
+        ' Measure at the real font so the fill rectangle covers the bold glyphs
+        ' end-to-end. TextRenderer.MeasureText matches TextRenderer.DrawText's
+        ' own metrics (both use GDI); mixing with Graphics.MeasureString /
+        ' DrawString would reintroduce a width mismatch.
+        Dim textSize As Size = TextRenderer.MeasureText(e.Graphics, node.Text, font,
+                                                        New Size(Integer.MaxValue, Integer.MaxValue),
+                                                        TextFormatFlags.NoPadding)
+        Dim textBounds As New Rectangle(node.Bounds.Left, node.Bounds.Top,
+                                        textSize.Width + 2, node.Bounds.Height)
+
+        Dim foreColor As Color
+        If selected Then
+            Dim backColor = If(treeFocused, SystemColors.Highlight, SystemColors.ControlLight)
+            foreColor = If(treeFocused, SystemColors.HighlightText, _tree.ForeColor)
+            Using brush As New SolidBrush(backColor)
+                e.Graphics.FillRectangle(brush, textBounds)
+            End Using
+        Else
+            foreColor = If(node.ForeColor <> Color.Empty, node.ForeColor, _tree.ForeColor)
+        End If
+
+        TextRenderer.DrawText(e.Graphics, node.Text, font, textBounds, foreColor,
+                              TextFormatFlags.NoPadding Or TextFormatFlags.VerticalCenter Or
+                              TextFormatFlags.Left Or TextFormatFlags.NoPrefix)
+
+        If focused AndAlso treeFocused Then
+            ControlPaint.DrawFocusRectangle(e.Graphics, textBounds)
+        End If
     End Sub
 
     Private Function MakeNode(p As HandleEnumerator.NativeProcessInfo) As TreeNode
