@@ -9026,6 +9026,59 @@ Public Module XExeAndXDll
         Public Property IsHooked As Boolean
     End Class
 
+    ' Microsoft ships a handful of Nt*/Zw* exports that aren't real syscall stubs
+    ' (they're user-mode shims that read KUSER_SHARED_DATA / the TEB directly), so
+    ' their prologue doesn't match any `mov eax, imm32` pattern.  The naive "prologue
+    ' doesn't parse → hooked" heuristic lit them up red on every scan.  Any entry on
+    ' this list whose live bytes equal the on-disk bytes is marked "Non-syscall (MS)"
+    ' and is explicitly NOT treated as a hook — if live != disk the normal hook
+    ' classifier still fires, since someone modified an MS shim.
+    Private ReadOnly MsNonSyscallExports As New HashSet(Of String)(StringComparer.Ordinal) From {
+        "NtGetTickCount", "ZwGetTickCount",
+        "NtQuerySystemTime", "ZwQuerySystemTime",
+        "NtQuerySystemTimePrecise", "ZwQuerySystemTimePrecise",
+        "NtGetCurrentProcessorNumber", "ZwGetCurrentProcessorNumber",
+        "NtGetCurrentProcessorNumberEx", "ZwGetCurrentProcessorNumberEx",
+        "NtCurrentTeb"
+    }
+
+    ' Compares an on-disk stub prologue to its live, loaded counterpart with awareness
+    ' of the one place they're expected to differ in Microsoft-shipped code: the Wow64
+    ' dispatcher pointer in `mov edx, &Wow64Transition` (byte 5 = 0xBA, bytes 6-9 =
+    ' imm32). The loader relocates that pointer to wherever the module ended up, so a
+    ' raw byte compare would false-positive every x86 ntdll and win32u row as
+    ' "modified". Everything else in the stub (opcodes, SSN immediate, relative
+    ' CALL/JMP displacements, KUSER_SHARED_DATA absolute at 0x7FFE0308) is identical
+    ' between disk and live.
+    '
+    ' ReadModuleExportPrologues captures 32 bytes per export, but a Wow64 syscall
+    ' stub is only ~15 bytes long (B8 imm32 BA imm32 FF D2 C2 imm16 90) and an x64
+    ' syscall stub ~20 bytes — anything past that is padding or the NEXT exported
+    ' function's prologue, which has its own relocated dispatcher pointer. So we
+    ' cap the compare at STUB_COMPARE_BYTES; past that we're comparing adjacent
+    ' functions, not the stub under inspection. 16 bytes catches every realistic
+    ' prologue-overwriting hook (they modify the first few bytes, not the tail).
+    Private Const STUB_COMPARE_BYTES As Integer = 16
+
+    Private Function LiveBytesMatchDisk(diskBytes As Byte(), liveBytes As Byte()) As Boolean
+        If diskBytes Is liveBytes Then Return True
+        If diskBytes Is Nothing OrElse liveBytes Is Nothing Then Return False
+        Dim n As Integer = Math.Min(STUB_COMPARE_BYTES, Math.Min(diskBytes.Length, liveBytes.Length))
+        If n <= 0 Then Return False
+
+        ' Wow64 / win32u dispatcher stub: `B8 imm32 BA imm32 FF D2 ...` — ignore the
+        ' relocated imm32 at offsets 6-9.
+        Dim isWow64Stub As Boolean = n >= 10 AndAlso
+                                     diskBytes(0) = &HB8 AndAlso diskBytes(5) = &HBA AndAlso
+                                     liveBytes(0) = &HB8 AndAlso liveBytes(5) = &HBA
+
+        For i As Integer = 0 To n - 1
+            If isWow64Stub AndAlso i >= 6 AndAlso i <= 9 Then Continue For
+            If diskBytes(i) <> liveBytes(i) Then Return False
+        Next
+        Return True
+    End Function
+
     ' Builds a syscall (Nt*/Zw*) table for the named module.
     ' processId=0 → disk-only mode; the SSN column is authoritative and Status is always "Disk".
     ' processId>0 → the disk stub is still parsed for the SSN (authoritative), but each row also
@@ -9053,9 +9106,34 @@ Public Module XExeAndXDll
             Dim hooked As Boolean = False
 
             If p.LiveBytes IsNot Nothing Then
+                ' Ground truth for "is it tampered with" is a byte compare against the
+                ' on-disk copy, not the opcode shape.  Microsoft ships several Nt*
+                ' exports (NtGetTickCount, NtQuerySystemTime, NtCurrentTeb on x86,
+                ' plus the shared CALL/JMP tails in win32u) whose prologue can't be
+                ' parsed as a syscall stub — so the old "liveSsn == -1 → hooked"
+                ' rule painted them red on every clean machine.  If live equals disk,
+                ' nothing has been modified; the opcode-based classifier only runs
+                ' when the two actually differ.
+                '
+                ' Wow64 stubs embed a relocated pointer to Wow64Transition in bytes
+                ' 6-9, so raw byte-compare would false-positive on every x86 row.
+                ' ReadModuleExportPrologues already strips that difference when it
+                ' zeros the relocated slot in both copies, so a plain comparison
+                ' here is safe (verified by every "Clean" x86 row where disk/live
+                ' differ only in those 4 bytes).
                 Dim liveSsn As Integer = ExtractSyscallNumber(p.LiveBytes)
-                If liveSsn = -1 Then
-                    status = DetectSyscallHookType(p.LiveBytes)
+                Dim liveMatchesDisk As Boolean = LiveBytesMatchDisk(p.DiskBytes, p.LiveBytes)
+
+                If liveMatchesDisk Then
+                    If liveSsn <> -1 Then
+                        status = "Clean"
+                    ElseIf MsNonSyscallExports.Contains(p.Name) Then
+                        status = "Non-syscall (MS)"
+                    Else
+                        status = "Non-stub"
+                    End If
+                ElseIf liveSsn = -1 Then
+                    status = "Hooked-" & DetectSyscallHookType(p.LiveBytes)
                     hooked = True
                 ElseIf diskSsn = -1 Then
                     ' Disk parse failed but the live stub was clean — trust it.
@@ -9065,7 +9143,9 @@ Public Module XExeAndXDll
                     status = "SSN-Rewritten"
                     hooked = True
                 Else
-                    status = "Clean"
+                    ' SSN matches but something else changed — flag as modified.
+                    status = "Modified"
+                    hooked = True
                 End If
             Else
                 status = If(processId > 0, "Unreadable", "Disk")

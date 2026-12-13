@@ -168,7 +168,7 @@ Public Class SyscallViewerForm
 
         DgvSyscalls.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Function", .Width = 240})
         DgvSyscalls.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSsnDec", .HeaderText = "SSN", .Width = 60})
-        DgvSyscalls.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSsnHex", .HeaderText = "SSN (hex)", .Width = 90})
+        DgvSyscalls.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colSsnHex", .HeaderText = "SSN (hex)", .Width = 150})
         DgvSyscalls.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colRva", .HeaderText = "RVA", .Width = 100})
         DgvSyscalls.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colVa", .HeaderText = "Remote VA", .Width = 150})
         DgvSyscalls.Columns.Add(New DataGridViewTextBoxColumn() With {.Name = "colStatus", .HeaderText = "Status", .Width = 100})
@@ -359,7 +359,7 @@ Public Class SyscallViewerForm
                 row.CreateCells(DgvSyscalls,
                                 r.Name,
                                 If(r.Ssn = -1, "?", r.Ssn.ToString()),
-                                If(r.Ssn = -1, "?", $"0x{r.Ssn:X4}"),
+                                FormatSsnHex(r.Ssn),
                                 $"0x{r.Rva:X8}",
                                 If(r.RemoteVa = 0UL, "", $"0x{r.RemoteVa:X}"),
                                 r.Status,
@@ -391,6 +391,18 @@ Public Class SyscallViewerForm
         Catch
             Return False
         End Try
+    End Function
+
+    ' Modern Win11 WOW64 ntdll packs upper metadata bits above the kernel service
+    ' index in `mov eax, imm32` (e.g. NtSaveKeyEx = 0x000E0193, where the low 16 bits
+    ' 0x0193 are the actual SSN). Direct-syscall snippets still need the raw imm32
+    ' (that's what goes in eax), but the grid showing 917907 next to NtAccessCheck=0
+    ' is confusing. For values that fit in 16 bits, display as before; otherwise
+    ' show the masked SSN with the raw imm32 in parens for reference.
+    Private Shared Function FormatSsnHex(ssn As Integer) As String
+        If ssn = -1 Then Return "?"
+        If (ssn And Not &HFFFF) = 0 Then Return $"0x{ssn:X4}"
+        Return $"0x{ssn And &HFFFF:X4} (raw 0x{ssn:X})"
     End Function
 
     Private Shared Function FormatBytes(b As Byte()) As String
