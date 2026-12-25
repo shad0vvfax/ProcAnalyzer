@@ -138,4 +138,25 @@
     //     any positive N                  → cap at N milliseconds
 
     // "portscan_banner_timeout_ms": 100
+
+
+    // ── Live process-list poll (Enum Procs toggle) ──────────────────────
+    // When the Enum Procs button is toggled on, MainAppForm's Dgv1 polls
+    // for dead / new processes and tints rows red / green.  These two keys
+    // control how long those marks live.
+
+    // Seconds a dead-marked (red) row stays in Dgv1 before being removed.
+    //     unset / missing → built-in default (30)
+    //     0 or negative   → never trim (red rows stay until a full rebuild)
+    //     any positive N  → remove N seconds after death
+
+    // "dead_process_retention_seconds": 30,
+
+    // Seconds a newly appeared (green) row stays tinted before the
+    // highlight fades back to the grid default.
+    //     unset / missing → built-in default (15)
+    //     0 or negative   → never fade
+    //     any positive N  → fade after N seconds
+
+    // "new_process_highlight_seconds": 15
 }

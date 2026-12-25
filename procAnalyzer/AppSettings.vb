@@ -88,6 +88,18 @@ Public Module AppSettings
         ' doesn't noticeably slow the scan.  Null → built-in default below.
         <JsonPropertyName("portscan_banner_timeout_ms")>
         Public Property PortScanBannerTimeoutMs As Integer?
+
+        ' Seconds a row flipped red by the live poll stays in Dgv1 before it
+        ' is removed.  Null → built-in default (30); 0 or negative → never
+        ' trim (red rows stay until the next full Enum Procs rebuild).
+        <JsonPropertyName("dead_process_retention_seconds")>
+        Public Property DeadProcessRetentionSeconds As Integer?
+
+        ' Seconds a newly appeared row stays tinted green before the
+        ' highlight fades back to the grid default.  Null → built-in
+        ' default (15); 0 or negative → never fade.
+        <JsonPropertyName("new_process_highlight_seconds")>
+        Public Property NewProcessHighlightSeconds As Integer?
     End Class
 
     Private Const DefaultSymbolServerUrl As String = "https://msdl.microsoft.com/download/symbols"
@@ -102,6 +114,8 @@ Public Module AppSettings
     ' the headroom here keeps the scan honest on a lossy link without wasting
     ' time on non-greeters.
     Private Const DefaultPortScanBannerTimeoutMs As Integer = 100
+    Private Const DefaultDeadProcessRetentionSeconds As Integer = 30
+    Private Const DefaultNewProcessHighlightSeconds As Integer = 15
 
     ' Services at these ports do not send a greeting banner on connect, so
     ' the scanner would otherwise burn the full banner timeout per open port
@@ -233,6 +247,8 @@ Public Module AppSettings
             result.MaxStrings = base.MaxStrings
             result.PortScanNoBannerPorts = base.PortScanNoBannerPorts
             result.PortScanBannerTimeoutMs = base.PortScanBannerTimeoutMs
+            result.DeadProcessRetentionSeconds = base.DeadProcessRetentionSeconds
+            result.NewProcessHighlightSeconds = base.NewProcessHighlightSeconds
         End If
         If overlay IsNot Nothing Then
             If Not String.IsNullOrWhiteSpace(overlay.SdkIncludePath) Then result.SdkIncludePath = overlay.SdkIncludePath
@@ -263,6 +279,10 @@ Public Module AppSettings
             ' missing / null key falls through to the base/default.
             If overlay.PortScanNoBannerPorts IsNot Nothing Then result.PortScanNoBannerPorts = overlay.PortScanNoBannerPorts
             If overlay.PortScanBannerTimeoutMs.HasValue Then result.PortScanBannerTimeoutMs = overlay.PortScanBannerTimeoutMs
+            ' 0 and negative are legitimate ("never trim" / "never fade"), so
+            ' HasValue is the gate rather than a positive-threshold check.
+            If overlay.DeadProcessRetentionSeconds.HasValue Then result.DeadProcessRetentionSeconds = overlay.DeadProcessRetentionSeconds
+            If overlay.NewProcessHighlightSeconds.HasValue Then result.NewProcessHighlightSeconds = overlay.NewProcessHighlightSeconds
         End If
         Return result
     End Function
@@ -444,6 +464,28 @@ Public Module AppSettings
                 Return _merged.PortScanBannerTimeoutMs.Value
             End If
             Return DefaultPortScanBannerTimeoutMs
+        End Get
+    End Property
+
+    ' Seconds a red (dead) row lives in the live-poll view before being
+    ' removed from Dgv1.  Missing / null → built-in default (30).  0 or
+    ' negative → never trim (red rows linger until the next full rebuild).
+    Public ReadOnly Property DeadProcessRetentionSeconds As Integer
+        Get
+            EnsureLoaded()
+            If _merged.DeadProcessRetentionSeconds.HasValue Then Return _merged.DeadProcessRetentionSeconds.Value
+            Return DefaultDeadProcessRetentionSeconds
+        End Get
+    End Property
+
+    ' Seconds a green (newly appeared) row stays tinted before fading back
+    ' to the grid default.  Missing / null → built-in default (15).  0 or
+    ' negative → never fade.
+    Public ReadOnly Property NewProcessHighlightSeconds As Integer
+        Get
+            EnsureLoaded()
+            If _merged.NewProcessHighlightSeconds.HasValue Then Return _merged.NewProcessHighlightSeconds.Value
+            Return DefaultNewProcessHighlightSeconds
         End Get
     End Property
 

@@ -68,7 +68,7 @@ Public Class MainAppForm
         End Try
     End Function
 
-    Private Async Sub EnumProcs()
+    Private Async Function EnumProcs() As Task
 
         AppUtils.Log("EnumProcs", "=== START ===")
 
@@ -193,10 +193,260 @@ Public Class MainAppForm
 
         AppUtils.Log("EnumProcs", "=== COMPLETE ===")
 
+    End Function
+
+    ' Polling toggle: when on, a UI-thread timer re-enumerates every
+    ' POLL_INTERVAL_MS, flips rows whose PID is gone to red, appends rows
+    ' for PIDs that have appeared since the last tick in green, and updates
+    ' the form caption with active/dead counts.  Existing rows are never
+    ' rebuilt, so selection, scroll position, and context menus are
+    ' untouched.  Turning the toggle off stops the timer; existing red/
+    ' green rows stay coloured until the next full Enum Procs rebuild.
+    Private _pollTimer As System.Windows.Forms.Timer
+    Private _polling As Boolean = False
+    Private ReadOnly _pollOffColor As Color = SystemColors.Control
+    Private ReadOnly _pollOnColor As Color = Color.LightGreen
+    Private ReadOnly _deadRowColor As Color = Color.LightCoral
+    Private ReadOnly _newRowColor As Color = Color.LightGreen
+    Private Const POLL_INTERVAL_MS As Integer = 2000
+    Private Const _baseTitle As String = "ProcAnalyzer"
+
+    ' PID → when it was first seen dead / first seen new.  Populated when a
+    ' row transitions state in PollTimer_Tick; consulted to decide when to
+    ' trim a dead row or fade a green highlight.  Keyed by PID rather than
+    ' the row reference so a PID-reuse into a new row starts a fresh timer.
+    Private ReadOnly _deadSince As New Dictionary(Of Integer, DateTime)
+    Private ReadOnly _newSince As New Dictionary(Of Integer, DateTime)
+
+    Private Async Sub Button1_Click(sender As Object, e As EventArgs) Handles ToolStripButtonEnumProcs.Click
+        If _polling Then
+            StopPolling()
+        Else
+            Await EnumProcs()
+            ' Fresh enumeration — drop any carried-over state from a prior
+            ' polling session so re-dead PIDs get a fresh retention timer.
+            _deadSince.Clear()
+            _newSince.Clear()
+            UpdateProcCountCaption()
+            StartPolling()
+        End If
     End Sub
 
-    Private Sub Button1_Click(sender As Object, e As EventArgs) Handles ToolStripButtonEnumProcs.Click
-        EnumProcs()
+    Private Sub StartPolling()
+        If _pollTimer Is Nothing Then
+            _pollTimer = New System.Windows.Forms.Timer() With {.Interval = POLL_INTERVAL_MS}
+            AddHandler _pollTimer.Tick, AddressOf PollTimer_Tick
+        End If
+        _polling = True
+        ToolStripButtonEnumProcs.BackColor = _pollOnColor
+        _pollTimer.Start()
+    End Sub
+
+    Private Sub StopPolling()
+        _pollTimer?.Stop()
+        _polling = False
+        ToolStripButtonEnumProcs.BackColor = _pollOffColor
+    End Sub
+
+    Private Async Sub PollTimer_Tick(sender As Object, e As EventArgs)
+        ' Snapshot Dgv1's known PIDs on the UI thread before going async.
+        Dim knownPids As New HashSet(Of Integer)
+        For Each row As DataGridViewRow In Dgv1.Rows
+            Dim pidObj = row.Cells(0).Value
+            If pidObj Is Nothing Then Continue For
+            Dim pid As Integer
+            If Integer.TryParse(pidObj.ToString(), pid) Then knownPids.Add(pid)
+        Next
+
+        Dim livePids As HashSet(Of Integer) = Nothing
+        Dim newProcs As List(Of HandleEnumerator.NativeProcessInfo) = Nothing
+        Dim newAttrs As Dictionary(Of Integer, (Bitness As String, Cfg As String, Sandbox As String)) = Nothing
+        Try
+            Dim result = Await Task.Run(Function()
+                                            Dim procs = HandleEnumerator.EnumerateProcessesNative(
+                                                includeFullPath:=True,
+                                                includePriorityClass:=True, includeCommandLine:=True, includeOwner:=True,
+                                                debugAction:=Nothing)
+                                            Dim live As New HashSet(Of Integer)(procs.Count)
+                                            Dim added As New List(Of HandleEnumerator.NativeProcessInfo)
+                                            For Each p In procs
+                                                live.Add(p.ProcessId)
+                                                If Not knownPids.Contains(p.ProcessId) Then added.Add(p)
+                                            Next
+                                            Dim d As New Dictionary(Of Integer, (Bitness As String, Cfg As String, Sandbox As String))
+                                            For Each p In added
+                                                d(p.ProcessId) = (XExeAndXDll.GetProcessBitnessLabel(p.ProcessId),
+                                                                  XExeAndXDll.GetProcessCfgStatus(p.ProcessId),
+                                                                  ProcessSecurityInfo.GetSandboxLabel(p.ProcessId))
+                                            Next
+                                            Return (live, added, d)
+                                        End Function)
+            livePids = result.live
+            newProcs = result.added
+            newAttrs = result.d
+        Catch ex As Exception
+            AppUtils.Log("PollProcs", $"ERROR: {ex.GetType.FullName}: {ex.Message}")
+            Return
+        End Try
+
+        If Not _polling OrElse Dgv1.IsDisposed Then Return
+
+        Dim now = DateTime.UtcNow
+        Dim retentionSecs = AppSettings.DeadProcessRetentionSeconds
+        Dim highlightSecs = AppSettings.NewProcessHighlightSeconds
+
+        ' Flip newly-dead rows red and stamp the time of death.  A row that
+        ' was already red from an earlier tick keeps its original stamp so
+        ' retention counts from first death, not every revisit.
+        For Each row As DataGridViewRow In Dgv1.Rows
+            Dim pidObj = row.Cells(0).Value
+            If pidObj Is Nothing Then Continue For
+            Dim pid As Integer
+            If Not Integer.TryParse(pidObj.ToString(), pid) Then Continue For
+            If Not livePids.Contains(pid) Then
+                If row.DefaultCellStyle.BackColor <> _deadRowColor Then
+                    row.DefaultCellStyle.BackColor = _deadRowColor
+                End If
+                If Not _deadSince.ContainsKey(pid) Then _deadSince(pid) = now
+            End If
+        Next
+
+        ' Append rows for PIDs that appeared since the last tick, tinted green.
+        If newProcs.Count > 0 Then
+            Dim rowList As New List(Of DataGridViewRow)(newProcs.Count)
+            For Each p In newProcs
+                Dim attrs = newAttrs(p.ProcessId)
+                Dim row As New DataGridViewRow()
+                row.CreateCells(Dgv1,
+                                p.ProcessId,
+                                p.ParentProcessId,
+                                p.ImageName,
+                                p.FullPath,
+                                p.WorkingSetMB.ToString("F2"),
+                                p.HandleCount,
+                                p.ThreadCount,
+                                p.BasePriority,
+                                p.PriorityClassName,
+                                attrs.Bitness,
+                                attrs.Cfg,
+                                attrs.Sandbox,
+                                p.CommandLine,
+                                p.Owner)
+                row.DefaultCellStyle.BackColor = _newRowColor
+                rowList.Add(row)
+                _newSince(p.ProcessId) = now
+                ' Reusing a PID that was previously dead: scrub the stale
+                ' retention timer so it doesn't trim the new row.
+                _deadSince.Remove(p.ProcessId)
+            Next
+            Dgv1.SuspendLayout()
+            Try
+                Dgv1.Rows.AddRange(rowList.ToArray())
+            Finally
+                Dgv1.ResumeLayout()
+            End Try
+
+            ' DataGridView drops new rows at the bottom regardless of the
+            ' current sort; re-apply the active sort so appended rows land
+            ' in their proper place.
+            If Dgv1.SortedColumn IsNot Nothing AndAlso Dgv1.SortOrder <> SortOrder.None Then
+                Dim dir = If(Dgv1.SortOrder = SortOrder.Descending,
+                             System.ComponentModel.ListSortDirection.Descending,
+                             System.ComponentModel.ListSortDirection.Ascending)
+                Dgv1.Sort(Dgv1.SortedColumn, dir)
+            End If
+
+            ' Any cached F3 / Shift+F3 match indices now point at the wrong
+            ' rows (appended and possibly re-sorted).  Drop them so the next
+            ' navigation step forces a fresh search instead of jumping to a
+            ' stale index.
+            _dgv1SearchState.MatchedRows = Nothing
+            _dgv1SearchState.LastMatchIndex = -1
+        End If
+
+        ' Fade green highlights that have outlived highlight_seconds.
+        If highlightSecs > 0 AndAlso _newSince.Count > 0 Then
+            Dim fadePids As New List(Of Integer)
+            For Each kv In _newSince
+                If (now - kv.Value).TotalSeconds >= highlightSecs Then fadePids.Add(kv.Key)
+            Next
+            If fadePids.Count > 0 Then
+                Dim fadeSet As New HashSet(Of Integer)(fadePids)
+                For Each row As DataGridViewRow In Dgv1.Rows
+                    Dim pidObj = row.Cells(0).Value
+                    If pidObj Is Nothing Then Continue For
+                    Dim pid As Integer
+                    If Not Integer.TryParse(pidObj.ToString(), pid) Then Continue For
+                    If fadeSet.Contains(pid) AndAlso row.DefaultCellStyle.BackColor = _newRowColor Then
+                        row.DefaultCellStyle.BackColor = Color.Empty
+                    End If
+                Next
+                For Each pid In fadePids
+                    _newSince.Remove(pid)
+                Next
+            End If
+        End If
+
+        ' Trim dead rows that have outlived retention_seconds.  Collect
+        ' indices first and remove back-to-front — DataGridViewRowCollection
+        ' doesn't tolerate mutation during a For Each walk.
+        If retentionSecs > 0 AndAlso _deadSince.Count > 0 Then
+            Dim trimPids As New HashSet(Of Integer)
+            For Each kv In _deadSince
+                If (now - kv.Value).TotalSeconds >= retentionSecs Then trimPids.Add(kv.Key)
+            Next
+            If trimPids.Count > 0 Then
+                Dim trimIndices As New List(Of Integer)
+                Dim trimmedPids As New List(Of Integer)
+                For i = 0 To Dgv1.Rows.Count - 1
+                    Dim pidObj = Dgv1.Rows(i).Cells(0).Value
+                    If pidObj Is Nothing Then Continue For
+                    Dim pid As Integer
+                    If Not Integer.TryParse(pidObj.ToString(), pid) Then Continue For
+                    If Not trimPids.Contains(pid) Then Continue For
+                    ' Don't yank a row the user currently has selected — a
+                    ' toolbar click would silently retarget to whichever row
+                    ' WinForms moves CurrentRow to.  Keep the _deadSince
+                    ' entry so the next tick trims it once deselected.
+                    If Dgv1.Rows(i).Selected Then Continue For
+                    trimIndices.Add(i)
+                    trimmedPids.Add(pid)
+                Next
+                For i = trimIndices.Count - 1 To 0 Step -1
+                    Dgv1.Rows.RemoveAt(trimIndices(i))
+                Next
+                For Each pid In trimmedPids
+                    _deadSince.Remove(pid)
+                Next
+                If trimmedPids.Count > 0 Then
+                    ' Cached search indices now point at shifted-or-gone rows.
+                    _dgv1SearchState.MatchedRows = Nothing
+                    _dgv1SearchState.LastMatchIndex = -1
+                End If
+            End If
+        End If
+
+        UpdateProcCountCaption(livePids)
+    End Sub
+
+    ' Walk Dgv1 once and write "<base> — N active / M dead" into the form
+    ' caption.  When a live-PID set is handed in (from the current tick) it
+    ' is used; otherwise every row counts as active.
+    Private Sub UpdateProcCountCaption(Optional livePids As HashSet(Of Integer) = Nothing)
+        Dim active = 0
+        Dim dead = 0
+        For Each row As DataGridViewRow In Dgv1.Rows
+            Dim pidObj = row.Cells(0).Value
+            If pidObj Is Nothing Then Continue For
+            Dim pid As Integer
+            If Not Integer.TryParse(pidObj.ToString(), pid) Then Continue For
+            If livePids Is Nothing OrElse livePids.Contains(pid) Then
+                active += 1
+            Else
+                dead += 1
+            End If
+        Next
+        Me.Text = $"{_baseTitle} — {active} active / {dead} dead"
     End Sub
 
     Private Sub bKoc_Click(sender As Object, e As EventArgs) Handles bKoc.Click
