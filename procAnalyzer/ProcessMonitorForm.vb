@@ -186,10 +186,18 @@ Public Class ProcessMonitorForm
         AddNumericCol("CPU %", 65)
         AddNumericCol("Mem (MB)", 85)
         AddNumericCol("Read/s (KB)", 95)
+        ' Totals sit next to their rate column.  Disk totals are the
+        ' process-lifetime counters (since the process started); net totals
+        ' are since the monitor's ETW capture started, so the two are not
+        ' directly comparable but both show the running cumulative.
+        AddNumericCol("Read Total (MB)", 110)
         AddNumericCol("Write/s (KB)", 95)
+        AddNumericCol("Write Total (MB)", 110)
         ' Net rates from the ETW kernel logger — IP-layer only, no loopback.
         AddNumericCol("Net In (KB/s)", 95)
+        AddNumericCol("Net In Total (MB)", 110)
         AddNumericCol("Net Out (KB/s)", 95)
+        AddNumericCol("Net Out Total (MB)", 110)
         AddNumericCol("Threads", 65)
         AddNumericCol("Handles", 65)
         AddTextCol("Status", 70)
@@ -319,7 +327,7 @@ Public Class ProcessMonitorForm
 
                     If Not existed Then
                         row = New DataGridViewRow()
-                        row.CreateCells(_grid, pid, "", "", "", "", "", "", "", "", "", "", "")
+                        row.CreateCells(_grid, pid, "", "", "", "", "", "", "", "", "", "", "", "", "", "", "")
                         _grid.Rows.Add(row)
                     End If
 
@@ -344,13 +352,17 @@ Public Class ProcessMonitorForm
 
                         Dim netInText As String = "n/a"
                         Dim netOutText As String = "n/a"
+                        Dim netInTotalText As String = "n/a"
+                        Dim netOutTotalText As String = "n/a"
                         If _netAvailable Then
                             Dim netIn As Double = 0
                             Dim netOut As Double = 0
+                            Dim curSent As Long = 0
+                            Dim curRecv As Long = 0
                             Dim tot As NetTotals = Nothing
                             If _netTotals.TryGetValue(pid, tot) Then
-                                Dim curSent As Long = Threading.Interlocked.Read(tot.Sent)
-                                Dim curRecv As Long = Threading.Interlocked.Read(tot.Recv)
+                                curSent = Threading.Interlocked.Read(tot.Sent)
+                                curRecv = Threading.Interlocked.Read(tot.Recv)
                                 Dim prevN As NetSample
                                 If _lastNet.TryGetValue(pid, prevN) Then
                                     Dim dtSec As Double = (nowMs - prevN.TickMs) / CDbl(Stopwatch.Frequency)
@@ -374,6 +386,8 @@ Public Class ProcessMonitorForm
                             End If
                             netInText = netIn.ToString("F1")
                             netOutText = netOut.ToString("F1")
+                            netInTotalText = (curRecv / 1048576.0).ToString("F2")
+                            netOutTotalText = (curSent / 1048576.0).ToString("F2")
                         End If
 
                         row.Cells(1).Value = info.ParentProcessId
@@ -381,16 +395,22 @@ Public Class ProcessMonitorForm
                         row.Cells(3).Value = info.CpuPercent.ToString("F1")
                         row.Cells(4).Value = info.WorkingSetMB.ToString("F1")
                         row.Cells(5).Value = readRate.ToString("F1")
-                        row.Cells(6).Value = writeRate.ToString("F1")
-                        row.Cells(7).Value = netInText
-                        row.Cells(8).Value = netOutText
-                        row.Cells(9).Value = info.ThreadCount
-                        row.Cells(10).Value = info.HandleCount
-                        row.Cells(11).Value = "alive"
+                        row.Cells(6).Value = (info.ReadTransferBytes / 1048576.0).ToString("F2")
+                        row.Cells(7).Value = writeRate.ToString("F1")
+                        row.Cells(8).Value = (info.WriteTransferBytes / 1048576.0).ToString("F2")
+                        row.Cells(9).Value = netInText
+                        row.Cells(10).Value = netInTotalText
+                        row.Cells(11).Value = netOutText
+                        row.Cells(12).Value = netOutTotalText
+                        row.Cells(13).Value = info.ThreadCount
+                        row.Cells(14).Value = info.HandleCount
+                        row.Cells(15).Value = "alive"
                         row.DefaultCellStyle.ForeColor = Color.Empty
+                        row.DefaultCellStyle.BackColor = Color.Empty
                     Else
-                        row.Cells(11).Value = "exited"
+                        row.Cells(15).Value = "exited"
                         row.DefaultCellStyle.ForeColor = Color.Gray
+                        row.DefaultCellStyle.BackColor = Color.LightCoral
                         _lastIo.Remove(pid)
                         _lastNet.Remove(pid)
                         Dim dropped As NetTotals = Nothing
@@ -412,7 +432,7 @@ Public Class ProcessMonitorForm
     Private Sub UpdateStatus()
         Dim aliveCount As Integer = 0
         For Each row As DataGridViewRow In _grid.Rows
-            If Convert.ToString(row.Cells(11).Value) = "alive" Then aliveCount += 1
+            If Convert.ToString(row.Cells(15).Value) = "alive" Then aliveCount += 1
         Next
         Dim netSuffix = If(_netAvailable, "", "  (net: unavailable)")
         _lblStatus.Text = $"{_pids.Count} pinned, {aliveCount} alive{netSuffix}"
