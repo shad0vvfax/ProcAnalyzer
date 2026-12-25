@@ -31,13 +31,13 @@
 
   <ItemGroup>
     <PackageReference Include="Iced" Version="1.22.0" />
-    <PackageReference Include="ICSharpCode.BamlDecompiler" Version="11.2.0.10050" />
-    <PackageReference Include="ICSharpCode.Decompiler" Version="11.2.0.10050" />
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+    <PackageReference Include="ICSharpCode.BamlDecompiler" Version="11.3.0.10298" />
+    <PackageReference Include="ICSharpCode.Decompiler" Version="11.3.0.10298" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
     <PackageReference Include="Microsoft.Diagnostics.Runtime" Version="4.2.751201" />
     <PackageReference Include="Scintilla5.NET" Version="7.1.1" />
     <PackageReference Include="WinForms.DataVisualization" Version="1.10.2" />
-    <PackageReference Include="System.ServiceProcess.ServiceController" Version="11.0.0" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="11.0.1" />
   </ItemGroup>
   <ItemGroup>
     <Import Include="Microsoft.VisualBasic" />
