@@ -745,6 +745,21 @@ Public Class HexDiffViewerForm
     ' ── Cleanup ─────────────────────────────────────────────────────────────
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Drop both virtual-grid row counts BEFORE the base dispose cascade.
+        ' Each side can hold tens of millions of virtual rows for large
+        ' files (clamped to Integer.MaxValue in RebindRowCounts), and
+        ' letting Dispose run against that count on two grids is what
+        ' makes the close noticeably lag the main app — same pattern we
+        ' hit on HexEditorForm and DisassemblerForm.
+        Try
+            _dgvA.RowCount = 0
+        Catch
+        End Try
+        Try
+            _dgvB.RowCount = 0
+        Catch
+        End Try
+
         Try
             _providerA?.Dispose()
             _providerB?.Dispose()
