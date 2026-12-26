@@ -12,6 +12,7 @@ Imports System.Threading.Tasks
 ' plumbing lands in Phase E3.
 Public Class EtwProviderExplorerForm
     Inherits Form
+    Implements IHeapReportable
 
     Private ReadOnly _split As SplitContainer
     Private ReadOnly _dgvProviders As DataGridView
@@ -902,6 +903,33 @@ Public Class EtwProviderExplorerForm
             _session = Nothing
         End If
         MyBase.OnFormClosing(e)
+    End Sub
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  The events
+    ' list is the obvious memory sink on busy providers; _providers +
+    ' _nameByGuid typically sum to <1 MiB but worth reporting so a
+    ' runaway manifest-enum doesn't hide in the global total.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", "EtwProviderExplorerForm field sizes:")
+            Dim eventsBytes As Long = CLng(_events.Count) * ApproxEventBytes
+            AppUtils.Log("Heap", $"  _events: {_events.Count:N0}/{EventRingCap:N0} rows (approx {HeapFormat.Bytes(eventsBytes)})")
+            AppUtils.Log("Heap", $"  _pending (consumer queue): {_pending.Count:N0} events")
+            AppUtils.Log("Heap", $"  _providers (full enum snapshot): {_providers.Count:N0} entries")
+            AppUtils.Log("Heap", $"  _nameByGuid: {_nameByGuid.Count:N0} entries")
+            AppUtils.Log("Heap", $"  _checkedGuids / _keywordOverrides: {_checkedGuids.Count:N0} / {_keywordOverrides.Count:N0}")
+            AppUtils.Log("Heap", $"  _totalEvents (lifetime counter): {_totalEvents:N0}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
     End Sub
 
 End Class

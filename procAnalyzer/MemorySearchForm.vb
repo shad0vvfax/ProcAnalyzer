@@ -31,6 +31,7 @@ Imports System.Threading
 ' ---------------------------------------------------------------------------
 Public Class MemorySearchForm
     Inherits Form
+    Implements IHeapReportable
 
     Public Event JumpRequested(sender As Object, va As ULong)
 
@@ -449,5 +450,25 @@ Public Class MemorySearchForm
             Case Else : Return $"0x{p:X}"
         End Select
     End Function
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  _hits is the
+    ' only significant buffer — each Hit is ~40 B plus two short strings.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", $"MemorySearchForm (pid {_pid}) field sizes:")
+            Dim hitsBytes As Long = CLng(_hits.Capacity) * 80L  ' Hit object: header + 2 str refs + ULong + per-hit strings estimated at 2x40 B
+            AppUtils.Log("Heap", $"  _hits: {_hits.Count:N0} rows (capacity {_hits.Capacity:N0}) -> approx {HeapFormat.Bytes(hitsBytes)}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
+    End Sub
 
 End Class

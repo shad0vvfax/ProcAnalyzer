@@ -16,6 +16,7 @@ Imports System.Threading
 ' Code-only form (no .Designer.vb) — matches RpcViewerForm / ObjectNamespaceForm.
 Public Class PortScannerForm
     Inherits Form
+    Implements IHeapReportable
 
     Private ReadOnly _txtTarget As TextBox
     Private ReadOnly _txtPorts As TextBox
@@ -826,4 +827,24 @@ Public Class PortScannerForm
         If _serviceMap.TryGetValue(port, s) Then Return s
         Return ""
     End Function
+
+    ' Heap-breakdown participation (see HeapReporter.vb).
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", "PortScannerForm field sizes:")
+            AppUtils.Log("Heap", $"  _results (virtual-mode backing): {_results.Count:N0} rows")
+            AppUtils.Log("Heap", $"  _pendingRows (worker->UI queue): {_pendingRows.Count:N0} entries")
+            AppUtils.Log("Heap", $"  _totalPorts: {_totalPorts:N0}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
+    End Sub
 End Class

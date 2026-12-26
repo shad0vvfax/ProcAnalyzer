@@ -6,6 +6,7 @@ Imports System.Threading
 Imports System.Threading.Tasks
 
 Public Class HexEditorForm
+    Implements IHeapReportable
 
     ' Either a HexFileProvider (file-backed) or a HexMemoryProvider (byte array).
     ' Both expose GetRow, WriteBytes, TotalRows, HasUnsavedEdits, and Dispose.
@@ -1404,6 +1405,45 @@ Public Class HexEditorForm
         End If
         Return MyBase.ProcessCmdKey(msg, keyData)
     End Function
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  HexFileProvider
+    ' streams from disk with a small page cache (tens of KiB), so the
+    ' per-form managed footprint stays small even on multi-GiB files.
+    ' HexMemoryProvider owns the full snapshot byte array — that's the
+    ' one case where the provider itself is the memory sink.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", $"HexEditorForm '{Me.Text}' field sizes:")
+            If _provider Is Nothing Then
+                AppUtils.Log("Heap", "  _provider: Nothing (no buffer loaded)")
+                Return
+            End If
+
+            Dim fileProv = TryCast(_provider, HexFileProvider)
+            If fileProv IsNot Nothing Then
+                AppUtils.Log("Heap", $"  _provider: HexFileProvider, file {HeapFormat.Bytes(fileProv.FileLength)} (streamed, small page cache)")
+                Return
+            End If
+
+            ' HexMemoryProvider owns the full snapshot byte array outright,
+            ' so DataLength is essentially its managed footprint.  Cast
+            ' through its typed interface — _provider is declared Object
+            ' and Option Strict On rejects late-bound .DataLength here.
+            Dim memProv = TryCast(_provider, HexMemoryProvider)
+            Dim memBytes As Long = If(memProv IsNot Nothing, memProv.DataLength, 0L)
+            AppUtils.Log("Heap", $"  _provider: HexMemoryProvider, data {HeapFormat.Bytes(memBytes)} (byte-array backed)")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
+    End Sub
 End Class
 
 ' ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ Imports System.Threading.Tasks
 ' from stacking a queue of overlapping ticks.
 Public Class DeltaTrackerForm
     Inherits Form
+    Implements IHeapReportable
 
     Private ReadOnly _pid As Integer
     Private ReadOnly _procName As String
@@ -741,6 +742,35 @@ Public Class DeltaTrackerForm
             _tip = Nothing
         End If
         MyBase.OnFormClosed(e)
+    End Sub
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  The three
+    ' _prev dictionaries dominate on chatty targets (Chrome with
+    ' thousands of handles) — report each independently so the operator
+    ' can see which axis is the memory sink.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", "DeltaTrackerForm field sizes:")
+            Dim eventsBytes As Long = CLng(_events.Count) * ApproxEventBytes
+            AppUtils.Log("Heap", $"  _events: {_events.Count:N0}/{MaxEvents:N0} records (approx {HeapFormat.Bytes(eventsBytes)})")
+            Dim prevH As Integer = If(_prevHandles IsNot Nothing, _prevHandles.Count, 0)
+            Dim prevT As Integer = If(_prevThreads IsNot Nothing, _prevThreads.Count, 0)
+            Dim prevM As Integer = If(_prevModules IsNot Nothing, _prevModules.Count, 0)
+            AppUtils.Log("Heap", $"  _prevHandles: {prevH:N0} entries")
+            AppUtils.Log("Heap", $"  _prevThreads: {prevT:N0} entries")
+            AppUtils.Log("Heap", $"  _prevModules: {prevM:N0} entries")
+            AppUtils.Log("Heap", $"  _totalEventsAppended (lifetime counter): {_totalEventsAppended:N0}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
     End Sub
 
 End Class

@@ -1,4 +1,5 @@
 Public Class DisassemblerForm
+    Implements IHeapReportable
 
     Private _instrs As List(Of PeInspector.DisassembledInstruction) = New List(Of PeInspector.DisassembledInstruction)()
     Private _title As String = ""
@@ -47,6 +48,21 @@ Public Class DisassemblerForm
     Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
         isClosing = True
         MyBase.OnFormClosing(e)
+    End Sub
+
+    ' Register with the central heap reporter as soon as the form is
+    ' shown, and unregister on close so the registry never pins a dead
+    ' window.  WeakReference backing in HeapReporter is belt-and-braces
+    ' for a missed unregister; the symmetric Register/Unregister pair
+    ' still matters so DumpAll iterates only live, user-visible forms.
+    Private Sub DisassemblerForm_HeapRegister(sender As Object, e As EventArgs) _
+            Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub DisassemblerForm_HeapUnregister(sender As Object, e As FormClosedEventArgs) _
+            Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
     End Sub
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
@@ -105,7 +121,7 @@ Public Class DisassemblerForm
     ' GC totals before dispatching, so this routine stays focused on
     ' form-local data. Reference-identity hash sets on purpose — a successful
     ' dedupe pass shows as "1 unique"; a silent dedupe miss shows millions.
-    Public Sub LogHeapBreakdown()
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
         Try
             AppUtils.Log("Heap", $"DisassemblerForm '{_title}' field sizes:")
 

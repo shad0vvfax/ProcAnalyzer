@@ -25,6 +25,7 @@ Imports ScintillaNET
 ' Protocol/Info if you want to narrow the view.
 Public Class PktMonCaptureForm
     Inherits Form
+    Implements IHeapReportable
 
     ' Toolbar geometry — kept as named constants so the filter box's
     ' Left+Right anchor calculation and the Dedupe checkbox's fixed
@@ -1032,6 +1033,38 @@ Public Class PktMonCaptureForm
                 _session = Nothing
             End If
         Catch
+        End Try
+    End Sub
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  The _packets
+    ' list dominates on busy captures (LiveBytes payload runs ~1 KB per
+    ' entry); the dedup and consumer-queue bookkeeping is usually tiny
+    ' but worth seeing.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", "PktMonCaptureForm field sizes:")
+            Dim packetsBytes As Long = CLng(_packets.Count) * ApproxPacketBytes
+            AppUtils.Log("Heap", $"  _packets: {_packets.Count:N0}/{MaxPackets:N0} entries (approx {HeapFormat.Bytes(packetsBytes)})")
+            Dim viewCount As Integer = If(_view IsNot Nothing, _view.Count, 0)
+            AppUtils.Log("Heap", $"  _view (filtered projection): {viewCount:N0} indices")
+            AppUtils.Log("Heap", $"  _liveQueue (pending drain): {_liveQueue.Count:N0} packets")
+            Dim hashCount As Integer
+            SyncLock _recentHashesLock
+                hashCount = _recentHashes.Count
+            End SyncLock
+            AppUtils.Log("Heap", $"  _recentHashes (dedup window): {hashCount:N0} entries")
+            AppUtils.Log("Heap", $"  _componentToWriterIface: {_componentToWriterIface.Count:N0} entries")
+            AppUtils.Log("Heap", $"  _totalPacketsAppended (lifetime counter): {_totalPacketsAppended:N0}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
         End Try
     End Sub
 End Class

@@ -26,6 +26,7 @@ Imports ScintillaNET
 '     bounded memory, terminal-tail scrollback.
 Public Class ApiTraceForm
     Inherits Form
+    Implements IHeapReportable
 
     ' Row size: TraceEvent carries the API id, up to ~6 argument slots
     ' with formatted strings, a return-address string, and a timestamp.
@@ -1096,5 +1097,32 @@ Public Class ApiTraceForm
         Catch
         End Try
         MyBase.OnFormClosed(e)
+    End Sub
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  The two rings
+    ' are the same capacity (RingCapacity from the forensic budget) so a
+    ' single fill number covers both.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", $"ApiTraceForm (pid {_pid}) field sizes:")
+            Dim ringBytes As Long = CLng(_ring.Capacity) * ApproxEventBytes
+            AppUtils.Log("Heap", $"  _ring: {_ring.Count:N0}/{_ring.Capacity:N0} slots -> approx {HeapFormat.Bytes(ringBytes)}")
+            Dim countsBytes As Long = CLng(_counts.Capacity) * 4L
+            AppUtils.Log("Heap", $"  _counts (dedup parallel): {_counts.Count:N0} slots -> {HeapFormat.Bytes(countsBytes)}")
+            AppUtils.Log("Heap", $"  _backlog (pending drain): {_backlog.Count:N0} events")
+            AppUtils.Log("Heap", $"  _handles (handle->name map): {_handles.Count:N0} / {MaxHandleEntries:N0} entries")
+            AppUtils.Log("Heap", $"  _modules (symbolication snapshot): {_modules.Count:N0} entries")
+            AppUtils.Log("Heap", $"  _totalRows (lifetime counter): {_totalRows:N0}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
     End Sub
 End Class

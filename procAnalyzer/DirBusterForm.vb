@@ -18,6 +18,7 @@ Imports System.Threading
 ' Code-only form — no .Designer.vb, matches PortScannerForm / RpcViewerForm.
 Public Class DirBusterForm
     Inherits Form
+    Implements IHeapReportable
 
     Private ReadOnly _txtBaseUrl As TextBox
     Private ReadOnly _txtWordlist As TextBox
@@ -1018,4 +1019,26 @@ Public Class DirBusterForm
         Next
         Return out
     End Function
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  Results and
+    ' the pending-draw queue are the two user-visible stores; everything
+    ' else is control state.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", "DirBusterForm field sizes:")
+            AppUtils.Log("Heap", $"  _results (virtual-mode backing): {_results.Count:N0} rows")
+            AppUtils.Log("Heap", $"  _pendingRows (worker->UI queue): {_pendingRows.Count:N0} entries")
+            AppUtils.Log("Heap", $"  _totalCandidates: {_totalCandidates:N0}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
+    End Sub
 End Class

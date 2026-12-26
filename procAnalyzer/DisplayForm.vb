@@ -5,6 +5,8 @@ Imports System.Threading.Tasks
 Imports System.ComponentModel
 
 Public Class DisplayForm
+    Implements IHeapReportable
+
     <Browsable(False)>
     <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
     Public Property CurrentProcessId As Integer
@@ -8385,6 +8387,32 @@ Public Class DisplayForm
             AppUtils.Log("Impersonate", $"spawn failed: {err}")
             MessageBox.Show(err, "Impersonate & Spawn Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning)
         End If
+    End Sub
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  DisplayForm
+    ' is the per-process pane and holds several view-specific lists: the
+    ' Heap view's block list dominates on native-heap-heavy targets
+    ' (Chrome, JVMs) and is the usual candidate for "why is this window
+    ' so large?".
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", $"DisplayForm (pid {CurrentProcessId}, view {CurrentViewMode}) field sizes:")
+            AppUtils.Log("Heap", $"  _heapBlocks: {If(_heapBlocks IsNot Nothing, _heapBlocks.Count, 0):N0} entries")
+            AppUtils.Log("Heap", $"  _heapSummaries: {If(_heapSummaries IsNot Nothing, _heapSummaries.Count, 0):N0} entries")
+            AppUtils.Log("Heap", $"  _integrityResults: {If(_integrityResults IsNot Nothing, _integrityResults.Count, 0):N0} entries")
+            AppUtils.Log("Heap", $"  _environmentEntries: {If(_environmentEntries IsNot Nothing, _environmentEntries.Count, 0):N0} entries")
+            AppUtils.Log("Heap", $"  _sehModulesSnapshot: {If(_sehModulesSnapshot IsNot Nothing, _sehModulesSnapshot.Count, 0):N0} entries")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
     End Sub
 
 End Class

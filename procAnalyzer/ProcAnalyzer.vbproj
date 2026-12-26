@@ -54,6 +54,11 @@
   <ItemGroup>
     <Compile Include="ApiHashResolver.vb" />
     <Compile Include="ApiHashResolverForm.vb" />
+    <Compile Include="My Project\Resources.Designer.vb">
+      <DesignTime>True</DesignTime>
+      <AutoGen>True</AutoGen>
+      <DependentUpon>Resources.resx</DependentUpon>
+    </Compile>
     <Compile Include="SehChainViewer.vb" />
     <Compile Include="SehChainForm.vb" />
     <Compile Include="HeapSummaryForm.vb" />
@@ -61,6 +66,7 @@
     <Compile Include="AppSettings.vb" />
     <Compile Include="TextFileEditorForm.vb" />
     <Compile Include="AppUtils.vb" />
+    <Compile Include="HeapReporter.vb" />
     <Compile Include="PhntPatcher.vb" />
     <Compile Include="JsonReportBuilder.vb" />
     <Compile Include="CompileAndRun.vb" />
@@ -195,6 +201,11 @@
     <EmbeddedResource Include="DisplayForm.resx">
       <DependentUpon>DisplayForm.vb</DependentUpon>
     </EmbeddedResource>
+    <EmbeddedResource Include="My Project\Resources.resx">
+      <CustomToolNamespace>My.Resources</CustomToolNamespace>
+      <Generator>VbMyResourcesResXFileCodeGenerator</Generator>
+      <LastGenOutput>Resources.Designer.vb</LastGenOutput>
+    </EmbeddedResource>
     <EmbeddedResource Include="PortScannerForm.resx" />
     <EmbeddedResource Include="SnippetCallForm.resx">
       <DependentUpon>SnippetCallForm.vb</DependentUpon>
@@ -313,5 +324,145 @@
       <_NonWinRuntimeDirs Include="$([System.IO.Directory]::GetDirectories('$(OutDir)runtimes'))" Exclude="$(OutDir)runtimes\win;$(OutDir)runtimes\win-x64;$(OutDir)runtimes\win-x86;$(OutDir)runtimes\win-arm64" />
     </ItemGroup>
     <RemoveDir Directories="@(_NonWinRuntimeDirs)" ContinueOnError="true" />
+  </Target>
+
+  <!--
+    Auto-generate a manifest of direct NuGet dependencies for the About box.
+    For every <PackageReference> we pull id / version / authors / copyright /
+    license (SPDX) / licenseUrl / projectUrl / description straight out of
+    the package's own .nuspec in the NuGet global cache and emit a single
+    JSON blob that gets embedded into the assembly as
+    ProcAnalyzer.PackageManifest.json.  AboutForm iterates it at runtime,
+    so bumping a PackageReference version (or adding / removing one) no
+    longer requires any edit to AboutForm.vb — the About box's
+    "Third-Party Licenses" tab regenerates itself from the .vbproj +
+    the nuspecs the NuGet restore already downloaded.
+
+    Native-only components (Scintilla.dll, e_sqlite3.dll, NASM, etc.)
+    aren't NuGet packages and so stay hand-maintained in AboutForm.
+  -->
+  <UsingTask TaskName="EmitPackageManifest" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Packages ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <NuGetPackageRoot ParameterType="System.String" Required="true" />
+      <OutputPath ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Text" />
+      <Using Namespace="System.Xml.Linq" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        Action<StringBuilder, string> appendString = (sb, s) =>
+        {
+            sb.Append('"');
+            foreach (var c in s ?? "")
+            {
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"':  sb.Append("\\\""); break;
+                    case '\b': sb.Append("\\b");  break;
+                    case '\f': sb.Append("\\f");  break;
+                    case '\n': sb.Append("\\n");  break;
+                    case '\r': sb.Append("\\r");  break;
+                    case '\t': sb.Append("\\t");  break;
+                    default:
+                        if (c < ' ') sb.AppendFormat("\\u{0:x4}", (int)c);
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+        };
+
+        Action<StringBuilder, string, string> appendProp = (sb, name, val) =>
+        {
+            sb.Append('"').Append(name).Append('"').Append(':');
+            appendString(sb, val);
+        };
+
+        var root = NuGetPackageRoot ?? "";
+        if (root.Length > 0 && !root.EndsWith("\\") && !root.EndsWith("/"))
+            root += Path.DirectorySeparatorChar;
+
+        var buf = new StringBuilder();
+        buf.Append("[");
+        bool first = true;
+
+        foreach (var item in Packages)
+        {
+            var id  = item.ItemSpec;
+            var ver = item.GetMetadata("Version");
+            if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(ver))
+                continue;
+
+            // NuGet always lowercases both id and version in the global
+            // cache path, regardless of how they're spelled in the .vbproj.
+            var idLower  = id.ToLowerInvariant();
+            var verLower = ver.ToLowerInvariant();
+            var nuspec = Path.Combine(root, idLower, verLower, idLower + ".nuspec");
+            if (!File.Exists(nuspec))
+            {
+                Log.LogMessage(MessageImportance.Normal,
+                    "EmitPackageManifest: no nuspec for " + id + " " + ver + " at " + nuspec);
+                continue;
+            }
+
+            string authors = "", copyright = "", projectUrl = "",
+                   description = "", license = "", licenseUrl = "";
+            try
+            {
+                var doc = XDocument.Load(nuspec);
+                var ns  = doc.Root.GetDefaultNamespace();
+                var meta = doc.Root.Element(ns + "metadata");
+                if (meta != null)
+                {
+                    authors     = (string)meta.Element(ns + "authors")     ?? "";
+                    copyright   = (string)meta.Element(ns + "copyright")   ?? "";
+                    projectUrl  = (string)meta.Element(ns + "projectUrl")  ?? "";
+                    description = (string)meta.Element(ns + "description") ?? "";
+                    licenseUrl  = (string)meta.Element(ns + "licenseUrl")  ?? "";
+                    var licenseEl = meta.Element(ns + "license");
+                    if (licenseEl != null) license = (string)licenseEl;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning("EmitPackageManifest: failed to parse " + nuspec + ": " + ex.Message);
+            }
+
+            if (!first) buf.Append(",");
+            first = false;
+            buf.Append("{");
+            appendProp(buf, "id",          id);          buf.Append(",");
+            appendProp(buf, "version",     ver);         buf.Append(",");
+            appendProp(buf, "authors",     authors);     buf.Append(",");
+            appendProp(buf, "copyright",   copyright);   buf.Append(",");
+            appendProp(buf, "projectUrl",  projectUrl);  buf.Append(",");
+            appendProp(buf, "license",     license);     buf.Append(",");
+            appendProp(buf, "licenseUrl",  licenseUrl);  buf.Append(",");
+            appendProp(buf, "description", description);
+            buf.Append("}");
+        }
+        buf.Append("]");
+
+        var text = buf.ToString();
+        Directory.CreateDirectory(Path.GetDirectoryName(OutputPath));
+        // Only rewrite if content changed, so unchanged manifests don't
+        // re-trigger downstream incremental steps (compile, resgen).
+        if (!File.Exists(OutputPath) || File.ReadAllText(OutputPath) != text)
+            File.WriteAllText(OutputPath, text, new UTF8Encoding(false));
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="EmitAboutManifest" BeforeTargets="AssignTargetPaths">
+    <EmitPackageManifest Packages="@(PackageReference)" NuGetPackageRoot="$(NuGetPackageRoot)" OutputPath="$(IntermediateOutputPath)packages.about.json" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(IntermediateOutputPath)packages.about.json" Condition="Exists('$(IntermediateOutputPath)packages.about.json')">
+        <LogicalName>ProcAnalyzer.PackageManifest.json</LogicalName>
+      </EmbeddedResource>
+    </ItemGroup>
   </Target>
 </Project>

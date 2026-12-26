@@ -53,9 +53,9 @@ Partial Class MainAppForm
         ToolStripMenuItemRpcViewer = New ToolStripMenuItem()
         ToolStripMenuItemPortScanner = New ToolStripMenuItem()
         ToolStripMenuItemDirBuster = New ToolStripMenuItem()
+        ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
         ToolStripMenuItemBulkReports = New ToolStripMenuItem()
         ToolStripMenuItemBatchScan = New ToolStripMenuItem()
-        ToolStripMenuItemPktMonCapture = New ToolStripMenuItem()
         ToolStripMenuItemJsonToHtml = New ToolStripMenuItem()
         ToolStripMenuItemSystemViews = New ToolStripMenuItem()
         ToolStripMenuItemLoadedDrivers = New ToolStripMenuItem()
@@ -70,10 +70,10 @@ Partial Class MainAppForm
         ToolStripMenuItemClrSymbols = New ToolStripMenuItem()
         ToolStripMenuItemOpenSettings = New ToolStripMenuItem()
         ToolStripMenuItemRestoreIncludes = New ToolStripMenuItem()
-        ToolStripMenuItemAsAdmin = New ToolStripMenuItem()
-        ToolStripMenuItemHeapBreakdown = New ToolStripMenuItem()
-        ToolStripMenuItemSaveLog = New ToolStripMenuItem()
         ToolStripMenuItemPatchPhnt = New ToolStripMenuItem()
+        ToolStripMenuItemSaveLog = New ToolStripMenuItem()
+        ToolStripMenuItemHeapBreakdown = New ToolStripMenuItem()
+        ToolStripMenuItemAsAdmin = New ToolStripMenuItem()
         ToolStripSeparator4 = New ToolStripSeparator()
         ToolStripMenuItemAbout = New ToolStripMenuItem()
         TextBox1 = New TextBox()
@@ -233,39 +233,39 @@ Partial Class MainAppForm
         ' ToolStripButtonHexView
         ' 
         ToolStripButtonHexView.Name = "ToolStripButtonHexView"
-        ToolStripButtonHexView.Size = New Size(255, 34)
+        ToolStripButtonHexView.Size = New Size(338, 34)
         ToolStripButtonHexView.Text = "Hex Editor"
         ' 
         ' ToolStripButtonDis
         ' 
         ToolStripButtonDis.Name = "ToolStripButtonDis"
-        ToolStripButtonDis.Size = New Size(255, 34)
+        ToolStripButtonDis.Size = New Size(338, 34)
         ToolStripButtonDis.Text = "Disassembler"
         ' 
         ' ToolStripMenuItemDecompiler
         ' 
         ToolStripMenuItemDecompiler.Name = "ToolStripMenuItemDecompiler"
-        ToolStripMenuItemDecompiler.Size = New Size(255, 34)
+        ToolStripMenuItemDecompiler.Size = New Size(338, 34)
         ToolStripMenuItemDecompiler.Text = "Decompiler (.NET)"
         ' 
         ' ToolStripMenuItemDiffFiles
         ' 
         ToolStripMenuItemDiffFiles.Name = "ToolStripMenuItemDiffFiles"
-        ToolStripMenuItemDiffFiles.Size = New Size(255, 34)
+        ToolStripMenuItemDiffFiles.Size = New Size(338, 34)
         ToolStripMenuItemDiffFiles.Text = "Diff Files"
-        '
+        ' 
         ' ToolStripMenuItemDeleteOnReboot
-        '
+        ' 
         ToolStripMenuItemDeleteOnReboot.Name = "ToolStripMenuItemDeleteOnReboot"
-        ToolStripMenuItemDeleteOnReboot.Size = New Size(255, 34)
+        ToolStripMenuItemDeleteOnReboot.Size = New Size(338, 34)
         ToolStripMenuItemDeleteOnReboot.Text = "Delete on Reboot"
-        '
+        ' 
         ' ToolStripMenuItemPatchReflective
-        '
+        ' 
         ToolStripMenuItemPatchReflective.Name = "ToolStripMenuItemPatchReflective"
-        ToolStripMenuItemPatchReflective.Size = New Size(255, 34)
+        ToolStripMenuItemPatchReflective.Size = New Size(338, 34)
         ToolStripMenuItemPatchReflective.Text = "Patch DLL (Reflective Loader)"
-        '
+        ' 
         ' ToolStripMenuItemUtilities
         ' 
         ToolStripMenuItemUtilities.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemApiHash, ToolStripMenuItemObjectNamespace, ToolStripMenuItemRpcViewer, ToolStripMenuItemPortScanner, ToolStripMenuItemDirBuster, ToolStripMenuItemPktMonCapture})
@@ -276,32 +276,38 @@ Partial Class MainAppForm
         ' ToolStripMenuItemApiHash
         ' 
         ToolStripMenuItemApiHash.Name = "ToolStripMenuItemApiHash"
-        ToolStripMenuItemApiHash.Size = New Size(331, 34)
+        ToolStripMenuItemApiHash.Size = New Size(347, 34)
         ToolStripMenuItemApiHash.Text = "Reverse API Hash"
         ' 
         ' ToolStripMenuItemObjectNamespace
         ' 
         ToolStripMenuItemObjectNamespace.Name = "ToolStripMenuItemObjectNamespace"
-        ToolStripMenuItemObjectNamespace.Size = New Size(331, 34)
+        ToolStripMenuItemObjectNamespace.Size = New Size(347, 34)
         ToolStripMenuItemObjectNamespace.Text = "Object Namespace Browser"
-        '
+        ' 
         ' ToolStripMenuItemRpcViewer
-        '
+        ' 
         ToolStripMenuItemRpcViewer.Name = "ToolStripMenuItemRpcViewer"
-        ToolStripMenuItemRpcViewer.Size = New Size(331, 34)
+        ToolStripMenuItemRpcViewer.Size = New Size(347, 34)
         ToolStripMenuItemRpcViewer.Text = "RPC Endpoint Mapper Viewer"
-        '
+        ' 
         ' ToolStripMenuItemPortScanner
-        '
+        ' 
         ToolStripMenuItemPortScanner.Name = "ToolStripMenuItemPortScanner"
-        ToolStripMenuItemPortScanner.Size = New Size(331, 34)
+        ToolStripMenuItemPortScanner.Size = New Size(347, 34)
         ToolStripMenuItemPortScanner.Text = "Port Scanner"
-        '
+        ' 
         ' ToolStripMenuItemDirBuster
-        '
+        ' 
         ToolStripMenuItemDirBuster.Name = "ToolStripMenuItemDirBuster"
-        ToolStripMenuItemDirBuster.Size = New Size(331, 34)
+        ToolStripMenuItemDirBuster.Size = New Size(347, 34)
         ToolStripMenuItemDirBuster.Text = "Directory Buster (Wordlist)"
+        ' 
+        ' ToolStripMenuItemPktMonCapture
+        ' 
+        ToolStripMenuItemPktMonCapture.Name = "ToolStripMenuItemPktMonCapture"
+        ToolStripMenuItemPktMonCapture.Size = New Size(347, 34)
+        ToolStripMenuItemPktMonCapture.Text = "Full Packet Capture (pktmon)"
         ' 
         ' ToolStripMenuItemBulkReports
         ' 
@@ -315,12 +321,6 @@ Partial Class MainAppForm
         ToolStripMenuItemBatchScan.Name = "ToolStripMenuItemBatchScan"
         ToolStripMenuItemBatchScan.Size = New Size(349, 34)
         ToolStripMenuItemBatchScan.Text = "Batch Malware Scan"
-        ' 
-        ' ToolStripMenuItemPktMonCapture
-        ' 
-        ToolStripMenuItemPktMonCapture.Name = "ToolStripMenuItemPktMonCapture"
-        ToolStripMenuItemPktMonCapture.Size = New Size(349, 34)
-        ToolStripMenuItemPktMonCapture.Text = "Full Packet Capture (pktmon)"
         ' 
         ' ToolStripMenuItemJsonToHtml
         ' 
@@ -364,13 +364,13 @@ Partial Class MainAppForm
         ToolStripMenuItemEtwProviders.Name = "ToolStripMenuItemEtwProviders"
         ToolStripMenuItemEtwProviders.Size = New Size(296, 34)
         ToolStripMenuItemEtwProviders.Text = "ETW Provider Explorer"
-        '
+        ' 
         ' ToolStripMenuItemTaskScheduler
-        '
+        ' 
         ToolStripMenuItemTaskScheduler.Name = "ToolStripMenuItemTaskScheduler"
         ToolStripMenuItemTaskScheduler.Size = New Size(296, 34)
         ToolStripMenuItemTaskScheduler.Text = "Task Scheduler (in app)"
-        '
+        ' 
         ' ToolStripMenuItemAppSettings
         ' 
         ToolStripMenuItemAppSettings.DropDownItems.AddRange(New ToolStripItem() {ToolStripMenuItemReloadYaraRules, ToolStripMenuItemYaraDebug, ToolStripMenuItemClrSymbols, ToolStripMenuItemOpenSettings, ToolStripMenuItemRestoreIncludes, ToolStripMenuItemPatchPhnt, ToolStripMenuItemSaveLog, ToolStripMenuItemHeapBreakdown, ToolStripMenuItemAsAdmin})
@@ -381,57 +381,57 @@ Partial Class MainAppForm
         ' ToolStripMenuItemReloadYaraRules
         ' 
         ToolStripMenuItemReloadYaraRules.Name = "ToolStripMenuItemReloadYaraRules"
-        ToolStripMenuItemReloadYaraRules.Size = New Size(278, 34)
+        ToolStripMenuItemReloadYaraRules.Size = New Size(284, 34)
         ToolStripMenuItemReloadYaraRules.Text = "Reload YARA Rules"
         ' 
         ' ToolStripMenuItemYaraDebug
         ' 
         ToolStripMenuItemYaraDebug.CheckOnClick = True
         ToolStripMenuItemYaraDebug.Name = "ToolStripMenuItemYaraDebug"
-        ToolStripMenuItemYaraDebug.Size = New Size(278, 34)
+        ToolStripMenuItemYaraDebug.Size = New Size(284, 34)
         ToolStripMenuItemYaraDebug.Text = "Debug .yar Loading"
         ' 
         ' ToolStripMenuItemClrSymbols
         ' 
         ToolStripMenuItemClrSymbols.Name = "ToolStripMenuItemClrSymbols"
-        ToolStripMenuItemClrSymbols.Size = New Size(278, 34)
+        ToolStripMenuItemClrSymbols.Size = New Size(284, 34)
         ToolStripMenuItemClrSymbols.Text = "Clear Symbols Cache"
         ' 
         ' ToolStripMenuItemOpenSettings
         ' 
         ToolStripMenuItemOpenSettings.DisplayStyle = ToolStripItemDisplayStyle.Text
         ToolStripMenuItemOpenSettings.Name = "ToolStripMenuItemOpenSettings"
-        ToolStripMenuItemOpenSettings.Size = New Size(278, 34)
+        ToolStripMenuItemOpenSettings.Size = New Size(284, 34)
         ToolStripMenuItemOpenSettings.Text = "Open Settings File"
-        '
+        ' 
         ' ToolStripMenuItemRestoreIncludes
-        '
+        ' 
         ToolStripMenuItemRestoreIncludes.Name = "ToolStripMenuItemRestoreIncludes"
-        ToolStripMenuItemRestoreIncludes.Size = New Size(278, 34)
+        ToolStripMenuItemRestoreIncludes.Size = New Size(284, 34)
         ToolStripMenuItemRestoreIncludes.Text = "Restore Includes…"
-        '
-        ' ToolStripMenuItemSaveLog
-        '
-        ToolStripMenuItemSaveLog.Name = "ToolStripMenuItemSaveLog"
-        ToolStripMenuItemSaveLog.Size = New Size(278, 34)
-        ToolStripMenuItemSaveLog.Text = "Save Log to File…"
-        '
+        ' 
         ' ToolStripMenuItemPatchPhnt
-        '
+        ' 
         ToolStripMenuItemPatchPhnt.Name = "ToolStripMenuItemPatchPhnt"
-        ToolStripMenuItemPatchPhnt.Size = New Size(278, 34)
+        ToolStripMenuItemPatchPhnt.Size = New Size(284, 34)
         ToolStripMenuItemPatchPhnt.Text = "Patch PHNT Headers"
-        '
+        ' 
+        ' ToolStripMenuItemSaveLog
+        ' 
+        ToolStripMenuItemSaveLog.Name = "ToolStripMenuItemSaveLog"
+        ToolStripMenuItemSaveLog.Size = New Size(284, 34)
+        ToolStripMenuItemSaveLog.Text = "Save Log to File…"
+        ' 
         ' ToolStripMenuItemHeapBreakdown
-        '
+        ' 
         ToolStripMenuItemHeapBreakdown.Name = "ToolStripMenuItemHeapBreakdown"
-        ToolStripMenuItemHeapBreakdown.Size = New Size(278, 34)
-        ToolStripMenuItemHeapBreakdown.Text = "Log Heap Breakdown (Diag)"
-        '
+        ToolStripMenuItemHeapBreakdown.Size = New Size(284, 34)
+        ToolStripMenuItemHeapBreakdown.Text = "Log Heap Breakdown"
+        ' 
         ' ToolStripMenuItemAsAdmin
-        '
+        ' 
         ToolStripMenuItemAsAdmin.Name = "ToolStripMenuItemAsAdmin"
-        ToolStripMenuItemAsAdmin.Size = New Size(278, 34)
+        ToolStripMenuItemAsAdmin.Size = New Size(284, 34)
         ToolStripMenuItemAsAdmin.Text = "Restart (Admin)"
         ' 
         ' ToolStripSeparator4

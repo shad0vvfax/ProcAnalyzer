@@ -20,6 +20,7 @@ Imports System.Text
 ' "(access denied)" instead of erroring the whole view.
 Public Class ObjectNamespaceForm
     Inherits Form
+    Implements IHeapReportable
 
     Private ReadOnly _tree As TreeView
     Private ReadOnly _dgv As DataGridView
@@ -684,6 +685,42 @@ Public Class ObjectNamespaceForm
             Case Else
                 Return $"{fn} → 0x{status:X8}"
         End Select
+    End Function
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  _rows is the
+    ' only noteworthy buffer; a GridRow is three string refs plus the
+    ' strings themselves (~120 B typical).
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", "ObjectNamespaceForm field sizes:")
+            Dim rowsBytes As Long = CLng(_rows.Count) * 120L
+            AppUtils.Log("Heap", $"  _rows (virtual-mode backing): {_rows.Count:N0} entries (approx {HeapFormat.Bytes(rowsBytes)})")
+            Dim nodeCount As Integer = 0
+            Try
+                nodeCount = CountTreeNodes(_tree.Nodes)
+            Catch
+            End Try
+            AppUtils.Log("Heap", $"  _tree: {nodeCount:N0} materialised nodes")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
+    End Sub
+
+    Private Shared Function CountTreeNodes(nodes As TreeNodeCollection) As Integer
+        Dim n As Integer = 0
+        For Each node As TreeNode In nodes
+            n += 1
+            n += CountTreeNodes(node.Nodes)
+        Next
+        Return n
     End Function
 
 End Class

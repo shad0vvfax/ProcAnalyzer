@@ -233,47 +233,91 @@ Public Class AboutForm
         End Try
     End Sub
 
-    ' Package name -> version string, loaded once from the deps.json file
-    ' MSBuild drops next to the exe. Replaces the hand-maintained version
-    ' numbers that used to drift out of sync with the .vbproj.
-    Private Shared ReadOnly PackageVersions As Dictionary(Of String, String) = LoadPackageVersions()
+    ' One direct NuGet package as described by its own .nuspec.
+    Private Structure PackageInfo
+        Public Id As String
+        Public Version As String
+        Public Authors As String
+        Public Copyright As String
+        Public ProjectUrl As String
+        Public License As String        ' SPDX expression, e.g. "MIT"
+        Public LicenseUrl As String
+        Public Description As String
+    End Structure
 
-    Private Shared Function LoadPackageVersions() As Dictionary(Of String, String)
-        Dim result As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+    ' Direct NuGet dependencies, loaded once from the manifest MSBuild
+    ' embeds into the assembly as ProcAnalyzer.PackageManifest.json.
+    ' See the EmitAboutManifest target in procAnalyzer.vbproj — it reads
+    ' each package's .nuspec out of the NuGet cache at build time so
+    ' package adds / removes / version bumps flow through here without
+    ' any hand edits to AboutForm.
+    Private Shared ReadOnly Packages As List(Of PackageInfo) = LoadPackages()
+
+    Private Shared Function LoadPackages() As List(Of PackageInfo)
+        Dim result As New List(Of PackageInfo)
         Try
-            Dim asmPath = Assembly.GetExecutingAssembly().Location
-            If String.IsNullOrEmpty(asmPath) Then Return result
-
-            Dim depsPath = System.IO.Path.ChangeExtension(asmPath, ".deps.json")
-            If Not System.IO.File.Exists(depsPath) Then Return result
-
-            Using doc = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllBytes(depsPath))
-                Dim libs As System.Text.Json.JsonElement
-                If doc.RootElement.TryGetProperty("libraries", libs) Then
-                    For Each entry In libs.EnumerateObject()
-                        Dim typeProp As System.Text.Json.JsonElement
-                        If entry.Value.TryGetProperty("type", typeProp) AndAlso
-                           typeProp.GetString() = "package" Then
-                            ' Key is "<name>/<version>" — e.g. "Iced/1.21.0".
-                            Dim slash = entry.Name.IndexOf("/"c)
-                            If slash > 0 Then
-                                result(entry.Name.Substring(0, slash)) = entry.Name.Substring(slash + 1)
-                            End If
-                        End If
+            Using stream = Assembly.GetExecutingAssembly().
+                            GetManifestResourceStream("ProcAnalyzer.PackageManifest.json")
+                If stream Is Nothing Then Return result
+                Using doc = System.Text.Json.JsonDocument.Parse(stream)
+                    For Each el In doc.RootElement.EnumerateArray()
+                        result.Add(New PackageInfo With {
+                            .Id          = ReadJsonString(el, "id"),
+                            .Version     = ReadJsonString(el, "version"),
+                            .Authors     = ReadJsonString(el, "authors"),
+                            .Copyright   = ReadJsonString(el, "copyright"),
+                            .ProjectUrl  = ReadJsonString(el, "projectUrl"),
+                            .License     = ReadJsonString(el, "license"),
+                            .LicenseUrl  = ReadJsonString(el, "licenseUrl"),
+                            .Description = ReadJsonString(el, "description")
+                        })
                     Next
-                End If
+                End Using
             End Using
         Catch
             ' The About box must never fail to open; return what we have.
         End Try
+        result.Sort(Function(a, b) String.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase))
         Return result
     End Function
 
-    Private Shared Function PkgVer(packageId As String) As String
-        Dim v As String = Nothing
-        If PackageVersions.TryGetValue(packageId, v) Then Return v
-        Return "unknown"
+    Private Shared Function ReadJsonString(el As System.Text.Json.JsonElement,
+                                           name As String) As String
+        Dim v As System.Text.Json.JsonElement
+        If el.TryGetProperty(name, v) AndAlso
+           v.ValueKind = System.Text.Json.JsonValueKind.String Then
+            Return v.GetString()
+        End If
+        Return ""
     End Function
+
+    ' Optional per-package usage notes.  Keys match the NuGet package id
+    ' (case-insensitive).  Add an entry here when a package deserves a
+    ' "what we use it for in ProcAnalyzer" blurb beyond the generic
+    ' description that comes from the .nuspec.
+    Private Shared ReadOnly UsageNotes As New Dictionary(Of String, String)(
+        StringComparer.OrdinalIgnoreCase) From {
+        {"Scintilla5.NET",
+            "Managed WinForms wrapper around the Scintilla editing component." & vbCrLf &
+            "Used by the .NET Decompiler code pane to display many-MB decompiled" & vbCrLf &
+            "output without the WinForms TextBox freeze issue, and to provide" & vbCrLf &
+            "C-family syntax highlighting, folding, and line numbering."},
+        {"ICSharpCode.Decompiler",
+            "Used by the .NET Decompiler view to decompile managed assemblies" & vbCrLf &
+            "to C# and disassemble their IL."},
+        {"ICSharpCode.BamlDecompiler",
+            "Used by the .NET Decompiler view to convert compiled BAML (binary" & vbCrLf &
+            "XAML) resources embedded in WPF assemblies back into readable XAML."},
+        {"Microsoft.Diagnostics.Runtime",
+            "Used by the Managed Runtime (.NET) inspector to enumerate CLR" & vbCrLf &
+            "runtimes, AppDomains, and loaded assemblies in target processes."},
+        {"System.ServiceProcess.ServiceController",
+            "Used by the Autoruns view to enumerate installed Windows services."},
+        {"Microsoft.Data.Sqlite",
+            "Used by the Browser Hijack Scanner to read Firefox permissions.sqlite" & vbCrLf &
+            "(site notification / permission overrides) and Chromium 'Web Data'" & vbCrLf &
+            "(keywords table — all registered search engines)."}
+    }
 
     Private Shared Function BuildHeaderText() As String
         Dim asm = Assembly.GetExecutingAssembly()
@@ -346,139 +390,72 @@ Public Class AboutForm
         Return sb.ToString()
     End Function
 
+    Private Const SectionRule As String =
+        "--------------------------------------------------------------------"
+
     Private Shared Function BuildLicensesText() As String
         Dim sb As New Text.StringBuilder()
 
         sb.AppendLine("ProcAnalyzer uses the following third-party components.")
         sb.AppendLine("License texts are reproduced in full below.")
         sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("Scintilla5.NET — https://github.com/desjarlais/Scintilla.NET")
-        sb.AppendLine("Version: " & PkgVer("Scintilla5.NET"))
-        sb.AppendLine("Copyright (c) 2017-present desjarlais / VPKSoft / Jacob Slusser")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("Managed WinForms wrapper around the Scintilla editing component.")
-        sb.AppendLine("Used by the .NET Decompiler code pane to display many-MB decompiled")
-        sb.AppendLine("output without the WinForms TextBox freeze issue, and to provide")
-        sb.AppendLine("C-family syntax highlighting, folding, and line numbering.")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
+
+        ' Direct NuGet references — fully auto-generated from each
+        ' package's own .nuspec (see EmitAboutManifest in procAnalyzer.vbproj).
+        For Each p In Packages
+            AppendPackageBlock(sb, p)
+        Next
+
+        ' Native / bundled components that aren't NuGet packages, plus
+        ' the one transitive NuGet dependency (SQLitePCLRaw) worth
+        ' calling out on its own because it ships an Apache-2.0 native
+        ' blob.  These stay hand-maintained because they have no nuspec
+        ' in the cache to read from.
+        sb.AppendLine(SectionRule)
         sb.AppendLine("Scintilla — https://www.scintilla.org/")
         sb.AppendLine("(Native library, bundled as runtimes\<rid>\native\Scintilla.dll and")
         sb.AppendLine(" Lexilla.dll — pulled in transitively by the Scintilla5.NET package)")
         sb.AppendLine("Copyright 1998-present by Neil Hodgson <neilh@scintilla.org>")
         sb.AppendLine("License: Historical Permission Notice and Disclaimer (HPND)")
-        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine(SectionRule)
         sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("Iced — https://github.com/icedland/iced")
-        sb.AppendLine("Version: " & PkgVer("Iced"))
-        sb.AppendLine("Copyright (C) 2018-present iced project and contributors")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("WinForms.DataVisualization — https://github.com/dotnet/winforms-datavisualization")
-        sb.AppendLine("Version: " & PkgVer("WinForms.DataVisualization"))
-        sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("ICSharpCode.Decompiler (ILSpy) — https://github.com/icsharpcode/ILSpy")
-        sb.AppendLine("Version: " & PkgVer("ICSharpCode.Decompiler"))
-        sb.AppendLine("Copyright (c) 2011-present AlphaSierraPapa for the SharpDevelop Team")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("Used by the .NET Decompiler view to decompile managed assemblies")
-        sb.AppendLine("to C# and disassemble their IL.")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("ICSharpCode.BamlDecompiler (ILSpy) — https://github.com/icsharpcode/ILSpy")
-        sb.AppendLine("Version: " & PkgVer("ICSharpCode.BamlDecompiler"))
-        sb.AppendLine("Copyright (c) 2011-present AlphaSierraPapa for the SharpDevelop Team")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("Used by the .NET Decompiler view to convert compiled BAML (binary")
-        sb.AppendLine("XAML) resources embedded in WPF assemblies back into readable XAML.")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("Microsoft.Diagnostics.Runtime (ClrMD) — https://github.com/microsoft/clrmd")
-        sb.AppendLine("Version: " & PkgVer("Microsoft.Diagnostics.Runtime"))
-        sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("Used by the Managed Runtime (.NET) inspector to enumerate CLR")
-        sb.AppendLine("runtimes, AppDomains, and loaded assemblies in target processes.")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("Additional transitive dependencies pulled in by")
-        sb.AppendLine("Microsoft.Diagnostics.Runtime (for Azure symbol-server auth support):")
-        sb.AppendLine("  • Microsoft.Diagnostics.NETCore.Client")
-        sb.AppendLine("  • Azure.Identity, Azure.Core")
-        sb.AppendLine("  • Microsoft.Identity.Client (+ Extensions.Msal)")
-        sb.AppendLine("  • Microsoft.IdentityModel.Abstractions")
-        sb.AppendLine("  • Microsoft.Security.AntiSSRF")
-        sb.AppendLine("  • System.ClientModel, System.Memory.Data")
-        sb.AppendLine("  • System.Diagnostics.EventLog")
-        sb.AppendLine("  • Microsoft.Bcl.AsyncInterfaces")
-        sb.AppendLine("  • Microsoft.Extensions.* (Configuration.Abstractions,")
-        sb.AppendLine("    DependencyInjection.Abstractions, Diagnostics.Abstractions,")
-        sb.AppendLine("    FileProviders.Abstractions, Hosting.Abstractions,")
-        sb.AppendLine("    Logging.Abstractions, Options, Primitives)")
-        sb.AppendLine("All © .NET Foundation / Microsoft / Azure SDK contributors.")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("System.ServiceProcess.ServiceController — Microsoft .NET runtime library")
-        sb.AppendLine("Version: " & PkgVer("System.ServiceProcess.ServiceController"))
-        sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("Used by the Autoruns view to enumerate installed Windows services.")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine("Microsoft.Data.Sqlite — https://github.com/dotnet/efcore")
-        sb.AppendLine("Version: " & PkgVer("Microsoft.Data.Sqlite"))
-        sb.AppendLine("Copyright (c) .NET Foundation and Contributors")
-        sb.AppendLine("License: MIT")
-        sb.AppendLine("Used by the Browser Hijack Scanner to read Firefox permissions.sqlite")
-        sb.AppendLine("(site notification / permission overrides) and Chromium 'Web Data'")
-        sb.AppendLine("(keywords table — all registered search engines).")
-        sb.AppendLine("--------------------------------------------------------------------")
-        sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine(SectionRule)
         sb.AppendLine("SQLitePCLRaw — https://github.com/ericsink/SQLitePCL.raw")
         sb.AppendLine("(Transitive dependency of Microsoft.Data.Sqlite — provides the")
         sb.AppendLine(" native binding layer and bundles the e_sqlite3 native library)")
         sb.AppendLine("Copyright (c) 2014-present Eric Sink")
         sb.AppendLine("License: Apache License 2.0")
-        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine(SectionRule)
         sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine(SectionRule)
         sb.AppendLine("SQLite — https://www.sqlite.org/")
         sb.AppendLine("(Native library, bundled by SQLitePCLRaw as e_sqlite3.dll)")
         sb.AppendLine("License: Public Domain")
         sb.AppendLine()
         sb.AppendLine("SQLite is in the public domain. The author disclaims copyright to")
-        sb.AppendLine("the source code. Anyone is free to copy, modify, publish, use," & Chr(10) &
-                      "compile, sell, or distribute the original SQLite code, either in")
+        sb.AppendLine("the source code. Anyone is free to copy, modify, publish, use,")
+        sb.AppendLine("compile, sell, or distribute the original SQLite code, either in")
         sb.AppendLine("source code form or as a compiled binary, for any purpose,")
         sb.AppendLine("commercial or non-commercial, and by any means.")
         sb.AppendLine()
         sb.AppendLine("See https://www.sqlite.org/copyright.html for the full statement.")
-        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine(SectionRule)
         sb.AppendLine()
-        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine(SectionRule)
         sb.AppendLine("NASM — Netwide Assembler — https://www.nasm.us/")
         sb.AppendLine("Bundled as Includes\nasm.exe; invoked by the Shellcode Editor to")
         sb.AppendLine("assemble .asm sources on demand.")
         sb.AppendLine("Copyright 1996-present the NASM Authors — All rights reserved.")
         sb.AppendLine("License: BSD 2-Clause")
-        sb.AppendLine("--------------------------------------------------------------------")
+        sb.AppendLine(SectionRule)
         sb.AppendLine()
+
+        sb.AppendLine("Further transitive dependencies (chiefly brought in by")
+        sb.AppendLine("Microsoft.Diagnostics.Runtime for Azure symbol-server auth) are")
+        sb.AppendLine("all MIT-licensed and © .NET Foundation / Microsoft / Azure SDK")
+        sb.AppendLine("contributors. See the deployed .deps.json for the full resolved set.")
+        sb.AppendLine()
+
         sb.AppendLine("MIT License")
         sb.AppendLine()
         sb.AppendLine(MitLicenseText)
@@ -500,6 +477,42 @@ Public Class AboutForm
 
         Return sb.ToString()
     End Function
+
+    ' Format one NuGet package as a hand-authored-looking block —
+    ' name + project URL header, version / copyright / license lines,
+    ' and the optional usage blurb from UsageNotes when one exists.
+    Private Shared Sub AppendPackageBlock(sb As Text.StringBuilder, p As PackageInfo)
+        sb.AppendLine(SectionRule)
+
+        Dim header = p.Id
+        If Not String.IsNullOrEmpty(p.ProjectUrl) Then
+            header &= " — " & p.ProjectUrl
+        End If
+        sb.AppendLine(header)
+
+        If Not String.IsNullOrEmpty(p.Version) Then
+            sb.AppendLine("Version: " & p.Version)
+        End If
+
+        If Not String.IsNullOrEmpty(p.Copyright) Then
+            sb.AppendLine(p.Copyright)
+        ElseIf Not String.IsNullOrEmpty(p.Authors) Then
+            sb.AppendLine("Authors: " & p.Authors)
+        End If
+
+        Dim lic = p.License
+        If String.IsNullOrEmpty(lic) Then lic = p.LicenseUrl
+        If String.IsNullOrEmpty(lic) Then lic = "(see package)"
+        sb.AppendLine("License: " & lic)
+
+        Dim note As String = Nothing
+        If UsageNotes.TryGetValue(p.Id, note) AndAlso Not String.IsNullOrEmpty(note) Then
+            sb.AppendLine(note)
+        End If
+
+        sb.AppendLine(SectionRule)
+        sb.AppendLine()
+    End Sub
 
     Private Shared Function BuildRequirementsText() As String
         Dim sb As New Text.StringBuilder()

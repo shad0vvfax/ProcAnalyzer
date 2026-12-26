@@ -817,19 +817,25 @@ Public Class MainAppForm
         End Using
     End Sub
 
-    ' In-app diagnostic — asks every live DisassemblerForm to log its own
-    ' heap breakdown and prefaces the dump with the global GC totals. This
-    ' is "look at our own managed heap, not a target process's native heap"
-    ' — the per-process context menu's "Heap Blocks" item is the opposite
-    ' direction (native Windows heap of a selected PID). Lives under
-    ' More… → App Settings so it stays out of the way of per-process
-    ' investigations.
+    ' In-app diagnostic — asks every registered IHeapReportable to log
+    ' its own heap breakdown and prefaces the dump with the global GC
+    ' totals. This is "look at our own managed heap, not a target
+    ' process's native heap" — the per-process context menu's "Heap
+    ' Blocks" item is the opposite direction (native Windows heap of a
+    ' selected PID). Lives under More… → App Settings so it stays out
+    ' of the way of per-process investigations.
     '
-    ' We run a full compacting Gen 2 collection before reading GC counters
-    ' so the numbers reflect truly reachable bytes, not segments the GC is
-    ' keeping around for future allocations. The managed heap is normally
-    ' several GB smaller than Process Memory's working-set figure for that
-    ' same reason.
+    ' We run a full compacting Gen 2 collection before reading GC
+    ' counters so the numbers reflect truly reachable bytes, not
+    ' segments the GC is keeping around for future allocations.  The
+    ' managed heap is normally several GB smaller than Process Memory's
+    ' working-set figure for that same reason.
+    '
+    ' Dispatch is through HeapReporter — each heavyweight form registers
+    ' itself on Load, unregisters on FormClosed, and implements
+    ' IHeapReportable.LogHeapBreakdown.  That decouples this handler
+    ' from the set of heavyweight forms: adding a new one needs no edit
+    ' here.
     Private Sub ToolStripMenuItemHeapBreakdown_Click(sender As Object, e As EventArgs) _
             Handles ToolStripMenuItemHeapBreakdown.Click
         Try
@@ -841,38 +847,20 @@ Public Class MainAppForm
             Dim totalBytes As Long = GC.GetTotalMemory(forceFullCollection:=True)
             Dim memInfo = GC.GetGCMemoryInfo()
             AppUtils.Log("Heap", "Managed heap after forced Gen 2:")
-            AppUtils.Log("Heap", $"  GC.GetTotalMemory         = {FormatHeapBytes(totalBytes)}")
-            AppUtils.Log("Heap", $"  Heap size (committed)     = {FormatHeapBytes(memInfo.HeapSizeBytes)}")
-            AppUtils.Log("Heap", $"  Fragmented                = {FormatHeapBytes(memInfo.FragmentedBytes)}")
-            AppUtils.Log("Heap", $"  Total committed (process) = {FormatHeapBytes(memInfo.TotalCommittedBytes)}")
+            AppUtils.Log("Heap", $"  GC.GetTotalMemory         = {HeapFormat.Bytes(totalBytes)}")
+            AppUtils.Log("Heap", $"  Heap size (committed)     = {HeapFormat.Bytes(memInfo.HeapSizeBytes)}")
+            AppUtils.Log("Heap", $"  Fragmented                = {HeapFormat.Bytes(memInfo.FragmentedBytes)}")
+            AppUtils.Log("Heap", $"  Total committed (process) = {HeapFormat.Bytes(memInfo.TotalCommittedBytes)}")
 
-            Dim disasmFound As Integer = 0
-            For Each f As Form In Application.OpenForms
-                Dim df = TryCast(f, DisassemblerForm)
-                If df IsNot Nothing Then
-                    df.LogHeapBreakdown()
-                    disasmFound += 1
-                End If
-            Next
-
-            If disasmFound = 0 Then
-                AppUtils.Log("Heap", "No DisassemblerForm open — nothing form-specific to walk.")
+            Dim reporterCount As Integer = HeapReporter.DumpAll()
+            If reporterCount = 0 Then
+                AppUtils.Log("Heap", "No registered reporters — nothing form-specific to walk.")
             End If
             AppUtils.Log("Heap", "---- end breakdown ----")
         Catch ex As Exception
             AppUtils.Log("Heap", $"HeapBreakdown error: {ex.Message}")
         End Try
     End Sub
-
-    ' Local to the heap-breakdown handler so we don't pull a formatter helper
-    ' into the main form's public surface area. Keeps the output readable
-    ' across the big dynamic range we care about (bytes to tens of GiB).
-    Private Shared Function FormatHeapBytes(n As Long) As String
-        If n < 1024L Then Return $"{n:N0} B"
-        If n < 1024L * 1024L Then Return $"{n / 1024.0:N1} KiB"
-        If n < 1024L * 1024L * 1024L Then Return $"{n / (1024.0 * 1024.0):N1} MiB"
-        Return $"{n / (1024.0 * 1024.0 * 1024.0):N2} GiB"
-    End Function
 
 
     ' Windows SDK is required for phnt-based struct decoding and for the

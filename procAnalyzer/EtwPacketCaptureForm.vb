@@ -31,6 +31,7 @@ Imports System.Windows.Forms
 ' "scrollback window" model as a terminal tail.
 Public Class EtwPacketCaptureForm
     Inherits Form
+    Implements IHeapReportable
 
     ' Row size: PacketEvent carries timestamp, source/dest tuples, protocol,
     ' and a short info string. No raw payload bytes (pktmon-realtime decodes
@@ -516,5 +517,32 @@ Public Class EtwPacketCaptureForm
         Catch
         End Try
         MyBase.OnFormClosed(e)
+    End Sub
+
+    ' Heap-breakdown participation.  Register at Load so the form is
+    ' fully initialised before DumpAll might traverse it; unregister at
+    ' FormClosed so a dead window doesn't appear in the dump.  The
+    ' queue + ring each carry ApproxEventBytes per slot; the resolve
+    ' cache is a ConcurrentDictionary whose count we approximate with
+    ' .Count (locks internally, but this is a diagnostic path).
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", "EtwPacketCaptureForm field sizes:")
+            Dim ringBytes As Long = CLng(_ring.Capacity) * ApproxEventBytes
+            AppUtils.Log("Heap", $"  _ring: {_ring.Count:N0}/{_ring.Capacity:N0} slots -> approx {HeapFormat.Bytes(ringBytes)}")
+            AppUtils.Log("Heap", $"  _queue (pending drain): {_queue.Count:N0} events")
+            AppUtils.Log("Heap", $"  _resolveCache: {_resolveCache.Count:N0} entries")
+            AppUtils.Log("Heap", $"  _totalEvents (lifetime counter): {_totalEvents:N0}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
     End Sub
 End Class

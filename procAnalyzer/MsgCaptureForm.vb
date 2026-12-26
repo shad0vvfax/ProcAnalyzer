@@ -23,6 +23,7 @@ Imports System.Windows.Forms
 '     ApiTraceForm.
 Public Class MsgCaptureForm
     Inherits Form
+    Implements IHeapReportable
 
     ' Row size: MsgEvent carries HWND, thread id, message id, WPARAM/LPARAM,
     ' a timestamp, and a decoded-text string for the message name. String
@@ -319,6 +320,29 @@ Public Class MsgCaptureForm
         Catch
         End Try
         MyBase.OnFormClosed(e)
+    End Sub
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  Register on
+    ' Load, unregister on FormClosed; WeakReference backing makes this
+    ' safe even if a close path skips the unregister.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", $"MsgCaptureForm (pid {_pid}) field sizes:")
+            Dim ringBytes As Long = CLng(RingCapacity) * ApproxEventBytes
+            AppUtils.Log("Heap", $"  _events (ring): {_events.Count:N0}/{RingCapacity:N0} slots -> approx {HeapFormat.Bytes(ringBytes)}")
+            AppUtils.Log("Heap", $"  _backlog (pending drain): {_backlog.Count:N0} events")
+            AppUtils.Log("Heap", $"  _totalEventsSeen (lifetime counter): {_totalEventsSeen:N0}")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
     End Sub
 
     ' Fixed-capacity ring backing the VirtualMode DGV.  Wrapping the

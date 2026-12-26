@@ -25,6 +25,7 @@ Imports System.IO
 ' ---------------------------------------------------------------------------
 Public Class HexDiffViewerForm
     Inherits Form
+    Implements IHeapReportable
 
     Private Const BytesPerRow As Integer = 16
 
@@ -780,6 +781,31 @@ Public Class HexDiffViewerForm
         Catch
         End Try
         MyBase.OnFormClosed(e)
+    End Sub
+
+    ' Heap-breakdown participation (see HeapReporter.vb).  HexFileProvider
+    ' streams bytes from disk through a small cached page, so even huge
+    ' files cost only a few KiB of managed memory here.  The diff-mask
+    ' cache is the one bounded-but-growable buffer worth reporting.
+    Private Sub HeapRegister(sender As Object, e As EventArgs) Handles MyBase.Load
+        HeapReporter.Register(Me)
+    End Sub
+
+    Private Sub HeapUnregister(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
+        HeapReporter.Unregister(Me)
+    End Sub
+
+    Public Sub LogHeapBreakdown() Implements IHeapReportable.LogHeapBreakdown
+        Try
+            AppUtils.Log("Heap", "HexDiffViewerForm field sizes:")
+            Dim lenA As Long = If(_providerA IsNot Nothing, _providerA.FileLength, 0L)
+            Dim lenB As Long = If(_providerB IsNot Nothing, _providerB.FileLength, 0L)
+            AppUtils.Log("Heap", $"  _providerA file length: {HeapFormat.Bytes(lenA)} (streamed, small in-memory cache)")
+            AppUtils.Log("Heap", $"  _providerB file length: {HeapFormat.Bytes(lenB)} (streamed, small in-memory cache)")
+            AppUtils.Log("Heap", $"  _diffMaskCache: {_diffMaskCache.Count:N0}/{DiffMaskCacheCap:N0} rows (approx {HeapFormat.Bytes(CLng(_diffMaskCache.Count) * CLng(BytesPerRow))})")
+        Catch ex As Exception
+            AppUtils.Log("Heap", $"LogHeapBreakdown error: {ex.Message}")
+        End Try
     End Sub
 
 End Class
