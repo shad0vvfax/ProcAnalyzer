@@ -62,12 +62,19 @@ Public Class EtwProviderExplorerForm
     Private ReadOnly _drainTimer As New Timer()
     Private Const DrainIntervalMs As Integer = 150
     Private Const DrainBatchCap As Integer = 500
-    ' Intentionally does NOT derive from AppUtils.LiveRingBudgetBytes.
-    ' This view is a discovery tool ("what events does this provider emit?"),
-    ' not a forensic log — 10k rows is enough to see the shape of the traffic,
-    ' and beyond that the human can't scroll fast enough to make use of more.
-    ' The limit is UX-bounded, not memory-bounded.
-    Private Const EventRingCap As Integer = 10000
+
+    ' Row size: EventArrival carries ProviderName, EventId, Level, Keywords,
+    ' timestamp, pid/tid, and a payload dictionary + resolved display name.
+    ' ~400 B average on real captures.
+    Private Const ApproxEventBytes As Integer = 400
+
+    ' Live ring — DGV is VirtualMode, so the only memory cost of a deeper
+    ' backlog is the List itself.  Sized from the shared live-ring budget
+    ' (16 MB / 400 B ≈ 40K rows) rather than the old hand-picked 10K.  At
+    ' a busy 1000 ev/s provider that's ~40 seconds of back-history for
+    ' pause-and-scroll diagnostics, up from ~10 seconds under the old cap.
+    Private Shared ReadOnly EventRingCap As Integer =
+        AppUtils.CapFromBudget(AppUtils.LiveRingBudgetBytes, ApproxEventBytes)
 
     ' Backing store for the virtualized events grid. Holding the raw
     ' EventArrival (not pre-formatted strings) keeps every field around for
@@ -696,9 +703,9 @@ Public Class EtwProviderExplorerForm
 
     ' Dequeue up to DrainBatchCap events per tick and append them to
     ' the backing list.  When we would exceed EventRingCap rows, drop
-    ' the oldest so the ring stays bounded (busy providers can push
-    ' thousands per second — the human can't read faster than the
-    ' ring wraps, but the RECENT view stays live).
+    ' the oldest so the ring stays bounded by the shared live-ring
+    ' memory budget — AppUtils.FormatRingFill surfaces wrap-drops in
+    ' the status bar so the operator knows depth is being lost.
     Private Sub DrainPending(sender As Object, e As EventArgs)
         ' Bail if the form is tearing down — a queued Tick could still fire
         ' between Timer.Stop and OnFormClosing returning.

@@ -100,6 +100,19 @@ Public Module AppSettings
         ' default (15); 0 or negative → never fade.
         <JsonPropertyName("new_process_highlight_seconds")>
         Public Property NewProcessHighlightSeconds As Integer?
+
+        ' Memory budgets (in MB) for the in-memory event rings backing
+        ' VirtualMode DGVs.  See AppUtils RingPolicy for which forms each
+        ' category covers.  Null → built-in default; values outside the
+        ' [MinRingBudgetMb, MaxRingBudgetMb] range are clamped at read
+        ' time (the accessor logs the clamp, caller's cap is unchanged).
+        ' Takes effect at next form open — already-open forms keep their
+        ' current cap, since the ring is sized at form construction.
+        <JsonPropertyName("live_ring_budget_mb")>
+        Public Property LiveRingBudgetMb As Integer?
+
+        <JsonPropertyName("forensic_ring_budget_mb")>
+        Public Property ForensicRingBudgetMb As Integer?
     End Class
 
     Private Const DefaultSymbolServerUrl As String = "https://msdl.microsoft.com/download/symbols"
@@ -116,6 +129,24 @@ Public Module AppSettings
     Private Const DefaultPortScanBannerTimeoutMs As Integer = 100
     Private Const DefaultDeadProcessRetentionSeconds As Integer = 30
     Private Const DefaultNewProcessHighlightSeconds As Integer = 15
+
+    ' Ring-buffer memory budgets.  See AppUtils RingPolicy — these back
+    ' AppUtils.LiveRingBudgetBytes and AppUtils.ForensicRingBudgetBytes.
+    ' Defaults match what the hand-tuned per-form caps used to work out
+    ' to: 16 MB for live-preview rings (packet / provider / delta / pktmon
+    ' live), 64 MB for forensic rings (API trace, msg capture).
+    Private Const DefaultLiveRingBudgetMb As Integer = 16
+    Private Const DefaultForensicRingBudgetMb As Integer = 64
+
+    ' Clamp bounds for the ring budgets.
+    '   Min  4 MB — below this a scrollback ring is too shallow to be
+    '               useful for any diagnostic workflow.
+    '   Max 1024 MB — above this the DGV close-dispose lag we fixed in
+    '               Hex/Disassembler/HexDiff comes back in a visible way,
+    '               and the forensic budget is 2×-multiplied in ApiTrace
+    '               so 1024 means ApiTrace sits on 2 GB.  Hard stop.
+    Private Const MinRingBudgetMb As Integer = 4
+    Private Const MaxRingBudgetMb As Integer = 1024
 
     ' Services at these ports do not send a greeting banner on connect, so
     ' the scanner would otherwise burn the full banner timeout per open port
@@ -249,6 +280,8 @@ Public Module AppSettings
             result.PortScanBannerTimeoutMs = base.PortScanBannerTimeoutMs
             result.DeadProcessRetentionSeconds = base.DeadProcessRetentionSeconds
             result.NewProcessHighlightSeconds = base.NewProcessHighlightSeconds
+            result.LiveRingBudgetMb = base.LiveRingBudgetMb
+            result.ForensicRingBudgetMb = base.ForensicRingBudgetMb
         End If
         If overlay IsNot Nothing Then
             If Not String.IsNullOrWhiteSpace(overlay.SdkIncludePath) Then result.SdkIncludePath = overlay.SdkIncludePath
@@ -283,6 +316,8 @@ Public Module AppSettings
             ' HasValue is the gate rather than a positive-threshold check.
             If overlay.DeadProcessRetentionSeconds.HasValue Then result.DeadProcessRetentionSeconds = overlay.DeadProcessRetentionSeconds
             If overlay.NewProcessHighlightSeconds.HasValue Then result.NewProcessHighlightSeconds = overlay.NewProcessHighlightSeconds
+            If overlay.LiveRingBudgetMb.HasValue Then result.LiveRingBudgetMb = overlay.LiveRingBudgetMb
+            If overlay.ForensicRingBudgetMb.HasValue Then result.ForensicRingBudgetMb = overlay.ForensicRingBudgetMb
         End If
         Return result
     End Function
@@ -486,6 +521,41 @@ Public Module AppSettings
             EnsureLoaded()
             If _merged.NewProcessHighlightSeconds.HasValue Then Return _merged.NewProcessHighlightSeconds.Value
             Return DefaultNewProcessHighlightSeconds
+        End Get
+    End Property
+
+    ' Returns a ring-budget value in BYTES, clamped to [Min, Max] MB.
+    ' Shared by the two ring-budget accessors below so clamp + logging
+    ' lives in one place.  tagForLog identifies which budget is being
+    ' read, so a clamp message in the log is useful.
+    Private Function ResolveRingBudgetBytes(raw As Integer?, defaultMb As Integer, tagForLog As String) As Long
+        Dim mb As Integer = If(raw.HasValue, raw.Value, defaultMb)
+        If mb < MinRingBudgetMb Then
+            Log("Settings", $"{tagForLog} ({mb} MB) is below the minimum {MinRingBudgetMb} MB — clamping.")
+            mb = MinRingBudgetMb
+        ElseIf mb > MaxRingBudgetMb Then
+            Log("Settings", $"{tagForLog} ({mb} MB) is above the maximum {MaxRingBudgetMb} MB — clamping. Larger budgets reintroduce close-dispose lag on big captures.")
+            mb = MaxRingBudgetMb
+        End If
+        Return CLng(mb) * 1024L * 1024L
+    End Function
+
+    ' Live-ring memory budget in BYTES.  Backs AppUtils.LiveRingBudgetBytes;
+    ' size for EtwPacketCapture / EtwProviderExplorer / DeltaTracker /
+    ' PktMonCapture derives from this via AppUtils.CapFromBudget.
+    Public ReadOnly Property LiveRingBudgetBytes As Long
+        Get
+            EnsureLoaded()
+            Return ResolveRingBudgetBytes(_merged.LiveRingBudgetMb, DefaultLiveRingBudgetMb, "live_ring_budget_mb")
+        End Get
+    End Property
+
+    ' Forensic-ring memory budget in BYTES.  Backs AppUtils.ForensicRingBudgetBytes;
+    ' size for MsgCapture derives directly, and ApiTrace derives from 2× this.
+    Public ReadOnly Property ForensicRingBudgetBytes As Long
+        Get
+            EnsureLoaded()
+            Return ResolveRingBudgetBytes(_merged.ForensicRingBudgetMb, DefaultForensicRingBudgetMb, "forensic_ring_budget_mb")
         End Get
     End Property
 

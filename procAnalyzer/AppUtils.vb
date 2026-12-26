@@ -88,17 +88,24 @@ Public Module AppUtils
     '     the record. Depth matters because the user scrubs back through it to
     '     find what happened.
     '
-    ' The budgets are picked to be invisible on a modern dev box (16/64 MB on
-    ' machines with 16+ GB RAM) while bounding worst-case growth hard enough
-    ' that close-dispose on a VirtualMode DGV stays snappy.
-    '
-    ' Existing forms (ApiTrace, MsgCapture, EtwPacketCapture, EtwProviderExplorer,
-    ' MemorySearch) have per-form caps that predate this policy; they're left
-    ' as-is because each was tuned against a real workload. New ring-backed
-    ' forms, and the two previously-unbounded ones (DeltaTracker, PktMonCapture),
-    ' size from CapFromBudget so growth is predictable.
-    Public Const LiveRingBudgetBytes As Long = 16L * 1024L * 1024L     ' 16 MB
-    Public Const ForensicRingBudgetBytes As Long = 64L * 1024L * 1024L ' 64 MB
+    ' Values default to 16 MB live / 64 MB forensic — picked to be invisible on
+    ' a modern dev box (16+ GB RAM) while bounding worst-case growth hard
+    ' enough that close-dispose on a VirtualMode DGV stays snappy.  Users can
+    ' override via live_ring_budget_mb / forensic_ring_budget_mb in settings.json
+    ' (clamped to [4, 1024] MB in AppSettings).  Changes take effect at next
+    ' form open — the per-form Shared ReadOnly caps evaluate once at type init,
+    ' so already-open forms keep their current cap for their lifetime.
+    Public ReadOnly Property LiveRingBudgetBytes As Long
+        Get
+            Return AppSettings.LiveRingBudgetBytes
+        End Get
+    End Property
+
+    Public ReadOnly Property ForensicRingBudgetBytes As Long
+        Get
+            Return AppSettings.ForensicRingBudgetBytes
+        End Get
+    End Property
 
     ' Returns the row cap that fits `budgetBytes` given an estimate of how
     ' many bytes each row occupies (row struct + its referenced string/byte

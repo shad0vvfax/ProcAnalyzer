@@ -158,5 +158,40 @@
     //     0 or negative   → never fade
     //     any positive N  → fade after N seconds
 
-    // "new_process_highlight_seconds": 15
+    // "new_process_highlight_seconds": 15,
+
+
+    // ── Event-ring memory budgets ───────────────────────────────────────
+    // Memory budgets (in MEGABYTES) for the in-memory rings backing the
+    // VirtualMode grids in the capture forms.  Each form derives its row
+    // cap as (budget / approx_bytes_per_row) at window-open time; a
+    // bigger budget means deeper scrollback before the oldest events get
+    // overwritten.
+    //
+    //   live_ring_budget_mb     — covers the forms where the authoritative
+    //     record lives elsewhere (ETL / pcapng file, or re-queryable
+    //     process state), so the in-memory ring is just a preview.
+    //     Affects: EtwPacketCapture, EtwProviderExplorer, DeltaTracker,
+    //              PktMonCapture (live preview; .pcapng still has all).
+    //
+    //   forensic_ring_budget_mb — covers the capture forms where the
+    //     in-memory ring IS the record (nothing on disk to recover from).
+    //     Affects: MsgCapture, and ApiTrace at 2× this value (ApiTrace
+    //              events are large and the chatty-loader workload needs
+    //              more depth, so it hardcodes a 2× multiplier on top of
+    //              this budget — a 128 MB forensic budget means ApiTrace
+    //              sits on a 256 MB ring).
+    //
+    //     unset / missing → built-in default (shown below)
+    //     any integer     → override, clamped to [4, 1024] MB.  Values
+    //                       outside the range are clamped at read time
+    //                       and the clamp is logged.
+    //
+    // Takes effect at next form open — already-open capture forms keep
+    // their current cap for their lifetime.  Setting these high restores
+    // deep scrollback but reintroduces close-dispose lag proportional to
+    // ring size on very large captures.
+
+    // "live_ring_budget_mb":     16,
+    // "forensic_ring_budget_mb": 64
 }
