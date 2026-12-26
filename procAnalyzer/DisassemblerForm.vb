@@ -50,6 +50,23 @@ Public Class DisassemblerForm
     End Sub
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Drop the virtual-grid row count BEFORE the base dispose cascade.
+        ' A big-sweep disassembly can leave DgvDis.RowCount in the tens of
+        ' millions; letting Dispose run against that count is what makes the
+        ' close noticeably lag the main app (same pattern we hit on
+        ' HexEditorForm). Zeroing the row count first means Dispose has
+        ' essentially no virtual rows to tear through. Likewise clear the
+        ' TreeView up front — a fully-expanded call graph can hold tens of
+        ' thousands of materialised TreeNodes, each with its own handle.
+        Try
+            DgvDis.RowCount = 0
+        Catch
+        End Try
+        Try
+            TreeView1.Nodes.Clear()
+        Catch
+        End Try
+
         ' Dispose the cached bold font here rather than overriding Dispose,
         ' because Form5.Designer.vb already declares Dispose and a second
         ' override in this file causes a duplicate definition compile error.
