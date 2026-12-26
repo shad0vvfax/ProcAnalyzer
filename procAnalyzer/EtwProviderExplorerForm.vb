@@ -70,9 +70,9 @@ Public Class EtwProviderExplorerForm
 
     ' Live ring — DGV is VirtualMode, so the only memory cost of a deeper
     ' backlog is the List itself.  Sized from the shared live-ring budget
-    ' (16 MB / 400 B ≈ 40K rows) rather than the old hand-picked 10K.  At
-    ' a busy 1000 ev/s provider that's ~40 seconds of back-history for
-    ' pause-and-scroll diagnostics, up from ~10 seconds under the old cap.
+    ' (settings.json: live_ring_budget_mb) rather than the old hand-picked
+    ' 10K; depth here matters for pause-and-scroll diagnostics on busy
+    ' providers.
     Private Shared ReadOnly EventRingCap As Integer =
         AppUtils.CapFromBudget(AppUtils.LiveRingBudgetBytes, ApproxEventBytes)
 

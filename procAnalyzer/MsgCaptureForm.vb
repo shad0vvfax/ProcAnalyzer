@@ -29,8 +29,8 @@ Public Class MsgCaptureForm
     ' payload dominates; ~300 B average on real captures.
     Private Const ApproxEventBytes As Integer = 300
 
-    ' Forensic ring — same policy as ApiTraceForm.  64 MB / 300 B ≈ 220K
-    ' rows, matching the old hand-tuned 200K to within rounding.
+    ' Forensic ring — same policy as ApiTraceForm.  Sized from the
+    ' shared forensic budget (settings.json: forensic_ring_budget_mb).
     Private Shared ReadOnly RingCapacity As Integer =
         AppUtils.CapFromBudget(AppUtils.ForensicRingBudgetBytes, ApproxEventBytes)
     Private Const MaxPerTick As Integer = 1000
@@ -305,9 +305,10 @@ Public Class MsgCaptureForm
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
         ' Drop the virtual-grid row count BEFORE the base dispose cascade.
-        ' The ring holds up to RingCapacity (~220k) rows; letting Dispose
-        ' run against that count is the same close-lag pattern we fixed
-        ' on the hex editor / disassembler / hex-diff forms.
+        ' The ring holds up to RingCapacity rows (sized from
+        ' forensic_ring_budget_mb); letting Dispose run against that
+        ' count is the same close-lag pattern we fixed on the hex editor
+        ' / disassembler / hex-diff forms.
         Try
             _dgv.RowCount = 0
         Catch

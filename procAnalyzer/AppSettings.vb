@@ -130,21 +130,21 @@ Public Module AppSettings
     Private Const DefaultDeadProcessRetentionSeconds As Integer = 30
     Private Const DefaultNewProcessHighlightSeconds As Integer = 15
 
-    ' Ring-buffer memory budgets.  See AppUtils RingPolicy — these back
-    ' AppUtils.LiveRingBudgetBytes and AppUtils.ForensicRingBudgetBytes.
-    ' Defaults match what the hand-tuned per-form caps used to work out
-    ' to: 16 MB for live-preview rings (packet / provider / delta / pktmon
-    ' live), 64 MB for forensic rings (API trace, msg capture).
-    Private Const DefaultLiveRingBudgetMb As Integer = 16
-    Private Const DefaultForensicRingBudgetMb As Integer = 64
+    ' Ring-buffer memory budgets in MB.  See AppUtils RingPolicy — these
+    ' back AppUtils.LiveRingBudgetBytes and AppUtils.ForensicRingBudgetBytes.
+    ' The live / forensic split expresses recoverability (disk has it vs.
+    ' nothing has it), not depth — defaults can be identical and users
+    ' can still shrink either independently via settings.json.
+    Private Const DefaultLiveRingBudgetMb As Integer = 128
+    Private Const DefaultForensicRingBudgetMb As Integer = 128
 
     ' Clamp bounds for the ring budgets.
     '   Min  4 MB — below this a scrollback ring is too shallow to be
     '               useful for any diagnostic workflow.
     '   Max 1024 MB — above this the DGV close-dispose lag we fixed in
     '               Hex/Disassembler/HexDiff comes back in a visible way,
-    '               and the forensic budget is 2×-multiplied in ApiTrace
-    '               so 1024 means ApiTrace sits on 2 GB.  Hard stop.
+    '               and even a single forensic ring at 1 GB starts to
+    '               look noticeable on close.
     Private Const MinRingBudgetMb As Integer = 4
     Private Const MaxRingBudgetMb As Integer = 1024
 
@@ -551,7 +551,7 @@ Public Module AppSettings
     End Property
 
     ' Forensic-ring memory budget in BYTES.  Backs AppUtils.ForensicRingBudgetBytes;
-    ' size for MsgCapture derives directly, and ApiTrace derives from 2× this.
+    ' size for ApiTrace and MsgCapture derives from this via AppUtils.CapFromBudget.
     Public ReadOnly Property ForensicRingBudgetBytes As Long
         Get
             EnsureLoaded()

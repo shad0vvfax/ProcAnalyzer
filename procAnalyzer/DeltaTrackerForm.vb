@@ -102,9 +102,10 @@ Public Class DeltaTrackerForm
     ' 4 refs + 4 string objects) to ~250 B as a conservative average.
     Private Const ApproxEventBytes As Integer = 250
 
-    ' Cap derived from the shared live-ring budget. Kept as a Shared
-    ' ReadOnly rather than Const because CapFromBudget isn't a compile-
-    ' time constant expression.
+    ' Cap derived from the shared live-ring budget (settings.json:
+    ' live_ring_budget_mb).  Kept as a Shared ReadOnly rather than
+    ' Const because CapFromBudget isn't a compile-time constant
+    ' expression.
     Private Shared ReadOnly MaxEvents As Integer =
         AppUtils.CapFromBudget(AppUtils.LiveRingBudgetBytes, ApproxEventBytes)
 

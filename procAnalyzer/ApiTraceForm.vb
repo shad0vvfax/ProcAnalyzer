@@ -33,13 +33,12 @@ Public Class ApiTraceForm
     Private Const ApproxEventBytes As Integer = 600
 
     ' Forensic ring: the operator scrubs back through what the target
-    ' just did, so depth matters. Uses 2× the baseline forensic budget
-    ' because a DetectItEasy trace at the standard cap filled in ~15
-    ' seconds — the extra headroom lets a chatty loader run for ~30s
-    ' before the ring starts overwriting. 2 × 64 MB / 600 B ≈ 220K rows,
-    ' which comfortably exceeds the previous hand-tuned 200K.
+    ' just did, so depth matters.  Sized from the shared forensic
+    ' budget (settings.json: forensic_ring_budget_mb).  API trace and
+    ' message capture produce equivalent event volumes in practice, so
+    ' they share the same budget.
     Private Shared ReadOnly RingCapacity As Integer =
-        AppUtils.CapFromBudget(AppUtils.ForensicRingBudgetBytes * 2L, ApproxEventBytes)
+        AppUtils.CapFromBudget(AppUtils.ForensicRingBudgetBytes, ApproxEventBytes)
     Private Const MaxPerTick As Integer = 1000
     Private Const DupWindow As Integer = 8         ' collapse-adjacent: look back N slots
 
@@ -1079,9 +1078,10 @@ Public Class ApiTraceForm
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
         ' Drop the virtual-grid row count BEFORE the base dispose cascade.
-        ' The ring holds up to RingCapacity (~220k) rows; letting Dispose
-        ' run against that count is the same close-lag pattern we fixed
-        ' on HexEditorForm / DisassemblerForm / HexDiffViewerForm.
+        ' The ring holds up to RingCapacity rows (sized from
+        ' forensic_ring_budget_mb); letting Dispose run against that
+        ' count is the same close-lag pattern we fixed on HexEditorForm /
+        ' DisassemblerForm / HexDiffViewerForm.
         Try
             _dgv.RowCount = 0
         Catch

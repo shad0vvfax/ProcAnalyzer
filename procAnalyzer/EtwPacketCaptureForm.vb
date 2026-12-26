@@ -39,9 +39,8 @@ Public Class EtwPacketCaptureForm
     Private Const ApproxEventBytes As Integer = 200
 
     ' Live ring — authoritative capture record lives on disk via the
-    ' .etl session, so this is just scrollback preview.  16 MB / 200 B
-    ' ≈ 80K rows, up from the previous hand-tuned 50K; the extra depth
-    ' is free at live-ring budget scale.
+    ' .etl session, so this is just scrollback preview.  Sized from
+    ' the shared live-ring budget (settings.json: live_ring_budget_mb).
     Private Shared ReadOnly RingCapacity As Integer =
         AppUtils.CapFromBudget(AppUtils.LiveRingBudgetBytes, ApproxEventBytes)
 
@@ -500,9 +499,9 @@ Public Class EtwPacketCaptureForm
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
         ' Drop the virtual-grid row count BEFORE the base dispose cascade.
-        ' The ring holds up to RingCapacity (~80k) rows; smaller than the
-        ' API / Msg capture rings but still enough to make Dispose pay a
-        ' per-row cost we can skip with a one-line zero-out.
+        ' The ring holds up to RingCapacity rows (sized from
+        ' live_ring_budget_mb); large enough to make Dispose pay a
+        ' visible per-row cost we can skip with a one-line zero-out.
         Try
             _dgv.RowCount = 0
         Catch

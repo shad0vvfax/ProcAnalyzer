@@ -88,13 +88,12 @@ Public Module AppUtils
     '     the record. Depth matters because the user scrubs back through it to
     '     find what happened.
     '
-    ' Values default to 16 MB live / 64 MB forensic — picked to be invisible on
-    ' a modern dev box (16+ GB RAM) while bounding worst-case growth hard
-    ' enough that close-dispose on a VirtualMode DGV stays snappy.  Users can
-    ' override via live_ring_budget_mb / forensic_ring_budget_mb in settings.json
-    ' (clamped to [4, 1024] MB in AppSettings).  Changes take effect at next
-    ' form open — the per-form Shared ReadOnly caps evaluate once at type init,
-    ' so already-open forms keep their current cap for their lifetime.
+    ' Users override via live_ring_budget_mb / forensic_ring_budget_mb in
+    ' settings.json (clamped in AppSettings; see Default* constants there
+    ' for current defaults and clamp bounds).  Changes take effect at
+    ' next form open — the per-form Shared ReadOnly caps evaluate once
+    ' at type init, so already-open forms keep their current cap for
+    ' their lifetime.
     Public ReadOnly Property LiveRingBudgetBytes As Long
         Get
             Return AppSettings.LiveRingBudgetBytes

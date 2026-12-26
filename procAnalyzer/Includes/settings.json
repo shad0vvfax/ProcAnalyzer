@@ -176,11 +176,8 @@
     //
     //   forensic_ring_budget_mb — covers the capture forms where the
     //     in-memory ring IS the record (nothing on disk to recover from).
-    //     Affects: MsgCapture, and ApiTrace at 2× this value (ApiTrace
-    //              events are large and the chatty-loader workload needs
-    //              more depth, so it hardcodes a 2× multiplier on top of
-    //              this budget — a 128 MB forensic budget means ApiTrace
-    //              sits on a 256 MB ring).
+    //     Affects: ApiTrace, MsgCapture.  Both produce equivalent event
+    //              volumes in practice, so they share the same budget.
     //
     //     unset / missing → built-in default (shown below)
     //     any integer     → override, clamped to [4, 1024] MB.  Values
@@ -192,6 +189,6 @@
     // deep scrollback but reintroduces close-dispose lag proportional to
     // ring size on very large captures.
 
-    // "live_ring_budget_mb":     16,
-    // "forensic_ring_budget_mb": 64
+    // "live_ring_budget_mb":     128,
+    // "forensic_ring_budget_mb": 128
 }

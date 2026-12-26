@@ -62,10 +62,11 @@ Public Class PktMonCaptureForm
     '
     ' Bounded ring: on a busy interface at 1 Gbps with MTU-sized frames,
     ' PacketIndex + its LiveBytes payload runs ~1 KB per entry — cap the
-    ' in-memory backlog at a fixed memory budget rather than an unbounded
-    ' List. The .pcapng on disk is the authoritative record of the full
-    ' capture; this list is only the live-preview ring.  Trimmed from the
-    ' front in OnLiveTick whenever Count exceeds MaxPackets.
+    ' in-memory backlog from the shared live-ring budget (settings.json:
+    ' live_ring_budget_mb) rather than an unbounded List. The .pcapng on
+    ' disk is the authoritative record of the full capture; this list is
+    ' only the live-preview ring.  Trimmed from the front in OnLiveTick
+    ' whenever Count exceeds MaxPackets.
     Private Const ApproxPacketBytes As Integer = 1024
     Private Shared ReadOnly MaxPackets As Integer =
         AppUtils.CapFromBudget(AppUtils.LiveRingBudgetBytes, ApproxPacketBytes)
