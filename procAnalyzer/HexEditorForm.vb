@@ -594,12 +594,60 @@ Public Class HexEditorForm
         FindNextFromCurrentAsync().FireAndForget()
     End Sub
 
+    ' Target width of the inspector pane (Panel2) when visible.  Sized to fit
+    ' the longest value the inspector renders — a formatted GUID like
+    ' "{E0D4114C-2EA2-14EB-F5D2-BDA7E48D8D09}" at Consolas 10pt — plus the
+    ' Name column, the separator and a vertical scrollbar.  SplitContainer is
+    ' configured with FixedPanel.Panel2, so this width is preserved across
+    ' subsequent form resizes until the user drags the splitter manually.
+    Private Const InspectorPaneWidth As Integer = 480
+
     ' SplitContainer.Panel2Collapsed hides the inspector pane entirely and
     ' gives its space back to the hex grid, so the toggle doubles as a "more
-    ' room for hex" shortcut. The toolbar button's Checked state drives this
-    ' directly via CheckOnClick.
+    ' room for hex" shortcut.  When showing the inspector, grow the form by
+    ' the pane's width (clamped to the work area) so the hex / ASCII columns
+    ' keep their current width instead of being squeezed; when hiding, give
+    ' that width back so the window returns to its previous size.
     Private Sub ToolStripButtonInspector_Click(sender As Object, e As EventArgs) Handles ToolStripButtonInspector.Click
-        SplitContainerMain.Panel2Collapsed = Not ToolStripButtonInspector.Checked
+        Dim show As Boolean = ToolStripButtonInspector.Checked
+        Dim paneDelta As Integer = InspectorPaneWidth + SplitContainerMain.SplitterWidth
+
+        SplitContainerMain.SuspendLayout()
+        Try
+            If show Then
+                SplitContainerMain.Panel2Collapsed = False
+                ' SplitterDistance is the width of Panel1; set it so Panel2
+                ' ends up at InspectorPaneWidth.  Clamped to the container's
+                ' current width to avoid an out-of-range throw if the form is
+                ' narrower than the pane itself.
+                Dim target As Integer = Math.Max(0, SplitContainerMain.Width - paneDelta)
+                If target > 0 AndAlso target < SplitContainerMain.Width Then
+                    SplitContainerMain.SplitterDistance = target
+                End If
+
+                ' Grow the form so the hex grid keeps its width.  Clamp to the
+                ' current screen's working area so we don't push the right
+                ' edge off-screen on a small display or a side monitor.
+                Dim screen As Screen = Screen.FromControl(Me)
+                Dim maxRight As Integer = screen.WorkingArea.Right
+                Dim desired As Integer = Me.Width + paneDelta
+                Dim newWidth As Integer = Math.Min(desired, Math.Max(Me.Width, maxRight - Me.Left))
+                If newWidth > Me.Width Then
+                    Me.Width = newWidth
+                End If
+            Else
+                ' Shrink the form by the pane width before collapsing so the
+                ' hex grid doesn't briefly grow to the full form width and
+                ' then stay there once the pane is hidden.
+                Dim newWidth As Integer = Math.Max(Me.MinimumSize.Width, Me.Width - paneDelta)
+                If newWidth < Me.Width Then
+                    Me.Width = newWidth
+                End If
+                SplitContainerMain.Panel2Collapsed = True
+            End If
+        Finally
+            SplitContainerMain.ResumeLayout()
+        End Try
     End Sub
 
     Private Async Function PromptAndFindAsync() As Task
@@ -923,6 +971,31 @@ Public Class HexEditorForm
     End Sub
 
     Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
+        ' Cancel any outstanding find scan FIRST, before we yank the provider
+        ' out from under it.  The worker polls the token at each 16 KB chunk
+        ' and unwinds cleanly; without this it would race DisposeProvider and
+        ' throw ObjectDisposedException deep inside GetRow.
+        Try
+            _searchCts?.Cancel()
+            _searchCts?.Dispose()
+            _searchCts = Nothing
+        Catch
+        End Try
+
+        ' Collapse the DataGridView to zero rows before the base-class
+        ' Dispose cascade.  For a large file the grid can hold 800K+
+        ' virtual rows and WinForms teardown walks per-row bookkeeping
+        ' (selection flags, scrollbar metrics, accessibility nodes); on a
+        ' 13 MB file this visibly stalls the UI thread for a few seconds.
+        ' Zeroing the count up front turns that into a no-op.  Null-check
+        ' because this can run before Form.Load in edge cases.
+        Try
+            If DataGridView1 IsNot Nothing AndAlso DataGridView1.RowCount > 0 Then
+                DataGridView1.RowCount = 0
+            End If
+        Catch
+        End Try
+
         If _provider IsNot Nothing Then
             If ProviderHasUnsavedEdits() Then
                 If _isMemoryMode Then
@@ -933,15 +1006,6 @@ Public Class HexEditorForm
             End If
             DisposeProvider()
         End If
-        ' Cancel any outstanding find scan — the Task may still be reading
-        ' through the provider when the user hits X; token poll inside the
-        ' core loop lets it unwind quickly.
-        Try
-            _searchCts?.Cancel()
-            _searchCts?.Dispose()
-            _searchCts = Nothing
-        Catch
-        End Try
         ' Release instance-owned GDI / UI resources that WinForms doesn't
         ' auto-dispose via the control cascade.
         Try
@@ -1013,6 +1077,13 @@ Public Class HexEditorForm
         Catch
         End Try
 
+        ' Widen the Value column to fit the longest formatted row — a bracketed
+        ' GUID at Consolas 10pt is 38 chars, ~310px.  The designer default of
+        ' 200px clipped GUIDs, double / half-float scientific notation, and the
+        ' UTF-8 / UTF-16 string previews.  Set here (not the designer) so the
+        ' two column widths stay matched to InspectorPaneWidth in one place.
+        ColHdrInspValue.Width = 320
+
         ListViewInspector.BeginUpdate()
         Try
             ListViewInspector.Items.Clear()
@@ -1038,6 +1109,7 @@ Public Class HexEditorForm
         End If
 
         Dim startByte As Long = Math.Min(_selAnchorByte, _selCurrentByte)
+        Dim endByte As Long = Math.Max(_selAnchorByte, _selCurrentByte)
         If startByte < 0 Then startByte = 0
         Dim total As Long = ProviderTotalLength()
         If startByte >= total Then
@@ -1049,6 +1121,23 @@ Public Class HexEditorForm
         If startByte + want > total Then want = CInt(total - startByte)
         Dim buf As Byte() = ReadRangeFromProvider(startByte, want)
         Dim n As Integer = buf.Length
+
+        ' ImHex-style hybrid: numeric rows run forward from the cursor (match
+        ' HxD / 010 Editor — an int64 one byte before EOF still shows a value
+        ' as long as 8 bytes exist after it). String rows are clamped to the
+        ' selection length so selecting "kernel32" shows exactly "kernel32"
+        ' instead of running past the end of the selection.
+        Dim selLen As Long = endByte - startByte + 1
+        Dim strLen As Integer = CInt(Math.Min(CLng(n), selLen))
+        Dim strBuf As Byte()
+        If strLen = n Then
+            strBuf = buf
+        ElseIf strLen > 0 Then
+            ReDim strBuf(strLen - 1)
+            Buffer.BlockCopy(buf, 0, strBuf, 0, strLen)
+        Else
+            strBuf = Array.Empty(Of Byte)()
+        End If
 
         ListViewInspector.BeginUpdate()
         Try
@@ -1077,8 +1166,8 @@ Public Class HexEditorForm
             SetInspRow(idx, If(n >= 1, FormatAsciiChar(buf(0)), "—")) : idx += 1
             SetInspRow(idx, If(n >= 2, FormatUtf16Char(buf), "—")) : idx += 1
 
-            SetInspRow(idx, If(n >= 1, FormatUtf8String(buf), "—")) : idx += 1
-            SetInspRow(idx, If(n >= 2, FormatUtf16String(buf), "—")) : idx += 1
+            SetInspRow(idx, If(strLen >= 1, FormatUtf8String(strBuf), "—")) : idx += 1
+            SetInspRow(idx, If(strLen >= 2, FormatUtf16String(strBuf), "—")) : idx += 1
 
             SetInspRow(idx, If(n >= 4, FormatUnixTime(CLng(BitConverter.ToUInt32(buf, 0))), "—")) : idx += 1
             SetInspRow(idx, If(n >= 8, FormatUnixTime(BitConverter.ToInt64(buf, 0)), "—")) : idx += 1
@@ -1241,31 +1330,37 @@ Public Class HexEditorForm
         Return sb.ToString()
     End Function
 
+    ' Documented range of DateTimeOffset.FromUnixTimeSeconds — [DateTimeOffset.MinValue,
+    ' DateTimeOffset.MaxValue] expressed as seconds since 1970-01-01.  Baked in
+    ' as constants so the inspector can range-check before the call instead of
+    ' letting the BCL throw ArgumentOutOfRangeException: scrubbing over binary
+    ' data produces an out-of-range value on nearly every row, and each throw
+    ' was both a first-chance-exception spam in the debugger and a non-trivial
+    ' cost on the hot UpdateInspector path.
+    Private Const UnixSecondsMin As Long = -62_135_596_800L
+    Private Const UnixSecondsMax As Long = 253_402_300_799L
+
     ' Interpret the value as seconds since the Unix epoch and render in UTC.
-    ' Clamp to DateTimeOffset's supported range — a garbage 64-bit value is
-    ' far more likely than a legitimate pre-1 AD timestamp, so a parse-failure
-    ' message is more useful than a crash.
     Private Shared Function FormatUnixTime(seconds As Long) As String
-        Try
-            Dim dto As DateTimeOffset = DateTimeOffset.FromUnixTimeSeconds(seconds)
-            Return dto.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", Globalization.CultureInfo.InvariantCulture)
-        Catch
+        If seconds < UnixSecondsMin OrElse seconds > UnixSecondsMax Then
             Return "(out of range)"
-        End Try
+        End If
+        Dim dto As DateTimeOffset = DateTimeOffset.FromUnixTimeSeconds(seconds)
+        Return dto.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", Globalization.CultureInfo.InvariantCulture)
     End Function
 
     ' Win32 FILETIME: 100-ns ticks since 1601-01-01 UTC.  The native timestamp
     ' for process/thread start times, registry key last-write, NTFS entries,
     ' PE debug dirs — far more common in a process-analysis context than Unix
-    ' time. DateTime.FromFileTimeUtc rejects anything outside [0, DateTime.MaxValue].
+    ' time.  Valid range for DateTime.FromFileTimeUtc is [0, MaxValue - 1601 epoch];
+    ' pre-checked here (rather than caught) for the same reason as FormatUnixTime.
+    Private Shared ReadOnly FileTimeMax As Long = (DateTime.MaxValue - New DateTime(1601, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks
+
     Private Shared Function FormatFileTime(ticks As Long) As String
         If ticks = 0 Then Return "(zero / never)"
-        Try
-            Dim dt As DateTime = DateTime.FromFileTimeUtc(ticks)
-            Return dt.ToString("yyyy-MM-dd HH:mm:ss.fff 'UTC'", Globalization.CultureInfo.InvariantCulture)
-        Catch
-            Return "(out of range)"
-        End Try
+        If ticks < 0 OrElse ticks > FileTimeMax Then Return "(out of range)"
+        Dim dt As DateTime = DateTime.FromFileTimeUtc(ticks)
+        Return dt.ToString("yyyy-MM-dd HH:mm:ss.fff 'UTC'", Globalization.CultureInfo.InvariantCulture)
     End Function
 
     ' DOS date/time (MS-DOS FAT format, also used in ZIP, CAB, LFN entries):
@@ -1277,14 +1372,13 @@ Public Class HexEditorForm
         Dim day As Integer = w And &H1F
         Dim month As Integer = (w >> 5) And &HF
         Dim year As Integer = 1980 + ((w >> 9) And &H7F)
-        If month < 1 OrElse month > 12 OrElse day < 1 OrElse day > 31 Then
+        ' Month 1-12, then day against the real days-in-month (so Feb 30 /
+        ' Apr 31 fail here instead of inside the DateTime ctor).  Year is
+        ' 1980..2107 by construction — safely inside DateTime's 1..9999.
+        If month < 1 OrElse month > 12 OrElse day < 1 OrElse day > DateTime.DaysInMonth(year, month) Then
             Return $"(invalid: 0x{w:X4})"
         End If
-        Try
-            Return (New DateTime(year, month, day)).ToString("yyyy-MM-dd", Globalization.CultureInfo.InvariantCulture)
-        Catch
-            Return $"(invalid: 0x{w:X4})"
-        End Try
+        Return (New DateTime(year, month, day)).ToString("yyyy-MM-dd", Globalization.CultureInfo.InvariantCulture)
     End Function
 
     Private Shared Function FormatDosTime(w As UShort) As String
