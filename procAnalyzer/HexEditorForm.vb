@@ -600,7 +600,7 @@ Public Class HexEditorForm
     ' Name column, the separator and a vertical scrollbar.  SplitContainer is
     ' configured with FixedPanel.Panel2, so this width is preserved across
     ' subsequent form resizes until the user drags the splitter manually.
-    Private Const InspectorPaneWidth As Integer = 480
+    Private Const InspectorPaneWidth As Integer = 420
 
     ' SplitContainer.Panel2Collapsed hides the inspector pane entirely and
     ' gives its space back to the hex grid, so the toggle doubles as a "more
@@ -1082,7 +1082,7 @@ Public Class HexEditorForm
         ' 200px clipped GUIDs, double / half-float scientific notation, and the
         ' UTF-8 / UTF-16 string previews.  Set here (not the designer) so the
         ' two column widths stay matched to InspectorPaneWidth in one place.
-        ColHdrInspValue.Width = 320
+        ColHdrInspValue.Width = 260
 
         ListViewInspector.BeginUpdate()
         Try
