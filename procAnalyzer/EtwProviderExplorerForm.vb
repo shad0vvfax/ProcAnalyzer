@@ -62,6 +62,11 @@ Public Class EtwProviderExplorerForm
     Private ReadOnly _drainTimer As New Timer()
     Private Const DrainIntervalMs As Integer = 150
     Private Const DrainBatchCap As Integer = 500
+    ' Intentionally does NOT derive from AppUtils.LiveRingBudgetBytes.
+    ' This view is a discovery tool ("what events does this provider emit?"),
+    ' not a forensic log — 10k rows is enough to see the shape of the traffic,
+    ' and beyond that the human can't scroll fast enough to make use of more.
+    ' The limit is UX-bounded, not memory-bounded.
     Private Const EventRingCap As Integer = 10000
 
     ' Backing store for the virtualized events grid. Holding the raw
@@ -202,6 +207,7 @@ Public Class EtwProviderExplorerForm
         AddHandler _btnRefresh.Click, Sub() RefreshAsync().FireAndForget()
         AddHandler _btnClearEvents.Click, Sub()
                                               _events.Clear()
+                                              _totalEvents = 0
                                               _dgvEvents.RowCount = 0
                                           End Sub
         AddHandler _btnStart.Click, AddressOf OnStartTrace
@@ -748,7 +754,9 @@ Public Class EtwProviderExplorerForm
         Dim elapsed = (DateTime.UtcNow - _windowStart).TotalSeconds
         If elapsed < 1.0 Then Return   ' Update once/second, not once/tick.
         Dim rate = _windowEvents / elapsed
-        _lblStatus.Text = $"Tracing.  Events: {_totalEvents:#,0} ({rate:0.#}/s).  Session: {_session.SessionName}"
+        _lblStatus.Text =
+            $"Tracing.  Events: {_totalEvents:#,0} ({rate:0.#}/s).  Session: {_session.SessionName}" &
+            AppUtils.FormatRingFill(_totalEvents, _events.Count, EventRingCap)
         _windowEvents = 0
         _windowStart = DateTime.UtcNow
     End Sub

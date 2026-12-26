@@ -26,13 +26,24 @@ Imports System.Windows.Forms
 ' The DGV is VirtualMode-backed by a fixed-capacity RingBuffer.  DGV never
 ' allocates a DataGridViewRow per event — CellValueNeeded reads directly
 ' from the ring for whatever rows are actually painted.  Memory is bounded
-' (RingCapacity events × ~200 B/event ≈ 10 MB) regardless of session
+' (bounded by AppUtils.LiveRingBudgetBytes, see RingCapacity) regardless of session
 ' length, and old events fall off the top as new ones arrive — same
 ' "scrollback window" model as a terminal tail.
 Public Class EtwPacketCaptureForm
     Inherits Form
 
-    Private Const RingCapacity As Integer = 50000
+    ' Row size: PacketEvent carries timestamp, source/dest tuples, protocol,
+    ' and a short info string. No raw payload bytes (pktmon-realtime decodes
+    ' headers only here, unlike PktMonCaptureForm which keeps LiveBytes).
+    ' ~200 B average.
+    Private Const ApproxEventBytes As Integer = 200
+
+    ' Live ring — authoritative capture record lives on disk via the
+    ' .etl session, so this is just scrollback preview.  16 MB / 200 B
+    ' ≈ 80K rows, up from the previous hand-tuned 50K; the extra depth
+    ' is free at live-ring budget scale.
+    Private Shared ReadOnly RingCapacity As Integer =
+        AppUtils.CapFromBudget(AppUtils.LiveRingBudgetBytes, ApproxEventBytes)
 
     Private _session As EtwPacketCapture.CaptureSession
     Private ReadOnly _queue As New ConcurrentQueue(Of EtwPacketCapture.PacketEvent)
@@ -463,7 +474,9 @@ Public Class EtwPacketCaptureForm
             If _chkAutoScroll.Checked AndAlso newCount > 0 Then
                 _dgv.FirstDisplayedScrollingRowIndex = newCount - 1
             End If
-            _lblStatus.Text = $"Capturing… events: {_totalEvents}"
+            _lblStatus.Text =
+                $"Capturing… events: {_totalEvents}" &
+                AppUtils.FormatRingFill(_totalEvents, newCount, RingCapacity)
         End If
 
         If targetExited Then HandleTargetExit()
@@ -486,6 +499,15 @@ Public Class EtwPacketCaptureForm
     End Sub
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Drop the virtual-grid row count BEFORE the base dispose cascade.
+        ' The ring holds up to RingCapacity (~80k) rows; smaller than the
+        ' API / Msg capture rings but still enough to make Dispose pay a
+        ' per-row cost we can skip with a one-line zero-out.
+        Try
+            _dgv.RowCount = 0
+        Catch
+        End Try
+
         ' System.Windows.Forms.Timer is a Component but we never added it
         ' to Me.Components, so WinForms' auto-dispose doesn't reach it.
         ' Release the OS timer handle explicitly, same shape as the

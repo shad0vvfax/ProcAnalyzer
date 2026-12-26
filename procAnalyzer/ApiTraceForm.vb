@@ -27,13 +27,20 @@ Imports ScintillaNET
 Public Class ApiTraceForm
     Inherits Form
 
-    ' Bumped from 50000 → 200000 after a DetectItEasy trace filled the
-    ' original cap in ~30 seconds. 200k × 600 bytes = 120 MB — acceptable
-    ' for a diagnostic tool. If this ever becomes a problem, expose as a
-    ' Session-scoped setting rather than shrinking the default.
-    Private Const RingCapacity As Integer = 200000
+    ' Row size: TraceEvent carries the API id, up to ~6 argument slots
+    ' with formatted strings, a return-address string, and a timestamp.
+    ' Measured empirically at ~600 bytes per event on real traces.
+    Private Const ApproxEventBytes As Integer = 600
+
+    ' Forensic ring: the operator scrubs back through what the target
+    ' just did, so depth matters. Uses 2× the baseline forensic budget
+    ' because a DetectItEasy trace at the standard cap filled in ~15
+    ' seconds — the extra headroom lets a chatty loader run for ~30s
+    ' before the ring starts overwriting. 2 × 64 MB / 600 B ≈ 220K rows,
+    ' which comfortably exceeds the previous hand-tuned 200K.
+    Private Shared ReadOnly RingCapacity As Integer =
+        AppUtils.CapFromBudget(AppUtils.ForensicRingBudgetBytes * 2L, ApproxEventBytes)
     Private Const MaxPerTick As Integer = 1000
-    Private Const RingWarnRatio As Double = 0.8   ' show cap warning at 80% full
     Private Const DupWindow As Integer = 8         ' collapse-adjacent: look back N slots
 
     Private ReadOnly _pid As Integer
@@ -722,19 +729,17 @@ Public Class ApiTraceForm
             _dgv.FirstDisplayedScrollingRowIndex = newCount - 1
         End If
 
-        ' Status: base line + optional cpp-side drop count + optional cap
-        ' warning. drop counter comes from the shared ring header, so it
-        ' reflects source-side losses (writer lapping reader) — distinct
-        ' from display ring wrap. Cap warning fires at RingWarnRatio and
-        ' hints at raising RingCapacity for heavy workloads.
+        ' Status: base line + optional cpp-side drop count + optional ring
+        ' fill/wrap signal. drop counter comes from the shared ring header
+        ' and reflects source-side losses (writer lapping reader) — distinct
+        ' from display ring wrap, which is signaled via AppUtils.FormatRingFill
+        ' and hints at raising RingCapacity for heavy workloads.
         Dim sb As New StringBuilder()
         sb.Append($"Tracing… rows: {_totalRows}")
         If _backlog.Count > 0 Then sb.Append($" (backlog: {_backlog.Count})")
         Dim dropped As ULong = ReadDroppedCount()
         If dropped > 0UL Then sb.Append($"  dropped: {dropped}")
-        If newCount >= CInt(RingCapacity * RingWarnRatio) Then
-            sb.Append($"  ⚠ display ring {(newCount * 100 \ RingCapacity)}% full")
-        End If
+        sb.Append(AppUtils.FormatRingFill(_totalRows, newCount, RingCapacity))
         _lblStatus.Text = sb.ToString()
 
         ' When the ring is at capacity, older rows fall off the top and each
@@ -1073,6 +1078,15 @@ Public Class ApiTraceForm
     End Sub
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Drop the virtual-grid row count BEFORE the base dispose cascade.
+        ' The ring holds up to RingCapacity (~220k) rows; letting Dispose
+        ' run against that count is the same close-lag pattern we fixed
+        ' on HexEditorForm / DisassemblerForm / HexDiffViewerForm.
+        Try
+            _dgv.RowCount = 0
+        Catch
+        End Try
+
         ' System.Windows.Forms.Timer is a Component but we never added
         ' it to Me.Components, so WinForms' auto-dispose doesn't reach
         ' it. Release the OS timer handle explicitly (same shape as the

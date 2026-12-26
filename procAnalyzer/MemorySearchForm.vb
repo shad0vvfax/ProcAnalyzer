@@ -153,6 +153,17 @@ Public Class MemorySearchForm
         _cts?.Cancel()
     End Sub
 
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Drop the virtual-grid row count BEFORE the base dispose cascade.
+        ' _hits is capped at MaxHits (50k); same close-lag pattern we fixed
+        ' on the hex editor / disassembler / hex-diff forms.
+        Try
+            _dgv.RowCount = 0
+        Catch
+        End Try
+        MyBase.OnFormClosed(e)
+    End Sub
+
     Private Async Sub _btnSearch_Click(sender As Object, e As EventArgs) Handles _btnSearch.Click
         Dim pattern As Byte() = Nothing
         Dim mask As Byte() = Nothing
@@ -279,6 +290,13 @@ Public Class MemorySearchForm
     ' allocation, so we can afford far more hits — the only cost is the
     ' _hits List's memory (~40 bytes per Hit → ~2 MB for 50k).  Practical
     ' searches on a busy target routinely return thousands.
+    '
+    ' Intentionally does NOT derive from AppUtils.LiveRingBudgetBytes.
+    ' This is a correctness guard (defensive stop against a pattern that
+    ' matches millions of times), not a sliding scrollback window —
+    ' triggering MaxHits means the search is reported as truncated and
+    ' the user should refine their pattern.  Different semantics from
+    ' the ring-buffer forms, so different policy.
     Private Const MaxHits As Integer = 50000
     Private Const MaxChunk As Integer = 4 * 1024 * 1024   ' 4 MB per RPM
 

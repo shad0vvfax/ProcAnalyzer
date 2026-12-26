@@ -87,6 +87,27 @@ Public Class DeltaTrackerForm
     ' lazily on CellValueNeeded.
     Private ReadOnly _events As New List(Of EventRecord)()
 
+    ' Ever-incrementing count of events we've appended to _events.
+    ' _events itself caps at MaxEvents, so once this exceeds MaxEvents
+    ' the ring has wrapped and oldest events have been trimmed —
+    ' AppUtils.FormatRingFill turns that into a visible signal in the
+    ' status bar.  Reset to 0 on Clear.
+    Private _totalEventsAppended As Long
+
+    ' Row size: EventRecord carries four string references plus the
+    ' strings themselves. Time is a short formatted stamp (~12 B
+    ' payload), Category and Change are tiny (<=12 B), Detail is the
+    ' longest — handle names, module paths, or thread descriptions,
+    ' typically 50–120 chars. Round the whole record (struct header +
+    ' 4 refs + 4 string objects) to ~250 B as a conservative average.
+    Private Const ApproxEventBytes As Integer = 250
+
+    ' Cap derived from the shared live-ring budget. Kept as a Shared
+    ' ReadOnly rather than Const because CapFromBudget isn't a compile-
+    ' time constant expression.
+    Private Shared ReadOnly MaxEvents As Integer =
+        AppUtils.CapFromBudget(AppUtils.LiveRingBudgetBytes, ApproxEventBytes)
+
     Private Structure EventRecord
         Public Time As String
         Public Category As String
@@ -315,6 +336,7 @@ Public Class DeltaTrackerForm
 
     Private Sub OnClear(sender As Object, e As EventArgs)
         _events.Clear()
+        _totalEventsAppended = 0
         ' RowCount drives VirtualMode; setting it to 0 empties the
         ' view without disturbing the columns / handlers.  We do NOT
         ' clear the _prev* snapshots — the tooltip documents this so
@@ -574,19 +596,31 @@ Public Class DeltaTrackerForm
         ' already parked at the bottom.  If they scrolled up to look
         ' at an older event, the next tick won't yank them back.
         Dim wasAtBottom = IsGridAtBottom()
+
+        ' Bounded ring: drop the oldest event when the list is full so
+        ' a long-running tracker session can't grow _events without
+        ' limit (the authoritative record of what happened is the
+        ' operator's own eye on the grid — nothing on disk to recover
+        ' from, same as a terminal scrollback window).
+        If _events.Count >= MaxEvents Then
+            _events.RemoveAt(0)
+        End If
+
         _events.Add(New EventRecord With {
             .Time = ts,
             .Category = cat,
             .Change = chg,
             .Detail = detail
         })
+        _totalEventsAppended += 1
         _grid.RowCount = _events.Count
         If wasAtBottom AndAlso _grid.RowCount > 0 Then
             _grid.FirstDisplayedScrollingRowIndex = _grid.RowCount - 1
         End If
+        Dim ringSuffix As String = AppUtils.FormatRingFill(_totalEventsAppended, _events.Count, MaxEvents)
         _lblStatus.Text = If(_running,
-            $"Tracking every {_timer.Interval} ms…   {_events.Count} events",
-            $"Stopped.   {_events.Count} events")
+            $"Tracking every {_timer.Interval} ms…   {_events.Count} events{ringSuffix}",
+            $"Stopped.   {_events.Count} events{ringSuffix}")
     End Sub
 
     ' "At bottom" for our purposes = the last row is either visible
@@ -677,6 +711,16 @@ Public Class DeltaTrackerForm
     End Function
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Drop the virtual-grid row count BEFORE the base dispose cascade.
+        ' _events is an unbounded List(Of EventRecord) driving a VirtualMode
+        ' grid, and a long-running tracker session easily accumulates tens
+        ' of thousands of rows — same close-lag pattern we fixed on the hex
+        ' editor / disassembler / hex-diff forms.
+        Try
+            _grid.RowCount = 0
+        Catch
+        End Try
+
         StopTracker()
         Try
             _timer.Stop()

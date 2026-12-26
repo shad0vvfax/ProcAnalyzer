@@ -24,7 +24,15 @@ Imports System.Windows.Forms
 Public Class MsgCaptureForm
     Inherits Form
 
-    Private Const RingCapacity As Integer = 200000
+    ' Row size: MsgEvent carries HWND, thread id, message id, WPARAM/LPARAM,
+    ' a timestamp, and a decoded-text string for the message name. String
+    ' payload dominates; ~300 B average on real captures.
+    Private Const ApproxEventBytes As Integer = 300
+
+    ' Forensic ring — same policy as ApiTraceForm.  64 MB / 300 B ≈ 220K
+    ' rows, matching the old hand-tuned 200K to within rounding.
+    Private Shared ReadOnly RingCapacity As Integer =
+        AppUtils.CapFromBudget(AppUtils.ForensicRingBudgetBytes, ApproxEventBytes)
     Private Const MaxPerTick As Integer = 1000
 
     Private ReadOnly _pid As Integer
@@ -36,6 +44,12 @@ Public Class MsgCaptureForm
     ' class so we can encapsulate the modulo-slot indexing.
     Private ReadOnly _events As New MsgRingBuffer(RingCapacity)
     Private ReadOnly _backlog As New Queue(Of MsgCaptureSession.MsgEvent)()
+
+    ' Ever-incrementing count of events we've moved into _events.  _events
+    ' itself caps at RingCapacity, so once this exceeds it the ring has
+    ' wrapped — AppUtils.FormatRingFill turns that into a visible signal.
+    ' Reset to 0 on Clear so the warning doesn't carry over to a fresh run.
+    Private _totalEventsSeen As Long
 
     Private _lblStatus As Label
     Private _btnStart As Button
@@ -188,6 +202,7 @@ Public Class MsgCaptureForm
     Private Sub OnClear(sender As Object, e As EventArgs)
         _events.Clear()
         _backlog.Clear()
+        _totalEventsSeen = 0
         _dgv.RowCount = 0
         _dgv.Invalidate()
         _lblStatus.Text = If(_session IsNot Nothing, "Capturing — 0 messages.", "Idle.")
@@ -218,6 +233,7 @@ Public Class MsgCaptureForm
             _events.Add(_backlog.Dequeue())
             moved += 1
         End While
+        _totalEventsSeen += moved
 
         If moved > 0 Then
             _dgv.RowCount = _events.Count
@@ -237,8 +253,9 @@ Public Class MsgCaptureForm
         Dim installs = MsgCaptureSession.ReadInstallCounts(_session)
         Dim backlogSuffix As String = ""
         If _backlog.Count > 0 Then backlogSuffix = $"  (backlog {_backlog.Count:N0})"
+        Dim ringSuffix As String = AppUtils.FormatRingFill(_totalEventsSeen, _events.Count, RingCapacity)
         _lblStatus.Text =
-            $"Capturing — {_events.Count:N0} event(s){backlogSuffix}  |  " &
+            $"Capturing — {_events.Count:N0} event(s){backlogSuffix}{ringSuffix}  |  " &
             $"CALLWNDPROC {installs.CallWndHooks}/{installs.ThreadsSeen} thr, {fires.CallWnd:N0}×  |  " &
             $"GETMESSAGE {installs.GetMsgHooks}/{installs.ThreadsSeen} thr, {fires.GetMsg:N0}×  |  " &
             $"selftest posts {installs.SelftestPosted}"
@@ -287,6 +304,15 @@ Public Class MsgCaptureForm
     End Sub
 
     Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Drop the virtual-grid row count BEFORE the base dispose cascade.
+        ' The ring holds up to RingCapacity (~220k) rows; letting Dispose
+        ' run against that count is the same close-lag pattern we fixed
+        ' on the hex editor / disassembler / hex-diff forms.
+        Try
+            _dgv.RowCount = 0
+        Catch
+        End Try
+
         Try
             _pollTimer.Dispose()
         Catch

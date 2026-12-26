@@ -75,6 +75,73 @@ Public Module AppUtils
         Return "[" & source & "] " & If(msg, "")
     End Function
 
+    ' ── Ring-buffer policy ───────────────────────────────────────────────────
+    ' Shared memory budgets for in-memory event rings. Each form that backs a
+    ' VirtualMode DGV with a sliding window of events should size its cap from
+    ' one of these budgets via CapFromBudget(budget, approxBytesPerRow).
+    '
+    ' Two categories:
+    '   * LiveRingBudgetBytes    — live-scrollback views where the authoritative
+    '     record lives elsewhere (file on disk, re-queryable source). The in-
+    '     memory ring is a preview; deeper history is cheap to recover.
+    '   * ForensicRingBudgetBytes — capture tools where the in-memory ring IS
+    '     the record. Depth matters because the user scrubs back through it to
+    '     find what happened.
+    '
+    ' The budgets are picked to be invisible on a modern dev box (16/64 MB on
+    ' machines with 16+ GB RAM) while bounding worst-case growth hard enough
+    ' that close-dispose on a VirtualMode DGV stays snappy.
+    '
+    ' Existing forms (ApiTrace, MsgCapture, EtwPacketCapture, EtwProviderExplorer,
+    ' MemorySearch) have per-form caps that predate this policy; they're left
+    ' as-is because each was tuned against a real workload. New ring-backed
+    ' forms, and the two previously-unbounded ones (DeltaTracker, PktMonCapture),
+    ' size from CapFromBudget so growth is predictable.
+    Public Const LiveRingBudgetBytes As Long = 16L * 1024L * 1024L     ' 16 MB
+    Public Const ForensicRingBudgetBytes As Long = 64L * 1024L * 1024L ' 64 MB
+
+    ' Returns the row cap that fits `budgetBytes` given an estimate of how
+    ' many bytes each row occupies (row struct + its referenced string/byte
+    ' payloads).  Defensive against degenerate inputs so callers don't need
+    ' their own clamps.
+    Public Function CapFromBudget(budgetBytes As Long, approxBytesPerRow As Integer) As Integer
+        If approxBytesPerRow <= 0 Then Return 1
+        If budgetBytes <= 0 Then Return 1
+        Dim n As Long = budgetBytes \ CLng(approxBytesPerRow)
+        If n < 1L Then Return 1
+        If n > CLng(Integer.MaxValue) Then Return Integer.MaxValue
+        Return CInt(n)
+    End Function
+
+    ' Shared status-line suffix for ring-backed VirtualMode grids.  Returns
+    ' one of:
+    '   ""                                     (ring below warning threshold)
+    '   "  ⚠ ring 85% full"                    (ring at 80–99% — fills soon)
+    '   "  ⚠ ring wrapped — 12,345 dropped"    (ring has lapped, oldest lost)
+    '
+    ' totalEverAppended is the ever-incrementing count of events the form
+    ' has added to the ring; currentCount is the ring's current Count (which
+    ' stops growing once it hits capacity); capacity is the ring's cap.
+    ' The suffix starts with two spaces so callers can concatenate it
+    ' verbatim after their own status text without worrying about spacing.
+    '
+    ' Use the empty-string case to detect "quiet": callers that want to
+    ' avoid displaying a trailing suffix at all can skip the concat.
+    Public Function FormatRingFill(totalEverAppended As Long,
+                                    currentCount As Integer,
+                                    capacity As Integer) As String
+        If capacity <= 0 OrElse currentCount <= 0 Then Return ""
+        If totalEverAppended > CLng(capacity) Then
+            Dim dropped As Long = totalEverAppended - CLng(capacity)
+            Return $"  ⚠ ring wrapped — {dropped:N0} dropped"
+        End If
+        Dim pct As Integer = CInt(CLng(currentCount) * 100L \ CLng(capacity))
+        If pct >= 80 Then
+            Return $"  ⚠ ring {pct}% full"
+        End If
+        Return ""
+    End Function
+
     ' Converts a byte array to space-separated uppercase hex (e.g. "4D 5A 90").
     ' Used by InjectDLL (disassembly display) and HexFileProvider (plain hex column).
     Public Function BytesToHex(data As Byte()) As String

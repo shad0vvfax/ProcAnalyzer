@@ -59,7 +59,26 @@ Public Class PktMonCaptureForm
     ' Every parsed packet lives here.  The DGV displays either this list
     ' or a filtered projection depending on whether the filter box is
     ' empty; see _view / RecomputeView.
+    '
+    ' Bounded ring: on a busy interface at 1 Gbps with MTU-sized frames,
+    ' PacketIndex + its LiveBytes payload runs ~1 KB per entry — cap the
+    ' in-memory backlog at a fixed memory budget rather than an unbounded
+    ' List. The .pcapng on disk is the authoritative record of the full
+    ' capture; this list is only the live-preview ring.  Trimmed from the
+    ' front in OnLiveTick whenever Count exceeds MaxPackets.
+    Private Const ApproxPacketBytes As Integer = 1024
+    Private Shared ReadOnly MaxPackets As Integer =
+        AppUtils.CapFromBudget(AppUtils.LiveRingBudgetBytes, ApproxPacketBytes)
+
     Private ReadOnly _packets As New List(Of PcapNgReader.PacketIndex)()
+
+    ' Ever-incrementing count of packets we've appended to _packets.
+    ' _packets itself caps at MaxPackets (trimmed from the front in
+    ' OnLiveTick); once this exceeds MaxPackets the preview has wrapped
+    ' and oldest packets are only reachable via the .pcapng on disk.
+    ' AppUtils.FormatRingFill turns that into a visible signal in the
+    ' stats line.  Reset to 0 on Clear.
+    Private _totalPacketsAppended As Long
     ' Indices into _packets for whatever the current filter shows.  Null
     ' when the filter is empty (fast path: DGV reads _packets directly).
     Private _view As List(Of Integer)
@@ -425,6 +444,7 @@ Public Class PktMonCaptureForm
         Dim pcapPath = Path.Combine(dir, baseName & ".pcapng")
 
         _packets.Clear()
+        _totalPacketsAppended = 0
         ' Recompile the filter that was left in the box, if any, so a
         ' fresh capture inherits the same filter without an extra Enter.
         _view = Nothing
@@ -606,7 +626,37 @@ Public Class PktMonCaptureForm
             End If
             drained += 1
         End While
-        If drained > 0 Then
+        _totalPacketsAppended += drained
+
+        ' Trim from the front once we've exceeded MaxPackets.  Done in one
+        ' RemoveRange call per tick rather than one RemoveAt(0) per packet —
+        ' at 500 drained/tick that's 500× cheaper.  The .pcapng on disk still
+        ' has every packet, so trimming only costs us scrollback depth.
+        If _packets.Count > MaxPackets Then
+            Dim overflow As Integer = _packets.Count - MaxPackets
+            _packets.RemoveRange(0, overflow)
+            ' _view holds indices into _packets.  Every surviving index
+            ' needs to be shifted down by `overflow`; entries that pointed
+            ' at trimmed packets (index < overflow) are dropped.  Doing
+            ' this in a single compacting pass avoids re-running the
+            ' filter predicate across the whole retained window.
+            If _view IsNot Nothing Then
+                Dim dst As Integer = 0
+                For src As Integer = 0 To _view.Count - 1
+                    Dim shifted As Integer = _view(src) - overflow
+                    If shifted >= 0 Then
+                        _view(dst) = shifted
+                        dst += 1
+                    End If
+                Next
+                If dst < _view.Count Then
+                    _view.RemoveRange(dst, _view.Count - dst)
+                End If
+                viewChanged = True
+            End If
+        End If
+
+        If drained > 0 OrElse viewChanged Then
             _dgv.RowCount = If(_view IsNot Nothing, _view.Count, _packets.Count)
             If wasAtBottom AndAlso _dgv.RowCount > 0 Then
                 Try
@@ -626,7 +676,8 @@ Public Class PktMonCaptureForm
         Dim parsed = _rtSession.ParsedPacketCount
         Dim shown = _dgv.RowCount
         _lblStatus.Text = $"Live — {_capturePath}"
-        _lblStats.Text = FormatStats(shown, _packets.Count, parsed, raw)
+        _lblStats.Text = FormatStats(shown, _packets.Count, parsed, raw) &
+                         AppUtils.FormatRingFill(_totalPacketsAppended, _packets.Count, MaxPackets)
         If Not _liveWarnedNoEvents AndAlso raw = 0 AndAlso
            (DateTime.UtcNow - _liveStartedAtUtc).TotalSeconds >= 5 Then
             _liveWarnedNoEvents = True
@@ -936,6 +987,19 @@ Public Class PktMonCaptureForm
             MessageBox.Show(Me, $"Could not open capture: {ex.Message}", "pktmon",
                             MessageBoxButtons.OK, MessageBoxIcon.Error)
         End Try
+    End Sub
+
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        ' Drop the virtual-grid row count BEFORE the base dispose cascade.
+        ' _liveQueue drains into the DGV as packets arrive, and a long
+        ' live capture easily accumulates hundreds of thousands of rows —
+        ' same close-lag pattern we fixed on the hex editor / disassembler
+        ' / hex-diff forms.
+        Try
+            _dgv.RowCount = 0
+        Catch
+        End Try
+        MyBase.OnFormClosed(e)
     End Sub
 
     Private Sub OnFormClosingHandler(sender As Object, e As FormClosingEventArgs)
