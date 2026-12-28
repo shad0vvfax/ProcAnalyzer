@@ -2119,6 +2119,17 @@ Public Class DecompilerForm
     End Sub
 
     Private Sub OnClosedHandler(sender As Object, e As FormClosedEventArgs)
+        ' Fast-clear the type tree BEFORE anything else — a decompiled
+        ' runtime assembly (System.Private.CoreLib and friends) can carry
+        ' tens of thousands of TreeNodes, and WinForms' default Dispose
+        ' cascade walks them one at a time (TVM_DELETEITEM per handle,
+        ' plus TreeNodeCollection fix-ups), which blocks the UI thread
+        ' for several seconds and freezes MainAppForm along with it.
+        ' One TVM_DELETEITEM with TVI_ROOT nukes the whole native tree
+        ' in a single call; after that there's nothing left for the
+        ' control's own cleanup to iterate.
+        FastClearTree(_tree)
+
         DisposeCurrent()
         ' Release instance-owned GDI / UI resources that WinForms doesn't
         ' auto-dispose via the control cascade: the tree's context menu
@@ -2134,6 +2145,32 @@ Public Class DecompilerForm
         End Try
         Try
             _searchFont?.Dispose()
+        Catch
+        End Try
+    End Sub
+
+    ' One-shot native clear of a TreeView.  WinForms' per-node Dispose
+    ' path is O(nodes) in SendMessage calls — fine for a handful of
+    ' rows, several-second stall on an ILSpy-style tree of a large
+    ' managed assembly.  TVM_DELETEITEM with TVI_ROOT ("delete every
+    ' item") completes in one native call.  Nodes.Clear() afterwards
+    ' syncs the managed collection so TreeView.Dispose has nothing
+    ' left to walk.
+    Private Const TVM_DELETEITEM As Integer = &H1101
+    Private Shared ReadOnly TVI_ROOT As IntPtr = New IntPtr(-1)
+
+    <DllImport("user32.dll", CharSet:=CharSet.Auto)>
+    Private Shared Function SendMessage(hWnd As IntPtr, Msg As Integer,
+                                        wParam As IntPtr, lParam As IntPtr) As IntPtr
+    End Function
+
+    Private Shared Sub FastClearTree(tv As TreeView)
+        If tv Is Nothing OrElse tv.IsDisposed Then Return
+        Try
+            If tv.IsHandleCreated Then
+                SendMessage(tv.Handle, TVM_DELETEITEM, IntPtr.Zero, TVI_ROOT)
+            End If
+            tv.Nodes.Clear()
         Catch
         End Try
     End Sub
