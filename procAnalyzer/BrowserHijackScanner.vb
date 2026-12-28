@@ -34,6 +34,38 @@ Public Module BrowserHijackScanner
         Critical = 4
     End Enum
 
+    ' Machine-readable "how to undo this finding" tag. Default None means the
+    ' finding has no safe generic fix — either because it needs a surgical edit
+    ' of a shared file (hosts, Chromium Preferences JSON, bookmarks SQLite) or
+    ' because the right tool is the browser's own UI (Settings → Default apps).
+    ' Everything else is a straight registry / file / schtasks / cert delete.
+    ' Target encoding is per-kind; multiple atoms separated by LF:
+    '   RegistryValue : <hivePath>|<valueName>        (all registry views tried)
+    '   RegistryKey   : <hivePath>                    (subkey tree deleted)
+    '   FilePath      : <absolute path>
+    '   FolderPath    : <absolute path>
+    '   ScheduledTask : <task file under C:\Windows\System32\Tasks\>  or  <task name>
+    '   Certificate   : <StoreLocation>\<StoreName>\<Thumbprint>
+    Public Enum FixKind
+        None = 0
+        RegistryValue
+        RegistryKey
+        FilePath
+        FolderPath
+        ScheduledTask
+        Certificate
+    End Enum
+
+    Public Class FixOutcome
+        Public Property Success As Boolean
+        Public Property Message As String = ""
+        ' True when the failure was an access-denied talking to HKLM, the
+        ' LocalMachine cert store, or a schtasks operation requiring elevation.
+        ' The form uses this to offer a "re-launch procAnalyzer as admin"
+        ' suggestion instead of just printing the error.
+        Public Property RequiresAdmin As Boolean
+    End Class
+
     Public Class Finding
         Public Property Category As String = ""
         Public Property Title As String = ""
@@ -41,6 +73,11 @@ Public Module BrowserHijackScanner
         Public Property Location As String = ""
         Public Property Detail As String = ""
         Public Property Remediation As String = ""
+        ' Fix-dispatch metadata. Scanner sites that know what undoes a finding
+        ' populate these; sites that don't leave FixAction = None so the UI
+        ' greys out the "Fix selected item" menu entry for that row.
+        Public Property FixAction As FixKind = FixKind.None
+        Public Property FixTarget As String = ""
     End Class
 
     ' Enough of an extension's manifest to put a name next to a bare ID in the
@@ -504,7 +541,9 @@ Public Module BrowserHijackScanner
                     .Detail = $"{valueName} = {DescribeRegValue(raw)}" &
                               If(r.IsManagedDevice, "  (device is managed — this may be legitimate MDM/AD policy)", ""),
                     .Remediation = "If this machine is not corporate-managed, remove the value with regedit " &
-                                   "(policy overrides the browser's own settings UI and can't be undone from there)."
+                                   "(policy overrides the browser's own settings UI and can't be undone from there).",
+                    .FixAction = FixKind.RegistryValue,
+                    .FixTarget = $"{hiveLabel}\{subPath}|{valueName}"
                 })
             End If
         Next
@@ -528,7 +567,9 @@ Public Module BrowserHijackScanner
                         .Location = $"{hiveLabel}\{subPath}\{subkeyName}",
                         .Detail = If(entries.Count = 0, "(empty)", String.Join(vbCrLf, entries)),
                         .Remediation = "Force-installed extensions cannot be removed from the browser's UI — " &
-                                       "clear the entries under this registry key, then restart the browser."
+                                       "clear the entries under this registry key, then restart the browser.",
+                        .FixAction = FixKind.RegistryKey,
+                        .FixTarget = $"{hiveLabel}\{subPath}\{subkeyName}"
                     })
                 End Using
             End If
@@ -992,12 +1033,12 @@ Public Module BrowserHijackScanner
                                         End If
                                     End If
                                 End Using
-                                r.Findings.Add(BuildSideloadFinding(r, hive, view, p, subName, payload))
+                                r.Findings.Add(BuildSideloadFinding(r, hive, view, p, subName, payload, isSubKey:=True))
                             Next
                             For Each valName In k.GetValueNames()
                                 If String.IsNullOrEmpty(valName) Then Continue For
                                 Dim payload = If(TryCast(k.GetValue(valName), String), "")
-                                r.Findings.Add(BuildSideloadFinding(r, hive, view, p, valName, payload))
+                                r.Findings.Add(BuildSideloadFinding(r, hive, view, p, valName, payload, isSubKey:=False))
                             Next
                         End Using
                     Catch ex As Exception
@@ -1009,14 +1050,19 @@ Public Module BrowserHijackScanner
     End Sub
 
     Private Function BuildSideloadFinding(r As ScanResult, hive As RegistryHive, view As RegistryView,
-                                           p As SideloadPath, name As String, payload As String) As Finding
+                                           p As SideloadPath, name As String, payload As String,
+                                           isSubKey As Boolean) As Finding
         Dim payloadHint = InferPayloadKind(payload)
         Dim detail As New StringBuilder()
         detail.AppendLine($"ID / name: {name}")
         detail.AppendLine($"Payload: {If(String.IsNullOrEmpty(payload), "(empty — orphaned key)", payload)}")
         If Not String.IsNullOrEmpty(payloadHint) Then detail.AppendLine($"Payload kind: {payloadHint}")
         AppendCatalogInfo(detail, r, name)
-        Return New Finding With {
+        ' Chrome / Edge store each sideloaded extension as its own SUBKEY under
+        ' the sideload root (subkey name = extension id); Firefox stores them as
+        ' REG_SZ VALUES on the root key itself (value name = extension id). The
+        ' auto-fix needs to know which so it hits the right delete API.
+        Dim f As New Finding With {
             .Category = "Extension",
             .Title = $"{p.Browser}: sideloaded extension registered in registry",
             .Severity = Severity.High,
@@ -1024,6 +1070,14 @@ Public Module BrowserHijackScanner
             .Detail = detail.ToString().TrimEnd(),
             .Remediation = $"Delete the registry key. If the extension has already installed itself into {p.Browser}, remove it via the extensions page too."
         }
+        If isSubKey Then
+            f.FixAction = FixKind.RegistryKey
+            f.FixTarget = $"{HiveLabel(hive)}\{p.SubKey}\{name}"
+        Else
+            f.FixAction = FixKind.RegistryValue
+            f.FixTarget = $"{HiveLabel(hive)}\{p.SubKey}|{name}"
+        End If
+        Return f
     End Function
 
     ' Looks at a sideload payload (what the installer wrote under 'path' or
@@ -1274,6 +1328,7 @@ Public Module BrowserHijackScanner
                 Dim proxy = CStr(k.GetValue("ProxyServer", ""))
                 Dim pac = CStr(k.GetValue("AutoConfigURL", ""))
 
+                Const IsKey As String = "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
                 If enabled <> 0 AndAlso Not String.IsNullOrEmpty(proxy) Then
                     r.Findings.Add(New Finding With {
                         .Category = "Proxy", .Title = "A WinINET proxy is configured",
@@ -1281,7 +1336,9 @@ Public Module BrowserHijackScanner
                         .Location = "HKCU\...\Internet Settings\ProxyServer",
                         .Detail = $"ProxyServer = {proxy}",
                         .Remediation = "If you didn't set this proxy yourself, open Windows Settings → Network → Proxy and turn it off. " &
-                                       "Malware sets a local proxy to intercept HTTPS after installing a rogue root cert (see the Root CA findings)."
+                                       "Malware sets a local proxy to intercept HTTPS after installing a rogue root cert (see the Root CA findings).",
+                        .FixAction = FixKind.RegistryValue,
+                        .FixTarget = $"{IsKey}|ProxyServer" & vbLf & $"{IsKey}|ProxyEnable"
                     })
                 End If
                 If Not String.IsNullOrEmpty(pac) Then
@@ -1290,7 +1347,9 @@ Public Module BrowserHijackScanner
                         .Severity = Severity.High,
                         .Location = "HKCU\...\Internet Settings\AutoConfigURL",
                         .Detail = $"AutoConfigURL = {pac}",
-                        .Remediation = "The PAC script decides which sites go through which proxy at runtime. Clear it if you didn't set it up."
+                        .Remediation = "The PAC script decides which sites go through which proxy at runtime. Clear it if you didn't set it up.",
+                        .FixAction = FixKind.RegistryValue,
+                        .FixTarget = $"{IsKey}|AutoConfigURL"
                     })
                 End If
             End Using
@@ -1475,7 +1534,9 @@ Public Module BrowserHijackScanner
             .Severity = Severity.High, .Location = $"{source}\{name}",
             .Detail = $"Command: {cmd}",
             .Remediation = "Delete this autorun entry. A browser being launched with a URL / --load-extension / --proxy-server " &
-                           "on every login is a classic hijacker persistence."
+                           "on every login is a classic hijacker persistence.",
+            .FixAction = FixKind.RegistryValue,
+            .FixTarget = $"{source}|{name}"
         })
     End Sub
 
@@ -1493,13 +1554,16 @@ Public Module BrowserHijackScanner
                         Dim dlls = CStr(k.GetValue("AppInit_DLLs", ""))
                         Dim loadFlag = Convert.ToInt32(k.GetValue("LoadAppInit_DLLs", 0))
                         If Not String.IsNullOrWhiteSpace(dlls) AndAlso loadFlag <> 0 Then
+                            Dim winKey = "HKLM\Software\Microsoft\Windows NT\CurrentVersion\Windows"
                             r.Findings.Add(New Finding With {
                                 .Category = "Injection", .Title = "AppInit_DLLs is set and enabled",
                                 .Severity = Severity.Critical,
                                 .Location = $"HKLM\...\Windows NT\CurrentVersion\Windows ({RegistryViewLabel(view)})",
                                 .Detail = $"AppInit_DLLs = {dlls}    LoadAppInit_DLLs = {loadFlag}",
                                 .Remediation = "AppInit_DLLs injects into every user-mode process — including browsers. " &
-                                               "Clear AppInit_DLLs, set LoadAppInit_DLLs = 0, and reboot."
+                                               "Clear AppInit_DLLs, set LoadAppInit_DLLs = 0, and reboot.",
+                                .FixAction = FixKind.RegistryValue,
+                                .FixTarget = $"{winKey}|AppInit_DLLs" & vbLf & $"{winKey}|LoadAppInit_DLLs"
                             })
                         End If
                     End If
@@ -1526,7 +1590,9 @@ Public Module BrowserHijackScanner
                                 .Location = $"HKLM\{ifeoRoot}\{sub_}",
                                 .Detail = $"Debugger = {dbg}",
                                 .Remediation = $"IFEO reroutes {sub_} through this program instead of launching the browser. " &
-                                               "Delete the Debugger value (or the whole subkey)."
+                                               "Delete the Debugger value (or the whole subkey).",
+                                .FixAction = FixKind.RegistryValue,
+                                .FixTarget = $"HKLM\{ifeoRoot}\{sub_}|Debugger"
                             })
                         End If
                     End Using
@@ -1600,14 +1666,14 @@ Public Module BrowserHijackScanner
             CollectCertStore(r, seen, StoreLocation.CurrentUser, StoreName.AuthRoot)
             r.Bump("rootCertsUnique", seen.Count)
 
-        Dim unfamiliar As New List(Of CertObservation)
-        For Each obs In seen.Values
-            Dim cert = obs.Cert
-            Try
-                Dim subject = cert.Subject, issuer = cert.Issuer
-                If IsWellKnownRoot(subject) Then r.Bump("rootCertsRecognised")
-                If IsKnownRogueRoot(subject) OrElse IsKnownRogueRoot(issuer) Then
-                    r.Findings.Add(New Finding With {
+            Dim unfamiliar As New List(Of CertObservation)
+            For Each obs In seen.Values
+                Dim cert = obs.Cert
+                Try
+                    Dim subject = cert.Subject, issuer = cert.Issuer
+                    If IsWellKnownRoot(subject) Then r.Bump("rootCertsRecognised")
+                    If IsKnownRogueRoot(subject) OrElse IsKnownRogueRoot(issuer) Then
+                        r.Findings.Add(New Finding With {
                         .Category = "RootCA",
                         .Title = $"Known adware root certificate present: {ExtractCn(subject)}",
                         .Severity = Severity.Critical,
@@ -1617,31 +1683,33 @@ Public Module BrowserHijackScanner
                                   $"Thumbprint: {cert.Thumbprint}" & vbCrLf &
                                   $"Valid: {cert.NotBefore:u} — {cert.NotAfter:u}",
                         .Remediation = "Open certmgr.msc → Trusted Root Certification Authorities → find this cert → Delete. " &
-                                       "Any HTTPS site can be silently MITM'd while this remains trusted."
+                                       "Any HTTPS site can be silently MITM'd while this remains trusted.",
+                        .FixAction = FixKind.Certificate,
+                        .FixTarget = String.Join(vbLf, obs.Stores.Select(Function(s) $"{s}\{cert.Thumbprint}"))
                     })
-                    Continue For
-                End If
-                ' Only self-signed roots are candidates for the unfamiliar list.
-                If Not String.Equals(subject, issuer, StringComparison.OrdinalIgnoreCase) Then Continue For
-                If IsWellKnownRoot(subject) Then Continue For
-                unfamiliar.Add(obs)
-            Catch ex As Exception
-                r.Errors.Add($"cert {cert.Thumbprint}: {ex.Message}")
-            End Try
-        Next
+                        Continue For
+                    End If
+                    ' Only self-signed roots are candidates for the unfamiliar list.
+                    If Not String.Equals(subject, issuer, StringComparison.OrdinalIgnoreCase) Then Continue For
+                    If IsWellKnownRoot(subject) Then Continue For
+                    unfamiliar.Add(obs)
+                Catch ex As Exception
+                    r.Errors.Add($"cert {cert.Thumbprint}: {ex.Message}")
+                End Try
+            Next
 
-        If unfamiliar.Count = 0 Then Return
+            If unfamiliar.Count = 0 Then Return
 
-        ' Collapse into ONE summary finding instead of N rows. Detail lists them
-        ' all; the analyst can eyeball for anything unexpected.
-        Dim sb As New StringBuilder()
-        For Each obs In unfamiliar.OrderBy(Function(o) o.Cert.Subject)
-            sb.AppendLine($"[{obs.Cert.Thumbprint}]  {obs.Cert.Subject}")
-            sb.AppendLine($"    Valid {obs.Cert.NotBefore:yyyy-MM-dd} — {obs.Cert.NotAfter:yyyy-MM-dd}   " &
+            ' Collapse into ONE summary finding instead of N rows. Detail lists them
+            ' all; the analyst can eyeball for anything unexpected.
+            Dim sb As New StringBuilder()
+            For Each obs In unfamiliar.OrderBy(Function(o) o.Cert.Subject)
+                sb.AppendLine($"[{obs.Cert.Thumbprint}]  {obs.Cert.Subject}")
+                sb.AppendLine($"    Valid {obs.Cert.NotBefore:yyyy-MM-dd} — {obs.Cert.NotAfter:yyyy-MM-dd}   " &
                           $"Store(s): {String.Join(", ", obs.Stores)}")
-        Next
+            Next
 
-        r.Findings.Add(New Finding With {
+            r.Findings.Add(New Finding With {
             .Category = "RootCA",
             .Title = $"{unfamiliar.Count} unfamiliar root certificate(s) trusted on this machine",
             .Severity = If(r.IsManagedDevice, Severity.Info, Severity.Low),
@@ -1919,7 +1987,9 @@ Public Module BrowserHijackScanner
                                   $"Command: {cmd}" & vbCrLf &
                                   $"Arguments: {args}",
                         .Remediation = "Open Task Scheduler, find this task, and delete or disable it. " &
-                                       "A recurring browser launch with URL/hijack switches is classic adware persistence."
+                                       "A recurring browser launch with URL/hijack switches is classic adware persistence.",
+                        .FixAction = FixKind.ScheduledTask,
+                        .FixTarget = taskFile
                     })
                 Next
             Catch ex As Exception
@@ -2095,7 +2165,7 @@ Public Module BrowserHijackScanner
         "com.bitdefender.", "com.eset.",
         "org.videolan.vlc", "com.plex.", "com.spotify.",
         "com.zoom.", "com.cisco.webex.", "com.logitech.",
-        "org.jdownloader.", "org.tampermonkey.", "com.honey."
+        "org.jdownloader.", "org.tampermonkey.", "com.anthropic."
     }
 
     Private Sub CheckNativeMessagingHosts(r As ScanResult, log As Action(Of String))
@@ -2153,17 +2223,32 @@ Public Module BrowserHijackScanner
             Function(k) hostName.StartsWith(k, StringComparison.OrdinalIgnoreCase) OrElse
                         hostName.Equals(k, StringComparison.OrdinalIgnoreCase))
 
-        Dim exePath As String = "(unreadable manifest)"
+        ' Four distinct failure shapes feed the "Target exe" row — splitting
+        ' them makes the finding actionable instead of just "something's off":
+        '   • key present but (Default) value is blank      — stub registration,
+        '     often the leftover of a half-installed or half-uninstalled host
+        '   • path registered but the manifest file is gone — the host was
+        '     uninstalled or its install directory moved
+        '   • manifest file is there but not valid JSON     — truncated write,
+        '     wrong file type, or on-disk corruption
+        '   • manifest parses but has no "path" property    — malformed
+        '     manifest; the browser would reject it too
+        Dim exePath As String
         Dim allowed As String = ""
-        If Not String.IsNullOrWhiteSpace(manifestPath) AndAlso File.Exists(manifestPath) Then
+        If String.IsNullOrWhiteSpace(manifestPath) Then
+            exePath = "(no manifest path registered)"
+        ElseIf Not File.Exists(manifestPath) Then
+            exePath = "(manifest missing on disk)"
+        Else
             Try
                 Using doc = JsonDocument.Parse(File.ReadAllText(manifestPath))
-                    exePath = If(TryGetString(doc.RootElement, "path"), "(no path)")
+                    exePath = If(TryGetString(doc.RootElement, "path"), "(no path field in manifest)")
                     Dim origins = TryGetStringArray(doc.RootElement, "allowed_origins")
                     If origins Is Nothing Then origins = TryGetStringArray(doc.RootElement, "allowed_extensions")
                     allowed = If(origins Is Nothing, "(none listed)", String.Join(", ", origins))
                 End Using
-            Catch
+            Catch ex As Exception
+                exePath = $"(manifest parse error: {ex.Message})"
             End Try
         End If
 
@@ -2173,6 +2258,13 @@ Public Module BrowserHijackScanner
         If isKnown Then Return
 
         Dim sourceList = String.Join(vbCrLf, sources.Select(Function(s) "  " & s))
+        ' Each source is formatted as "<hive>\<path>\<hostName> (<view label>)" —
+        ' strip the view annotation for the fix target, and TryFix will attempt
+        ' both registry views anyway.
+        Dim keys = sources.Select(Function(s)
+                                      Dim parenIx = s.IndexOf("  (")
+                                      Return If(parenIx > 0, s.Substring(0, parenIx), s)
+                                  End Function).Distinct()
         r.Findings.Add(New Finding With {
             .Category = "NativeHost",
             .Title = $"{browser} native messaging host: {hostName}",
@@ -2184,7 +2276,9 @@ Public Module BrowserHijackScanner
                       $"Registered at:" & vbCrLf & sourceList & vbCrLf &
                       $"Assessment: Unrecognised native messaging host — extensions can spawn this exe outside the sandbox.",
             .Remediation = "Native messaging hosts let extensions run local programs outside the sandbox. " &
-                           "If you don't recognise the host id or the target exe, delete the registry key(s) above and the referenced manifest / exe."
+                           "If you don't recognise the host id or the target exe, delete the registry key(s) above and the referenced manifest / exe.",
+            .FixAction = FixKind.RegistryKey,
+            .FixTarget = String.Join(vbLf, keys)
         })
     End Sub
 
@@ -2257,7 +2351,8 @@ Public Module BrowserHijackScanner
                 .Title = "Chromium master_preferences sets a non-standard homepage for all new profiles",
                 .Severity = Severity.High, .Location = path,
                 .Detail = $"homepage = {homepage}",
-                .Remediation = $"Edit or delete {path}. Every new profile created in this browser would otherwise inherit this homepage."
+                .Remediation = $"Edit or delete {path}. Every new profile created in this browser would otherwise inherit this homepage.",
+                .FixAction = FixKind.FilePath, .FixTarget = path
             })
         End If
         Dim startupUrls = TryGetStringArray(root, "session", "startup_urls")
@@ -2267,7 +2362,8 @@ Public Module BrowserHijackScanner
                 .Title = "Chromium master_preferences opens URLs on startup for all new profiles",
                 .Severity = Severity.High, .Location = path,
                 .Detail = "session.startup_urls: " & String.Join(vbCrLf, startupUrls),
-                .Remediation = $"Edit or delete {path}."
+                .Remediation = $"Edit or delete {path}.",
+                .FixAction = FixKind.FilePath, .FixTarget = path
             })
         End If
         Dim dspUrl = TryGetString(root, "default_search_provider", "search_url")
@@ -2277,7 +2373,8 @@ Public Module BrowserHijackScanner
                 .Title = "Chromium master_preferences sets an unknown default search engine",
                 .Severity = Severity.High, .Location = path,
                 .Detail = $"default_search_provider.search_url = {dspUrl}",
-                .Remediation = $"Edit or delete {path}."
+                .Remediation = $"Edit or delete {path}.",
+                .FixAction = FixKind.FilePath, .FixTarget = path
             })
         End If
     End Sub
@@ -2321,7 +2418,9 @@ Public Module BrowserHijackScanner
                     .Detail = $"Extension ID: {extId}" & vbCrLf &
                               SafeReadFirst(f, 4096),
                     .Remediation = "Delete this JSON file. Chromium reads External Extensions folders " &
-                                   "on startup and installs whatever they reference without a user prompt."
+                                   "on startup and installs whatever they reference without a user prompt.",
+                    .FixAction = FixKind.FilePath,
+                    .FixTarget = f
                 })
             Next
         Next
@@ -2378,7 +2477,9 @@ Public Module BrowserHijackScanner
                     .Severity = Severity.Medium, .Location = mcfg,
                     .Detail = SafeReadFirst(mcfg, 8192),
                     .Remediation = "mozilla.cfg is an enterprise-style config that runs at every browser start and " &
-                                   "can lockPref() any about:config value. If you're not in an enterprise, review or delete it."
+                                   "can lockPref() any about:config value. If you're not in an enterprise, review or delete it.",
+                    .FixAction = FixKind.FilePath,
+                    .FixTarget = mcfg
                 })
             End If
         Next
@@ -2401,7 +2502,9 @@ Public Module BrowserHijackScanner
                 .Detail = $"{p.Name}: {p.Value.ToString()}" &
                           If(r.IsManagedDevice, "  (device is managed — may be legitimate)", ""),
                 .Remediation = "distribution\policies.json is applied every start with no UI. " &
-                               "If this machine isn't managed, delete the file."
+                               "If this machine isn't managed, delete the file.",
+                .FixAction = FixKind.FilePath,
+                .FixTarget = path
             })
         Next
     End Sub
@@ -2464,6 +2567,8 @@ Public Module BrowserHijackScanner
         Dim managedNote = If(r.IsManagedDevice,
                              "  (device is managed — the trusted-site entry may be a legitimate corporate / school policy)",
                              "")
+        Dim fullKey = $"{HiveLabel(hive)}\Software\Microsoft\Windows\CurrentVersion\Internet Settings\ZoneMap\Domains\{domain}" &
+                      If(String.IsNullOrEmpty(subdomain), "", $"\{subdomain}")
         r.Findings.Add(New Finding With {
             .Category = "ZoneMap",
             .Title = $"Domain in IE Trusted Sites zone: {host}",
@@ -2472,7 +2577,9 @@ Public Module BrowserHijackScanner
                         If(String.IsNullOrEmpty(subdomain), "", $"\{subdomain}"),
             .Detail = String.Join(", ", zoneEntries) & managedNote,
             .Remediation = "Trusted-zone domains bypass IE / Edge (legacy mode) / Office security prompts. " &
-                           "Open Internet Options → Security → Trusted Sites → Sites, and remove this entry."
+                           "Open Internet Options → Security → Trusted Sites → Sites, and remove this entry.",
+            .FixAction = FixKind.RegistryKey,
+            .FixTarget = fullKey
         })
     End Sub
 
@@ -2931,5 +3038,328 @@ Public Module BrowserHijackScanner
             End Try
         Next
     End Sub
+
+    ' =========================================================================
+    ' Fix dispatcher
+    ' =========================================================================
+    ' TryFix is the single public entry-point for applying the auto-fix tagged
+    ' on a Finding. It is a pure DELETE engine — the per-kind helpers remove
+    ' registry values/keys, files, scheduled tasks, or certificates. Nothing
+    ' here edits the contents of a shared file (hosts, Chromium Preferences
+    ' JSON, Web Data sqlite): those categories leave FixAction = None and the
+    ' UI tells the user to open the location and fix by hand.
+    '
+    ' Every helper is defensive: a target that is already gone is counted as
+    ' success (idempotent re-apply), and partial failures across a multi-atom
+    ' target produce a mixed outcome message rather than aborting the first
+    ' time something trips. UnauthorizedAccessException / SecurityException
+    ' bubble up as RequiresAdmin = True so the form can tell the user to
+    ' re-launch elevated instead of just printing the raw Win32 error.
+
+    Public Function TryFix(f As Finding) As FixOutcome
+        If f Is Nothing OrElse f.FixAction = FixKind.None Then
+            Return New FixOutcome With {.Success = False,
+                .Message = "This finding type has no automatic fix. Use 'Open location' and fix it manually."}
+        End If
+        Try
+            Select Case f.FixAction
+                Case FixKind.RegistryValue : Return FixRegistryValues(f.FixTarget)
+                Case FixKind.RegistryKey : Return FixRegistryKeys(f.FixTarget)
+                Case FixKind.FilePath : Return FixFiles(f.FixTarget)
+                Case FixKind.FolderPath : Return FixFolders(f.FixTarget)
+                Case FixKind.ScheduledTask : Return FixScheduledTasks(f.FixTarget)
+                Case FixKind.Certificate : Return FixCertificates(f.FixTarget)
+                Case Else : Return New FixOutcome With {.Success = False, .Message = $"Unknown fix kind: {f.FixAction}"}
+            End Select
+        Catch ex As UnauthorizedAccessException
+            Return New FixOutcome With {.Success = False, .RequiresAdmin = True, .Message = ex.Message}
+        Catch ex As Security.SecurityException
+            Return New FixOutcome With {.Success = False, .RequiresAdmin = True, .Message = ex.Message}
+        Catch ex As Exception
+            Return New FixOutcome With {.Success = False, .Message = ex.Message}
+        End Try
+    End Function
+
+    ' Human-readable preview of what TryFix will do to this finding, for the
+    ' Yes/No confirmation dialog. Returns a short list of concrete actions
+    ' ("Delete registry value HKCU\...\ProxyServer", "Remove scheduled task
+    ' \Run RoboForm Process") so the user can see the blast radius before
+    ' agreeing. Returns an empty list if the finding carries no fix.
+    Public Function DescribeFix(f As Finding) As List(Of String)
+        Dim lines As New List(Of String)
+        If f Is Nothing OrElse f.FixAction = FixKind.None Then Return lines
+        For Each atom In SplitFixTarget(f.FixTarget)
+            Select Case f.FixAction
+                Case FixKind.RegistryValue
+                    Dim pipeIx = atom.LastIndexOf("|"c)
+                    If pipeIx > 0 Then
+                        lines.Add($"Delete registry value: {atom.Substring(0, pipeIx)}\{atom.Substring(pipeIx + 1)}")
+                    Else
+                        lines.Add($"Delete registry value: {atom}")
+                    End If
+                Case FixKind.RegistryKey
+                    lines.Add($"Delete registry key (whole subtree): {atom}")
+                Case FixKind.FilePath
+                    lines.Add($"Delete file: {atom}")
+                Case FixKind.FolderPath
+                    lines.Add($"Delete folder (recursive): {atom}")
+                Case FixKind.ScheduledTask
+                    lines.Add($"Remove scheduled task: {TaskNameFromTarget(atom)}")
+                Case FixKind.Certificate
+                    Dim parts = atom.Split("\"c)
+                    If parts.Length >= 3 Then
+                        lines.Add($"Remove certificate {parts(parts.Length - 1)} from {parts(0)}\{parts(1)}")
+                    Else
+                        lines.Add($"Remove certificate: {atom}")
+                    End If
+            End Select
+        Next
+        Return lines
+    End Function
+
+    Private Function SplitFixTarget(target As String) As String()
+        If String.IsNullOrEmpty(target) Then Return Array.Empty(Of String)()
+        Return target.Split({vbCrLf, vbLf, ChrW(10)}, StringSplitOptions.RemoveEmptyEntries)
+    End Function
+
+    ' HKCU\Software\Foo → (CurrentUser, "Software\Foo"). Returns False for
+    ' malformed input (no backslash, unknown hive prefix) so callers can
+    ' surface a diagnostic instead of silently doing nothing.
+    Private Function ParseHivePath(hivePath As String, ByRef hive As RegistryHive,
+                                    ByRef subKey As String) As Boolean
+        If String.IsNullOrEmpty(hivePath) Then Return False
+        Dim ix = hivePath.IndexOf("\"c)
+        If ix < 1 Then Return False
+        Dim prefix = hivePath.Substring(0, ix).ToUpperInvariant()
+        subKey = hivePath.Substring(ix + 1)
+        Select Case prefix
+            Case "HKLM", "HKEY_LOCAL_MACHINE" : hive = RegistryHive.LocalMachine
+            Case "HKCU", "HKEY_CURRENT_USER" : hive = RegistryHive.CurrentUser
+            Case "HKCR", "HKEY_CLASSES_ROOT" : hive = RegistryHive.ClassesRoot
+            Case "HKU", "HKEY_USERS" : hive = RegistryHive.Users
+            Case Else : Return False
+        End Select
+        Return True
+    End Function
+
+    Private Function FixRegistryValues(targets As String) As FixOutcome
+        Dim actions As New List(Of String)
+        Dim failures As New List(Of String)
+        Dim adminNeeded As Boolean
+        For Each atom In SplitFixTarget(targets)
+            Dim pipeIx = atom.LastIndexOf("|"c)
+            If pipeIx < 0 Then failures.Add($"malformed target: {atom}") : Continue For
+            Dim keyPath = atom.Substring(0, pipeIx)
+            Dim valueName = atom.Substring(pipeIx + 1)
+            Dim hive As RegistryHive
+            Dim sub_ As String = ""
+            If Not ParseHivePath(keyPath, hive, sub_) Then
+                failures.Add($"unrecognised hive prefix: {keyPath}") : Continue For
+            End If
+            ' Try both views — HKLM installer-writes of the same policy
+            ' commonly end up in 32-bit view only on 64-bit Windows, and the
+            ' scanner reported whichever view it enumerated first.
+            Dim any As Boolean = False
+            For Each view In {RegistryView.Registry64, RegistryView.Registry32}
+                Try
+                    Using baseKey = RegistryKey.OpenBaseKey(hive, view),
+                          k = baseKey.OpenSubKey(sub_, writable:=True)
+                        If k Is Nothing Then Continue For
+                        k.DeleteValue(valueName, throwOnMissingValue:=False)
+                        any = True
+                    End Using
+                Catch ex As UnauthorizedAccessException
+                    adminNeeded = True
+                    failures.Add($"{keyPath}\{valueName} ({view}): access denied")
+                Catch ex As Security.SecurityException
+                    adminNeeded = True
+                    failures.Add($"{keyPath}\{valueName} ({view}): {ex.Message}")
+                Catch ex As Exception
+                    failures.Add($"{keyPath}\{valueName} ({view}): {ex.Message}")
+                End Try
+            Next
+            If any Then actions.Add($"Deleted {valueName} under {keyPath}")
+        Next
+        Return BuildOutcome(actions, failures, adminNeeded)
+    End Function
+
+    Private Function FixRegistryKeys(targets As String) As FixOutcome
+        Dim actions As New List(Of String)
+        Dim failures As New List(Of String)
+        Dim adminNeeded As Boolean
+        For Each atom In SplitFixTarget(targets)
+            Dim hive As RegistryHive
+            Dim sub_ As String = ""
+            If Not ParseHivePath(atom, hive, sub_) Then
+                failures.Add($"unrecognised hive prefix: {atom}") : Continue For
+            End If
+            Dim any As Boolean = False
+            For Each view In {RegistryView.Registry64, RegistryView.Registry32}
+                Try
+                    Using baseKey = RegistryKey.OpenBaseKey(hive, view)
+                        ' DeleteSubKeyTree throws if the subkey doesn't exist
+                        ' regardless of throwOnMissingSubKey when a parent is
+                        ' missing — double-check via OpenSubKey first.
+                        Using probe = baseKey.OpenSubKey(sub_)
+                            If probe Is Nothing Then Continue For
+                        End Using
+                        baseKey.DeleteSubKeyTree(sub_, throwOnMissingSubKey:=False)
+                        any = True
+                    End Using
+                Catch ex As UnauthorizedAccessException
+                    adminNeeded = True
+                    failures.Add($"{atom} ({view}): access denied")
+                Catch ex As Security.SecurityException
+                    adminNeeded = True
+                    failures.Add($"{atom} ({view}): {ex.Message}")
+                Catch ex As Exception
+                    failures.Add($"{atom} ({view}): {ex.Message}")
+                End Try
+            Next
+            If any Then actions.Add($"Removed registry key {atom}")
+        Next
+        Return BuildOutcome(actions, failures, adminNeeded)
+    End Function
+
+    Private Function FixFiles(targets As String) As FixOutcome
+        Dim actions As New List(Of String)
+        Dim failures As New List(Of String)
+        Dim adminNeeded As Boolean
+        For Each path In SplitFixTarget(targets)
+            Try
+                If File.Exists(path) Then
+                    File.Delete(path)
+                    actions.Add($"Deleted file {path}")
+                Else
+                    actions.Add($"File already gone: {path}")
+                End If
+            Catch ex As UnauthorizedAccessException
+                adminNeeded = True
+                failures.Add($"{path}: access denied")
+            Catch ex As Exception
+                failures.Add($"{path}: {ex.Message}")
+            End Try
+        Next
+        Return BuildOutcome(actions, failures, adminNeeded)
+    End Function
+
+    Private Function FixFolders(targets As String) As FixOutcome
+        Dim actions As New List(Of String)
+        Dim failures As New List(Of String)
+        Dim adminNeeded As Boolean
+        For Each path In SplitFixTarget(targets)
+            Try
+                If Directory.Exists(path) Then
+                    Directory.Delete(path, recursive:=True)
+                    actions.Add($"Deleted folder {path}")
+                Else
+                    actions.Add($"Folder already gone: {path}")
+                End If
+            Catch ex As UnauthorizedAccessException
+                adminNeeded = True
+                failures.Add($"{path}: access denied")
+            Catch ex As Exception
+                failures.Add($"{path}: {ex.Message}")
+            End Try
+        Next
+        Return BuildOutcome(actions, failures, adminNeeded)
+    End Function
+
+    Private Const SchTaskRoot As String = "C:\Windows\System32\Tasks\"
+
+    Private Function TaskNameFromTarget(target As String) As String
+        Dim n = target
+        If n.StartsWith(SchTaskRoot, StringComparison.OrdinalIgnoreCase) Then
+            n = n.Substring(SchTaskRoot.Length).Replace("/"c, "\"c)
+        End If
+        Return "\" & n.TrimStart("\"c)
+    End Function
+
+    Private Function FixScheduledTasks(targets As String) As FixOutcome
+        Dim actions As New List(Of String)
+        Dim failures As New List(Of String)
+        Dim adminNeeded As Boolean
+        For Each raw In SplitFixTarget(targets)
+            Dim name = TaskNameFromTarget(raw).TrimStart("\"c)
+            Try
+                Dim psi As New ProcessStartInfo("schtasks.exe", $"/Delete /TN ""{name}"" /F") With {
+                    .UseShellExecute = False, .CreateNoWindow = True,
+                    .RedirectStandardError = True, .RedirectStandardOutput = True
+                }
+                Using p = Process.Start(psi)
+                    If Not p.WaitForExit(15000) Then
+                        failures.Add($"{name}: schtasks timed out")
+                        Continue For
+                    End If
+                    If p.ExitCode = 0 Then
+                        actions.Add($"Removed scheduled task \{name}")
+                    Else
+                        Dim err = p.StandardError.ReadToEnd().Trim()
+                        If err.IndexOf("Access is denied", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+                           err.IndexOf("ERROR: The user", StringComparison.OrdinalIgnoreCase) >= 0 Then
+                            adminNeeded = True
+                        End If
+                        failures.Add($"{name}: schtasks exit {p.ExitCode}: {err}")
+                    End If
+                End Using
+            Catch ex As Exception
+                failures.Add($"{name}: {ex.Message}")
+            End Try
+        Next
+        Return BuildOutcome(actions, failures, adminNeeded)
+    End Function
+
+    Private Function FixCertificates(targets As String) As FixOutcome
+        Dim actions As New List(Of String)
+        Dim failures As New List(Of String)
+        Dim adminNeeded As Boolean
+        For Each atom In SplitFixTarget(targets)
+            Dim parts = atom.Split("\"c)
+            If parts.Length < 3 Then failures.Add($"malformed cert target: {atom}") : Continue For
+            Dim locStr = parts(0)
+            Dim nameStr = parts(1)
+            Dim thumb = parts(parts.Length - 1)
+            Dim loc As StoreLocation
+            If Not [Enum].TryParse(Of StoreLocation)(locStr, True, loc) Then
+                failures.Add($"unknown store location: {locStr}") : Continue For
+            End If
+            Try
+                Using store As New X509Store(nameStr, loc)
+                    store.Open(OpenFlags.ReadWrite)
+                    Dim matches = store.Certificates.Find(X509FindType.FindByThumbprint, thumb, validOnly:=False)
+                    If matches.Count = 0 Then
+                        actions.Add($"Certificate {thumb} already removed from {locStr}\{nameStr}")
+                    Else
+                        For Each c As X509Certificate2 In matches
+                            store.Remove(c)
+                        Next
+                        actions.Add($"Removed certificate {thumb} from {locStr}\{nameStr}")
+                    End If
+                End Using
+            Catch ex As UnauthorizedAccessException
+                adminNeeded = True
+                failures.Add($"{locStr}\{nameStr}\{thumb}: access denied (writing LocalMachine stores needs admin)")
+            Catch ex As Security.SecurityException
+                adminNeeded = True
+                failures.Add($"{locStr}\{nameStr}\{thumb}: {ex.Message}")
+            Catch ex As Exception
+                failures.Add($"{locStr}\{nameStr}\{thumb}: {ex.Message}")
+            End Try
+        Next
+        Return BuildOutcome(actions, failures, adminNeeded)
+    End Function
+
+    Private Function BuildOutcome(actions As List(Of String), failures As List(Of String),
+                                   adminNeeded As Boolean) As FixOutcome
+        If actions.Count = 0 AndAlso failures.Count > 0 Then
+            Return New FixOutcome With {.Success = False, .RequiresAdmin = adminNeeded,
+                .Message = String.Join(vbCrLf, failures)}
+        End If
+        Dim msg As String = String.Join(vbCrLf, actions)
+        If failures.Count > 0 Then
+            msg &= vbCrLf & vbCrLf & "Some steps failed:" & vbCrLf & String.Join(vbCrLf, failures)
+        End If
+        Return New FixOutcome With {.Success = actions.Count > 0, .RequiresAdmin = adminNeeded, .Message = msg}
+    End Function
 
 End Module

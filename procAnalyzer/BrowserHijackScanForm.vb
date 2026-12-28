@@ -27,8 +27,13 @@ Public Class BrowserHijackScanForm
     Private ReadOnly _btnExport As Button
     Private ReadOnly _btnCopy As Button
     Private ReadOnly _btnOpen As Button
+    Private ReadOnly _btnFix As Button
     Private ReadOnly _btnLookupChrome As Button
     Private ReadOnly _btnLookupEdge As Button
+    Private ReadOnly _gridMenu As ContextMenuStrip
+    Private ReadOnly _miFix As ToolStripMenuItem
+    Private ReadOnly _miOpenLoc As ToolStripMenuItem
+    Private ReadOnly _miCopyRow As ToolStripMenuItem
     Private ReadOnly _txtDetail As TextBox
     Private ReadOnly _txtRemed As TextBox
     Private ReadOnly _tip As New ToolTip() With {.AutoPopDelay = 30000, .InitialDelay = 400, .ReshowDelay = 200}
@@ -132,6 +137,26 @@ Public Class BrowserHijackScanForm
         AppUtils.EnableDoubleBuffering(_dgv)
         AddHandler _dgv.SelectionChanged, AddressOf Dgv_SelectionChanged
         AddHandler _dgv.CellDoubleClick, AddressOf Dgv_CellDoubleClick
+        AddHandler _dgv.CellMouseDown, AddressOf Dgv_CellMouseDown
+
+        ' Right-click menu on the grid. The items shadow their toolbar
+        ' counterparts; right-clicking is generally quicker than reaching for
+        ' the bottom button row, and the Fix item is the only entry-point that
+        ' prompts before destroying anything.
+        _gridMenu = New ContextMenuStrip()
+        _miFix = New ToolStripMenuItem("Fix selected item…")
+        _miOpenLoc = New ToolStripMenuItem("Open location")
+        _miCopyRow = New ToolStripMenuItem("Copy row")
+        AddHandler _miFix.Click, Sub() FixSelected()
+        AddHandler _miOpenLoc.Click, Sub() OpenLocation(CurrentFinding())
+        AddHandler _miCopyRow.Click, AddressOf OnCopy
+        ' Enable/disable the items based on the current selection every time
+        ' the menu opens — selection may have changed since the last paint.
+        AddHandler _gridMenu.Opening, AddressOf GridMenu_Opening
+        _gridMenu.Items.AddRange(New ToolStripItem() {
+            _miFix, _miOpenLoc, New ToolStripSeparator(), _miCopyRow
+        })
+        _dgv.ContextMenuStrip = _gridMenu
         root.Controls.Add(_dgv, 0, 2)
 
         ' Row 3 — detail split (Detail | Remediation)
@@ -175,6 +200,8 @@ Public Class BrowserHijackScanForm
         AddHandler _btnCopy.Click, AddressOf OnCopy
         _btnOpen = New Button() With {.Text = "Open location", .AutoSize = True, .Enabled = False}
         AddHandler _btnOpen.Click, Sub() OpenLocation(CurrentFinding())
+        _btnFix = New Button() With {.Text = "Fix…", .AutoSize = True, .Enabled = False}
+        AddHandler _btnFix.Click, Sub() FixSelected()
         _btnLookupChrome = New Button() With {.Text = "Chrome Web Store…", .AutoSize = True, .Enabled = False}
         AddHandler _btnLookupChrome.Click, Sub() OpenExtensionStore(CurrentFinding(), ExtensionStore.ChromeWebStore)
         _btnLookupEdge = New Button() With {.Text = "Edge Add-ons…", .AutoSize = True, .Enabled = False}
@@ -183,6 +210,7 @@ Public Class BrowserHijackScanForm
         btnRow.Controls.Add(_btnExport)
         btnRow.Controls.Add(_btnCopy)
         btnRow.Controls.Add(_btnOpen)
+        btnRow.Controls.Add(_btnFix)
         btnRow.Controls.Add(_btnLookupChrome)
         btnRow.Controls.Add(_btnLookupEdge)
         root.Controls.Add(btnRow, 0, 4)
@@ -338,6 +366,7 @@ Public Class BrowserHijackScanForm
             _txtRemed.Text = ""
             _btnCopy.Enabled = False
             _btnOpen.Enabled = False
+            _btnFix.Enabled = False
             _btnLookupChrome.Enabled = False
             _btnLookupEdge.Enabled = False
             Return
@@ -347,9 +376,89 @@ Public Class BrowserHijackScanForm
         _txtRemed.Text = f.Remediation
         _btnCopy.Enabled = True
         _btnOpen.Enabled = LooksLikePath(f.Location) OrElse LooksLikeRegPath(f.Location)
+        _btnFix.Enabled = f.FixAction <> BrowserHijackScanner.FixKind.None
         Dim hasId = Not String.IsNullOrEmpty(TryExtractExtensionId(f))
         _btnLookupChrome.Enabled = hasId
         _btnLookupEdge.Enabled = hasId
+    End Sub
+
+    ' Right-click should put focus on the row under the cursor BEFORE the
+    ' context menu opens — otherwise the menu operates on whatever row was
+    ' selected before, which is almost never what the analyst meant.
+    Private Sub Dgv_CellMouseDown(sender As Object, e As DataGridViewCellMouseEventArgs)
+        If e.Button <> MouseButtons.Right OrElse e.RowIndex < 0 Then Return
+        _dgv.ClearSelection()
+        _dgv.Rows(e.RowIndex).Selected = True
+        _dgv.CurrentCell = _dgv.Rows(e.RowIndex).Cells(e.ColumnIndex)
+    End Sub
+
+    Private Sub GridMenu_Opening(sender As Object, e As ComponentModel.CancelEventArgs)
+        Dim f = CurrentFinding()
+        If f Is Nothing Then
+            e.Cancel = True
+            Return
+        End If
+        Dim fixable = f.FixAction <> BrowserHijackScanner.FixKind.None
+        _miFix.Enabled = fixable
+        _miFix.Text = If(fixable, "Fix selected item…", "Fix selected item  (not auto-fixable)")
+        _miOpenLoc.Enabled = LooksLikePath(f.Location) OrElse LooksLikeRegPath(f.Location)
+    End Sub
+
+    ' Core fix flow. Describes exactly what will be touched, prompts for
+    ' confirmation, runs TryFix off the UI thread (registry and schtasks calls
+    ' can occasionally stall), reports the outcome, and on success removes
+    ' the row from both the grid and the backing ScanResult so filters stay
+    ' consistent.
+    Private Async Sub FixSelected()
+        Dim f = CurrentFinding()
+        If f Is Nothing Then Return
+        If f.FixAction = BrowserHijackScanner.FixKind.None Then
+            MessageBox.Show(Me, "This finding has no automatic fix. Use 'Open location' to fix it manually.",
+                            "Fix selected item", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim preview = BrowserHijackScanner.DescribeFix(f)
+        Dim previewText = If(preview.Count = 0, "(no steps described)",
+                             String.Join(vbCrLf, preview.Select(Function(s) "  • " & s)))
+        Dim prompt = $"About to apply the auto-fix for:" & vbCrLf & vbCrLf &
+                     $"[{f.Severity}] {f.Category}: {f.Title}" & vbCrLf & vbCrLf &
+                     $"The following step(s) will run:" & vbCrLf & previewText & vbCrLf & vbCrLf &
+                     "Proceed?  (This cannot be undone from this app.)"
+        Dim answer = MessageBox.Show(Me, prompt, "Confirm fix",
+                                      MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                                      MessageBoxDefaultButton.Button2)
+        If answer <> DialogResult.Yes Then Return
+
+        _btnFix.Enabled = False
+        Dim outcome As BrowserHijackScanner.FixOutcome = Nothing
+        Try
+            outcome = Await Task.Run(Function() BrowserHijackScanner.TryFix(f))
+        Catch ex As Exception
+            outcome = New BrowserHijackScanner.FixOutcome With {.Success = False, .Message = ex.Message}
+        End Try
+
+        If outcome.Success Then
+            AppUtils.Log("BrowserHijack", $"Fix applied: {f.Category}/{f.Title} — {outcome.Message.Replace(vbCrLf, " | ")}")
+            MessageBox.Show(Me, outcome.Message, "Fix applied",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            ' Drop the fixed finding from the result + grid; a re-scan would
+            ' do the same, but immediate removal gives the user feedback and
+            ' prevents accidentally re-fixing the same thing.
+            If _result IsNot Nothing Then _result.Findings.Remove(f)
+            Dim row = _dgv.CurrentRow
+            If row IsNot Nothing Then _dgv.Rows.Remove(row)
+            SetStatus($"Fixed: {f.Title}")
+        Else
+            Dim header = If(outcome.RequiresAdmin,
+                            "Fix needs administrator rights. Re-launch procAnalyzer as admin and retry." & vbCrLf & vbCrLf,
+                            "")
+            MessageBox.Show(Me, header & outcome.Message, "Fix failed",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            SetStatus($"Fix failed: {f.Title}")
+        End If
+        _btnFix.Enabled = CurrentFinding() IsNot Nothing AndAlso
+                          CurrentFinding().FixAction <> BrowserHijackScanner.FixKind.None
     End Sub
 
     ' Extracts a 32-char lowercase extension ID from the selected finding, if
