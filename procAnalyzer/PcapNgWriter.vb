@@ -9,9 +9,10 @@ Imports System.Text
 ' an Enhanced Packet Block per frame handed in via WritePacket.
 '
 ' Format mirrors what PcapNgReader (see PktMonCapture.vb) reads back, so
-' a file produced here can be re-opened by our own viewer and by
-' Wireshark.  Little-endian throughout — we only ever write LE, and PCAPNG
-' consumers detect endianness from the SHB byte-order magic (0x1A2B3C4D).
+' a file produced here can be re-opened by our own viewer and by any
+' standard PCAPNG consumer.  Little-endian throughout — we only ever write
+' LE, and PCAPNG consumers detect endianness from the SHB byte-order magic
+' (0x1A2B3C4D).
 '
 ' Not thread-safe: callers must serialise writes.  The live-capture path
 ' funnels every packet through the ETW consumer thread, then to a lock
@@ -27,8 +28,9 @@ Public Class PcapNgWriter
 
     Public Sub New(path As String)
         FilePath = path
-        ' FileShare.Read so a reader (Wireshark, our own PcapNgReader) can
-        ' open the file for a snapshot while we're still appending.  We
+        ' FileShare.Read so a reader (any PCAPNG consumer, our own
+        ' PcapNgReader included) can open the file for a snapshot while
+        ' we're still appending.  We
         ' flush after every packet so a mid-capture snapshot is coherent
         ' up to the last successfully-written EPB.
         _stream = New FileStream(path, FileMode.Create, FileAccess.Write,

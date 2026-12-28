@@ -255,8 +255,7 @@ Public Module SehChainViewer
             ' it never asks for symbol names, so a symsrv upstream URL would
             ' only burn time on synchronous PDB-existence probes during the
             ' 342-module registration pass without producing any signal we
-            ' consume.  Measured: 166 s → sub-second on a Notepad target
-            ' with this flag on.
+            ' consume.
             hSym = SymbolResolver.OpenSymbolSessionAndRegisterAll(
                 hProc, pid, debugAction, mods, cacheOnly:=True)
             If hSym = IntPtr.Zero Then

@@ -13,7 +13,7 @@ Imports System.Runtime.InteropServices
 '
 ' Bitness note: this app is x64, so the dbghelp loaded here writes x64
 ' minidumps.  Dumping a WOW64 target still works but produces a 64-bit
-' view of the 32-bit process — WinDbg understands that shape.  A pure
+' view of the 32-bit process.  A pure
 ' 32-bit minidump would require running a 32-bit dbghelp in a 32-bit
 ' host, which we do not ship.
 Public Module ProcessDumper

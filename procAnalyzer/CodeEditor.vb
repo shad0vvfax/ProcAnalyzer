@@ -16,7 +16,7 @@ Imports ScintillaNET
 '   * Both call sites just want "make me one" and then dock it into an
 '     existing container.
 '
-' Keeping the styling minimal on purpose — a Notepad++-ish light theme
+' Keeping the styling minimal on purpose — a plain light theme
 ' that matches the previous white/black TextBox look but adds keyword
 ' color, folding, line numbers, and (crucially) the ability to display
 ' many-MB text without freezing the UI.
@@ -259,7 +259,7 @@ Public Module CodeEditor
             s.Styles(Style.Cpp.Operator).ForeColor = Color.FromArgb(212, 212, 212)
             s.Styles(Style.Cpp.Identifier).ForeColor = Color.FromArgb(220, 220, 220)
         Else
-            ' Colour palette — mild "Visual Studio-y" light theme.
+            ' Colour palette — mild light theme.
             s.Styles(Style.Cpp.Default).ForeColor = Color.Black
             s.Styles(Style.Cpp.Comment).ForeColor = Color.FromArgb(0, 128, 0)
             s.Styles(Style.Cpp.CommentLine).ForeColor = Color.FromArgb(0, 128, 0)

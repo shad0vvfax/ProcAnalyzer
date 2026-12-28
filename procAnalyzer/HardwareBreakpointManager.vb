@@ -117,8 +117,8 @@ Public Class HardwareBreakpointManager
         SyncLock _lock
             If Not _tids.Add(tid) Then Return
             ' Only push DR state to the new thread if we actually have any
-            ' BPs armed.  A modern XAML app (Notepad, Terminal, anything
-            ' WinUI) spawns 100+ threadpool workers at startup — each
+            ' BPs armed.  A modern XAML/WinUI app spawns 100+ threadpool
+            ' workers at startup — each
             ' Get/SetThreadContext round-trip costs ~2-3ms, so blindly
             ' applying an empty DR state to every one adds ~300ms of pure
             ' overhead for zero benefit.  Threads created AFTER the first

@@ -7398,7 +7398,7 @@ Public Module XExeAndXDll
         ' chain walks immediately and the DLL loads inside the target
         ' within a message-loop iteration.  WH_CBT would only fire on
         ' window create / activate / focus events, which a background
-        ' idle Notepad doesn't spontaneously produce.
+        ' idle target doesn't spontaneously produce.
         '
         ' We try candidate threads one at a time rather than installing
         ' on all of them at once.  Every hook-chain walk INVOKES the
@@ -7567,10 +7567,10 @@ Public Module XExeAndXDll
     ' identifies as GUI-capable.
     '
     ' The obvious "EnumWindows + GetWindowThreadProcessId" approach
-    ' looks right but is wrong for modern UWP-hosted apps: Notepad,
-    ' Calculator, Terminal etc. run inside ApplicationFrameHost.exe,
-    ' so top-level windows report ApplicationFrameHost's PID, not the
-    ' target's.  Iterating target-owned threads via Toolhelp32 and
+    ' looks right but is wrong for modern UWP-hosted apps: they run
+    ' inside ApplicationFrameHost.exe, so top-level windows report
+    ' ApplicationFrameHost's PID, not the target's.  Iterating
+    ' target-owned threads via Toolhelp32 and
     ' asking GetGUIThreadInfo per-thread sidesteps that entirely —
     ' GetGUIThreadInfo works system-wide on any TID.
     '

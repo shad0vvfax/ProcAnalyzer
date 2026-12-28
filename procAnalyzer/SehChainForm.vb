@@ -299,7 +299,7 @@ Public Class SehChainForm
             ' frames (WinUI XAML mapped code and friends — worth noting but
             ' not a red flag), Honeydew for a clean walk.  Rendering the
             ' amber case distinctly keeps the operator from developing a
-            ' "the SEH viewer just always looks red on Notepad" habit.
+            ' "the SEH viewer just always looks red on certain processes" habit.
             If redFlagCount > 0 Then
                 _banner.BackColor = Color.MistyRose
                 Dim amberPart As String = If(amberFlagCount > 0, $"  |  {amberFlagCount} non-image (mapped runtime)", "")

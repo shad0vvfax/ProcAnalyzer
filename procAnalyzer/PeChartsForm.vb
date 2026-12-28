@@ -1,7 +1,7 @@
 Imports System.Windows.Forms.DataVisualization.Charting
 
 ' ---------------------------------------------------------------------------
-' PeChartsForm — visual PE analysis window in the spirit of Detect It Easy:
+' PeChartsForm — visual PE analysis window:
 '   • Entropy tab   — per-block Shannon entropy across the whole file, with
 '                     each section's span overlaid as a coloured strip so
 '                     packed/encrypted regions are obvious at a glance.
@@ -13,7 +13,7 @@ Imports System.Windows.Forms.DataVisualization.Charting
 ' chart.
 '
 ' No separate Designer.vb — built entirely in code, same approach as
-' HexEditDialog in Form4.vb.
+' HexEditDialog in HexEditorForm.vb.
 ' ---------------------------------------------------------------------------
 Public Class PeChartsForm
     Inherits Form
@@ -225,7 +225,7 @@ Public Class PeChartsForm
 
         ' Overlay each section's span as a translucent, colour-coded strip
         ' along the X axis — this is what gives the chart its "where in the
-        ' file is this happening" context, the same trick Detect It Easy and
+        ' file is this happening" context, the same trick
         ' similar PE viewers use to line entropy spikes up with sections.
         '
         ' This only paints the background bands. The section *labels* are

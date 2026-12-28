@@ -569,8 +569,7 @@ Public Module HandleEnumerator
                                            dwFlags As Integer) As Integer
     End Function
 
-    ' IP Helper API — used for per-process network connection enumeration
-    ' (the same approach netstat/TCPView/Process Explorer use).
+    ' IP Helper API — used for per-process network connection enumeration.
     <DllImport("iphlpapi.dll", SetLastError:=True)>
     Private Function GetExtendedTcpTable(pTcpTable As IntPtr,
                                      ByRef pdwOutBufLen As UInteger,
@@ -1789,8 +1788,7 @@ Public Module HandleEnumerator
 
     ' ─────────────────────────────────────────────────────────────────────────
     ' Network connection enumeration (IP Helper API: GetExtendedTcpTable /
-    ' GetExtendedUdpTable). This is the same mechanism netstat -ano, TCPView,
-    ' and Process Explorer/Hacker use to map sockets to owning PIDs.
+    ' GetExtendedUdpTable). Maps sockets to their owning PIDs.
     '
     ' Table layout for every *_OWNER_PID table returned by these APIs is:
     '   dwNumEntries : DWORD (4 bytes)
@@ -2141,8 +2139,8 @@ Public Module HandleEnumerator
     End Function
 
     ' Forcibly terminates a local IPv4 TCP connection by setting its state to
-    ' MIB_TCP_STATE_DELETE_TCB via SetTcpEntry — the same legacy IP Helper call
-    ' tools like CurrPorts/TCPView use for a "close connection" feature. This
+    ' MIB_TCP_STATE_DELETE_TCB via SetTcpEntry — the legacy IP Helper call
+    ' for a "close connection" feature. This
     ' only affects the local machine's TCP stack entry for the connection (the
     ' same one GetExtendedTcpTable reports); it cannot reach across the network
     ' to affect the remote endpoint directly, though the local side closing
@@ -2532,8 +2530,7 @@ Public Module HandleEnumerator
                 Return result
             End If
 
-            ' Empty result on a real process is suspicious enough to surface —
-            ' Notepad, cmd, our own PID, etc. all have well over zero handles.
+            ' Empty result on a real process is suspicious enough to surface
             If numHandles = 0L Then
                 AppUtils.Log("Handles",
                     $"EnumerateHandlesForProcess: NtQueryInformationProcess succeeded but NumberOfHandles=0 for PID {pid}. bufSize={bufSize}, retLen={retLen}.")

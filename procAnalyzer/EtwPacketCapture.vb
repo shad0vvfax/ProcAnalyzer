@@ -14,7 +14,6 @@ Imports System.Threading
 ' Why classic instead of manifest ETW (Microsoft-Windows-Kernel-Network):
 '   * The TcpIp / UdpIp MOF event layouts are fixed C structs — no TDH,
 '     no manifest schema parsing, no extra NuGet package.
-'   * Same source that Process Explorer / TCPView / procmon consume.
 '   * Requires admin (the app already prompts for elevation), and
 '     SeSystemProfilePrivilege is granted implicitly by BUILTIN\Administrators.
 '

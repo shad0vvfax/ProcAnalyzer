@@ -9,9 +9,9 @@ Imports System.Threading.Tasks
 Imports System.Xml.Linq
 Imports Microsoft.Win32
 
-' Autoruns-lite — surfaces the standard persistence surfaces Sysinternals
-' Autoruns covers, minus the ones that require kernel-mode or Explorer
-' shell-extension interop.  Grouped by category in a single flat grid so
+' Surfaces the standard Windows persistence locations, minus the ones that
+' require kernel-mode or Explorer shell-extension interop.
+' Grouped by category in a single flat grid so
 ' Ctrl-F can hunt across everything at once.  Each row: category, source,
 ' name, command, signer (best-effort on the command's on-disk EXE).
 '

@@ -10,8 +10,8 @@ Imports System.Threading
 ' provider — the same events pktmon.exe writes to its .etl file when
 ' `pktmon start --capture` is running.  Multiple sessions can subscribe
 ' to a manifest provider, so we can have pktmon.exe writing the ETL for
-' the "save/open in Wireshark" flow AND consume the same events live
-' here for the packet-list grid.
+' the save/export flow AND consume the same events live here for the
+' packet-list grid.
 '
 ' Provider GUID {4d4f80d9-c8bd-4d73-bb5b-19c90402c5ac} is exposed by
 ' PktMon.sys via pktmonapi.dll (registered manifest).  It has been
@@ -320,11 +320,11 @@ Public Module PktMonRealtime
         Public Property PacketBytes As Byte()      ' captured (possibly truncated) frame
         Public Property LinkType As Integer = 1    ' 1 = Ethernet (default; pktmon rarely emits raw-IP)
         ' Packet-scoped counter from the pktmon metadata.  Used both as
-        ' the opt_packetid we write into the PCAPNG (so Wireshark shows
-        ' it) and as the dedup key for "same packet, multiple tap points"
-        ' — if pktmon assigns the same id when the driver sees a packet
-        ' pass through NDIS then again at TCPIP etc, dropping duplicates
-        ' by this id cuts the grid volume dramatically.
+        ' the opt_packetid we write into the PCAPNG (so external viewers
+        ' can surface it) and as the dedup key for "same packet, multiple
+        ' tap points" — if pktmon assigns the same id when the driver sees
+        ' a packet pass through NDIS then again at TCPIP etc, dropping
+        ' duplicates by this id cuts the grid volume dramatically.
         Public Property PacketId As ULong
         Public Property DropCount As UInteger      ' drops on this component since previous event
     End Class
@@ -630,7 +630,7 @@ Public Module PktMonRealtime
     ' 802.11 + LLC/SNAP.  NormalizeToEthernet below detects the SNAP
     ' pattern and unwraps to fake Ethernet II so PacketDissect (which
     ' only knows Ethernet II) works uniformly and the written PCAPNG
-    ' opens cleanly in Wireshark.
+    ' opens cleanly in any PCAPNG consumer.
     Private Const PACKET_EVENT_ID As Integer = 160
     Private Const HEADER_LEN As Integer = 34
 
@@ -667,8 +667,7 @@ Public Module PktMonRealtime
 
             ' We rewrite everything to Ethernet II, so LinkType is
             ' always 1 in the PCAPNG we produce.  OriginalLength is
-            ' updated to the normalized length (Wireshark's "on wire"
-            ' size would be wrong for the wifi-tapped frames otherwise).
+            ' updated to the normalized length
             Return New RtPacket With {
                 .TimestampUtc = tsUtc,
                 .ComponentId = compId,

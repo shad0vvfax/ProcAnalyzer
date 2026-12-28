@@ -343,8 +343,8 @@ End Module
 
 ' PCAPNG reader — enough of the format to enumerate Enhanced Packet Blocks
 ' and read raw packet bytes on demand.  We deliberately do NOT hold the
-' packet payloads in memory: the file is the backing store (Wireshark
-' pattern), the in-memory index is just a compact record per packet with
+' packet payloads in memory: the file is the backing store,
+' the in-memory index is just a compact record per packet with
 ' the file offset of its bytes.  Random access via seek is fine for the
 ' hex/detail pane on selection.
 Public Class PcapNgReader
@@ -682,7 +682,7 @@ End Class
 
 ' Lightweight packet dissector: enough to fill the packet list row (Src,
 ' Dst, Protocol, Info) and produce a summary tree + hex dump for the
-' detail pane.  Not a Wireshark-grade dissector — Ethernet + IPv4/IPv6 +
+' detail pane.  Not a full-featured dissector — Ethernet + IPv4/IPv6 +
 ' TCP/UDP + best-effort TLS SNI sniff, which covers 95%+ of what a
 ' packet-capture UI needs to look useful.
 Public Module PacketDissect
@@ -1654,8 +1654,8 @@ Public Module PacketDissect
     End Function
 
     ' Canonical 16-column hex dump for the detail pane.  Offset | hex |
-    ' ASCII, with a mid-line gap after byte 8 — same layout Wireshark and
-    ' `xxd` use, so it's what users' eyes are trained on.
+    ' ASCII, with a mid-line gap after byte 8
+    ' so it's what users' eyes are trained on.
     Public Function HexDump(bytes As Byte()) As String
         Dim sb As New StringBuilder(bytes.Length * 4)
         Dim i As Integer = 0

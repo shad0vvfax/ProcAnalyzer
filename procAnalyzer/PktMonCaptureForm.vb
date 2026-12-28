@@ -9,8 +9,8 @@ Imports System.Threading.Tasks
 Imports System.Windows.Forms
 Imports ScintillaNET
 
-' Full packet capture window — pktmon-driven live viewer that mirrors
-' Wireshark's three-pane layout (packet list, dissect tree, hex).
+' Full packet capture window — pktmon-driven live viewer with
+' three-pane layout (packet list, dissect tree, hex).
 '
 ' Flow: PktMon.Session arms the driver, PktMonRealtime subscribes to
 ' Microsoft-Windows-PktMon in real time, each event's frame is
@@ -406,9 +406,8 @@ Public Class PktMonCaptureForm
         _dgv.Columns("colLen").Width = 60
         _dgv.Columns("colInfo").Width = 440
 
-        ' Bottom split: dissect tree on the left, hex on the right —
-        ' Wireshark's classic third pane.  Vertical splitter = panes
-        ' side by side.
+        ' Bottom split: dissect tree on the left, hex on the right
+        ' Vertical splitter = panes side by side.
         _bottomSplit = New SplitContainer With {
             .Dock = DockStyle.Fill,
             .Orientation = Orientation.Vertical,
@@ -503,8 +502,8 @@ Public Class PktMonCaptureForm
         _btnStart.Enabled = False
         _btnStop.Enabled = True
         _btnSave.Enabled = False
-        ' PCAPNG is being written incrementally; Wireshark can tail it
-        ' via FileShare.Read on the writer.
+        ' PCAPNG is being written incrementally; an external viewer can
+        ' tail it via FileShare.Read on the writer.
         _btnWireshark.Enabled = True
         _cmbComponent.Enabled = False                                  ' component set is baked into the pktmon session
         _btnRefreshComponents.Enabled = False
@@ -980,9 +979,9 @@ Public Class PktMonCaptureForm
     Private Sub OnOpenInWireshark(sender As Object, e As EventArgs)
         If String.IsNullOrEmpty(_capturePath) OrElse Not File.Exists(_capturePath) Then Return
         Try
-            ' Rely on the .pcapng file association Wireshark installs.
-            ' If Wireshark isn't installed, the shell shows its own
-            ' "no app" dialog, which is more useful than us guessing.
+            ' Rely on the user's .pcapng file association.  If nothing is
+            ' registered for it, the shell shows its own "no app" dialog,
+            ' which is more useful than us guessing.
             Dim psi As New ProcessStartInfo(_capturePath) With {.UseShellExecute = True}
             Process.Start(psi)
         Catch ex As Exception

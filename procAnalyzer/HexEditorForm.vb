@@ -1123,11 +1123,11 @@ Public Class HexEditorForm
         Dim buf As Byte() = ReadRangeFromProvider(startByte, want)
         Dim n As Integer = buf.Length
 
-        ' ImHex-style hybrid: numeric rows run forward from the cursor (match
-        ' HxD / 010 Editor — an int64 one byte before EOF still shows a value
-        ' as long as 8 bytes exist after it). String rows are clamped to the
-        ' selection length so selecting "kernel32" shows exactly "kernel32"
-        ' instead of running past the end of the selection.
+        ' Hybrid read: numeric rows run forward from the cursor (an int64 one
+        ' byte before EOF still shows a value as long as 8 bytes exist after
+        ' it). String rows are clamped to the selection length so selecting
+        ' "kernel32" shows exactly "kernel32" instead of running past the end
+        ' of the selection.
         Dim selLen As Long = endByte - startByte + 1
         Dim strLen As Integer = CInt(Math.Min(CLng(n), selLen))
         Dim strBuf As Byte()

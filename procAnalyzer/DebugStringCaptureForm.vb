@@ -6,7 +6,6 @@ Imports ScintillaNET
 
 ' Captures OutputDebugString messages from one or all processes by monitoring
 ' the DBWIN_BUFFER shared-memory segment and its associated kernel events.
-' This is the same mechanism used by Sysinternals DbgView.
 Public Class DebugStringCaptureForm
     Inherits Form
 
@@ -138,7 +137,7 @@ Public Class DebugStringCaptureForm
 
         topPanel.Controls.AddRange({BtnStart, BtnStop, BtnClear, ChkFilter, LblStatus})
 
-        ' Log view — dark theme matches the DbgView-style black surface.
+        ' Log view — dark theme so the black surface reads like a console.
         TxtLog = CodeEditor.CreateLogView(darkTheme:=True)
 
         Me.Controls.Add(TxtLog)

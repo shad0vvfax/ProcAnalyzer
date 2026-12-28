@@ -4,11 +4,11 @@ Option Infer On
 Imports System.Runtime.InteropServices
 Imports System.Text
 
-' Reads the security / containment properties of a target process that
-' Task Manager / Process Explorer surface: PPL type + signer, job
-' membership, UWP package identity, and Windows-critical flag.  All of
-' this is queryable with PROCESS_QUERY_LIMITED_INFORMATION so it works
-' against protected processes we couldn't OpenProcess for read/write.
+' Reads the security / containment properties of a target process:
+' PPL type + signer, job membership, UWP package identity, and
+' Windows-critical flag.  All of this is queryable with
+' PROCESS_QUERY_LIMITED_INFORMATION so it works against protected
+' processes we couldn't OpenProcess for read/write.
 '
 ' Detailed job limits (memory / CPU rate / active-process caps) are not
 ' surfaced here — QueryInformationJobObject needs a handle to the job
@@ -218,8 +218,8 @@ Public Module ProcessSecurityInfo
     End Function
 
     ' ─────────────────────────────────────────────────────────────────────────
-    ' Sandbox / containment label — the short string Task Manager surfaces in
-    ' its "Isolated" column.  Precedence AppContainer > Restricted > integrity
+    ' Sandbox / containment label
+    ' Precedence AppContainer > Restricted > integrity
     ' level; Medium IL (default) returns empty string so the column stays
     ' un-noisy for the 99% of processes that are just normal user apps.
     ' ─────────────────────────────────────────────────────────────────────────

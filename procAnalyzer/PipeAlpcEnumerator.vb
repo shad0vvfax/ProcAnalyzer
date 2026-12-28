@@ -15,8 +15,7 @@ Imports System.Threading.Tasks
 ' Walks "\\.\pipe\" (the Win32 alias for the NamedPipe device directory) via
 ' System.IO.Directory, then queries each pipe for owner PID and instance
 ' stats using GetNamedPipeServerProcessId / GetNamedPipeInfo /
-' GetNamedPipeHandleState.  Opens each pipe with FILE_READ_ATTRIBUTES only —
-' same access Process Hacker uses — which does not disturb a listening
+' GetNamedPipeHandleState.  Opens each pipe with FILE_READ_ATTRIBUTES only which does not disturb a listening
 ' server the way opening the pipe with GENERIC_READ would.
 '
 ' Per-process pipe/ALPC listing lives in ShowProcHandles already (pipe
@@ -47,8 +46,7 @@ Public Module PipeAlpcEnumerator
 
     ' NtQueryDirectoryFile — used to enumerate \Device\NamedPipe\ without
     ' opening each pipe.  NPFS reuses two of the FILE_DIRECTORY_INFORMATION
-    ' fields to carry pipe-specific state (Process Hacker uses the same
-    ' trick):
+    ' fields to carry pipe-specific state:
     '   EndOfFile.LowPart      = current instance count
     '   AllocationSize.LowPart = maximum instance count (255 = unlimited)
     ' So a single call gets us instance counts even for pipes whose every

@@ -1,6 +1,6 @@
 ' Runtime unpacker.  Reads a mapped PE image out of a running process and
 ' rewrites its headers so the on-disk layout mirrors the in-memory layout
-' (Scylla / OllyDump style, "memory-aligned").  Output is a PE that opens
+' ("memory-aligned").  Output is a PE that opens
 ' cleanly in a disassembler with unpacked code visible.
 '
 ' What this module DOES:

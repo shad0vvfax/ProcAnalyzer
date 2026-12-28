@@ -313,7 +313,7 @@ Public Class DisplayForm
         ' to read a single long joined/decoded value — it just wraps.
         ' Normalize newlines to CRLF: a multiline TextBox only breaks on CRLF,
         ' so bare-LF payloads (e.g. whois responses read straight off TCP/43)
-        ' would otherwise collapse to one glob even though Copy → Notepad looks fine.
+        ' would otherwise collapse to one glob.
         Dim normalized As String = If(value, "").Replace(vbCrLf, vbLf).Replace(ControlChars.Cr, ControlChars.Lf).Replace(vbLf, vbCrLf)
         Dim txtValue As New TextBox() With {
             .Dock = DockStyle.Fill,

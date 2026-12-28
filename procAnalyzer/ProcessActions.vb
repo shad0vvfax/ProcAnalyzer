@@ -621,7 +621,7 @@ Friend Module ProcessActions
             tbl.Controls.Add(lbl, 0, 0)
 
             ' Full-memory dumps of large processes can be hundreds of MB —
-            ' we default to a balanced "workable in WinDbg" set (memory,
+            ' we default to a balanced set (memory,
             ' handles, thread info) rather than an everything-on preset.
             Dim cbFullMem As New CheckBox() With {.Text = "WithFullMemory (dump every readable page)", .Checked = True, .AutoSize = True}
             Dim cbHandles As New CheckBox() With {.Text = "WithHandleData (kernel handles)", .Checked = True, .AutoSize = True}
@@ -781,7 +781,7 @@ Friend Module ProcessActions
                                   owner As Form)
         If pid <= 0 Then Return
         ' Realtime priority can starve system threads to the point of
-        ' unresponsiveness — mirror Task Manager and require confirmation
+        ' unresponsiveness — require confirmation
         ' for that one class only.
         If priorityClass = ProcessControl.REALTIME_PRIORITY_CLASS Then
             Dim resp = MessageBox.Show(owner,

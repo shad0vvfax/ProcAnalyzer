@@ -3,7 +3,7 @@ Option Infer On
 
 Imports System.Text
 
-' Wireshark-lite display-filter parser.  Compiles a filter string into a
+' display-filter parser.  Compiles a filter string into a
 ' Func(PacketIndex → Boolean) so the form can apply it as a plain
 ' predicate.  Empty/whitespace input compiles to a match-everything
 ' predicate.
@@ -98,7 +98,7 @@ Public Module PacketFilter
                 End If
 
             ElseIf c = "="c Then
-                ' Accept both '==' and lone '=' — Wireshark accepts both.
+                ' Accept both '==' and lone '='.
                 If i + 1 < s.Length AndAlso s(i + 1) = "="c Then
                     out.Add(New Tok(TokKind.EqEq, "==", i)) : i += 2
                 Else
@@ -335,8 +335,7 @@ Public Module PacketFilter
             Dim a = StringCompare(op, value, aGet)
             Dim b = StringCompare(op, value, bGet)
             ' For != on "either", the intuitive read is "at least one side
-            ' differs".  That's the OR of two != comparisons, which matches
-            ' Wireshark.  == is naturally "either side equals".
+            ' differs".  That's the OR of two != comparisons.  == is naturally "either side equals".
             Return Function(p) a(p) OrElse b(p)
         End Function
 

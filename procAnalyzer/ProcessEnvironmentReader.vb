@@ -14,8 +14,7 @@ Imports System.Text
 ' struct (which is Windows-version-sensitive and requires walking past
 ' a variable-sized CurrentDirectories array), we scan the environment
 ' block itself for the terminating double-NUL WCHAR, capped at
-' MaxEnvBytes.  This matches Sysinternals Process Explorer's approach
-' and works on every Windows version since XP.
+' MaxEnvBytes. This works on every Windows version since XP.
 '
 ' WOW64 targets aren't supported yet — the PEB returned by
 ' NtQueryInformationProcess(ProcessBasicInformation) is the 64-bit PEB,

@@ -6,7 +6,7 @@ Imports System.Threading
 Imports System.Threading.Tasks
 
 ' Resolves function parameter information from PDB symbols via DbgHelp.dll and the Microsoft symbol server.
-' Requires DbgHelp.dll and symsrv.dll - copy from Debugging Tools for Windows (WinDbg) or Visual Studio.
+' Requires DbgHelp.dll and symsrv.dll bundled alongside the app.
 Public Module SymbolResolver
 
     ' ── Includes\ folder ───────────────────────────────────────────────
@@ -2960,8 +2960,8 @@ Public Module SymbolResolver
         ' SYMOPT_DEFERRED_LOADS set, SymLoadModuleExW does a synchronous
         ' PDB-existence probe against symsrv for every module we register,
         ' and on a target with hundreds of modules and modest latency that
-        ' probe cost dominates the whole walk (an SEH walk over a 342-module
-        ' Notepad target measured 166 s in populate step:walk).  With the
+        ' probe cost dominates the whole walk.
+        ' With the
         ' upstream URL stripped, symsrv only checks the local cache and
         ' returns immediately when it's empty — module registration then
         ' costs microseconds each, since .pdata is read straight from the

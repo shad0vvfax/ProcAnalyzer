@@ -568,8 +568,8 @@ Public Class UnpackerForm
     End Sub
 
     ' Build a sensible default output path for the given module.  Try the
-    ' source module's own directory first (Scylla convention) — that's where
-    ' the analyst usually keeps the packed EXE and the dump side-by-side.
+    ' source module's own directory first — that's where the analyst
+    ' usually keeps the packed EXE and the dump side-by-side.
     ' If that dir is unwritable or unavailable (System32-hosted DLL, no
     ' on-disk file), fall back to the user's Desktop, which is universally
     ' writable and easy to find.

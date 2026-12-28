@@ -1217,7 +1217,7 @@ Public Class DebugSession
             ' single OutputDebugStringW whose buffer is
             '   "<human-readable message>\r\n\0<raw wil::FailureInfo blob>"
             ' with nDebugStringLength covering the whole thing.  The
-            ' trailing binary is meant for a WinDbg-side capture tool;
+            ' trailing binary is meant for a debugger-side capture tool;
             ' TrimEnd(ChrW(0)) leaves it in place because the NUL is in
             ' the middle, so it decodes as garbage wide chars (mostly
             ' 0x7FFxxxxx-shaped pointers off the stack).  Standard C-

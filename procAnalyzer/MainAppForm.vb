@@ -783,7 +783,7 @@ Public Class MainAppForm
     ' More… → App Settings → Save Log to File — writes the current contents
     ' of the Scintilla debug-log view to a user-chosen text file.  The log is
     ' displayed with LF line endings (Scintilla's EolMode default); we
-    ' normalise to CRLF on write so the file opens cleanly in Notepad.
+    ' normalise to CRLF on write.
     Private Sub ToolStripMenuItemSaveLog_Click(sender As Object, e As EventArgs) _
             Handles ToolStripMenuItemSaveLog.Click
         If _dbgLog Is Nothing Then Return
