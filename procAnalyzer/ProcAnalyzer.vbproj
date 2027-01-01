@@ -189,11 +189,6 @@
     <Compile Include="WinApiFlags.vb" />
   </ItemGroup>
   <ItemGroup>
-    <EmbeddedResource Include="ApiTraceForm.resx" />
-    <EmbeddedResource Include="DebuggerForm.resx" />
-    <EmbeddedResource Include="DebugStringCaptureForm.resx" />
-    <EmbeddedResource Include="EtwPacketCaptureForm.resx" />
-    <EmbeddedResource Include="HexDiffViewerForm.resx" />
     <EmbeddedResource Include="MainAppForm.resx">
       <DependentUpon>MainAppForm.vb</DependentUpon>
       <SubType>Designer</SubType>
@@ -206,19 +201,9 @@
       <Generator>VbMyResourcesResXFileCodeGenerator</Generator>
       <LastGenOutput>Resources.Designer.vb</LastGenOutput>
     </EmbeddedResource>
-    <EmbeddedResource Include="PortScannerForm.resx" />
-    <EmbeddedResource Include="SnippetCallForm.resx">
-      <DependentUpon>SnippetCallForm.vb</DependentUpon>
-    </EmbeddedResource>
-    <EmbeddedResource Include="HexEditorForm.resx">
-      <DependentUpon>HexEditorForm.vb</DependentUpon>
-    </EmbeddedResource>
     <EmbeddedResource Include="DisassemblerForm.resx">
       <DependentUpon>DisassemblerForm.vb</DependentUpon>
     </EmbeddedResource>
-    <EmbeddedResource Include="MalwareScanReportForm.resx" />
-    <EmbeddedResource Include="ShellcodeInputForm.resx" />
-    <EmbeddedResource Include="SyscallViewerForm.resx" />
     <!-- Ship the default settings.json inside the assembly so the
          "Restore Defaults" flow can rebuild the on-disk template even
          when the file next to the exe has been deleted or corrupted. -->
