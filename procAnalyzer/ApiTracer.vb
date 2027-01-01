@@ -57,6 +57,7 @@ Public Module ApiTracer
         NtDeleteKey = 22
         NtDeleteValueKey = 23
         NtQueryKey = 24
+        NtClose = 25
     End Enum
 
     Public ReadOnly ApiNames As String() = {
@@ -84,7 +85,8 @@ Public Module ApiTracer
         "NtEnumerateValueKey",
         "NtDeleteKey",
         "NtDeleteValueKey",
-        "NtQueryKey"
+        "NtQueryKey",
+        "NtClose"
     }
 
     ' Category label per API (parallel to ApiNames).  Used by ApiTraceForm
@@ -115,7 +117,8 @@ Public Module ApiTracer
         "Registry",           ' NtEnumerateValueKey
         "Registry",           ' NtDeleteKey
         "Registry",           ' NtDeleteValueKey
-        "Registry"            ' NtQueryKey
+        "Registry",           ' NtQueryKey
+        "NTDLL"               ' NtClose (universal — CloseHandle/RegCloseKey both land here)
     }
 
     ' Display order for category nodes in the tree.  Not tied to ApiNames
@@ -159,7 +162,8 @@ Public Module ApiTracer
         -1,  ' NtEnumerateValueKey no string (Index/InfoClass shown as raw args)
         -1,  ' NtDeleteKey        no string (just the key handle)
         1,   ' NtDeleteValueKey   arg1 = ValueName* (UNICODE_STRING)
-        -1   ' NtQueryKey         no string
+        -1,  ' NtQueryKey         no string
+        -1   ' NtClose            no string (handle-only)
     }
 
     ' ── Handle tracking ────────────────────────────────────────────────────
@@ -186,6 +190,11 @@ Public Module ApiTracer
                  CUInt(ApiId.NtDeleteKey), CUInt(ApiId.NtDeleteValueKey),
                  CUInt(ApiId.NtQueryKey)
                 Return (0, HandleKind.RegistryKey)
+            Case CUInt(ApiId.NtClose)
+                ' NtClose handles both file and key handles (and anything
+                ' else), so Kind is a best-effort label — the annotation
+                ' renderer only uses the name, not the kind.
+                Return (0, HandleKind.File)
         End Select
         Return (-1, HandleKind.None)
     End Function
@@ -627,7 +636,8 @@ Public Module ApiTracer
         -1,  ' NtEnumerateValueKey
         -1,  ' NtDeleteKey
         -1,  ' NtDeleteValueKey
-        -1   ' NtQueryKey
+        -1,  ' NtQueryKey
+        -1   ' NtClose
     }
 
     ' If val matches one of the predefined HKEY sentinel handles (either as

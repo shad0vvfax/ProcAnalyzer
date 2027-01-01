@@ -66,6 +66,34 @@ Public Class ApiTraceForm
     Private ReadOnly _handles As New Dictionary(Of ULong, HandleInfo)
     Private Const MaxHandleEntries As Integer = 65536
 
+    ' Per-event snapshot of the name(s) resolved from _handles *at the time
+    ' the event was captured* — parallel to _ring/_counts. Without this the
+    ' live handle→name map loses fidelity whenever a handle is reused (close
+    ' then re-open with a different name), because the single-value map
+    ' overwrites and every past row referencing that handle re-renders with
+    ' the newest name. Snapshotting at poll time freezes the correct name
+    ' for the row, so reused-handle traces stay readable without needing to
+    ' hook NtClose.
+    '
+    '   ArgName — name for the handle in the API's handle-carrying arg slot
+    '             (per ApiTracer.GetHandleArg). Nothing when no such arg or
+    '             when the handle wasn't in the map at event time.
+    '   RetName — name for the handle returned by this call (per
+    '             ApiTracer.GetReturnedHandleKind). Nothing for APIs that
+    '             don't return a handle, or when the open/create failed.
+    Private Structure HandleSnapshot
+        Public ArgName As String
+        Public RetName As String
+    End Structure
+    Private ReadOnly _snapshots As New RingBuffer(Of HandleSnapshot)(RingCapacity)
+
+    ' Low 2 bits of a HANDLE are reserved for the user (OBJ_INHERIT/OBJ_AUDIT
+    ' flags in the handle word). combase and a few other callers routinely
+    ' pass `kernelHandle | 2` into NtQuery*, so looking up the raw value in
+    ' _handles misses every one of those calls even though it's the same
+    ' kernel object. Mask them off on both store and lookup.
+    Private Const HandleFlagMask As ULong = &HFFFFFFFFFFFFFFFCUL
+
     ' Loaded-module snapshot for RetAddr symbolication — populated once at
     ' Start and refreshable via OnRefreshModules. Each entry is (Base, End,
     ' ShortName). ShortName is the module filename without directory or
@@ -237,6 +265,13 @@ Public Class ApiTraceForm
         ' FormatCell's Select Case) stays stable; DisplayIndex reorders it
         ' to sit visually between API and Arg0 where it's most useful.
         _dgv.Columns.Add("colCount", "Count")
+        ' Return column holds the API's return value decoded where we can
+        ' (handle-returning APIs get "0x<h> [name]" via the event-time
+        ' snapshot). Added last so existing FormatCell indices stay stable;
+        ' DisplayIndex slots it between Arg3 and RetAddr where it reads
+        ' alongside the call's inputs. Blank for APIs whose RetValue the cpp
+        ' hook doesn't populate (Nt*Query*, NtEnumerate*, etc.).
+        _dgv.Columns.Add("colRetVal", "Return")
         _dgv.Columns("colTime").Width = 110
         _dgv.Columns("colTid").Width = 70
         _dgv.Columns("colApi").Width = 140
@@ -245,8 +280,10 @@ Public Class ApiTraceForm
         _dgv.Columns("colArg1").Width = 260
         _dgv.Columns("colArg2").Width = 260
         _dgv.Columns("colArg3").Width = 130
-        _dgv.Columns("colRet").Width = 130
+        _dgv.Columns("colRetVal").Width = 260
+        _dgv.Columns("colRet").Width = 260
         _dgv.Columns("colCount").DisplayIndex = 3
+        _dgv.Columns("colRetVal").DisplayIndex = 8
         _dgv.Columns("colCount").DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight
 
         _detailPane = CodeEditor.CreateLogView()
@@ -502,32 +539,40 @@ Public Class ApiTraceForm
             _lblStatus.Text = "Stopping…"
             Me.Cursor = Cursors.WaitCursor
 
-            Dim s = _session
-            _session = Nothing
+            ' Everything past WaitCursor runs inside a Finally block so the
+            ' cursor restore fires on every exit path — thrown exception,
+            ' outer Catch, IsDisposed early-return, everything.  Without it a
+            ' failure during Eject / CloseHandle / button re-enable leaves
+            ' the whole app stuck with the spinning pointer.
             Try
-                Await Task.Run(Sub() ApiTracer.StopTracing(s, AddressOf AppUtils.Log))
-            Catch ex As Exception
-                AppUtils.Log("ApiTrace", $"StopTracing threw: {ex.Message}")
-            End Try
+                Dim s = _session
+                _session = Nothing
+                Try
+                    Await Task.Run(Sub() ApiTracer.StopTracing(s, AddressOf AppUtils.Log))
+                Catch ex As Exception
+                    AppUtils.Log("ApiTrace", $"StopTracing threw: {ex.Message}")
+                End Try
 
-            ' StopTracing can run for seconds (ejects the DLL + closes
-            ' the shared ring); the form may have closed during the await.
-            If Me.IsDisposed Then
+                ' StopTracing can run for seconds (ejects the DLL + closes
+                ' the shared ring); the form may have closed during the await.
+                If Me.IsDisposed Then
+                    If _hTarget <> IntPtr.Zero Then
+                        CloseHandle(_hTarget)
+                        _hTarget = IntPtr.Zero
+                    End If
+                    Return
+                End If
+
                 If _hTarget <> IntPtr.Zero Then
                     CloseHandle(_hTarget)
                     _hTarget = IntPtr.Zero
                 End If
-                Return
-            End If
-
-            Me.Cursor = Cursors.Default
-            If _hTarget <> IntPtr.Zero Then
-                CloseHandle(_hTarget)
-                _hTarget = IntPtr.Zero
-            End If
-            _btnStart.Enabled = True
-            _btnApis.Enabled = True
-            _lblStatus.Text = $"Stopped. Rows: {_totalRows}"
+                _btnStart.Enabled = True
+                _btnApis.Enabled = True
+                _lblStatus.Text = $"Stopped. Rows: {_totalRows}"
+            Finally
+                If Not Me.IsDisposed Then Me.Cursor = Cursors.Default
+            End Try
         Catch ex As Exception
             AppUtils.Log("ApiTrace", $"OnStop threw: {ex.GetType().Name}: {ex.Message}")
         End Try
@@ -538,6 +583,7 @@ Public Class ApiTraceForm
         _counts.Clear()
         _backlog.Clear()
         _handles.Clear()
+        _snapshots.Clear()
         _dgv.RowCount = 0
         _totalRows = 0
     End Sub
@@ -591,7 +637,7 @@ Public Class ApiTraceForm
             w.Write(DateTime.Now.ToString("o"))
             w.Write(""",""source"":")
             w.Write(AppUtils.JsonString(Me.Text))
-            w.Write(",""columns"":[""Time"",""TID"",""API"",""Arg0"",""Arg1"",""Arg2"",""Arg3"",""RetAddr"",""Count"",""RetValue"",""Payload"",""Payload2""],""rows"":[")
+            w.Write(",""columns"":[""Time"",""TID"",""API"",""Arg0"",""Arg1"",""Arg2"",""Arg3"",""RetAddr"",""Count"",""Return"",""Payload"",""Payload2""],""rows"":[")
 
             Dim firstRow As Boolean = True
             For i As Integer = 0 To _ring.Count - 1
@@ -599,24 +645,29 @@ Public Class ApiTraceForm
                 Dim n As UInteger = 1UI
                 If i < _counts.Count Then n = _counts.Item(i)
                 If n = 0UI Then n = 1UI
+                Dim snap As HandleSnapshot = Nothing
+                If i < _snapshots.Count Then snap = _snapshots.Item(i)
 
                 If Not firstRow Then w.WriteLine(",")
                 firstRow = False
 
-                w.Write("{""Time"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 0, n)))
-                w.Write(",""TID"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 1, n)))
-                w.Write(",""API"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 2, n)))
-                w.Write(",""Arg0"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 3, n)))
-                w.Write(",""Arg1"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 4, n)))
-                w.Write(",""Arg2"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 5, n)))
-                w.Write(",""Arg3"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 6, n)))
-                w.Write(",""RetAddr"":")  : w.Write(AppUtils.JsonString(FormatCell(ev, 7, n)))
+                w.Write("{""Time"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 0, snap, n)))
+                w.Write(",""TID"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 1, snap, n)))
+                w.Write(",""API"":")      : w.Write(AppUtils.JsonString(FormatCell(ev, 2, snap, n)))
+                w.Write(",""Arg0"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 3, snap, n)))
+                w.Write(",""Arg1"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 4, snap, n)))
+                w.Write(",""Arg2"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 5, snap, n)))
+                w.Write(",""Arg3"":")     : w.Write(AppUtils.JsonString(FormatCell(ev, 6, snap, n)))
+                w.Write(",""RetAddr"":")  : w.Write(AppUtils.JsonString(FormatCell(ev, 7, snap, n)))
                 ' Emit Count numerically (not via FormatCell col 8 which returns
                 ' "" for singletons) so JSON consumers get a scannable integer.
                 w.Write(",""Count"":")    : w.Write(n.ToString())
-                If ev.RetValue <> 0UL AndAlso ev.RetValue <> &HFFFFFFFFFFFFFFFFUL Then
-                    w.Write(",""RetValue"":")
-                    w.Write(AppUtils.JsonString($"0x{ev.RetValue:X}"))
+                ' Decoded return value — same formatter as the grid's Return
+                ' column, so the export reads as what the user saw.
+                Dim retText As String = FormatCell(ev, 9, snap, n)
+                If Not String.IsNullOrEmpty(retText) Then
+                    w.Write(",""Return"":")
+                    w.Write(AppUtils.JsonString(retText))
                 End If
 
                 If ev.BytesLen > 0UI Then
@@ -680,25 +731,59 @@ Public Class ApiTraceForm
         Dim moved As Integer = 0
         While moved < MaxPerTick AndAlso _backlog.Count > 0
             Dim ev = _backlog.Dequeue()
+
+            ' Event-time snapshot of the handle→name lookup for the arg slot
+            ' that carries a handle (NtQueryKey.Arg0 etc.). Done BEFORE the
+            ' map is updated from this event's own RetValue so a self-
+            ' aliasing call (shouldn't happen for the current API set, but
+            ' cheap to get right) still sees the pre-call map.
+            Dim snap As New HandleSnapshot()
+            Dim handleArg = ApiTracer.GetHandleArg(ev.ApiId)
+            If handleArg.ArgIdx >= 0 Then
+                Dim rawArg As ULong = {ev.Arg0, ev.Arg1, ev.Arg2, ev.Arg3}(handleArg.ArgIdx)
+                If rawArg <> 0UL Then
+                    Dim info As HandleInfo = Nothing
+                    If _handles.TryGetValue(rawArg And HandleFlagMask, info) Then
+                        snap.ArgName = info.Name
+                    End If
+                End If
+            End If
+
+            ' NtClose: evict the map entry now that the handle is dead in
+            ' the kernel.  The snapshot above already captured the name
+            ' for this event's row, so the close row itself still reads
+            ' as "0x<h> [name]" — this just keeps the map bounded on long
+            ' traces so MaxHandleEntries overflow never has to wipe.
+            If ev.ApiId = CUInt(ApiTracer.ApiId.NtClose) AndAlso ev.Arg0 <> 0UL Then
+                _handles.Remove(ev.Arg0 And HandleFlagMask)
+            End If
+
             ' Populate handle→name map from every open/create RetValue we
             ' recognize. Bounded: clear on overflow (see MaxHandleEntries
-            ' commentary — stale entries otherwise leak forever).
+            ' commentary — on traces where the NtClose hook catches most
+            ' closes this overflow should never fire).  Mask
+            ' OBJ_INHERIT/OBJ_AUDIT bits (HandleFlagMask) so later lookups
+            ' from callers that OR those bits in still match.
             Dim retKind = ApiTracer.GetReturnedHandleKind(ev.ApiId)
             If retKind <> ApiTracer.HandleKind.None AndAlso
                ev.RetValue <> 0UL AndAlso ev.RetValue <> &HFFFFFFFFFFFFFFFFUL AndAlso
                ev.StrLen > 0UI Then
                 If _handles.Count >= MaxHandleEntries Then _handles.Clear()
-                _handles(ev.RetValue) = New HandleInfo With {
+                Dim name As String = If(ev.StrArg, "")
+                _handles(ev.RetValue And HandleFlagMask) = New HandleInfo With {
                     .Kind = retKind,
-                    .Name = If(ev.StrArg, "")
+                    .Name = name
                 }
+                snap.RetName = name
             End If
 
             ' Adjacent-duplicate collapse: if this event is byte-identical
             ' (API+args+RetAddr) to the most-recent slot, bump its count
             ' instead of adding a new row. Same-signature bursts (a scan
             ' loop reading a file 1000 times, etc.) compress to a single
-            ' row with "×N" — massively easier to read.
+            ' row with "×N" — massively easier to read. The collapsed-into
+            ' row keeps its original snapshot — same API+args means the
+            ' same handle-argument semantics.
             Dim collapsed As Boolean = False
             If _ring.Count > 0 Then
                 Dim last = _ring.Item(_ring.Count - 1)
@@ -711,6 +796,7 @@ Public Class ApiTraceForm
             If Not collapsed Then
                 _ring.Add(ev)
                 _counts.Add(1UI)
+                _snapshots.Add(snap)
             End If
             moved += 1
         End While
@@ -757,7 +843,9 @@ Public Class ApiTraceForm
         Dim n As UInteger = 1UI
         If e.RowIndex < _counts.Count Then n = _counts.Item(e.RowIndex)
         If n = 0UI Then n = 1UI   ' safety: fresh (uninitialised) slot
-        e.Value = FormatCell(_ring.Item(e.RowIndex), e.ColumnIndex, n)
+        Dim snap As HandleSnapshot = Nothing
+        If e.RowIndex < _snapshots.Count Then snap = _snapshots.Item(e.RowIndex)
+        e.Value = FormatCell(_ring.Item(e.RowIndex), e.ColumnIndex, snap, n)
     End Sub
 
     ' Shared cell formatter — used by both the DGV (via CellValueNeeded) and
@@ -767,6 +855,7 @@ Public Class ApiTraceForm
     ' dupCount, when > 1, means this row was collapsed from N adjacent
     ' identical events; the API column shows a "×N" suffix.
     Private Function FormatCell(ev As ApiTracer.TraceEvent, colIdx As Integer,
+                                snap As HandleSnapshot,
                                 Optional dupCount As UInteger = 1UI) As String
         Select Case colIdx
             Case 0
@@ -812,18 +901,16 @@ Public Class ApiTraceForm
                     End If
                 End If
 
-                ' Handle enrichment: if this arg holds a HANDLE we've seen
-                ' returned from a prior open/create, annotate it with the
-                ' associated name.  Handles may be reused after Close (which
-                ' we don't currently hook), so a stale annotation is possible
-                ' — accept for v1, revisit when CloseHandle is added.
+                ' Handle enrichment: if this arg holds a HANDLE whose name
+                ' was snapshotted at event time, annotate it. We render the
+                ' raw arg bits (masking stripped only for the lookup, not
+                ' the display) so low-bit flags a caller set are still
+                ' visible to power users.
                 Dim handleTag As (ArgIdx As Integer, Kind As ApiTracer.HandleKind) =
                     ApiTracer.GetHandleArg(ev.ApiId)
-                If handleTag.ArgIdx = argIdx AndAlso rawArg <> 0UL Then
-                    Dim info As HandleInfo = Nothing
-                    If _handles.TryGetValue(rawArg, info) Then
-                        Return $"0x{rawArg:X} [{info.Name}]"
-                    End If
+                If handleTag.ArgIdx = argIdx AndAlso rawArg <> 0UL AndAlso
+                   Not String.IsNullOrEmpty(snap.ArgName) Then
+                    Return $"0x{rawArg:X} [{snap.ArgName}]"
                 End If
 
                 ' Human-readable formatters — HKEY sentinels, enum values,
@@ -855,6 +942,25 @@ Public Class ApiTraceForm
                 ' stand out against the empty column instead.
                 If dupCount <= 1UI Then Return String.Empty
                 Return $"×{dupCount}"
+            Case 9
+                ' Return column — decoded return value. Currently populated
+                ' only for the handle-returning APIs (CreateFileW,
+                ' RegOpenKeyExW, NtOpenKey*, NtCreateFile, NtCreateKey) —
+                ' the cpp hook leaves ret_value at 0 for the rest. For
+                ' those APIs Arg0 on the grid is the out-PHANDLE pointer
+                ' the caller passed, so this column is where the real
+                ' handle the call produced (and its name) actually shows.
+                Dim retKind = ApiTracer.GetReturnedHandleKind(ev.ApiId)
+                If retKind = ApiTracer.HandleKind.None Then Return String.Empty
+                ' ret_value == 0 means the open/create failed (no handle
+                ' written back); surface that explicitly rather than
+                ' printing "0x0" which reads like a valid small handle.
+                If ev.RetValue = 0UL Then Return "(failed)"
+                If ev.RetValue = &HFFFFFFFFFFFFFFFFUL Then Return "INVALID_HANDLE_VALUE"
+                If Not String.IsNullOrEmpty(snap.RetName) Then
+                    Return $"0x{ev.RetValue:X} [{snap.RetName}]"
+                End If
+                Return $"0x{ev.RetValue:X}"
         End Select
         Return String.Empty
     End Function

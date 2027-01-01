@@ -58,7 +58,15 @@ Public Class MsgCaptureForm
     Private _btnClear As Button
     Private _chkAllThreads As CheckBox
     Private _chkAutoScroll As CheckBox
+    Private _chkHideUnknowns As CheckBox
     Private _dgv As DataGridView
+
+    ' Filter state for "Hide unknowns".  We keep a list of lifetime ids
+    ' (monotonic _totalEventsSeen-style counters) for the visible rows
+    ' rather than ring indices, because the ring shifts every time an
+    ' event falls off the top.  Lifetime id → ring index at query time
+    ' is: ringIndex = lifetimeId - (_totalEventsSeen - _events.Count).
+    Private ReadOnly _visibleLifetimeIds As New List(Of Long)()
 
     Public Sub New(pid As Integer, tidHint As UInteger)
         _pid = pid
@@ -92,12 +100,21 @@ Public Class MsgCaptureForm
         _btnClear = New Button() With {.Text = "Clear", .Width = 80}
         _chkAllThreads = New CheckBox() With {.Text = "All threads", .Checked = True, .AutoSize = True, .Margin = New Padding(10, 6, 0, 0)}
         _chkAutoScroll = New CheckBox() With {.Text = "Auto-scroll", .Checked = True, .AutoSize = True, .Margin = New Padding(10, 6, 0, 0)}
+        _chkHideUnknowns = New CheckBox() With {.Text = "Hide unknowns", .Checked = False, .AutoSize = True, .Margin = New Padding(10, 6, 0, 0)}
+
+        Dim tt As New ToolTip()
+        tt.SetToolTip(_chkHideUnknowns,
+                      "Hide rows the decoder labels WM_? (undocumented messages " &
+                      "below WM_USER — e.g. the 0x60 CoreMessaging ticks WinUI 3 " &
+                      "apps post by the thousand).  Non-destructive: capture still " &
+                      "stores every event.")
 
         AddHandler _btnStart.Click, AddressOf OnStart
         AddHandler _btnStop.Click, AddressOf OnStop
         AddHandler _btnClear.Click, AddressOf OnClear
+        AddHandler _chkHideUnknowns.CheckedChanged, AddressOf OnHideUnknownsChanged
 
-        toolbar.Controls.AddRange({_btnStart, _btnStop, _btnClear, _chkAllThreads, _chkAutoScroll})
+        toolbar.Controls.AddRange({_btnStart, _btnStop, _btnClear, _chkAllThreads, _chkAutoScroll, _chkHideUnknowns})
         Me.Controls.Add(toolbar)
 
         Dim statusBar As New Panel() With {
@@ -203,11 +220,41 @@ Public Class MsgCaptureForm
     Private Sub OnClear(sender As Object, e As EventArgs)
         _events.Clear()
         _backlog.Clear()
+        _visibleLifetimeIds.Clear()
         _totalEventsSeen = 0
         _dgv.RowCount = 0
         _dgv.Invalidate()
         _lblStatus.Text = If(_session IsNot Nothing, "Capturing — 0 messages.", "Idle.")
     End Sub
+
+    ' Toggle between all rows and decoded-only rows.  Rebuilds the visible
+    ' index over whatever is currently in the ring (capture is untouched),
+    ' so flipping the checkbox back off immediately re-exposes the noise.
+    Private Sub OnHideUnknownsChanged(sender As Object, e As EventArgs)
+        RebuildVisibleFilter()
+        _dgv.RowCount = If(_chkHideUnknowns.Checked, _visibleLifetimeIds.Count, _events.Count)
+        _dgv.Invalidate()
+    End Sub
+
+    Private Sub RebuildVisibleFilter()
+        _visibleLifetimeIds.Clear()
+        If Not _chkHideUnknowns.Checked Then Return
+        Dim firstId As Long = _totalEventsSeen - _events.Count
+        For i As Integer = 0 To _events.Count - 1
+            If Not IsUnknownMessage(_events(i).Msg) Then
+                _visibleLifetimeIds.Add(firstId + i)
+            End If
+        Next
+    End Sub
+
+    ' An "unknown" is anything DecodeWindowMessage would label "WM_?":
+    ' a message id below WM_USER (0x400) that isn't in WmNames.  The
+    ' WM_USER+ / WM_APP+ / RegisteredWindowMessage ranges above 0x400
+    ' always decode to *something*, so they're never hidden.
+    Private Shared Function IsUnknownMessage(msg As UInteger) As Boolean
+        If msg >= &H400UI Then Return False
+        Return Not WmNames.ContainsKey(msg)
+    End Function
 
     Private Sub OnPoll(sender As Object, e As EventArgs)
         If _session Is Nothing OrElse Me.IsDisposed Then Return
@@ -237,7 +284,30 @@ Public Class MsgCaptureForm
         _totalEventsSeen += moved
 
         If moved > 0 Then
-            _dgv.RowCount = _events.Count
+            If _chkHideUnknowns.Checked Then
+                ' The last min(moved, _events.Count) logical positions are
+                ' the events we just added this tick; their lifetime ids are
+                ' the trailing run ending at _totalEventsSeen - 1.  Append
+                ' the ones whose message decodes to a name.
+                Dim newCount As Integer = Math.Min(moved, _events.Count)
+                Dim startIdx As Integer = _events.Count - newCount
+                Dim firstNewId As Long = _totalEventsSeen - newCount
+                For i As Integer = startIdx To _events.Count - 1
+                    If Not IsUnknownMessage(_events(i).Msg) Then
+                        _visibleLifetimeIds.Add(firstNewId + (i - startIdx))
+                    End If
+                Next
+                ' Prune ids for events that the ring has since overwritten.
+                Dim minValid As Long = _totalEventsSeen - _events.Count
+                Dim drop As Integer = 0
+                While drop < _visibleLifetimeIds.Count AndAlso _visibleLifetimeIds(drop) < minValid
+                    drop += 1
+                End While
+                If drop > 0 Then _visibleLifetimeIds.RemoveRange(0, drop)
+                _dgv.RowCount = _visibleLifetimeIds.Count
+            Else
+                _dgv.RowCount = _events.Count
+            End If
             If _chkAutoScroll.Checked AndAlso _dgv.RowCount > 0 Then
                 _dgv.FirstDisplayedScrollingRowIndex = _dgv.RowCount - 1
             End If
@@ -267,8 +337,17 @@ Public Class MsgCaptureForm
     ' allocations that scale with total row count, only with the row the
     ' caller is asking about.
     Private Sub OnCellValueNeeded(sender As Object, e As DataGridViewCellValueEventArgs)
-        If e.RowIndex < 0 OrElse e.RowIndex >= _events.Count Then Return
-        Dim ev = _events(e.RowIndex)
+        If e.RowIndex < 0 Then Return
+        Dim ringIndex As Integer
+        If _chkHideUnknowns.Checked Then
+            If e.RowIndex >= _visibleLifetimeIds.Count Then Return
+            ringIndex = CInt(_visibleLifetimeIds(e.RowIndex) - (_totalEventsSeen - _events.Count))
+            If ringIndex < 0 OrElse ringIndex >= _events.Count Then Return
+        Else
+            If e.RowIndex >= _events.Count Then Return
+            ringIndex = e.RowIndex
+        End If
+        Dim ev = _events(ringIndex)
         Select Case e.ColumnIndex
             Case 0 : e.Value = FileTimeToLocalHms(ev.Timestamp)
             Case 1 : e.Value = ev.Tid.ToString()

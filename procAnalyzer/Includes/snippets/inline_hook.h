@@ -182,12 +182,22 @@ static int inline_hook_install(inline_hook_t* h, void* target, void* detour,
     VirtualProtect(target, 16, oldProt, &tmpProt);
     FlushInstructionCache(GetCurrentProcess(), target, 16);
 
-    inline_hook__resume_all(threads, tc);
-
+    // Publish the trampoline BEFORE resuming threads. If the detour's
+    // original-pointer slot is still the raw target when threads resume,
+    // the very first call into the patched target will re-enter the
+    // detour via orig() — infinite recursion, stack overflow. This bit
+    // us deterministically on NtClose because inline_hook__resume_all
+    // itself calls CloseHandle → NtClose on the suspended-thread handles
+    // right after returning to the caller's slot-update line, so the
+    // race window was effectively zero. Setting it here closes the gap
+    // regardless of what the caller does after we return.
     h->target     = target;
     h->trampoline = tramp;
     h->installed  = 1;
     if (out_original) *out_original = tramp;
+
+    inline_hook__resume_all(threads, tc);
+
     return INLINE_HOOK_OK;
 }
 

@@ -52,6 +52,10 @@
 //    22  ntdll.dll      NtDeleteKey
 //    23  ntdll.dll      NtDeleteValueKey
 //    24  ntdll.dll      NtQueryKey
+//    25  ntdll.dll      NtClose               (handle lifecycle — CloseHandle
+//                                              and RegCloseKey both funnel
+//                                              here, so one hook evicts from
+//                                              the host's handle→name map)
 //
 // x64 only.  Re-entrancy is guarded by a TLS depth counter — when a hook
 // stub calls anything that ends up hitting one of our own hooks (kernel32
@@ -79,7 +83,7 @@
 #endif
 
 #define API_TRACER_MAX_EVENTS   4096
-#define API_TRACER_NUM_APIS     25
+#define API_TRACER_NUM_APIS     26
 #define API_TRACER_STR_CHARS    128       // max wchars we snapshot per event
 #define API_TRACER_BYTES_CAP    128       // max bytes we snapshot per event
 
@@ -111,7 +115,8 @@ enum {
     API_NtEnumerateValueKey= 21,
     API_NtDeleteKey        = 22,
     API_NtDeleteValueKey   = 23,
-    API_NtQueryKey         = 24
+    API_NtQueryKey         = 24,
+    API_NtClose            = 25
 };
 
 #pragma pack(push, 8)
@@ -136,6 +141,7 @@ typedef struct {
                                             //   NtDeleteKey         : {KeyHandle,   0,             0,            0}
                                             //   NtDeleteValueKey    : {KeyHandle,   ValueName*,    0,            0}
                                             //   NtQueryKey          : {KeyHandle,   InfoClass,     KeyInfo*,     Length}
+                                            //   NtClose             : {Handle,      0,             0,            0}
     uint64_t retaddr;                       // caller RIP
     uint32_t str_len;                       // captured wchar count (0 = no string / capture failed)
     uint32_t reserved;                      // padding, keeps str_arg 8-byte aligned
@@ -269,6 +275,8 @@ typedef NTSTATUS (NTAPI *pfn_NtQueryKey)(
     HANDLE KeyHandle, ULONG KeyInformationClass, PVOID KeyInformation,
     ULONG Length, PULONG ResultLength);
 
+typedef NTSTATUS (NTAPI *pfn_NtClose)(HANDLE Handle);
+
 // ── Global state (per DLL instance = per target process) ────────────────────
 typedef struct {
     LPCSTR module_name;      // "kernel32.dll" / "ntdll.dll"
@@ -322,6 +330,7 @@ static NTSTATUS NTAPI Hook_NtEnumerateValueKey(HANDLE, ULONG, ULONG, PVOID, ULON
 static NTSTATUS NTAPI Hook_NtDeleteKey(HANDLE);
 static NTSTATUS NTAPI Hook_NtDeleteValueKey(HANDLE, PAPI_TRACER_UNICODE_STRING);
 static NTSTATUS NTAPI Hook_NtQueryKey(HANDLE, ULONG, PVOID, ULONG, PULONG);
+static NTSTATUS NTAPI Hook_NtClose(HANDLE);
 
 static HookEntry g_hooks[API_TRACER_NUM_APIS] = {
     { "kernel32.dll", "CreateFileW",         (void*)Hook_CreateFileW,         0, 0, {0} },
@@ -348,7 +357,8 @@ static HookEntry g_hooks[API_TRACER_NUM_APIS] = {
     { "ntdll.dll",    "NtEnumerateValueKey", (void*)Hook_NtEnumerateValueKey, 0, 1, {0} },
     { "ntdll.dll",    "NtDeleteKey",         (void*)Hook_NtDeleteKey,         0, 1, {0} },
     { "ntdll.dll",    "NtDeleteValueKey",    (void*)Hook_NtDeleteValueKey,    0, 1, {0} },
-    { "ntdll.dll",    "NtQueryKey",          (void*)Hook_NtQueryKey,          0, 1, {0} }
+    { "ntdll.dll",    "NtQueryKey",          (void*)Hook_NtQueryKey,          0, 1, {0} },
+    { "ntdll.dll",    "NtClose",             (void*)Hook_NtClose,             0, 1, {0} }
 };
 
 // Record of every IAT slot we patched, so Uninstall can restore each in place
@@ -1159,6 +1169,28 @@ static NTSTATUS NTAPI Hook_NtQueryKey(HANDLE KeyHandle, ULONG KeyInformationClas
                 Length, ResultLength);
 }
 
+// NtClose — universal handle close (kernel32's CloseHandle and advapi32's
+// RegCloseKey both funnel through here), so one hook catches the full
+// handle lifecycle for everything we open via the Create/Open hooks above.
+// We don't capture the return status; the host side treats every NtClose
+// event as "evict this handle from the handle→name map", which is what
+// keeps the map bounded on long traces without needing periodic wipes.
+static NTSTATUS NTAPI Hook_NtClose(HANDLE Handle) {
+    pfn_NtClose orig = (pfn_NtClose)g_hooks[API_NtClose].original;
+    if (hook_enter()) {
+        // Repacked args: {Handle, 0, 0, 0}.  Captured pre-call so the arg
+        // shows the handle that's about to be closed even if the call
+        // itself fails with STATUS_INVALID_HANDLE.
+        write_event(API_NtClose,
+                    (uint64_t)Handle, 0, 0, 0,
+                    _ReturnAddress(), NULL, NULL, NULL, 0, 0, NULL, 0);
+        NTSTATUS r = orig(Handle);
+        hook_leave();
+        return r;
+    }
+    return orig(Handle);
+}
+
 // ── IAT walk / patch (kernel32/advapi32 hooks only) ────────────────────────
 static int module_name_matches(LPCSTR dll_name_in_iat, LPCSTR target) {
     // Case-insensitive ASCII compare, ignoring extension differences (some
@@ -1289,19 +1321,28 @@ SNIPPET_EXPORT ULONG Install(uint32_t api_bitmap) {
     // itself (not go through an IAT), and their trampoline replaces
     // g_hooks[i].original with the callable "original" (which is really the
     // trampoline that ends in a JMP back to target+16).
+    //
+    // Pass &g_hooks[i].original directly as the out-parameter rather than a
+    // local, so inline_hook_install publishes the trampoline pointer into
+    // the slot that Hook_Nt* stubs read — BEFORE it resumes the suspended
+    // threads. If we let a local catch it and assigned after return, there
+    // would be a window in which threads run against a patched target while
+    // orig() still points at the raw (now-patched) function, which infinite-
+    // recurses. NtClose turned that window into a guarantee because
+    // inline_hook__resume_all's own CloseHandle tail calls NtClose before
+    // the caller's next instruction even executes.
     for (uint32_t i = 0; i < API_TRACER_NUM_APIS; i++) {
         if (!g_hooks[i].is_inline) continue;
         if (!(g_enabled_bitmap & (1u << i))) continue;
-        void* target = g_hooks[i].original;
+        void* target = g_hooks[i].original;   // raw address from GetProcAddress
         if (!target) continue;
-        void* trampoline_ptr = NULL;
         int rc = inline_hook_install(&g_hooks[i].ih, target, g_hooks[i].hook_fn,
-                                     &trampoline_ptr);
-        if (rc == INLINE_HOOK_OK && trampoline_ptr) {
-            g_hooks[i].original = trampoline_ptr;   // now points at trampoline
-        }
-        // On failure, leave g_hooks[i].original as the raw target and skip
-        // the hook — the API will still work, we just won't see its calls.
+                                     &g_hooks[i].original);
+        // On INLINE_HOOK_OK, g_hooks[i].original now holds the trampoline.
+        // On failure, it's left untouched (still the raw target) and the
+        // hook simply isn't active — the API still works, we just don't
+        // see its calls.
+        (void)rc;
     }
 
     // Enumerate every loaded module and patch its IAT (kernel32/advapi32 hooks).
