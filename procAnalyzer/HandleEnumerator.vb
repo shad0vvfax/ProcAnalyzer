@@ -23,6 +23,7 @@ Public Module HandleEnumerator
     Private Const DUPLICATE_CLOSE_SOURCE As UInteger = &H1UI
     Private Const DUPLICATE_SAME_ACCESS As UInteger = &H2UI
     Private Const ObjectTypeInformation As Integer = 2
+    Private Const ObjectAllTypesInformation As Integer = 3
     Private Const FILE_TYPE_UNKNOWN As UInteger = 0UI
     Private Const FILE_TYPE_DISK As UInteger = 1UI
     Private Const FILE_TYPE_CHAR As UInteger = 2UI
@@ -2368,8 +2369,112 @@ Public Module HandleEnumerator
         {71US, "VRegConfigurationContext"}
     }
 
+    ' Runtime-built index→name map via NtQueryObject(ObjectAllTypesInformation).
+    ' Kernel object TypeIndex values drift across Windows builds as Microsoft
+    ' adds new object types; any hardcoded table goes stale and mislabels whole
+    ' classes of handles (e.g. Win11 26xxx shifts everything past index 26 by
+    ' +2, so Key→DmaAdapter and File→TmTm in the static fallback).  Building
+    ' the map live at first use matches whatever kernel is actually running.
+    Private ReadOnly RuntimeTypeNames As New Lazy(Of Dictionary(Of UShort, String))(
+        AddressOf BuildRuntimeTypeMap, Threading.LazyThreadSafetyMode.ExecutionAndPublication)
+
+    Private Function BuildRuntimeTypeMap() As Dictionary(Of UShort, String)
+        Dim map As New Dictionary(Of UShort, String)
+        Dim buf As IntPtr = IntPtr.Zero
+        Dim size As UInteger = 65536UI
+
+        Try
+            buf = Marshal.AllocHGlobal(CInt(size))
+            Dim returnLength As UInteger = 0UI
+            Dim status As Integer = NtQueryObject(IntPtr.Zero, CUInt(ObjectAllTypesInformation),
+                                                  buf, size, returnLength)
+
+            ' Grow-on-overflow: STATUS_INFO_LENGTH_MISMATCH means the buffer
+            ' was too small; returnLength is the required size.  Cap retries
+            ' to avoid runaway loops if the driver keeps reporting growth.
+            Dim retries As Integer = 0
+            While status = STATUS_INFO_LENGTH_MISMATCH AndAlso retries < 4
+                Marshal.FreeHGlobal(buf)
+                buf = IntPtr.Zero
+                size = If(returnLength > size, returnLength + 4096UI, size * 2UI)
+                buf = Marshal.AllocHGlobal(CInt(size))
+                status = NtQueryObject(IntPtr.Zero, CUInt(ObjectAllTypesInformation),
+                                       buf, size, returnLength)
+                retries += 1
+            End While
+
+            If status <> STATUS_SUCCESS Then Return map
+
+            ' OBJECT_TYPES_INFORMATION header:
+            '   +0   ULONG NumberOfTypes
+            '   +8   first OBJECT_TYPE_INFORMATION (aligned to pointer size)
+            Dim numTypes As Integer = Marshal.ReadInt32(buf, 0)
+            Dim ptrSize As Integer = IntPtr.Size
+            Dim entryOff As Long = AlignUp(4L, ptrSize)
+            Dim curEntry As IntPtr = New IntPtr(buf.ToInt64() + entryOff)
+
+            ' OBJECT_TYPE_INFORMATION layout (x64):
+            '   +0x00 UNICODE_STRING TypeName  (USHORT Length, USHORT MaximumLength, PWSTR Buffer)
+            '   +0x10..+0x59 counters / flags
+            '   +0x5A UCHAR TypeIndex
+            '   +0x68 end of struct, name data follows (aligned to ptr size)
+            Const EntryStructSize As Integer = &H68
+            Const TypeIndexOff As Integer = &H5A
+
+            For i As Integer = 0 To numTypes - 1
+                Dim nameLen As UShort = CUShort(Marshal.ReadInt16(curEntry, 0) And &HFFFF)
+                Dim nameMaxLen As UShort = CUShort(Marshal.ReadInt16(curEntry, 2) And &HFFFF)
+                Dim nameBuf As IntPtr = Marshal.ReadIntPtr(curEntry, 8)
+
+                Dim name As String = ""
+                If nameLen > 0 AndAlso nameBuf <> IntPtr.Zero Then
+                    Try
+                        name = Marshal.PtrToStringUni(nameBuf, nameLen \ 2)
+                    Catch
+                        name = ""
+                    End Try
+                End If
+
+                Dim typeIdx As Byte = Marshal.ReadByte(curEntry, TypeIndexOff)
+                ' Pre-Win8.1 left TypeIndex zero; fall back to array position
+                ' (TypeIndex is 1-based, with index 2 being the first real type —
+                ' so position i maps to real index (i+2)).
+                If typeIdx = 0 Then typeIdx = CByte((i + 2) And &HFF)
+
+                If Not String.IsNullOrEmpty(name) Then
+                    map(CUShort(typeIdx)) = name
+                End If
+
+                ' Advance past struct + aligned name buffer.  The name data
+                ' sits immediately after the struct and next entry is aligned
+                ' to pointer size.
+                Dim after As Long = curEntry.ToInt64() + EntryStructSize + CLng(nameMaxLen)
+                curEntry = New IntPtr(AlignUp(after, ptrSize))
+            Next
+
+            Return map
+        Catch
+            Return map
+        Finally
+            If buf <> IntPtr.Zero Then Marshal.FreeHGlobal(buf)
+        End Try
+    End Function
+
+    Private Function AlignUp(value As Long, alignment As Integer) As Long
+        Dim a As Long = CLng(alignment)
+        Return (value + a - 1L) And Not (a - 1L)
+    End Function
+
     Private Function GetKnownTypeName(typeIdx As UShort) As String
         Dim name As String = Nothing
+        ' Runtime map first: matches whatever Windows build is running.
+        Try
+            Dim rt = RuntimeTypeNames.Value
+            If rt IsNot Nothing AndAlso rt.TryGetValue(typeIdx, name) Then Return name
+        Catch
+            ' Swallow and fall through to the static table.
+        End Try
+        ' Static table as a safety net for pre-Win10 builds or syscall failure.
         If KnownTypeNames.TryGetValue(typeIdx, name) Then Return name
         Return $"TypeIndex ({typeIdx})"
     End Function
