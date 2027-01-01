@@ -135,6 +135,18 @@ Public Class DllHijackScannerForm
             Return
         End If
 
+        ' Canonicalize the exe path up front so Path.GetDirectoryName
+        ' in BuildSearchPath produces the absolute app-dir even when
+        ' the operator typed a relative path into the textbox.  The
+        ' file dialog always hands back an absolute path, but the
+        ' textbox is editable.
+        Try
+            exe = Path.GetFullPath(exe)
+        Catch
+            ' Leave exe as the raw text; if it's genuinely malformed
+            ' the PE parse below will produce a PARSE ERROR row.
+        End Try
+
         _btnScan.Enabled = False
         Me.Cursor = Cursors.WaitCursor
         _dgv.Rows.Clear()
@@ -144,16 +156,27 @@ Public Class DllHijackScannerForm
         ' on a Task pool thread that must not touch controls.
         Dim nonAdminOnly = _chkNonAdminOnly.Checked
 
-        ' The writability cache is keyed off (dir, mode) so we can
-        ' switch back and forth between probe and DACL modes in the
-        ' same session without stale cache poisoning results.  A fresh
-        ' scan gets a fresh cache.
+        ' Writability cache is per-scan and keyed on normalized dir
+        ' path only — the probe/DACL mode is captured once up-front and
+        ' is stable for the life of the cache, so it doesn't need to be
+        ' part of the key.  A fresh scan gets a fresh cache, which is
+        ' what lets the operator flip the checkbox and re-scan without
+        ' seeing stale verdicts from the previous mode.
         Dim writeCache As New Dictionary(Of String, Boolean)(StringComparer.OrdinalIgnoreCase)
+
+        ' Progress(Of T) captures the current SynchronizationContext on
+        ' construction, so Report() from the task-pool thread marshals
+        ' safely back to the UI.  Guard against a late Report landing
+        ' after the form has been disposed.
+        Dim progress As IProgress(Of String) = New Progress(Of String)(
+            Sub(s)
+                If Not Me.IsDisposed Then _lblStatus.Text = s
+            End Sub)
 
         Try
             Dim rows As List(Of (Dll As String, Verdict As String, HijackDir As String, Resolved As String)) = Nothing
             Try
-                rows = Await Task.Run(Function() Analyse(exe, nonAdminOnly, writeCache))
+                rows = Await Task.Run(Function() Analyse(exe, nonAdminOnly, writeCache, progress))
             Catch ex As Exception
                 If Not Me.IsDisposed Then _lblStatus.Text = $"Failed: {ex.Message}"
                 Return
@@ -173,6 +196,10 @@ Public Class DllHijackScannerForm
                     Dim idx = _dgv.Rows.Add(r.Dll, r.Verdict, r.HijackDir, r.Resolved)
                     If r.Verdict.StartsWith("HIJACKABLE", StringComparison.Ordinal) Then
                         _dgv.Rows(idx).DefaultCellStyle.BackColor = Drawing.Color.FromArgb(255, 220, 220)
+                    ElseIf r.Verdict.StartsWith("REPLACEABLE", StringComparison.Ordinal) Then
+                        ' Slightly paler red than HIJACKABLE so the two
+                        ' classes stay visually distinct in the grid.
+                        _dgv.Rows(idx).DefaultCellStyle.BackColor = Drawing.Color.FromArgb(255, 230, 230)
                     ElseIf r.Verdict.StartsWith("MISSING", StringComparison.Ordinal) Then
                         _dgv.Rows(idx).DefaultCellStyle.BackColor = Drawing.Color.FromArgb(255, 240, 200)
                     End If
@@ -182,9 +209,13 @@ Public Class DllHijackScannerForm
             End Try
 
             Dim hijackables = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("HIJACKABLE", StringComparison.Ordinal))
+            Dim replaceable = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("REPLACEABLE", StringComparison.Ordinal))
             Dim missing = Enumerable.Count(rows, Function(r) r.Verdict.StartsWith("MISSING", StringComparison.Ordinal))
             Dim modeSuffix = If(nonAdminOnly, "non-admin-writable only", "any writable dir (current-user probe)")
-            _lblStatus.Text = $"{rows.Count} imported DLLs analysed.  Hijackable: {hijackables}   Missing: {missing}   Mode: {modeSuffix}"
+            ' cwd is deliberately absent from the simulated search path
+            ' (BuildSearchPath explains why); call it out so the operator
+            ' doesn't assume it was silently folded in.
+            _lblStatus.Text = $"{rows.Count} imported DLLs analysed.  Hijackable: {hijackables}   Replaceable: {replaceable}   Missing: {missing}   Mode: {modeSuffix}.  Target cwd omitted (depends on launch context)."
         Finally
             ' Restore UI state unconditionally — any throw past the Await
             ' (DGV error, status-format error) would otherwise leave the
@@ -197,7 +228,8 @@ Public Class DllHijackScannerForm
     End Function
 
     Private Function Analyse(exe As String, nonAdminOnly As Boolean,
-                              writeCache As Dictionary(Of String, Boolean)) As List(Of (String, String, String, String))
+                              writeCache As Dictionary(Of String, Boolean),
+                              progress As IProgress(Of String)) As List(Of (String, String, String, String))
         Dim rows As New List(Of (String, String, String, String))
 
         Dim pe = PeInspector.ParsePe(exe)
@@ -225,8 +257,29 @@ Public Class DllHijackScannerForm
         Dim machine = pe.CoffHeader.Machine
         Dim searchPath = BuildSearchPath(exe, machine)
 
-        For Each dll In importNames.Distinct(StringComparer.OrdinalIgnoreCase).
-                                     OrderBy(Function(s) s, StringComparer.OrdinalIgnoreCase)
+        ' Preserve PE-file import order (then delay-imports) with a
+        ' first-occurrence dedup, rather than sorting alphabetically.
+        ' The order carries forensic value — delay-imports cluster at
+        ' the end, and seeing the imports in the order the linker
+        ' emitted them makes it easier to spot oddly-placed entries.
+        Dim seenImport As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        Dim orderedImports As New List(Of String)
+        For Each n In importNames
+            If seenImport.Add(n) Then orderedImports.Add(n)
+        Next
+
+        Dim totalImports = orderedImports.Count
+        Dim doneImports = 0
+
+        For Each dll In orderedImports
+            doneImports += 1
+            ' Report every 16 imports (and on the final one) — enough
+            ' feedback on a big binary without flooding the status
+            ' label's SynchronizationContext with hundreds of Posts.
+            If progress IsNot Nothing AndAlso
+               ((doneImports And &HF) = 0 OrElse doneImports = totalImports) Then
+                progress.Report($"Analysing imports… {doneImports}/{totalImports}")
+            End If
             Dim verdict As String
             Dim hijackDir As String = ""
             Dim resolved As String = ""
@@ -271,7 +324,20 @@ Public Class DllHijackScannerForm
                         verdict = "HIJACKABLE"
                         hijackDir = writableEarlier
                     Else
-                        verdict = "OK"
+                        ' Replacement attack: the resolved DLL's own
+                        ' directory is writable by an attacker, so they
+                        ' overwrite the real file in place without needing
+                        ' any search-order trick.  Not a "hijack" in the
+                        ' strict sense, but the exploitable outcome is
+                        ' identical (or worse — the real DLL is gone).
+                        Dim resolvedDir = Path.GetDirectoryName(firstHit)
+                        If Not String.IsNullOrEmpty(resolvedDir) AndAlso
+                           IsDirWritable(resolvedDir, nonAdminOnly, writeCache) Then
+                            verdict = "REPLACEABLE"
+                            hijackDir = resolvedDir
+                        Else
+                            verdict = "OK"
+                        End If
                     End If
                 End If
             End If
@@ -304,15 +370,15 @@ Public Class DllHijackScannerForm
         Dim sysNative = Path.Combine(windir, "System32")
         Dim sysWow64 = Path.Combine(windir, "SysWOW64")
 
-        list.Add(Path.GetDirectoryName(exePath))                                 ' 1. app dir
+        list.Add(NormalizeDir(Path.GetDirectoryName(exePath)))                   ' 1. app dir
         If machine = IMAGE_FILE_MACHINE_I386 Then
-            list.Add(sysWow64)                                                    ' 2. system dir (32-bit)
+            list.Add(NormalizeDir(sysWow64))                                      ' 2. system dir (32-bit)
         Else
             ' AMD64 / ARM64 / anything else — use the native System32
-            list.Add(sysNative)                                                   ' 2. system dir (native)
+            list.Add(NormalizeDir(sysNative))                                     ' 2. system dir (native)
         End If
-        list.Add(Path.Combine(windir, "System"))                                 ' 3. 16-bit system dir
-        list.Add(windir)                                                          ' 4. Windows dir
+        list.Add(NormalizeDir(Path.Combine(windir, "System")))                   ' 3. 16-bit system dir
+        list.Add(NormalizeDir(windir))                                            ' 4. Windows dir
         ' 5. cwd — intentionally omitted.  The loader uses the TARGET
         ' process's current working directory, which depends on how the
         ' target was launched (Explorer uses the EXE's dir, which is
@@ -336,12 +402,31 @@ Public Class DllHijackScannerForm
                 If p.Length >= 2 AndAlso p.StartsWith("""") AndAlso p.EndsWith("""") Then
                     p = p.Substring(1, p.Length - 2)
                 End If
-                If Not String.IsNullOrWhiteSpace(p) Then list.Add(p)
+                If Not String.IsNullOrWhiteSpace(p) Then list.Add(NormalizeDir(p))
             Next
         End If
 
+        ' Dedup on the NORMALIZED form so "C:\Windows" and "C:\Windows\"
+        ' (and "c:\windows\") don't survive as three separate entries —
+        ' any of those shapes commonly appears in %PATH% right next to
+        ' the canonical windir.
         Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
         Return list.Where(Function(d) Not String.IsNullOrWhiteSpace(d) AndAlso seen.Add(d)).ToList()
+    End Function
+
+    ' Canonical form for search-path dedup: full path, trailing
+    ' separators stripped.  Falls back to a trim-only version when
+    ' GetFullPath chokes (e.g. a PATH entry containing invalid
+    ' characters) — we'd rather keep the entry in the search than
+    ' drop it silently.
+    Private Shared Function NormalizeDir(d As String) As String
+        If String.IsNullOrWhiteSpace(d) Then Return d
+        Try
+            Dim full = Path.GetFullPath(d)
+            Return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+        Catch
+            Return d.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+        End Try
     End Function
 
     ' Two writability modes:
@@ -392,15 +477,24 @@ Public Class DllHijackScannerForm
         New SecurityIdentifier(WellKnownSidType.InteractiveSid, Nothing)            ' S-1-5-4
     }
 
-    ' Any filesystem right that would let an attacker plant a fake
-    ' DLL: literal write rights, or the composite "Modify".
+    ' Individual filesystem-right bits that let an attacker plant or
+    ' replace a DLL in this directory.  The mask deliberately holds
+    ' NO composite rights (Write / Modify / FullControl) — those are
+    ' bundles that also contain read-only bits like ReadData,
+    ' ReadPermissions and Synchronize, so AND-ing against them matches
+    ' every "Read & Execute" ACE and produces the SysWOW64-style false
+    ' positive we saw in testing (Users have Read & Execute → flagged
+    ' as writable).  Rules granting Modify or FullControl still trip
+    ' this mask because those composites contain WriteData + AppendData
+    ' + Delete — we just don't list the composites themselves.
+    '
+    ' WriteAttributes / WriteExtendedAttributes are likewise absent:
+    ' they're write-ish but can't create, overwrite or delete a file.
     Private Const WritingRightsMask As FileSystemRights =
-        FileSystemRights.Write Or
-        FileSystemRights.WriteData Or
-        FileSystemRights.AppendData Or
-        FileSystemRights.Modify Or
-        FileSystemRights.CreateFiles Or
-        FileSystemRights.FullControl
+        FileSystemRights.WriteData Or                      ' same bit as CreateFiles on a dir
+        FileSystemRights.AppendData Or                     ' same bit as CreateDirectories on a dir
+        FileSystemRights.Delete Or                         ' delete the real DLL, drop a replacement
+        FileSystemRights.DeleteSubdirectoriesAndFiles      ' delete child without Delete on child
 
     Private Shared Function IsDirNonAdminWritable(dir_ As String) As Boolean
         Try
@@ -408,18 +502,44 @@ Public Class DllHijackScannerForm
             Dim rules = sec.GetAccessRules(includeExplicit:=True, includeInherited:=True,
                                             targetType:=GetType(SecurityIdentifier))
 
-            ' Walk allow-rules for any low-privilege SID with a write
-            ' right.  Deny rules are not checked here — an explicit
-            ' deny for one low-priv SID doesn't nullify write for
-            ' another (say, Deny Users but Allow Everyone Write).
+            ' First pass: collect per-SID deny bits (restricted to the
+            ' write bits we care about).  Windows evaluates Deny ACEs
+            ' before Allow ACEs regardless of ACE order, so a deny-write
+            ' ACE on a low-priv SID nullifies every allow-write ACE for
+            ' that same SID.  Without this pass the scanner reports
+            ' "writable" on dirs whose DACL explicitly locks Users out.
+            Dim denyBits As New Dictionary(Of SecurityIdentifier, Integer)()
+            For Each rule As FileSystemAccessRule In rules
+                If rule.AccessControlType <> AccessControlType.Deny Then Continue For
+                Dim sid = TryCast(rule.IdentityReference, SecurityIdentifier)
+                If sid Is Nothing Then Continue For
+                For Each lp In _lowPrivSids
+                    If sid.Equals(lp) Then
+                        Dim cur As Integer = 0
+                        denyBits.TryGetValue(lp, cur)
+                        denyBits(lp) = cur Or CInt(rule.FileSystemRights And WritingRightsMask)
+                        Exit For
+                    End If
+                Next
+            Next
+
+            ' Second pass: an Allow ACE on a low-priv SID wins only if
+            ' at least one write bit in it is NOT matched by a Deny ACE
+            ' on the same SID.
             For Each rule As FileSystemAccessRule In rules
                 If rule.AccessControlType <> AccessControlType.Allow Then Continue For
-                If (rule.FileSystemRights And WritingRightsMask) = 0 Then Continue For
+                Dim allowBits As Integer = CInt(rule.FileSystemRights And WritingRightsMask)
+                If allowBits = 0 Then Continue For
 
                 Dim sid = TryCast(rule.IdentityReference, SecurityIdentifier)
                 If sid Is Nothing Then Continue For
                 For Each lp In _lowPrivSids
-                    If sid.Equals(lp) Then Return True
+                    If sid.Equals(lp) Then
+                        Dim denied As Integer = 0
+                        denyBits.TryGetValue(lp, denied)
+                        If (allowBits And Not denied) <> 0 Then Return True
+                        Exit For
+                    End If
                 Next
             Next
             Return False
