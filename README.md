@@ -107,3 +107,5 @@ Each data grid in `DisplayForm` builds its own right-click menu in `DgvContextMe
 ## Intended use
 
 For defensive security, incident triage, software reverse engineering, and authorized testing on systems you own or have explicit permission to analyze. The injection, hooking, and process-manipulation primitives exist because real-world malware analysis needs them — don't point them at anything you aren't authorized to touch.
+
+[![Donate via PayPal](https://shields.io)](https://paypal.me/shad0vvfax)
